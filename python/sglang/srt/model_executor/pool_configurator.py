@@ -759,6 +759,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        # A DFLASH draft on the SWA slots costs its bytes per SWA token.
+        self._draft_cell_on_swa = bool(getattr(kvc, "dflash_draft_on_swa", False))
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -793,6 +795,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_per_token * self._draft_swa_layers_num
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
+            )
+        elif self._draft_cell_on_swa:
+            self._cell_size = (
+                self._full_cell_bytes()
+                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._swa_full_tokens_ratio
+                * (self._swa_cell_bytes() + self._draft_cell_size)
             )
         else:
             self._cell_size = (

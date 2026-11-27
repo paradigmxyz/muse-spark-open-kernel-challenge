@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+# Hopper TP8 token bounds for the pooler (N = 4096) and unpooler (N = 8192); at most
+# MAX_TOKENS, the rows reserve_projection_workspace reserves push storage for.
+HOPPER_POOLER_MAX_TOKENS = 256
+HOPPER_UNPOOLER_MAX_TOKENS = 256
 MAX_TOKENS = 512
 _VEC = 8
 
@@ -73,6 +77,14 @@ def gemm_ag_supported(
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
+            )
+            or (
+                comm.world_size == 8
+                and (
+                    (n == 4096 and m <= HOPPER_POOLER_MAX_TOKENS)
+                    or (n == 8192 and m <= HOPPER_UNPOOLER_MAX_TOKENS)
+                )
+                and torch.cuda.get_device_capability(x.device) == (9, 0)
             )
         )
         and weight.shape[1] == k

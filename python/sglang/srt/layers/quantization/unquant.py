@@ -295,6 +295,162 @@ def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
 
 
+# Hopper (SM90) low-M BF16 GEMMs through FlashInfer's warp split-K kernel: one
+# launch per projection (cuBLAS runs a split-K GEMM plus a reduce kernel there),
+# reduction order fixed inside the CTA, so a row's result does not depend on M.
+# Keyed by (N, K); only shapes measured faster than cuBLAS on H200 under CUDA
+# graph replay with cold weights are listed. M <= 32 is the kernel's limit.
+_HOPPER_WARP_SPLITK_SHAPES: frozenset = frozenset(
+    {
+        (2304, 8192),
+        (8192, 1024),
+        (512, 8192),
+        (1024, 4096),
+    }
+)
+_HOPPER_WARP_SPLITK_MAX_M = 32
+_hopper_warp_splitk_tactic = None  # (m, n, k) -> tactic, set when enabled
+_run_hopper_warp_splitk = None
+_hopper_warp_splitk_requested = False
+_hopper_warp_splitk_seen: set = set()
+
+
+def _hopper_warp_splitk_ok(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> bool:
+    if _run_hopper_warp_splitk is None or bias is not None:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False
+    m = x.numel() // x.shape[-1]
+    return (
+        1 <= m <= _HOPPER_WARP_SPLITK_MAX_M
+        and (weight.shape[0], weight.shape[1]) in _HOPPER_WARP_SPLITK_SHAPES
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+        and not weight.requires_grad
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _hopper_warp_splitk_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x_2d = x.view(-1, x.shape[-1])
+    m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
+    if x_2d.stride() != (k, 1):
+        # A contiguous [1, K] view may carry any row stride; the kernel needs (K, 1).
+        x_2d = x_2d.as_strided((m, k), (k, 1))
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    key = (m, n, k)
+    if key in _hopper_warp_splitk_seen or torch.cuda.is_current_stream_capturing():
+        _run_hopper_warp_splitk(x_2d, weight.t(), out, True, _hopper_warp_splitk_tactic(m, n, k))
+    else:
+        # First eager call of a row count (the warm-up before graph capture):
+        # a failure turns the path off and this call takes cuBLAS.
+        try:
+            _run_hopper_warp_splitk(x_2d, weight.t(), out, True, _hopper_warp_splitk_tactic(m, n, k))
+        except Exception as exc:
+            _disable_hopper_warp_splitk(exc)
+            return F.linear(x, weight)
+        _hopper_warp_splitk_seen.add(key)
+    return out.view(*x.shape[:-1], n)
+
+
+def _disable_hopper_warp_splitk(exc: Exception) -> None:
+    global _hopper_warp_splitk_tactic, _run_hopper_warp_splitk
+    _hopper_warp_splitk_tactic = None
+    _run_hopper_warp_splitk = None
+    logger.warning("Hopper BF16 warp split-K GEMM failed (%s); using cuBLAS.", exc)
+
+
+def hopper_warp_splitk_gemm_or_none(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` through the SM90 warp split-K path, or None when it does not apply.
+
+    Opt-in per call site (like ``allow_hopper_warp_splitk`` on a linear layer):
+    the caller decides which projections may change their summation order.
+    """
+    if not _hopper_warp_splitk_ok(x, weight, None):
+        return None
+    return _hopper_warp_splitk_gemm(x, weight)
+
+
+def request_hopper_warp_splitk() -> None:
+    """Called by a model whose layers opt in, at construction (before any graph
+    capture); runs the probe once per process. Other models never pay for it."""
+    global _hopper_warp_splitk_requested
+    if _hopper_warp_splitk_requested:
+        return
+    _hopper_warp_splitk_requested = True
+    backend = get_bf16_gemm_backend()
+    if backend.is_auto() or backend == Bf16GemmBackend.TORCH:
+        _init_hopper_warp_splitk()
+
+
+def _init_hopper_warp_splitk() -> None:
+    """Enable the SM90 warp split-K path after a probe; any failure keeps cuBLAS."""
+    global _hopper_warp_splitk_tactic, _run_hopper_warp_splitk
+    _hopper_warp_splitk_tactic = None
+    _run_hopper_warp_splitk = None
+    if not (
+        _is_cuda
+        and envs.SGLANG_ENABLE_HOPPER_BF16_WARP_SPLITK_GEMM.get()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+    ):
+        return
+    if get_exec().deterministic.enable_deterministic_inference:
+        return
+    try:
+        from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+            default_tactic,
+            run_warp_splitk_dense,
+        )
+
+        device = torch.cuda.current_device()
+        # Build every tactic the allowlist can select for M = 1..32 (the build is
+        # keyed by shape and tactic; M is a dynamic extent), and check each
+        # against cuBLAS on random inputs.
+        for n, k in sorted(_HOPPER_WARP_SPLITK_SHAPES):
+            gen = torch.Generator(device=device).manual_seed(n * 31 + k)
+            w = torch.randn(n, k, device=device, generator=gen, dtype=torch.bfloat16)
+            seen = set()
+            for m in range(1, _HOPPER_WARP_SPLITK_MAX_M + 1):
+                tactic = default_tactic(m, n, k)
+                if tactic in seen:
+                    continue
+                seen.add(tactic)
+                x = torch.randn(m, k, device=device, generator=gen, dtype=torch.bfloat16)
+                out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
+                run_warp_splitk_dense(x, w.t(), out, True, tactic)
+                ref = torch.mm(x, w.t())
+                # The same BF16 products with FP32 accumulation in another order:
+                # the two results differ by at most a few BF16 ulps of the scale.
+                tol = 4 * torch.finfo(torch.bfloat16).eps * ref.abs().amax().item()
+                if not torch.isfinite(out).all() or (
+                    (out.float() - ref.float()).abs().amax().item() > tol
+                ):
+                    raise RuntimeError(f"probe mismatch at {(m, n, k)}")
+            del w, x, out, ref
+        torch.cuda.synchronize()
+        # Return the probe's buffers before the KV cache pool is sized.
+        torch.cuda.empty_cache()
+    except Exception as exc:
+        logger.warning(
+            "Hopper BF16 warp split-K GEMM unavailable (%s); using cuBLAS.", exc
+        )
+        return
+    _hopper_warp_splitk_tactic = default_tactic
+    _run_hopper_warp_splitk = run_warp_splitk_dense
+    logger.info(
+        "Hopper BF16 warp split-K GEMM enabled for %d shapes at M <= %d.",
+        len(_HOPPER_WARP_SPLITK_SHAPES),
+        _HOPPER_WARP_SPLITK_MAX_M,
+    )
+
+
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -610,6 +766,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+
+        elif getattr(layer, "allow_hopper_warp_splitk", False) and _hopper_warp_splitk_ok(
+            x, layer.weight, bias
+        ):
+            return _hopper_warp_splitk_gemm(x, layer.weight)
 
         return F.linear(x, layer.weight, bias)
 

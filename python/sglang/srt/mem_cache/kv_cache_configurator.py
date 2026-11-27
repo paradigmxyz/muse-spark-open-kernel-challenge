@@ -345,6 +345,9 @@ class KVCacheConfigurator:
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
+    # Target side: the DFLASH draft KV lives on this pool's SWA slots
+    # (mem_cache/dflash_draft_swa_pool.py) and is priced per SWA token.
+    dflash_draft_on_swa: bool = field(init=False, default=False)
     draft_model_idx: Optional[int] = None
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
@@ -381,6 +384,29 @@ class KVCacheConfigurator:
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
         self._resolve_kv_shard()
+        if (
+            self.dflash_draft_cell_size_per_token
+            and self.is_hybrid_swa
+            and self.mambaish_config is None
+            and self.kv_shard_rank is None
+        ):
+            from sglang.srt.mem_cache import dflash_draft_swa_pool
+
+            reason = dflash_draft_swa_pool.decline_reason(
+                target_model_config=self.model_config,
+                draft_model_config=aux.draft_model_config,
+                target_sliding_window_size=self.sliding_window_size,
+                draft_attn_tp_size=self.draft_attn_tp_size,
+                target_kv_dtype=(
+                    None if self.kv_cache_dtype_str == "mxfp8" else self.kv_cache_dtype
+                ),
+                draft_kv_dtype=dflash_draft_swa_pool.resolve_draft_kv_dtype(
+                    aux.draft_model_config
+                ),
+                page_size=self.page_size,
+            )
+            dflash_draft_swa_pool.log_decision("target", reason)
+            self.dflash_draft_on_swa = reason is None
         self.is_hybrid_swa_mtp_draft = self.layer_info.is_hybrid_swa_mtp_draft
         self.draft_swa_full_capacity = self.is_hybrid_swa_mtp_draft and bool(
             self.layer_info.swa_attention_layer_ids
@@ -774,12 +800,20 @@ class KVCacheConfigurator:
             is_dsa_model, is_dsv4_model, current_platform
         )
 
-        token_to_kv_pool = self._build_token_to_kv_pool(
-            sizes=sizes,
-            is_dsa_model=is_dsa_model,
-            is_dsv4_model=is_dsv4_model,
-            req_to_token_pool=req_to_token_pool,
+        dflash_draft_on_swa = (
+            self.is_draft_worker
+            and self.spec_algorithm.is_dflash_family()
+            and getattr(token_to_kv_pool_allocator, "dflash_draft_on_swa", False)
         )
+        if dflash_draft_on_swa:
+            token_to_kv_pool = self._build_dflash_draft_swa_pool(sizes=sizes)
+        else:
+            token_to_kv_pool = self._build_token_to_kv_pool(
+                sizes=sizes,
+                is_dsa_model=is_dsa_model,
+                is_dsv4_model=is_dsv4_model,
+                req_to_token_pool=req_to_token_pool,
+            )
 
         if self.kv_shard_rank is not None:
             if not isinstance(token_to_kv_pool, PageInterleaveKVPoolMixin):
@@ -805,6 +839,28 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+        if dflash_draft_on_swa:
+            # The draft reads and writes through the target's live full->SWA map.
+            token_to_kv_pool.register_mapping(
+                token_to_kv_pool_allocator.full_to_swa_index_mapping
+            )
+        elif not self.is_draft_worker and self.dflash_draft_on_swa:
+            # Tell the draft worker, which receives this allocator, that its pool
+            # was priced per SWA token; any other allocator was not.
+            if (
+                isinstance(token_to_kv_pool_allocator, SWATokenToKVPoolAllocator)
+                and not isinstance(token_to_kv_pool_allocator, UnifiedSWAAllocatorBase)
+                and not is_swa_req_ring(token_to_kv_pool_allocator)
+            ):
+                token_to_kv_pool_allocator.dflash_draft_on_swa = True
+            else:
+                # Unreachable while the guard declines unified memory, rings and
+                # DeepSeek-V4 pools; the draft then keeps its full-space pool.
+                logger.error(
+                    "DFLASH draft KV was priced on the SWA slots but the target "
+                    "allocator is %s; the draft keeps a full-space pool.",
+                    type(token_to_kv_pool_allocator).__name__,
+                )
 
         # Defensive check: the explicit validation above should reject known
         # unsupported pool families before allocation. Keep this guard here so
@@ -827,6 +883,51 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool=token_to_kv_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+        )
+
+    def _build_dflash_draft_swa_pool(self, *, sizes: _PoolSizes) -> KVCache:
+        """Every draft layer on the SWA side, one entry per target SWA slot."""
+        from sglang.srt.mem_cache.dflash_draft_swa_pool import DFlashDraftSWAKVPool
+
+        config = self.memory_pool_config
+        assert config is not None and config.swa_max_total_num_tokens, (
+            "DFLASH draft SWA pool needs the target's SWA pool size"
+        )
+        layer_ids = list(range(self.layer_info.start_layer, self.layer_info.end_layer))
+        head_num = self.model_config.get_num_kv_heads(
+            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+        )
+        common = {
+            "page_size": self.pool_page_size,
+            "device": self.device,
+            "enable_memory_saver": get_exec().features.enable_memory_saver,
+            "head_num": head_num,
+            "head_dim": self.model_config.head_dim,
+            "v_head_dim": self.model_config.v_head_dim,
+            "enable_kv_cache_copy": True,
+        }
+        return DFlashDraftSWAKVPool(
+            size=int(config.full_max_total_num_tokens or config.max_total_num_tokens),
+            size_swa=int(config.swa_max_total_num_tokens),
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            head_num=head_num,
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=layer_ids,
+            full_attention_layer_ids=[],
+            device=self.device,
+            token_to_kv_pool_class=MHATokenToKVPool,
+            # The full side holds no layer; it never allocates or backs memory.
+            full_kv_pool_kwargs={
+                **common,
+                "allocation_label": "Draft full (empty)",
+                "post_capture_active": False,
+            },
+            swa_kv_pool_kwargs={
+                **common,
+                "allocation_label": "Draft SWA",
+                "post_capture_active": self.post_capture_kv_active,
+            },
         )
 
     def _fused_draft_from_target_buffer(self, alloc):

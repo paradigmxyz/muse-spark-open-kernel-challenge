@@ -100,3 +100,36 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
     return torch.cat(aux_hidden_states, dim=-1)
+
+
+class AuxHiddenStatePackBuffer:
+    """Packs eager forwards of up to ``max_rows`` tokens into one persistent buffer.
+
+    A fresh ``torch.cat`` output larger than every free cached block takes a new
+    allocator segment, and the cache keeps it, so forwards of increasing size
+    reserve one packed-size segment each until the cache is emptied. Packing
+    into a view of one buffer sized for the largest forward reserves a single
+    block. The result is overwritten by the next pack: callers consume it first.
+    """
+
+    def __init__(self, max_rows: int) -> None:
+        self._max_rows = int(max_rows)
+        self._buffer: Optional[torch.Tensor] = None
+
+    def pack(self, aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
+        if isinstance(aux_hidden_states, torch.Tensor) or len(aux_hidden_states) == 1:
+            return pack_aux_hidden_states(aux_hidden_states)
+        first = aux_hidden_states[0]
+        rows = first.shape[0]
+        width = sum(hidden.shape[-1] for hidden in aux_hidden_states)
+        if first.ndim != 2 or rows > self._max_rows:
+            return torch.cat(aux_hidden_states, dim=-1)
+        buffer = self._buffer
+        if (
+            buffer is None
+            or buffer.shape[1] != width
+            or buffer.dtype != first.dtype
+            or buffer.device != first.device
+        ):
+            buffer = self._buffer = first.new_empty((self._max_rows, width))
+        return torch.cat(aux_hidden_states, dim=-1, out=buffer[:rows])

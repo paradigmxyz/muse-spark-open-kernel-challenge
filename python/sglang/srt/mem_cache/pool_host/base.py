@@ -28,6 +28,23 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Each staged write-back chunk costs a relayout launch and a device-to-host copy
+# per K/V buffer; with small pages a 64-page chunk is a few tokens, so a large
+# backup becomes thousands of stream operations and, on CUDA, fills the queue
+# behind the enqueued forward and blocks the submitting thread. On CUDA a chunk
+# holds at least what 64 pages of 16 tokens hold (1024 tokens of KV, taken
+# before KV sizing). ROCm keeps 64 pages (its queue behaviour was not measured);
+# host pools of per-request states (Mamba, indexer) keep 64 pages, since their
+# pages are whole states.
+_WRITE_BACK_STAGING_MIN_TOKENS = 1024
+
+
+def write_back_staging_page_chunk(page_size: int) -> int:
+    """Pages per staged write-back chunk for a pool with ``page_size``."""
+    if not _is_cuda:
+        return _WRITE_BACK_STAGING_PAGE_CHUNK
+    min_pages = -(-_WRITE_BACK_STAGING_MIN_TOKENS // max(1, page_size))
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, min_pages)
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

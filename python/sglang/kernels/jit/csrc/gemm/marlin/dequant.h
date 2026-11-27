@@ -391,15 +391,13 @@ __device__ inline void dequant<half2, host::kFE2M1f.id(), false>(int q, half2* f
 
 template <>
 __device__ inline void dequant<nv_bfloat162, host::kFE2M1f.id(), true>(int q, nv_bfloat162* frag_b) {
-  // Constants for FP4 (E2M1) and FP16 formats
-  constexpr int FP4_EXPONENT = 2, BF16_EXPONENT = 8;
-  constexpr int RIGHT_SHIFT = BF16_EXPONENT - FP4_EXPONENT;
-  constexpr int MASK = 0x70007000;
-
-  // Extract and shift FP4 values to FP16 format
-  int Out1 = (q & 0x80008000) | ((q & MASK) >> RIGHT_SHIFT);
-  q <<= 4;
-  int Out2 = (q & 0x80008000) | ((q & MASK) >> RIGHT_SHIFT);
+  // Same bits as (q & 0x80008000) | ((q & 0x70007000) >> 6) for nibbles 7|3 and, after q <<= 4,
+  // nibbles 6|2: one select keeps the four sign bits of q and takes every other bit from q >> 6.
+  constexpr uint32_t SIGNS = 0x88008800;
+  constexpr uint32_t MASK = 0x81C081C0;
+  const uint32_t t = lop3<(0xf0 & 0xaa) | (0xcc & ~0xaa)>(q, static_cast<uint32_t>(q) >> 6, SIGNS);
+  int Out1 = t & MASK;
+  int Out2 = (t << 4) & MASK;
 
   // Note: reverse indexing is intentional because weights are permuted
   frag_b[1] = *reinterpret_cast<const nv_bfloat162*>(&Out1);
@@ -428,6 +426,23 @@ __device__ inline void dequant<nv_bfloat162, host::kFE2M1f.id(), false>(int q, n
 template <typename scalar_t2>
 __device__ inline void dequant_fp8_scales(int q, scalar_t2* frag_b);
 
+namespace detail {
+
+// Same bits as ((q & 0x80008000) >> 1) | ((q & 0x7F007F00) >> 4) for bytes 3|1 (Out1) and,
+// after q <<= 8, bytes 2|0 (Out2): each select moves a byte's top bit 3 places from the rest.
+__device__ inline void dequant_fp8_scales_bf16x2(int q, nv_bfloat162* frag_b) {
+  constexpr uint32_t MASK = 0x47F047F0;
+  const uint32_t u = static_cast<uint32_t>(q);
+  int Out1 = (static_cast<uint32_t>(lop3<(0xf0 & 0xaa) | (0xcc & ~0xaa)>(u, u >> 3, 0x80008000)) >> 1) & MASK;
+  int Out2 = (static_cast<uint32_t>(lop3<(0xf0 & 0xaa) | (0xcc & ~0xaa)>(u << 3, u, 0x04000400)) << 4) & MASK;
+
+  // Note: reverse indexing is intentional because weights are permuted
+  frag_b[1] = *reinterpret_cast<const nv_bfloat162*>(&Out1);
+  frag_b[0] = *reinterpret_cast<const nv_bfloat162*>(&Out2);
+}
+
+}  // namespace detail
+
 template <>
 __device__ inline void dequant_fp8_scales<half2>(int q, half2* frag_b) {
   int Out1 = (q & 0xFF00FF00) >> 1;
@@ -442,18 +457,7 @@ __device__ inline void dequant_fp8_scales<half2>(int q, half2* frag_b) {
 
 template <>
 __device__ inline void dequant_fp8_scales<nv_bfloat162>(int q, nv_bfloat162* frag_b) {
-  constexpr int FP8_EXPONENT = 4, BF16_EXPONENT = 8;
-  constexpr int RIGHT_SHIFT = BF16_EXPONENT - FP8_EXPONENT;
-  constexpr int MASK = 0x7F007F00;
-
-  // Extract and shift FP8 values to BF16 format
-  int Out1 = ((q & 0x80008000) >> 1) | ((q & MASK) >> RIGHT_SHIFT);
-  q <<= 8;
-  int Out2 = ((q & 0x80008000) >> 1) | ((q & MASK) >> RIGHT_SHIFT);
-
-  // Note: reverse indexing is intentional because weights are permuted
-  frag_b[1] = *reinterpret_cast<const nv_bfloat162*>(&Out1);
-  frag_b[0] = *reinterpret_cast<const nv_bfloat162*>(&Out2);
+  detail::dequant_fp8_scales_bf16x2(q, frag_b);
 };
 
 // New version with s_type_id parameter for marlin_moe_wna16_v2
@@ -474,18 +478,7 @@ __device__ inline void dequant_fp8_scales<half2, host::kFE4M3fn.id()>(int q, hal
 
 template <>
 __device__ inline void dequant_fp8_scales<nv_bfloat162, host::kFE4M3fn.id()>(int q, nv_bfloat162* frag_b) {
-  constexpr int FP8_EXPONENT = 4, BF16_EXPONENT = 8;
-  constexpr int RIGHT_SHIFT = BF16_EXPONENT - FP8_EXPONENT;
-  constexpr int MASK = 0x7F007F00;
-
-  // Extract and shift FP8 values to BF16 format
-  int Out1 = ((q & 0x80008000) >> 1) | ((q & MASK) >> RIGHT_SHIFT);
-  q <<= 8;
-  int Out2 = ((q & 0x80008000) >> 1) | ((q & MASK) >> RIGHT_SHIFT);
-
-  // Note: reverse indexing is intentional because weights are permuted
-  frag_b[1] = *reinterpret_cast<const nv_bfloat162*>(&Out1);
-  frag_b[0] = *reinterpret_cast<const nv_bfloat162*>(&Out2);
+  detail::dequant_fp8_scales_bf16x2(q, frag_b);
 }
 
 template <>

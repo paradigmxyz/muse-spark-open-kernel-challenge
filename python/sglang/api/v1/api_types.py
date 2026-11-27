@@ -936,7 +936,15 @@ KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
 
 
 def decode_TokenIds(value: Any) -> TokenIds:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    seq = _expect_seq(value, expected="a sequence")
+    # A prompt can carry 100K+ ids. When every element is exactly `int` (what a
+    # JSON parser yields for integers), the per-element check below accepts each
+    # one, so test all element types in one C-level pass; anything else (bool,
+    # float, str, an int subclass) takes the per-element path and is accepted or
+    # reported exactly as before.
+    if set(map(type, seq)) <= {int}:
+        return list(seq)
+    return [_expect_int(e, expected="i64") for e in seq]
 
 
 def encode_TokenIds(v: TokenIds) -> List[Any]:
