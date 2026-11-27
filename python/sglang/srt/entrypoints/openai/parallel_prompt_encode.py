@@ -31,6 +31,12 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``cached_prompt_encode`` gives a prompt rendered to a single string the same
+cache. It cuts the text at its added-token matches, which are the cut points a
+segment renderer would have handed over, so the next turn of a conversation
+only encodes its new messages. The prompt has to be scanned for them, so the
+length threshold applies.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -346,6 +352,20 @@ class _SegmentEncoder:
             cuts = self.cuts[segment] = _cuts_at(segment, self.added_tokens)
         return token_id if cuts else None
 
+    def segments(self, text):
+        """``text`` cut before and after each of the backend's first-pass
+        added-token matches."""
+        segments, pos = [], 0
+        for match in self.pattern.finditer(text):
+            start, end = match.span()
+            if start > pos:
+                segments.append(text[pos:start])
+            segments.append(text[start:end])
+            pos = end
+        if pos < len(text):
+            segments.append(text[pos:])
+        return segments
+
     def encode(self, segments):
         layout, run = [], []
         for segment in segments:
@@ -427,10 +447,9 @@ def _segment_encoder_for(tokenizer):
     return encoder
 
 
-def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
-    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
-    encode_kwargs)``."""
-    encode_kwargs = encode_kwargs or {}
+def _usable_segment_encoder(tokenizer, encode_kwargs):
+    """The tokenizer's segment encoder, or None where its ids could differ
+    from ``tokenizer.encode(text, **encode_kwargs)``."""
     encoder = None
     if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and not (
         set(encode_kwargs) - {"add_special_tokens"}
@@ -443,5 +462,37 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
+        return None
+    return encoder
+
+
+def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
+    encode_kwargs)``."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
+    return encoder.encode(segments)
+
+
+def cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that encodes the text between added tokens once across calls, like
+    ``encode_prompt_segments``."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    # Without a first-pass added token in the text there is nothing to cut at.
+    segments = (
+        encoder.segments(text)
+        if encoder is not None and encoder.pattern is not None
+        else ()
+    )
+    if len(segments) < 2:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
     return encoder.encode(segments)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import functools
 import math
 from typing import Optional, Tuple, Union
 
@@ -17,9 +18,35 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+
+@functools.lru_cache(maxsize=None)
+def _jit_rmsnorm_available(hidden_size: int, dtype: torch.dtype) -> bool:
+    from sglang.kernels.ops.layernorm import norm
+
+    if not norm._is_supported_rmsnorm_hidden_size(hidden_size):
+        return False
+    try:
+        norm._jit_rmsnorm_module(hidden_size, dtype)
+        return True
+    except Exception:
+        return False
+
+
+def _use_jit_rmsnorm(x: torch.Tensor, weight: Optional[torch.Tensor]) -> bool:
+    return (
+        _is_cuda
+        and weight is not None
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == x.dtype
+        and x.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and _jit_rmsnorm_available(x.shape[-1], x.dtype)
+    )
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +141,18 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if _use_jit_rmsnorm(x, weight):
+            # Same FP32 math as F.rms_norm in one CTA per row, ~3x faster at decode sizes.
+            from sglang.kernels.ops.layernorm.norm import rmsnorm
+
+            out = torch.empty_like(x)
+            rmsnorm(
+                x.view(-1, self.hidden_size),
+                weight,
+                out.view(-1, self.hidden_size),
+                self.eps,
+            )
+            return out
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

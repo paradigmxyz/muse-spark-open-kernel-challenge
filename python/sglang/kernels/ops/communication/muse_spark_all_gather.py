@@ -32,7 +32,24 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper (SM90) token limits per gathered width N. Each gather thread polls its
+# output vectors one after another, (M * N) / (64 blocks * 128 threads * 8) steps,
+# so a wide gather at large M can cost more than the replicated GEMM it replaces:
+# the pooler's 4096-wide output is split up to 256 tokens (32 requests x 8 draft
+# tokens), the unpooler's 8192-wide output only up to 64.
+HOPPER_MAX_TOKENS_BY_N = {4096: 256, 8192: 64}
+HOPPER_MAX_GATHER_BYTES = max(m * n for n, m in HOPPER_MAX_TOKENS_BY_N.items()) * 2
 _VEC = 8
+
+# The Hopper sizes above run only after the startup self-test
+# (``_hopper_projection_self_test`` in srt/models/muse_spark.py) has passed on
+# every TP rank. Until then, and if it fails, Hopper keeps stock's routing.
+_hopper_split_enabled = False
+
+
+def set_hopper_split_enabled(enabled: bool) -> None:
+    global _hopper_split_enabled
+    _hopper_split_enabled = bool(enabled)
 
 
 @cache_once
@@ -48,7 +65,10 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    allow_untested_hopper: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -73,6 +93,12 @@ def gemm_ag_supported(
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
+            )
+            or (
+                comm.world_size in (4, 8)
+                and m <= HOPPER_MAX_TOKENS_BY_N.get(n, 0)
+                and torch.cuda.get_device_capability(x.device)[0] == 9
+                and (_hopper_split_enabled or allow_untested_hopper)
             )
         )
         and weight.shape[1] == k

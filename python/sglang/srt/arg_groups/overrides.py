@@ -318,6 +318,13 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        # Multi-turn prefix reuse is bound by the full-attention pool, not the
+        # sliding-window one (an SWA layer only needs its window per request).
+        # At 0.8 the full pool holds 1.9M tokens; at 0.1 it holds 3.9M, which
+        # keeps far more conversation prefixes cached under load.
+        logger.info("Use swa_full_tokens_ratio=0.1 by default for Muse Spark")
+        overrides["swa_full_tokens_ratio"] = 0.1
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.

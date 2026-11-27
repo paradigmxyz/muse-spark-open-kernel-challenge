@@ -73,16 +73,28 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def set_sp_max_replicated_tokens(num_tokens: int) -> None:
+    get_flags().sp.max_replicated_tokens = num_tokens
+
+
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than ``flags.sp.max_replicated_tokens`` tokens.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    re-execute on graph replay, so the flag is stale there. Pass the forward's
+    ``input_ids`` length as ``num_tokens`` (the captured bucket on replay) so the
+    body and the eager tail reach the same verdict; None skips the threshold.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    flags = get_flags().sp
+    return (
+        flags.enabled
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens > flags.max_replicated_tokens)
+    )
 
 
 class _SPForwardState:
@@ -105,6 +117,77 @@ def set_sp_num_tokens(num_tokens: int) -> None:
 
 def sp_num_tokens() -> int:
     return _sp_state.num_tokens
+
+
+class _SPGatherBuffers:
+    """Persistent row-gather outputs, one per (dtype, width), each allocated once
+    at the largest prefill a forward can carry.
+
+    Per-call gather outputs piled up during the eager warmups that size the
+    graph pool pre-carve (collectives outside capture run on torch.distributed's
+    stream). A fixed size keeps the address captured graphs hold valid.
+    """
+
+    def __init__(self) -> None:
+        self.buffers: dict[tuple, torch.Tensor] = {}
+        self.capacity_rows: Optional[int] = None
+
+    def _capacity(self, tp_size: int) -> int:
+        if self.capacity_rows is None:
+            from sglang.srt.runtime_context import (
+                get_schedule,
+                max_prefill_buffer_tokens,
+            )
+
+            tokens = max(
+                max_prefill_buffer_tokens(), get_schedule().max_prefill_tokens or 0
+            )
+            self.capacity_rows = ceil_align(tokens, tp_size)
+        return self.capacity_rows
+
+    def rows(
+        self, *, num_rows: int, tp_size: int, like: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """A ``[num_rows, ...]`` view of the buffer, or None if it cannot hold them."""
+        if num_rows > self._capacity(tp_size):
+            return None
+        key = (like.dtype, like.device, tuple(like.shape[1:]))
+        buf = self.buffers.get(key)
+        if buf is None:
+            # An allocation made under capture belongs to the graph pool and is
+            # recycled after capture; the caller then allocates per call.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            buf = like.new_empty((self._capacity(tp_size), *like.shape[1:]))
+            self.buffers[key] = buf
+        return buf[:num_rows]
+
+
+_sp_gather_buffers = _SPGatherBuffers()
+
+
+def sp_all_gather_rows(
+    shard: torch.Tensor, *, persistent: bool = False
+) -> torch.Tensor:
+    """All-gather per-rank ``[rows, ...]`` shards into ``[rows * tp, ...]``.
+
+    ``persistent`` writes into a buffer reused by the next call, so use it only
+    for outputs consumed before the next gather of the same dtype and width.
+    """
+    tp_group = get_parallel().tp_group
+    shard = shard.contiguous()
+    num_rows = shard.shape[0] * tp_group.world_size
+    output = (
+        _sp_gather_buffers.rows(
+            num_rows=num_rows, tp_size=tp_group.world_size, like=shard
+        )
+        if persistent
+        else None
+    )
+    if output is None:
+        output = shard.new_empty((num_rows, *shard.shape[1:]))
+    tp_group.all_gather_into_tensor(output, shard)
+    return output
 
 
 # --- entry scatter / exit gather (once per forward, at the boundary) ----------
@@ -156,7 +239,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -193,6 +276,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_use_nccl", False)
         or linear.bias is not None
     ):
         return False
@@ -237,7 +321,10 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
-    gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
+    # The GEMM consumes the gathered rows before the next layer gathers again.
+    gathered = sp_all_gather_rows(
+        input_parallel, persistent=getattr(linear, "_sp_use_nccl", False)
+    )[:num_tokens]
     return linear.quant_method.apply(linear, gathered, bias)
 
 

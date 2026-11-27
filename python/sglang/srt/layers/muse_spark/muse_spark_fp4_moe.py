@@ -538,6 +538,19 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        w4a16_experts = getattr(self, "w4a16_experts", None)
+        if w4a16_experts is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return w4a16_experts.forward(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                self._post_expert_norm_weight_first,
+                self.local_expert_offset,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

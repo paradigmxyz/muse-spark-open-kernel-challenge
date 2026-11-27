@@ -95,6 +95,10 @@ def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
+    if topk_ids.is_cuda and not torch.compiler.is_compiling():
+        from sglang.kernels.ops.moe.local_expert_ids import local_expert_ids
+
+        return local_expert_ids(topk_ids, local_expert_mapping)
     return torch.where(
         topk_ids < 0,
         -1,
