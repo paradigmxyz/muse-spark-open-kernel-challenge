@@ -1423,12 +1423,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_kv_dtype(layer, is_prefill=is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,10 +1433,38 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def _casts_query_to_kv_dtype(
+        self, layer: RadixAttention, *, is_prefill: bool
+    ) -> bool:
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if self.kv_cache_dtype != torch.bfloat16:
+            return None
+        return self._fused_kv_write_buffers(layer, forward_batch)
+
+    def get_fused_fp8_kv_write_buffers(self, layer, forward_batch):
+        # Only when this backend would itself cast K, V and the query to the
+        # cache dtype, unscaled; forward_decode is the one non-prefill entry.
         if (
-            self.kv_cache_dtype != torch.bfloat16
-            or self.use_mla
+            self.kv_cache_dtype != torch.float8_e4m3fn
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or not self._casts_query_to_kv_dtype(
+                layer, is_prefill=not forward_batch.forward_mode.is_decode()
+            )
+        ):
+            return None
+        return self._fused_kv_write_buffers(layer, forward_batch)
+
+    def _fused_kv_write_buffers(self, layer, forward_batch):
+        if (
+            self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
             or self._kv_shard_pool is not None

@@ -375,13 +375,8 @@ class MuseSpark1xAttention(nn.Module):
         if get_memory().enable_unified_memory:
             return None
         backend = get_attn_backend()
-        pool = get_token_to_kv_pool()
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
-            and self.attn.k_scale is None
+            self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
             # Prefill excluded: the fused store segfaults at breakable prefill replay.
@@ -392,9 +387,22 @@ class MuseSpark1xAttention(nn.Module):
             and not is_cp_active(forward_batch)
         ):
             return None
-        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
-        k_cache = pool.get_key_buffer(self.layer_idx)
-        v_cache = pool.get_value_buffer(self.layer_idx)
+        if isinstance(backend, TRTLLMHAAttnBackend):
+            pool = get_token_to_kv_pool()
+            if not (
+                backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+                and pool.dtype == backend.data_type
+                and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            ):
+                return None
+            cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
+            k_cache = pool.get_key_buffer(self.layer_idx)
+            v_cache = pool.get_value_buffer(self.layer_idx)
+        else:
+            buffers = backend.get_fused_fp8_kv_write_buffers(self.attn, forward_batch)
+            if buffers is None:
+                return None
+            k_cache, v_cache, cache_loc = buffers
         return (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
@@ -823,6 +831,29 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        # The TRT-LLM NVFP4 experts fuse the norm into their quantizer and the SP
+        # experts norm after dispatch; every other path norms here, under the router.
+        norm_early = (
+            self.pre_expert_norm is not None
+            and not sp_active
+            and (
+                not self.nvfp4_checkpoint
+                or getattr(self.experts, "use_marlin", False)
+            )
+        )
+        if norm_early:
+            expert_input = self.pre_expert_norm(expert_input)
+        # The capturers and the SP dispatcher read global ids off the router.
+        routing_op = self._routing_op()
+        router_expert_map = None
+        if (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and routing_op.sol_topk_out is None
+            and get_global_experts_capturer() is None
+        ):
+            router_expert_map = self.experts.router_expert_map
+        routing_op.set_local_expert_mapping(router_expert_map)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -867,14 +898,13 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if norm_early else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=router_expert_map is not None,
             )
         else:
-            if self.pre_expert_norm is not None:
-                expert_input = self.pre_expert_norm(expert_input)
             output = self.experts(
                 expert_input,
                 topk_scores,
