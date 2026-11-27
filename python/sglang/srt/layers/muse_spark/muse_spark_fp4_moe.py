@@ -407,8 +407,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP each rank sees every token's routes, spread over all experts.
+        routed_num_experts = (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
+        rows_per_expert = num_tokens * topk / routed_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if rows_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
