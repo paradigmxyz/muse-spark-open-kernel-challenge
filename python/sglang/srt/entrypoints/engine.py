@@ -1895,7 +1895,13 @@ def _set_envs_and_config(server_args: ServerArgs):
         and not cfg.enable_memory_saver
         and envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() is None
     )
-    if "NCCL_CUMEM_ENABLE" not in os.environ or cfg.enable_symm_mem:
+    # NCCL NVLS needs cuMem-backed NCCL buffers, so --enable-nccl-nvls turns cuMem
+    # on as --enable-symm-mem does; otherwise NCCL_NVLS_ENABLE=1 below is a no-op.
+    if (
+        "NCCL_CUMEM_ENABLE" not in os.environ
+        or cfg.enable_symm_mem
+        or cfg.enable_nccl_nvls
+    ):
         if kv_shard_symmetric_scratch and not cfg.enable_symm_mem:
             logger.info(
                 "Setting NCCL_CUMEM_ENABLE=1 for every NCCL communicator so the "
@@ -1903,7 +1909,7 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER=0 to keep it off."
             )
         os.environ["NCCL_CUMEM_ENABLE"] = str(
-            int(cfg.enable_symm_mem or kv_shard_symmetric_scratch)
+            int(cfg.enable_symm_mem or cfg.enable_nccl_nvls or kv_shard_symmetric_scratch)
         )
     if (
         "NCCL_NVLS_ENABLE" not in os.environ
