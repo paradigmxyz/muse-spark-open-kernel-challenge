@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 r"""Encode a long rendered chat prompt in parallel with ids identical to
 ``tokenizer.encode(text, **encode_kwargs)``.
 
@@ -31,6 +32,11 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+With SGLANG_PROMPT_SEGMENT_REUSE, ``parallel_prompt_encode`` sends a long
+rendered prompt through the same cache: it is split at the backend's own
+added-token matches, which are cut points by the argument above, so a later
+chat turn encodes only its new messages.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -41,6 +47,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +61,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Ids are kept as uint32 (16 MiB at the cap).
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -234,6 +242,19 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
+def _added_token_segments(text, pattern, npattern):
+    """Text cut at each added-token match, every match its own segment."""
+    segments, pos = [], 0
+    for start, end in _added_spans(text, pattern, npattern):
+        if start > pos:
+            segments.append(text[pos:start])
+        segments.append(text[start:end])
+        pos = end
+    if pos < len(text):
+        segments.append(text[pos:])
+    return segments
+
+
 def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     """Split text into at most ~max_chunks pieces at added-token ends and, if
     intra is given, at its matches strictly inside the gaps between them."""
@@ -265,12 +286,23 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
     ):
+        return tokenizer.encode(text, **encode_kwargs)
+    if envs.SGLANG_PROMPT_SEGMENT_REUSE.get():
+        encoder = _segment_encoder_for(tokenizer)
+        if encoder is not None and not (
+            (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
+            or encoder.backend.truncation is not None
+            or encoder.backend.padding is not None
+            or encoder.backend.encode_special_tokens
+        ):
+            segments = _added_token_segments(text, encoder.pattern, encoder.npattern)
+            return encoder.encode(segments)
+    if _parallel_ok is False:
         return tokenizer.encode(text, **encode_kwargs)
     plan = _plan_for(tokenizer)
     if plan is None:
@@ -396,7 +428,8 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
+            encoded[text] = array(
+                "I",
                 chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count

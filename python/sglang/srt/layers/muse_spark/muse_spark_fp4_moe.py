@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 """Packed NVFP4 routed experts for Muse Spark, on public SGLang + FlashInfer.
 
 Muse applies an RMSNorm to each expert's output *before* the top-k weighted sum.
@@ -538,8 +539,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+        # Layers repacked by okc_rp_prepare take the okc expert kernels (decode
+        # kernel up to 256 tokens, prefill GEMMs above); others stock Marlin.
+        from sglang.kernels.ops.moe.okc_moe_rp import okc_expert_outputs_or
+
+        expert_outputs, local_topk_ids = okc_expert_outputs_or(
+            self, hidden_states, topk_scores, topk_ids,
+            MuseSpark1xFp4Experts._marlin_expert_outputs,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)

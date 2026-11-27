@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -1369,6 +1370,30 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+
+    def _get_layer_cache_loc(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """This step's write locations in ``layer``'s pool: the SWA sub-pool's
+        for a sliding-window layer of a hybrid pool, else ``out_cache_loc``.
+
+        Lets a fused QK-norm + KV-store kernel (``MuseSpark1xAttention._fused_kv_store``)
+        write the pool itself, as it does under the TRT-LLM backend. The SWA
+        locations are translated once per step in ``init_forward_metadata`` and
+        kept in a persistent buffer under CUDA graphs, so no per-layer gather.
+        """
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = self.token_to_kv_pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                swa_loc = self.forward_metadata.swa_out_cache_loc
+                assert (
+                    swa_loc is not None
+                    and swa_loc.shape[0] >= forward_batch.out_cache_loc.shape[0]
+                ), "SWA write locations missing: init_forward_metadata must translate them"
+                return swa_loc[: forward_batch.out_cache_loc.shape[0]]
+        return forward_batch.out_cache_loc
 
     def get_paged_mha_kv_cache(
         self,

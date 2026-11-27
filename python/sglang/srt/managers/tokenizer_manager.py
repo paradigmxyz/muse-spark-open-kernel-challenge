@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -68,6 +69,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import parallel_prompt_encode
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -1061,7 +1063,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            if (
+                envs.SGLANG_PROMPT_SEGMENT_REUSE.get()
+                and not is_cross_encoder
+                and input_format == InputFormat.SINGLE_STRING
+            ):
+                # Same ids as tokenizer.encode(text); a chat prompt sent as text repeats
+                # its earlier turns, which come from the segment cache.
+                input_ids = [parallel_prompt_encode(self.tokenizer, tokenizer_input[0])]
+                token_type_ids = None
+            elif not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:

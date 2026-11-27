@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 """Torch-native Muse 1.2 / Muse Spark text model for SGLang.
 
 BF16 checkpoints run a plain ``torch.nn.functional.linear`` expert loop.
@@ -48,8 +49,11 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+from sglang.srt.layers.communication import muse_spark_gemm_ag as group_ag
+from sglang.srt.layers.communication import muse_spark_row_parallel as row_parallel
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
@@ -191,6 +195,22 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
     return True
+
+
+@functools.lru_cache(maxsize=1)
+def _pooler_gemm_ag_supported() -> bool:
+    """Pooler as this rank's column slice plus the multicast all-gather.
+
+    Tuned on B300. Hopper is opt-in: ``gemm_ag_supported`` admits it only up
+    to 8 tokens there, and the win depends on the side-stream router finishing
+    under the sliced GEMM.
+    """
+    if not is_cuda():
+        return False
+    major, minor = get_device_capability()
+    if (major, minor) == (10, 3):
+        return True
+    return major == 9 and envs.SGLANG_ENABLE_MUSE_SPARK_SM90_POOLER_AG.get()
 
 
 def _fused_norm_boundary(
@@ -376,11 +396,26 @@ class MuseSpark1xAttention(nn.Module):
             return None
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
+        if isinstance(backend, TRTLLMHAAttnBackend):
+            backend_ok = (
+                backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+                and pool.dtype == backend.data_type
+                and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            )
+        else:
+            # FA3 over an FP8 pool: the same Triton store writes the pool and hands FA3
+            # the E4M3 query it would otherwise cast itself (the backend's
+            # _get_layer_cache_loc gives the layer's write locations), which saves the
+            # two K/V casts, the scatter store and the q cast per layer.
+            backend_ok = (
+                isinstance(backend, FlashAttentionBackend)
+                and backend.fa_impl_ver == 3
+                and pool.dtype == torch.float8_e4m3fn
+                and backend.kv_cache_dtype == torch.float8_e4m3fn
+                and envs.SGLANG_ENABLE_MUSE_SPARK_FA3_FUSED_KV_STORE.get()
+            )
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            backend_ok
             and self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
@@ -712,6 +747,27 @@ class MuseSpark1xMoE(nn.Module):
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
+    def _row_parallel_supported(self, x, projection) -> bool:
+        parallel = get_parallel()
+        # Only ordinary TP supplies the same full token rows to every rank.
+        replicated = (
+            self.tp_size > 1
+            and self.moe_tp_size == 1
+            and self.nvfp4_checkpoint
+            and parallel.attn_tp_size == self.tp_size
+            and parallel.attn_cp_size == 1
+            and parallel.attn_dp_size == 1
+            and not is_dp_attention_enabled()
+            and not parallel.enable_layernorm_sp
+            and not getattr(get_forward(), "sp_active", False)
+        )
+        return projection is not None and row_parallel.supported(
+            parallel.tp_group if self.tp_size > 1 else None,
+            x,
+            projection.weight,
+            replicated=replicated,
+        )
+
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
     ) -> torch.Tensor:
@@ -735,6 +791,26 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if (
+                envs.SGLANG_MUSE_SPARK_ROW_UNPOOLER.get()
+                and output.shape[0] >= row_parallel.UNPOOLER_MIN_TOTAL_ROWS
+                and self._row_parallel_supported(output, self.post_expert_proj)
+            ):
+                return row_parallel.project(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
+            tp_group = get_parallel().tp_group if self.tp_size > 1 else None
+            if not getattr(
+                get_forward(), "sp_active", False
+            ) and group_ag.gemm_group_ag_supported(
+                tp_group,
+                output,
+                self.post_expert_proj.weight,
+                group_ag.GROUP_AG_UNPOOLER_MIN_TOKENS,
+            ):
+                return group_ag.gemm_group_ag(
+                    tp_group, output, self.post_expert_proj.weight
+                )
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -801,6 +877,51 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
+        # Marlin applies the pre-expert norm after the router join. Up to 128
+        # tokens the router is issued on the side stream first, then the pooler
+        # and the norm run on the main stream beside it. Same modules on the
+        # same tensors, so the experts see the same input. 128 is the decode
+        # bound stock's prepare_early uses (this file, line 794 at 297e54fd);
+        # the order was measured bitwise at 8, 32 and 64 tokens.
+        hoist_norm = (
+            self.nvfp4_checkpoint
+            and hidden_states.shape[0] <= 128
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+            and self.pre_expert_norm is not None
+        )
+
+        def issue_router():
+            with (
+                torch.cuda.stream(side_stream)
+                if use_side_stream
+                else contextlib.nullcontext()
+            ):
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                return (router_logits,) + tuple(
+                    self._routing_op()(
+                        None, router_logits, self.top_k, True, want_packed=True
+                    )
+                )
+
+        if hoist_norm:
+            routed = issue_router()
+        # Large replicated batches pool and normalize their own rows, then gather
+        # the normalized rows. The router below still reads the full rows. Only
+        # the Marlin experts apply pre_expert_norm as a separate step, so only
+        # they can take it already applied.
+        row_pooler = (
+            self.pre_expert_proj is not None
+            and not _is_cpu
+            and self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and hidden_states.shape[0] >= row_parallel.POOLER_MIN_TOTAL_ROWS
+            and self._row_parallel_supported(hidden_states, self.pre_expert_proj)
+        )
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             expert_input = hidden_states
@@ -808,13 +929,33 @@ class MuseSpark1xMoE(nn.Module):
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
+            if row_pooler:
+                tp_group = get_parallel().tp_group
+                local, _ = row_parallel.owned_rows(
+                    hidden_states, tp_group.world_size, tp_group.rank_in_group
+                )
+                local = bf16_gemm_dispatch(local, self.pre_expert_proj.weight, None)
+                if self.pre_expert_norm is not None:
+                    local = self.pre_expert_norm(local)
+                expert_input = row_parallel.gather_rows(
+                    tp_group, local, hidden_states.shape[0]
+                )
+            elif (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and _pooler_gemm_ag_supported()
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif not sp_active and group_ag.gemm_group_ag_supported(
+                get_parallel().tp_group if self.tp_size > 1 else None,
+                hidden_states,
+                self.pre_expert_proj.weight,
+                group_ag.GROUP_AG_POOLER_MIN_TOKENS,
+            ):
+                expert_input = group_ag.gemm_group_ag(
+                    get_parallel().tp_group, hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -823,19 +964,11 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
-        with (
-            torch.cuda.stream(side_stream)
-            if use_side_stream
-            else contextlib.nullcontext()
-        ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+        if hoist_norm:
+            expert_input = self.pre_expert_norm(expert_input)
+        else:
+            routed = issue_router()
+        router_logits, topk_scores, topk_ids, packed_topk_ids = routed
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -867,7 +1000,9 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=(
+                    None if row_pooler or hoist_norm else self.pre_expert_norm
+                ),
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,

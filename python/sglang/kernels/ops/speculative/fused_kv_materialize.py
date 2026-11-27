@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -393,9 +394,29 @@ class FusedKVMaterializeHelper:
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
-        total_ctx = ctx_hidden.shape[0]
-        if total_ctx == 0:
+        if ctx_hidden.shape[0] == 0:
             return
+        cache_k, cache_v = self.compute_kv(ctx_hidden, positions)
+        for layer_idx in range(self.n_layers):
+            write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def compute_kv(
+        self,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        proj_out: Optional[torch.Tensor] = None,
+        k_out: Optional[torch.Tensor] = None,
+        v_out: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Projection + RMSNorm + RoPE for all layers, no pool writes.
+
+        Returns ``(k, v)`` of shape ``[n_layers, total_ctx, num_kv_heads, head_dim]``.
+        Without explicit outputs the lazily grown workspace is used; a caller that
+        captures this into a CUDA graph passes fixed buffers so the graph never
+        points at a workspace a later, larger eager call would reallocate.
+        """
+        total_ctx = ctx_hidden.shape[0]
 
         if positions.ndim != 1:
             positions = positions.reshape(-1)
@@ -423,12 +444,16 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-        assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
+        if proj_out is None or k_out is None or v_out is None:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            assert self._k_workspace is not None
+            assert self._v_workspace is not None
+            proj_out = self._proj_workspace
+            k_out = self._k_workspace
+            v_out = self._v_workspace
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
+        proj_out_2d = proj_out[:total_ctx]
         if self._mm_out_supported:
             try:
                 torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
@@ -438,11 +463,9 @@ class FusedKVMaterializeHelper:
         else:
             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
-        proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
-        tmp_k = self._k_workspace[:, :total_ctx]
-        tmp_v = self._v_workspace[:, :total_ctx]
-        cache_k, cache_v = _fused_norm_rope_stacked(
-            proj_out,
+        proj_3d = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+        return _fused_norm_rope_stacked(
+            proj_3d,
             self.k_norm_weights,
             self.eps_values,
             cos_sin_cache,
@@ -450,8 +473,20 @@ class FusedKVMaterializeHelper:
             self.num_kv_heads,
             self.head_dim,
             self.rotary_dim,
-            k_out=tmp_k,
-            v_out=tmp_v,
+            k_out=k_out[:, :total_ctx],
+            v_out=v_out[:, :total_ctx],
         )
-        for layer_idx in range(self.n_layers):
-            write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def alloc_buffers(
+        self, rows: int, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fixed ``(proj_out, k_out, v_out)`` for ``rows`` tokens, for ``compute_kv``."""
+        proj = torch.empty(
+            (rows, self.n_layers * self.layer_out_dim), dtype=dtype, device=self.device
+        )
+        k = torch.empty(
+            (self.n_layers, rows, self.num_kv_heads, self.head_dim),
+            dtype=dtype,
+            device=self.device,
+        )
+        return proj, k, torch.empty_like(k)

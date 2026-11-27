@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 import base64
 import functools
 import json
@@ -1567,6 +1568,17 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Per-request prompt-lookup chain spliced into the DFLASH verify block
+    # (kernels/ops/speculative/ngram_lookup.py); greedy batches only.
+    SGLANG_DFLASH_NGRAM_DRAFT = EnvBool(True)
+    # Shortest match (tokens, at most 32) that replaces the drafter's slots.
+    SGLANG_DFLASH_NGRAM_MIN_MATCH = EnvInt(8)
+    # Byte budget for the per-request token rings, split over the request pool.
+    SGLANG_DFLASH_NGRAM_HISTORY_MB = EnvInt(64)
+    # Rank 0 logs chain statistics every N decode steps (one sync per line); 0 = off.
+    SGLANG_DFLASH_NGRAM_LOG_EVERY = EnvInt(0)
+    # Compute the draft KV commit inside the target verify graph; stores stay eager.
+    SGLANG_DFLASH_GRAPH_KV_COMMIT = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1676,6 +1688,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Long rendered prompts reuse the cached ids of the text between their added
+    # tokens (earlier turns), so only new text is encoded.
+    SGLANG_PROMPT_SEGMENT_REUSE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2023,9 +2038,18 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Row-owned MoE unpooler from UNPOOLER_MIN_TOTAL_ROWS rows up
+    # (layers/communication/muse_spark_row_parallel.py).
+    SGLANG_MUSE_SPARK_ROW_UNPOOLER = EnvBool(True)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # FA3 over an FP8 pool: let the fused QK-norm + RoPE Triton kernel write the
+    # KV cache and hand FA3 the E4M3 query (saves 4 small launches per layer).
+    SGLANG_ENABLE_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
+    # Hopper opt-in: run the MoE pooler as this rank's column slice plus the
+    # multicast all-gather (the Blackwell path) at <= 8 tokens.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_POOLER_AG = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
