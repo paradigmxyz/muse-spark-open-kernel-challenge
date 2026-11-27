@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +128,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if self._prepare_persistent_moe(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +142,77 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    def _prepare_persistent_moe(self, layer) -> bool:
+        """Repack for the persistent NVFP4 W4A16 kernel (SM90+) instead of Marlin.
+
+        Returns False, leaving the layer untouched, when the kernel does not
+        apply (shapes, GPU, opted out) or its build fails; the Marlin path then
+        runs as before. The repack is a permutation of the same NVFP4 bytes and
+        replaces the Marlin repack, so the memory footprint is unchanged.
+        """
+        from sglang.srt.layers.moe import muse_spark_nvfp4_persistent as pmoe
+
+        w13 = layer.gate_up_proj.data
+        if not pmoe.is_supported(
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.top_k,
+            w13.shape[0],
+            w13.device,
+        ):
+            return False
+        w13_scale = layer.gate_up_proj_weight_scale.data
+        w2_scale = layer.down_proj_weight_scale.data
+        prmt = pmoe.scales_prmt_exact(w13_scale, w2_scale)
+        try:
+            pmoe.build(prmt)
+        except Exception as exc:  # no nvcc, or a build error: keep Marlin
+            logger.warning("Persistent NVFP4 MoE kernel build failed (%s); using Marlin.", exc)
+            return False
+        w13_fat, w2_fat = pmoe.pack_expert_weights(
+            w13, w13_scale, layer.down_proj.data, w2_scale
+        )
+        # As on the Marlin path, gate and up share the gate column's global
+        # scale; the post-expert RMSNorm cancels the per-expert gain exactly.
+        w13_gs = layer.gate_up_proj_weight_scale_2.data
+        if w13_gs.dim() == 2:
+            w13_gs = w13_gs[:, 0]
+        layer.w13_fat = torch.nn.Parameter(w13_fat, requires_grad=False)
+        layer.w2_fat = torch.nn.Parameter(w2_fat, requires_grad=False)
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            w13_gs.to(torch.float32).contiguous(), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(
+            layer.down_proj_weight_scale_2.data.to(torch.float32).contiguous(),
+            requires_grad=False,
+        )
+        layer.persistent_moe_prmt = prmt
+        layer.use_persistent_moe = True
+        pmoe.self_test_long(
+            layer.w13_fat,
+            layer.w2_fat,
+            layer.w13_weight_scale_2,
+            layer.w2_weight_scale_2,
+            layer.local_expert_offset,
+            layer.num_local_experts,
+            prmt,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+            elif hasattr(layer, native):
+                delattr(layer, native)
+        pmoe.self_test_gmm(
+            layer.w13_fat,
+            layer.w2_fat,
+            layer.w13_weight_scale_2,
+            layer.w2_weight_scale_2,
+            layer.local_expert_offset,
+            layer.num_local_experts,
+            prmt,
+        )
+        return True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
