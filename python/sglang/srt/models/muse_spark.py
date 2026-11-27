@@ -376,9 +376,31 @@ class MuseSpark1xAttention(nn.Module):
             return None
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
+        if not isinstance(backend, TRTLLMHAAttnBackend):
+            if (
+                self.attn.k_scale is None
+                and self.attn.v_scale is None
+                and forward_batch.dcp_kv_mask is None
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and not is_cp_active(forward_batch)
+            ):
+                buffers = backend.get_fused_kv_write_buffers(
+                    self.attn, forward_batch, allow_fp8=True
+                )
+                if buffers is not None:
+                    k_cache, v_cache, cache_loc = buffers
+                    if k_cache.is_contiguous() and v_cache.is_contiguous():
+                        return (
+                            k_cache.view(k_cache.shape[0], -1),
+                            v_cache.view(v_cache.shape[0], -1),
+                            cache_loc,
+                        )
+            return None
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+            backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
             and pool.dtype == backend.data_type
             and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
             and self.attn.k_scale is None
@@ -547,7 +569,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability()[0] >= 9
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -811,7 +833,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -823,6 +845,19 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        capturer = get_global_experts_capturer()
+        use_marlin = getattr(self.experts, "use_marlin", False)
+        want_packed = not use_marlin
+        routing_op = self._routing_op()
+        fuse_local_map = (
+            use_marlin
+            and not sp_active
+            and capturer is None
+            and getattr(self.experts, "_expert_map", None) is not None
+        )
+        routing_op.set_local_expert_mapping(
+            self.experts._expert_map if fuse_local_map else None
+        )
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,22 +868,27 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            routing_out = routing_op(
+                None, router_logits, self.top_k, True, want_packed=want_packed
             )
+            if want_packed:
+                topk_scores, topk_ids, packed_topk_ids = routing_out
+            else:
+                topk_scores, topk_ids = routing_out
+                packed_topk_ids = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
             cross_stream_tensors = (
                 (router_logits, topk_scores, topk_ids)
-                if getattr(get_forward(), "sp_active", False)
+                if sp_active
                 else (topk_scores, topk_ids, packed_topk_ids)
             )
             for tensor in cross_stream_tensors:
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -857,7 +897,7 @@ class MuseSpark1xMoE(nn.Module):
                     topk_ids, num_tokens=layernorm_sp.sp_num_tokens()
                 )
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
-        if getattr(get_forward(), "sp_active", False):
+        if sp_active:
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
             )
@@ -871,6 +911,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=fuse_local_map,
             )
         else:
             if self.pre_expert_norm is not None:
@@ -1119,15 +1160,23 @@ class MuseSpark1xModel(nn.Module):
                 get_parallel().tp_size not in (4, 8)
                 or get_parallel().moe_ep_size != get_parallel().tp_size
                 or is_dp_attention_enabled()
-                or torch.cuda.get_device_capability()[0] != 10
+                or torch.cuda.get_device_capability()[0] < 9
             ):
                 logger.warning(
-                    "Finalize AR fusion unavailable: requires Blackwell TP4/EP4 or TP8/EP8 "
+                    "Finalize AR fusion unavailable: requires SM90+ TP4/EP4 or TP8/EP8 "
                     "without DP attention. Using separate finalize and AR."
                 )
             else:
                 moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
                 comm = tp_group.ca_comm
+                if (
+                    moe_layers
+                    and isinstance(comm, CustomAllReduceV2)
+                    and not comm.disabled
+                    and comm.has_multicast
+                    and moe_layers[0].expert_hidden_size > 0
+                ):
+                    comm.reserve_push_capacity(384 * moe_layers[0].expert_hidden_size * 2)
                 if not moe_layers:
                     logger.warning("Finalize AR fusion unavailable: no MoE layers")
                 elif not isinstance(comm, CustomAllReduceV2) or comm.disabled:

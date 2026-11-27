@@ -313,6 +313,13 @@ def initialize_bf16_gemm_config() -> None:
             if get_exec().deterministic.enable_deterministic_inference
             else "cutedsl"
         )
+    elif (
+        backend_str == "auto"
+        and _is_cuda
+        and torch.cuda.get_device_capability()[0] == 9
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        backend_str = "gemv"
 
     backend = Bf16GemmBackend(backend_str)
 

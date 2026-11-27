@@ -30,7 +30,7 @@ def _experts_per_cta(tokens: int) -> int:
 
 @cache
 def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:

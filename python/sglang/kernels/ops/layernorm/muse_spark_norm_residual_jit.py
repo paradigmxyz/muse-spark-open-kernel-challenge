@@ -78,6 +78,8 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
 
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     cluster_size = cluster_size_for_num_tokens(num_tokens)
+    if cluster_size > 8 and torch.cuda.get_device_capability()[0] < 10:
+        cluster_size = 8
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -87,7 +89,10 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    supports_clusters = torch.cuda.get_device_capability()[0] >= 9
+    cluster_size = (
+        _cluster_size_for_shape(hidden_size, num_tokens) if supports_clusters else 1
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -184,7 +189,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16

@@ -855,9 +855,6 @@ if HAS_CUTEDSL:
                         cute.make_tensor(mOut.iterator + output_offset, layout),
                     )
 
-            # ---- PDL: Trigger next kernel here to increase overlap
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
             # Reduce received values for each token.
             if cutlass.const_expr(self.ar_world_size > 0):
                 for token_iteration in cutlass.range(token_iterations):
@@ -890,6 +887,8 @@ if HAS_CUTEDSL:
                     cute.arch.grid_dim()[0] * threads_per_row,
                 ):
                     controllers[controller] = next_epoch
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
     # =================================================================
     # Compilation cache

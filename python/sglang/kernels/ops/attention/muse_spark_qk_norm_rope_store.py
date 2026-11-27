@@ -55,8 +55,6 @@ def _qk_rms_norm_fwd_kernel(
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-        # ---- PDL: Trigger next kernel here to increase overlap
-        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < n_rows
@@ -109,8 +107,8 @@ def _qk_rms_norm_fwd_kernel(
         if FP8_KV_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
-        # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        # Slot zero (and any negative sentinel) is reserved for padding/unmapped slots.
+        kv_mask = mask & (loc > 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
@@ -121,9 +119,12 @@ def _qk_rms_norm_fwd_kernel(
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    if not HAS_KV_STORE:
+        k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
+        tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:
