@@ -8,6 +8,7 @@ import tqdm
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -36,6 +37,10 @@ async def execute_warmups(
             continue
         logger.info(f"Running warmup {warmup_name}")
         await _warmup_registry[warmup_name](disaggregation_mode, tokenizer_manager)
+    if get_exec().moe.expert_distribution_recorder_mode is not None:
+        # Warmup prompts are synthetic (often random tokens). Keep their routing out
+        # of the recorded expert distribution, which EPLB rebalances from.
+        await tokenizer_manager.reset_expert_distribution_record()
 
 
 @warmup("whisper_autodetect")

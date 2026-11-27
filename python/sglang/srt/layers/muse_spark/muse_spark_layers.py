@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import (
+    _is_supported_rmsnorm_hidden_size,
+    rmsnorm,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -114,6 +118,20 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            x.is_cuda
+            and weight is not None
+            and weight.dtype == x.dtype
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.stride(-1) == 1
+            and _is_supported_rmsnorm_hidden_size(self.hidden_size)
+        ):
+            # Same math as aten's fused rms_norm (fp32 statistics); aten launches
+            # one 128-thread CTA per row, ~4 us at decode sizes vs ~1 us here.
+            x_2d = x.reshape(-1, self.hidden_size)
+            output = torch.empty_like(x_2d)
+            rmsnorm(x_2d, weight, output, self.eps)
+            return output.view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

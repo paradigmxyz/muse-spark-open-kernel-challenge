@@ -252,9 +252,14 @@ class PrefillDelayer:
             # reaches queue_min = min(running_req * ratio, max_prefill_bs),
             # capped by a wall-clock timeout to bound worst-case TTFT.
             # Targets workloads where decode requests finish one-at-a-time
-            # and fragment prefill into many tiny batches.
+            # and fragment prefill into many tiny batches. Only engages once
+            # more than half the request slots are running: below that, a
+            # small extend costs little decode time and waiting only adds TTFT.
             queue_condition = False
-            if self._queue_trigger_enabled and global_running_batch_max > 0:
+            if (
+                self._queue_trigger_enabled
+                and 2 * global_running_batch_max > max_running_requests
+            ):
                 queue_capacity = (
                     self._prefill_max_requests
                     if self._prefill_max_requests is not None

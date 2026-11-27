@@ -43,6 +43,10 @@ if TYPE_CHECKING:
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
 
+# The Triton path's caches hold every top-k slot of every token, local or not
+# (~320 KB per token here); longer forwards run in slices of this many tokens.
+_TRITON_MAX_TOKENS_PER_CALL = 8192
+
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
 _EPILOGUE_TILE_M = 128
@@ -520,28 +524,44 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
-
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
-        )
-
+        hidden_states = hidden_states.contiguous()
+        topk_weights = topk_scores.to(torch.float32).contiguous()
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
-        return fused_post_expert_norm_weighted_sum(
-            expert_output,
-            topk_scores,
-            norm_weight=weight,
-            eps=eps,
-            weight_first=weight_first,
-            apply_norm=post_expert_norm is not None,
-        ).to(hidden_states.dtype)
+
+        def run(start: int, end: int) -> torch.Tensor:
+            expert_output = fused_experts(
+                hidden_states=hidden_states[start:end],
+                w1=self.gate_up_proj,
+                w2=self.down_proj,
+                topk_output=StandardTopKOutput(
+                    topk_weights=topk_weights[start:end],
+                    topk_ids=local_topk_ids[start:end],
+                    router_logits=None,
+                ),
+                moe_runner_config=self._triton_runner_config,
+            )
+            return fused_post_expert_norm_weighted_sum(
+                expert_output,
+                topk_scores[start:end],
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=local_topk_ids[start:end],
+            ).to(hidden_states.dtype)
+
+        num_tokens = hidden_states.shape[0]
+        step = _TRITON_MAX_TOKENS_PER_CALL
+        first = run(0, min(step, num_tokens))
+        if num_tokens <= step:
+            return first
+        output = first.new_empty((num_tokens, first.shape[1]))
+        output[:step] = first
+        del first
+        for start in range(step, num_tokens, step):
+            end = min(start + step, num_tokens)
+            output[start:end] = run(start, end)
+        return output
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

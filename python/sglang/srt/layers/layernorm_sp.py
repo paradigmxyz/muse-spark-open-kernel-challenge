@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -43,6 +44,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
+    get_schedule,
 )
 from sglang.srt.utils.common import ceil_align
 
@@ -73,8 +75,15 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+# Extends of at most this many tokens (short later chat turns) skip SP: there one
+# all-reduce per block is cheaper than reduce-scatter + all-gather and their barriers.
+# Must be a prefill CUDA-graph size, so the padded token count a graph was captured
+# with and the real count seen on replay always agree.
+SP_MAX_SKIP_TOKENS = int(os.environ.get("SGLANG_LAYERNORM_SP_MAX_SKIP_TOKENS", "2048"))
+
+
+def runs_sp(forward_mode, num_tokens: int) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, past the skip size.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +91,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and num_tokens > SP_MAX_SKIP_TOKENS
+    )
 
 
 class _SPForwardState:
@@ -156,7 +169,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -175,13 +188,36 @@ def maybe_exit_gather(
 # enable_symm_mem_for_group is a deprecated no-op), so we only import the module
 # to register the torch.ops.symm_mem namespace the probe checks. NVLink/NVSwitch.
 try:
-    import torch.distributed._symmetric_memory  # noqa: F401
+    from torch.distributed._symmetric_memory import get_symm_mem_workspace
 
     _HAS_TORCH_SYMM_MEM_FUSED = hasattr(
         torch.ops.symm_mem, "fused_matmul_reduce_scatter"
     ) and hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
 except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
+
+# Bytes reserved per TP group in torch's symmetric-memory workspace.
+_symm_workspace_reserved: dict[str, int] = {}
+
+
+def _reserve_symm_workspace(group_name: str, width: int, dtype: torch.dtype) -> None:
+    """Size the group's torch symmetric-memory workspace for a full prefill chunk.
+
+    torch regrows the workspace on demand and frees the old buffer, which prefill
+    CUDA graphs captured earlier still point at. With graphs capped below the chunk
+    size, an eager chunk would regrow it under them; reserving the chunk-size need
+    on the first (eager) use keeps a single buffer for the process.
+    """
+    rows = -(-get_schedule().chunked_prefill_size // get_parallel().tp_group.world_size)
+    # fused_matmul_reduce_scatter stages two output chunks of [rows, width];
+    # fused_all_gather_matmul stages one input shard.
+    need = 2 * rows * width * (torch.finfo(dtype).bits // 8)
+    if (
+        need > _symm_workspace_reserved.get(group_name, 0)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        get_symm_mem_workspace(group_name, min_size=need)
+        _symm_workspace_reserved[group_name] = need
 
 
 def sp_fused_matmul_eligible(linear) -> bool:
@@ -193,6 +229,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_use_nccl", False)
         or linear.bias is not None
     ):
         return False
@@ -230,6 +267,7 @@ def column_parallel_g_matmul(
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
+        _reserve_symm_workspace(group_name, input_parallel.shape[-1], input_parallel.dtype)
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
             [linear.weight.t()],
@@ -272,6 +310,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 workspace=sp_collective_gemm_workspace,
             )
         group_name = get_parallel().tp_group.device_group.group_name
+        _reserve_symm_workspace(group_name, linear.weight.shape[0], x.dtype)
         return torch.ops.symm_mem.fused_matmul_reduce_scatter(
             x,
             linear.weight.t(),

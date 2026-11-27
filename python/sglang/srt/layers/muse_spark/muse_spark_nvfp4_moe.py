@@ -6,6 +6,13 @@ from typing import cast
 
 import torch
 
+from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+    repack_modelopt_nvfp4_moe_for_sm90,
+)
+from sglang.srt.layers.muse_spark.muse_spark_prefill_experts import (
+    build_marlin_nvfp4_prefill_experts,
+    use_sm90_moe,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -124,7 +131,33 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_sm90(self, layer) -> None:
+        # Repacks into the SM90 W4A16 op's layout and frees the checkpoint tensors; the packed tensors keep the local
+        # expert dim first, so the EPLB weight mover relocates them like any other expert parameter.
+        # The packed tensors are larger than the checkpoint tensors they replace, so cached blocks of the previous
+        # layer's checkpoint tensors (freed when the loader's post-load staging releases them, after this returns)
+        # would never be reused; returning them first keeps reserved memory at the checkpoint's size.
+        torch.cuda.empty_cache()
+        experts = repack_modelopt_nvfp4_moe_for_sm90(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            layer.gate_up_proj_weight_scale_2,
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+            layer.down_proj_weight_scale_2,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        for name in ("w13", "w2", "gs13", "gs2"):
+            layer.register_parameter(
+                f"sm90_{name}",
+                torch.nn.Parameter(getattr(experts, name), requires_grad=False),
+            )
+        layer.sm90_experts = experts
+
     def _process_weights_for_marlin(self, layer):
+        if use_sm90_moe(layer.hidden_size, layer.intermediate_size_per_partition):
+            return self._process_weights_for_sm90(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +169,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        layer.prefill_experts = build_marlin_nvfp4_prefill_experts(layer)
         return result
 
     def process_weights_after_loading(self, layer):

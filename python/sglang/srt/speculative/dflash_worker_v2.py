@@ -542,6 +542,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        if (
+            hasattr(target_model, "set_dflash_context_projector")
+            and getattr(self.draft_model, "supports_row_projection", False)
+            and not (self._is_domino or self.lilicorr is not None)
+        ):
+            target_model.set_dflash_context_projector(
+                self.draft_model.project_target_rows
+            )
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",

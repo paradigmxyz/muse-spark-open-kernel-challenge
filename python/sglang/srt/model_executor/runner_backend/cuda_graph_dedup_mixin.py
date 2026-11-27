@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 from dataclasses import dataclass, field
@@ -41,6 +42,13 @@ def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
 
 def maybe_cuda_result(result):
     return None if int(result[0]) != 0 else checkCudaErrors(result)
+
+
+@functools.cache
+def preferred_cluster_dim_applies() -> bool:
+    # preferredClusterDim is a launch attribute of compute capability 10.0+; earlier
+    # GPUs launch a clustered kernel with its clusterDim, which the payload compares.
+    return torch.cuda.get_device_capability()[0] >= 10
 
 
 def kernel_attrs(node) -> tuple[tuple[str, object], ...]:
@@ -106,6 +114,7 @@ def kernel_node_payload(node):
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and preferred_cluster_dim_applies()
     )
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
@@ -228,11 +237,15 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            logger.debug(
+                "CUDA graph dedup update rejected (%s); keeping a separate exec", detail
+            )
+            signature = (signature, raw_graph)
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),
