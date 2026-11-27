@@ -191,10 +191,12 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
-    if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
-    ):
+    use_cutlass = getattr(linear, "_sp_use_cutlass", None)
+    # Muse Spark sets the attribute on its linears; False keeps them on the
+    # unfused collectives, which its breakable prefill graph captures.
+    if use_cutlass is False:
+        return False
+    if not (_HAS_TORCH_SYMM_MEM_FUSED or use_cutlass) or linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 

@@ -131,6 +131,17 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # On Hopper the Marlin backend's bf16 experts run the grouped NVFP4 W4A16
+        # kernel, which wants these shape multiples; other shapes stay on Marlin.
+        self.use_nvfp4_sm90 = (
+            self.use_marlin
+            and capability == (9, 0)
+            and self.params_dtype == torch.bfloat16
+            and hidden_size % 256 == 0
+            and intermediate_size % 128 == 0
+        )
+        # Set by process_weights_after_loading when use_nvfp4_sm90.
+        self.nvfp4_sm90_experts = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -195,6 +206,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        if self.use_nvfp4_sm90:
+            from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import (
+                precompile_nvfp4_w4a16_sm90,
+            )
+
+            precompile_nvfp4_w4a16_sm90()
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -405,10 +422,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        if self.use_nvfp4_sm90:
+            from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import nvfp4_w4a16_sm90_moe
+
+            # Without topk_weights the op returns one row per route, zero for the
+            # routes other ranks own; the route plan is built on the device.
+            expert_outputs = nvfp4_w4a16_sm90_moe(
+                x=hidden_states,
+                topk_ids=local_topk_ids,
+                experts=self.nvfp4_sm90_experts,
+            )
+            return expert_outputs.view(num_tokens, topk, size_k), local_topk_ids
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP each rank sees every token but only the routes to its own
+        # experts, so rows per local expert follow the global expert count.
+        rows_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if rows_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
