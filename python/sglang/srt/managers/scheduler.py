@@ -1376,6 +1376,13 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.mixed_chunk_tokens_per_decode_req = (
+            int(get_spec().speculative_num_draft_tokens)
+            if self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_DFLASH_MIXED_VERIFY.get()
+            else 1
+        )
+        self.coalesce = (None, 0)  # rid and forward_ct of the held lone request
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4095,6 +4102,18 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        # Hold a lone arrival so that a second shares its prefill (SGLANG_PREFILL_COALESCE_*).
+        # The bound counts forwards, not time: forward_ct is equal on every TP rank.
+        q, steps = self.waiting_queue, envs.SGLANG_PREFILL_COALESCE_STEPS.get()
+        n = max(envs.SGLANG_PREFILL_COALESCE_MIN_RUNNING.get(), 1)
+        lone = steps > 0 and len(q) == 1 and self.chunked_req is None
+        if lone and len(running_batch.reqs) >= n:
+            ct = self.forward_ct
+            if q[0].rid != self.coalesce[0]:
+                self.coalesce = q[0].rid, ct
+            if ct - self.coalesce[1] < steps:
+                return None, running_batch
+
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -4162,7 +4181,11 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            (
+                running_bs * self.mixed_chunk_tokens_per_decode_req
+                if self.is_mixed_chunk
+                else 0
+            ),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,

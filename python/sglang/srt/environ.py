@@ -664,6 +664,12 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Hold a lone waiting request up to this many forwards so a second arrival
+    # shares its prefill; 0 = off. Muse Spark: 3, about one lone prefill's cost.
+    SGLANG_PREFILL_COALESCE_STEPS = EnvInt(0)
+    # ... only while this many requests decode: the break-even of one held
+    # request's wait against a prefill's fixed cost saved for each running one.
+    SGLANG_PREFILL_COALESCE_MIN_RUNNING = EnvInt(4)
     # Charge the chunked-prefill compute budget in tokens, not page-ceiled
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
@@ -1494,6 +1500,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_FA3_EXTEND_SPLIT_PLAN = EnvBool(False)
+    # --bf16-gemm-backend auto selects cutedsl on SM90 as on SM100.
+    SGLANG_ENABLE_SM90_CUTEDSL_BF16_GEMM = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1576,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_MIXED_VERIFY = EnvBool(False)
+    # Target EXTEND forwards return the DFLASH draft context projection, not the taps.
+    SGLANG_ENABLE_DFLASH_TAP_PROJECTION = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2039,23 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SM90_ROUTED_EXPERTS = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_GATED_ATTENTION_DECODE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_QK_NORM_FP8_Q = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_TOKEN_SHARDED_PREFILL = EnvBool(True)
+    # Row-sharded EXTEND forwards from this many tokens (0 keeps the 2,048-row bound).
+    # TUNING: at TP8 shapes, sharding saves 175-196 us per layer at 1,025 rows (one H200, per-rank
+    # ops) but 11-32 us at 576-1,024, below the extra collectives' 37-46 us (8 x H200).
+    SGLANG_MUSE_SPARK_TOKEN_SHARDED_EXTEND_MIN_TOKENS = EnvInt(1025)
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_WINDOW = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_OVERLAP = EnvBool(False)
+    SGLANG_ENABLE_MUSE_SPARK_OWNER_SIDE_OPROJ = EnvBool(False)
+    # The last layer past its KV only for the rows the logits read.
+    SGLANG_ENABLE_MUSE_SPARK_FINAL_LAYER_ROWS = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_PLACEMENT = EnvBool(True)
+    # o_proj / expert outputs go straight into the custom all-reduce buffer they would be copied into.
+    SGLANG_ENABLE_MUSE_SPARK_ZERO_COPY_AR = EnvBool(True)
+    SGLANG_MUSE_SPARK_BF16_MOE_GROUPED_MIN_TOKENS = EnvInt(8192)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

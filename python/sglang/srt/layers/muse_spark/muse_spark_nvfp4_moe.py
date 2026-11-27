@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,14 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+
+_ROUTED_EXPERT_PARAMS = (
+    ("gate_up_proj", "gate_up_proj_weight_scale", "w13_codes", "w13_block_scales"),
+    ("down_proj", "down_proj_weight_scale", "w2_codes", "w2_block_scales"),
+)
+_scale_warned = False
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +90,68 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _routed_experts_repackable(layer) -> bool:
+    from sglang.kernels.ops.moe.muse_spark_routed_experts import (
+        count_block_scales_unlike_marlin,
+    )
+
+    counts = {"nan": 0, "subnormal": 0, "negative": 0}
+    for _, scales_name, _, _ in _ROUTED_EXPERT_PARAMS:
+        for kind, n in count_block_scales_unlike_marlin(
+            getattr(layer, scales_name)
+        ).items():
+            counts[kind] += n
+    if any(counts.values()):
+        logger.warning(
+            "Muse SM90 routed experts DISABLED for one MoE layer (stock Marlin kept): its E4M3 block scales hold "
+            "%d NaN, %d subnormal and %d negative bytes, which stock Marlin decodes differently.",
+            counts["nan"],
+            counts["subnormal"],
+            counts["negative"],
+        )
+    return not any(counts.values())
+
+
+def _process_weights_for_routed_experts(layer) -> None:
+    global _scale_warned
+    from sglang.kernels.ops.moe.muse_spark_routed_experts import (
+        prebuild_routed_experts_modules,
+        repack_routed_expert_weights_,
+    )
+
+    prebuild_routed_experts_modules()
+    w13_global_scale = layer.gate_up_proj_weight_scale_2
+    if w13_global_scale.dim() == 2:
+        if not _scale_warned and not torch.allclose(
+            w13_global_scale[:, 0], w13_global_scale[:, 1]
+        ):
+            _scale_warned = True
+            logger.warning(
+                "w1_weight_scale_2 must match w3_weight_scale_2. Accuracy may be affected."
+            )
+        w13_global_scale = w13_global_scale[:, 0]
+    for codes_name, scales_name, packed_codes, packed_scales in _ROUTED_EXPERT_PARAMS:
+        codes = getattr(layer, codes_name).data
+        scales = getattr(layer, scales_name).data
+        new_codes, new_scales = repack_routed_expert_weights_(codes, scales)
+        del layer._parameters[codes_name], layer._parameters[scales_name]
+        for name, value in ((packed_codes, new_codes), (packed_scales, new_scales)):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
+    for name, value in (
+        ("w13_global_scale", w13_global_scale),
+        ("w2_global_scale", layer.down_proj_weight_scale_2),
+    ):
+        value = value.float()
+        value = value.to(torch.bfloat16).float()
+        layer.register_parameter(
+            name, torch.nn.Parameter(value.contiguous(), requires_grad=False)
+        )
+    del layer._parameters["gate_up_proj_weight_scale_2"]
+    del layer._parameters["down_proj_weight_scale_2"]
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -138,10 +209,16 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    use_routed_experts_sm90 = False
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self.use_routed_experts_sm90 and not _routed_experts_repackable(layer):
+                self.use_routed_experts_sm90 = False
+            if self.use_routed_experts_sm90:
+                return _process_weights_for_routed_experts(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

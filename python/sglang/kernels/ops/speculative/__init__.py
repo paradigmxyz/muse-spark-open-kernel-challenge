@@ -21,6 +21,8 @@ _TRITON_KERNELS = [
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
     ("multi_layer_eagle", "rotate_input_ids"),
+    ("prompt_lookup", "record_tokens"),
+    ("prompt_lookup", "propose_prompt_lookup_drafts"),
     ("spec_tree", "sgl_build_tree_kernel_efficient_triton"),
     ("spec_tree", "verify_tree_greedy_kernel_triton"),
     ("spec_tree", "build_tree_kernel_efficient_func"),

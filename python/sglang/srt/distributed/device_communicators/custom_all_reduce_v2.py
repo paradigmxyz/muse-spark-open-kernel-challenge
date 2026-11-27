@@ -301,6 +301,7 @@ class CustomAllReduceV2:
             assert offset + nbytes <= total_bytes
             return [slab[offset : offset + nbytes].view(shape) for slab in slabs]
 
+        self._pull_slab = slabs[self.rank][pull_offset:]
         multicast_ptr = int(symm_mem.multicast_ptr)
         self.has_multicast = multicast_ptr != 0
 
@@ -452,6 +453,21 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staged_input(self, shape: Tuple[int, int], dtype: torch.dtype):
+        """This rank's pull buffer as an input it reduces in place (no copy in or out), or None."""
+        nbytes = shape[0] * shape[1] * dtype.itemsize
+        if self.disabled or not self.pull_enabled or self.override_algo is not None:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if (
+            nbytes % 16
+            or config is None
+            or config[:2] != (AllReduceAlgo.TWO_SHOT_PULL, False)
+        ):
+            return None
+        # Valid until the next pull all-reduce on this communicator.
+        return self._pull_slab[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
