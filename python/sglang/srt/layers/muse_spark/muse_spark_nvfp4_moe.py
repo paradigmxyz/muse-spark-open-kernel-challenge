@@ -125,6 +125,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_moe_sm90
+
+        # sm_90 MoE kernel (off by default): keep the checkpoint tensors; its prepare_model repacks them.
+        if muse_spark_moe_sm90.defer_marlin(layer):
+            return None
+        return self._build_marlin(layer)
+
+    def _build_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
