@@ -535,6 +535,22 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.muse_spark_dense_proj",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.muse_spark_dense_proj:dense_proj",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.muse_spark_router_sm90",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.muse_spark_router_sm90_cutedsl:router_sm90",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.router_gemv",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.router_gemv:router_gemv",

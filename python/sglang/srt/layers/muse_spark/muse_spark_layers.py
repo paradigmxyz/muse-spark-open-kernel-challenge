@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import enum
+import functools
+import logging
 import math
 from typing import Optional, Tuple, Union
 
@@ -12,6 +14,7 @@ from torch import nn
 
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
@@ -20,6 +23,25 @@ from sglang.srt.layers.linear import (
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=None)
+def _jit_rmsnorm(hidden_size: int, device_index: int):
+    """The JIT RMSNorm kernel for BF16 rows of `hidden_size`, or None when it cannot be used (not SM90, size not
+    supported, build failed). The module is built here, on the first eager call, not inside a graph capture."""
+    try:
+        if torch.cuda.get_device_capability(device_index) != (9, 0):
+            return None
+        from sglang.kernels.ops.layernorm import norm
+
+        if not norm._is_supported_rmsnorm_hidden_size(hidden_size):
+            return None
+        norm._jit_rmsnorm_module(hidden_size, torch.bfloat16)
+        return norm.rmsnorm
+    except Exception:
+        logger.warning("JIT RMSNorm unavailable, keeping F.rms_norm", exc_info=True)
+        return None
 
 
 class GainCenterType(enum.Enum):
@@ -115,6 +137,32 @@ class MuseSpark1xRMSNorm(nn.Module):
             )
             return output.reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+
+    def forward_fast(self, x: torch.Tensor) -> torch.Tensor:
+        """`forward` through the JIT CUDA RMSNorm kernel when it applies (SM90, BF16 rows and weight, aligned 2-D x),
+        else `forward`. Same FP32 math as F.rms_norm: x * rsqrt(mean(x^2) + eps) * w, rounded once to BF16."""
+        weight = self._get_effective_weight()
+        if (
+            envs.SGLANG_MUSE_SPARK_FAST_PRE_EXPERT_NORM.get()
+            and weight is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[1] == self.hidden_size
+            and x.shape[0] > 0
+            and x.stride(1) == 1
+            and x.stride(0) % 8 == 0
+            and x.data_ptr() % 16 == 0
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+        ):
+            rmsnorm = _jit_rmsnorm(self.hidden_size, x.device.index)
+            if rmsnorm is not None:
+                out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+                rmsnorm(x, weight, out, self.eps)
+                return out
+        return self.forward(x)
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

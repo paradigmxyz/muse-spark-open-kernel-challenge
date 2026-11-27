@@ -131,6 +131,10 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self._wgs_state = None
+        self._wgs_load_report = None
+        self._wgs_load_name = "experts"
+        self._wgs_load_recorded = False
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -537,7 +541,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            norm = getattr(pre_expert_norm, "forward_fast", pre_expert_norm)
+            hidden_states = norm(hidden_states)
+        if self._wgs_state is not None:
+            from sglang.kernels.ops.moe.muse_spark_w4a16_cutedsl import run
+
+            return run(
+                self._wgs_state, hidden_states, topk_ids, topk_scores, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

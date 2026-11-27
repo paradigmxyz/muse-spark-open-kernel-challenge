@@ -128,6 +128,9 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+# MuseSpark's SM90 dense projections; installed by set_muse_dense_proj, so other models never see them.
+_muse_dense_proj = None
+_use_muse_dense_proj = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -290,6 +293,50 @@ def precompile_splitk_tactics() -> bool:
     return True
 
 
+def prepare_muse_dense_proj(weights) -> bool:
+    """Compile and warm the SM90 dense-projection kernels for these per-GPU weights; True when they are usable.
+
+    Called once after weight loading, before KV sizing and CUDA graph capture. Nothing is routed to the kernels
+    until ``set_muse_dense_proj(True)``: the caller first checks that every rank returned True. On any failure (or
+    with ``SGLANG_ENABLE_MUSE_SPARK_DENSE_PROJ=0``, another GPU, another dtype) cuBLAS keeps every projection.
+    """
+    if not envs.SGLANG_ENABLE_MUSE_SPARK_DENSE_PROJ.get():
+        return False
+    if not _is_cuda or torch.cuda.get_device_capability() != (9, 0):
+        return False
+    try:
+        import time
+
+        from sglang.kernels.ops.gemm import muse_spark_dense_proj as proj
+
+        start = time.perf_counter()
+        launches = proj.warm(weights)
+        torch.cuda.synchronize()
+        if launches == 0:
+            logger.info("MuseSpark dense projection kernels: no weight of the model has a shape in their table")
+            return False
+    except Exception as error:
+        logger.warning("MuseSpark dense projection kernels unavailable (%s: %s)", type(error).__name__, error)
+        return False
+    logger.info(
+        "MuseSpark dense projection kernels ready (%d warm-up launches, %.1f s)",
+        launches,
+        time.perf_counter() - start,
+    )
+    return True
+
+
+def set_muse_dense_proj(enabled: bool) -> None:
+    """Route the table's projections to the SM90 kernels, or back to cuBLAS (same choice on every rank)."""
+    global _muse_dense_proj, _use_muse_dense_proj
+    if enabled:
+        from sglang.kernels.ops.gemm import muse_spark_dense_proj as proj
+
+        _muse_dense_proj, _use_muse_dense_proj = proj.dense_proj, proj.use_dense_proj
+    else:
+        _muse_dense_proj = _use_muse_dense_proj = None
+
+
 def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     """Return whether the optional Split-K path should be initialized."""
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
@@ -429,6 +476,14 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
+    elif (
+        _use_muse_dense_proj is not None
+        and bias is None
+        and _use_muse_dense_proj(x, weight)
+    ):
+        output = _muse_dense_proj(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -595,7 +650,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or (
+                    _use_muse_dense_proj is not None
+                    and bias is None
+                    and _use_muse_dense_proj(x, layer.weight)
+                )
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

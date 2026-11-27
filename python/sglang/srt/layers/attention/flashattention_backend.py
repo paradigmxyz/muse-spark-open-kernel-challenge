@@ -18,8 +18,10 @@ from sglang.kernels.ops.attention.suffix_attention_merge import (
 from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
+from sglang.kernels.ops.attention.muse_spark_verify_attn import verify_attn_or_none
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -407,9 +409,9 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q, max_seqlen_q=1
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode (or verify, with max_seqlen_q).
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -421,7 +423,7 @@ class FlashAttentionBackend(AttentionBackend):
         # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -434,6 +436,28 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _refresh_verify_scheduler_metadata(self, metadata, bs):
+        """Capture and replay: fill the verify graph's scheduler metadata (flag, off by default)."""
+        if self._sched_meta_buf is None or not (
+            self.topk <= 1 and envs.SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA.get()
+        ):
+            return
+        # max_context_len bounds the splits as the kernel's own page-table width does.
+        sched = self._compute_scheduler_metadata(
+            bs,
+            self.max_context_len,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            max_seqlen_q=self.speculative_num_draft_tokens,
+        )
+        if sched is not None:
+            if getattr(self, "_verify_sched_meta_buf", None) is None:
+                self._verify_sched_meta_buf = torch.zeros_like(self._sched_meta_buf)
+            n = sched.shape[0]
+            self._verify_sched_meta_buf[:n] = sched
+            self._verify_sched_meta_buf[n:] = 0
+            metadata.scheduler_metadata = self._verify_sched_meta_buf[:n]
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1438,9 +1462,11 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(
+        self, layer, forward_batch, kv_dtypes=(torch.bfloat16,)
+    ):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in kv_dtypes
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,25 +1812,54 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                result = None
+                if (
+                    self.fa_impl_ver == 3
+                    and forward_batch.forward_mode.is_target_verify()
+                    and self.topk <= 1
+                    and self.page_size == 1
+                    and not (kwargs or use_local_attn or use_cascade_attn or return_lse)
+                    and not layer.is_cross_attention
+                    and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+                ):
+                    # SM90 CuTe split-KV kernel for FA3's FP8 verify shape (None: FA3 below).
+                    result = verify_attn_or_none(
+                        q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        out=_fa_out,
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        # Set on the verify graph only; computed without a window.
+                        scheduler_metadata=None
+                        if is_swa_layer
+                        else metadata.scheduler_metadata,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -3191,6 +3246,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                self._refresh_verify_scheduler_metadata(metadata, bs)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens
