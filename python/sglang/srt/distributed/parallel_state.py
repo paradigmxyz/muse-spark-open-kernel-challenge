@@ -779,6 +779,31 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def all_reduce_staging(self, shape, dtype):
+        ca_comm = self.ca_comm
+        if (
+            self.world_size == 1
+            or ca_comm is None
+            or ca_comm.disabled
+            or (self.hpu_communicator is not None and not self.hpu_communicator.disabled)
+            or (self.xpu_communicator is not None and not self.xpu_communicator.disabled)
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        pull_staging = getattr(ca_comm, "pull_staging", None)
+        staging = None if pull_staging is None else pull_staging(shape, dtype)
+        if (
+            staging is None
+            or self._can_use_flashinfer_allreduce(staging)
+            or self._resolve_outplace_all_reduce_method(staging) != "ca"
+        ):
+            return None
+        return staging
+    def all_reduce_in_staging(self, input_):
+        staging = self.all_reduce_staging(input_.shape, input_.dtype)
+        if staging is None or staging.data_ptr() != input_.data_ptr():
+            return self.all_reduce(input_)
+        return self.ca_comm.custom_all_reduce(input_, in_staging=True)
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)
@@ -2229,6 +2254,40 @@ def get_tp_group() -> GroupCoordinator:
     return get_parallel().tp_group
 
 
+_EPLB_GROUP: Optional[ProcessGroup] = None
+
+
+def share_tp_group_with_eplb() -> None:
+    global _EPLB_GROUP
+    tp_group = get_tp_group()
+    if _PDMUX_PREFILL_TP_GROUP is None and tp_group.ranks == list(
+        range(torch.distributed.get_world_size())
+    ):
+        _EPLB_GROUP = tp_group.device_group
+
+
+def _on_eplb_group(name):
+    def call(*args, group=None, **kwargs):
+        group = _EPLB_GROUP if group is None else group
+        return getattr(torch.distributed, name)(*args, group=group, **kwargs)
+
+    return call
+
+
+class _View:
+    def __init__(self, module, **names):
+        self._module = module
+        self.__dict__.update(names)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+_EPLB_CALLS = ("all_gather_object", "all_reduce", "barrier", "broadcast", "reduce", "P2POp")
+eplb_dist = _View(torch.distributed, **{n: _on_eplb_group(n) for n in _EPLB_CALLS})
+eplb_torch = _View(torch, distributed=eplb_dist)
+
+
 def get_attn_tp_group() -> GroupCoordinator:
     return get_parallel().attn_tp_group
 
@@ -3277,6 +3336,8 @@ def destroy_model_parallel():
     global _SHARED_EXPERTS_TP
     global _ATTN_TP
     global _TP
+    global _EPLB_GROUP
+    _EPLB_GROUP = None
     if (
         _SHARED_EXPERTS_TP is not None
         and _SHARED_EXPERTS_TP is not _ATTN_TP

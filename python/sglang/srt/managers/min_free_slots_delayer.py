@@ -1,3 +1,4 @@
+import math
 from typing import Optional
 
 
@@ -33,6 +34,13 @@ class MinFreeSlotsDelayer:
 
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
+        self._held_passes = 0
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
         return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+    def _should_delay(self, *, running_bs, num_allocatable_reqs, num_waiting=None):
+        delay = running_bs > 0 and (num_allocatable_reqs < self._min_free_slots or num_waiting is not None
+            and num_waiting < math.ceil(running_bs * self._min_free_slots / (running_bs + num_allocatable_reqs)) and self._held_passes < self._min_free_slots)
+        self._held_passes = self._held_passes + 1 if delay else 0
+        return delay
+    should_delay = _should_delay

@@ -38,6 +38,7 @@ import einops
 import torch
 import torch.distributed
 
+from sglang.srt.distributed.parallel_state import eplb_torch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.observability.metrics_collector import (
@@ -172,6 +173,8 @@ class ExpertDistributionRecorder(ABC):
     def get_current_pass_count_buffer(self, layer_idx: int):
         return None
 
+    def get_pass_count_buffer(self, layer_idx):
+        return None
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -293,6 +296,11 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             return None
         return gatherer._data[layer_idx]
 
+    def get_pass_count_buffer(self, layer_idx):
+        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
+            return None
+        return gatherer._data[layer_idx]
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -818,6 +826,7 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
         single_pass_global_physical_count: torch.Tensor,
         outputs: Dict[str, Any],
     ):
+        torch = eplb_torch
         gpu_physical_count = compute_gpu_physical_count(
             single_pass_global_physical_count,
             num_gpu=self._expert_location_metadata.ep_size,
@@ -980,6 +989,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
+        torch = eplb_torch
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
             self._global_physical_count_of_buffered_step.get_all(),
             num_layers=self._expert_location_metadata.num_layers,
@@ -1010,6 +1020,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             raise NotImplementedError
 
     def _get_global_average_utilization_rate(self):
+        torch = eplb_torch
         if not self._enable or math.isclose(
             get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
         ):

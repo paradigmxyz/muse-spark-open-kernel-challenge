@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 from typing import Dict, List, Optional, Tuple
 
@@ -146,6 +147,18 @@ class SWAKVPool(BaseSWAKVPool):
             + self.swa_kv_pool.post_capture_backed_bytes
         )
 
+    def align_backing_config(self, config):
+        def aligned(pool, tokens):
+            owner = getattr(pool, "_post_capture_owner", None)
+            return owner.aligned_num_tokens(tokens) if owner is not None else tokens
+        full = aligned(self.full_kv_pool, config.full_max_total_num_tokens)
+        swa = aligned(self.swa_kv_pool, config.swa_max_total_num_tokens)
+        return dataclasses.replace(
+            config,
+            max_total_num_tokens=full if config.full_max_total_num_tokens else swa,
+            full_max_total_num_tokens=full,
+            swa_max_total_num_tokens=swa
+        )
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""
         self.full_kv_pool._finalize_backing_tokens(config.full_max_total_num_tokens)
@@ -288,6 +301,10 @@ class SWAKVPool(BaseSWAKVPool):
                 layer_id_override=layer_id_pool,
             )
 
+    def set_kv_buffer_prefix_valid(self, layer, *args):
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        pool.set_kv_buffer_prefix_valid(None, *args, layer_id_override=layer_id_pool)
     def set_mla_kv_buffer(
         self,
         layer: RadixAttention,

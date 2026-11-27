@@ -159,6 +159,8 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 # Prefix attention adds one loop body per chunk to the captured topology, so
 # capture a small geometric set and round each replay up to the nearest one.
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
+_LAST_LAYER_WINDOW_VARIANT = "last_layer_window"
+_LAST_LAYER_WINDOW_ROWS = 512
 
 
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
@@ -474,6 +476,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 enable_num_token_non_padded()
                 or self.prefill_backend_name == Backend.FULL
             ),
+            first_read_row_fn=getattr(
+                model_runner.model, "last_ffn_first_read_row", None
+            ),
+            read_rows_fn=getattr(model_runner.model, "last_ffn_read_rows", None),
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
@@ -499,6 +505,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._prefill_static_buffers: Optional[Dict[str, torch.Tensor]] = None
         self.static_draft_hidden_states: Optional[torch.Tensor] = None
         self.layer_model = None
+        self._last_layer_window_buckets = set()
         self._capture_req_slots = 1
         # Same rationale: _run_compile_pass runs a dummy _run_forward before
         # resolve_prefill_backend returns, and that forward reads
@@ -1096,6 +1103,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
+        if (variant is None and num_tokens in self._last_layer_window_buckets
+            and self.model_runner.model.last_layer_window_rows(forward_batch, _LAST_LAYER_WINDOW_ROWS)):
+            variant = _LAST_LAYER_WINDOW_VARIANT
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
@@ -1652,6 +1662,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 # Ported from main #27468.
                 capture_hidden_mode=self.capture_hidden_mode,
                 num_token_non_padded=self._capture_num_token_non_padded(num_tokens),
+                first_read_row=(
+                    _slot("first_read_row")
+                    if registry.has_slot("first_read_row")
+                    else None
+                ),
+                read_rows=(
+                    _slot("read_rows") if registry.has_slot("read_rows") else None
+                ),
                 global_num_token_non_padded_cpu=num_tokens,
                 attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(
                     num_tokens
@@ -1733,7 +1751,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 capture_range.set_description(
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
-            self.capture_one_shape(num_tokens)
+            last_layer_window = (self.prefill_backend_name != Backend.TC_PIECEWISE and hasattr(self.model_runner.model, "last_layer_window_rows")
+                and num_tokens >= 4 * _LAST_LAYER_WINDOW_ROWS)
+            with self.model_runner.model.last_layer_graph_prefix() if last_layer_window else nullcontext():
+                self.capture_one_shape(num_tokens)
+                if last_layer_window:
+                    self.capture_one_shape(num_tokens, last_layer_window=True)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1741,12 +1764,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         prefix_num_chunks=captured_n,
                     )
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0, last_layer_window=False) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        if last_layer_window:
+            if self.model_runner.model.last_ffn_first_read_row(forward_batch) is None:
+                return
+            forward_batch.last_layer_window_rows = _LAST_LAYER_WINDOW_ROWS
         # Recapture can follow decode replay, which may change model-owned storage.
         prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -1774,7 +1801,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else _LAST_LAYER_WINDOW_VARIANT if last_layer_window else None
             ),
         )
         if prefix_num_chunks:
@@ -1841,6 +1868,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             post_warmup_hook=post_warmup_hook,
         )
+        if last_layer_window:
+            self._last_layer_window_buckets.add(num_tokens)
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
@@ -1879,6 +1908,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         bs = forward_batch.batch_size
         self.raw_bs = bs
+        if forward_batch.logits_index is not None:
+            self.raw_bs = len(forward_batch.logits_index)
 
         self.buffer_registry.fill_from(
             forward_batch,
@@ -2024,6 +2055,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             num_token_non_padded=num_token_non_padded,
+            first_read_row=(
+                _slot("first_read_row") if registry.has_slot("first_read_row") else None
+            ),
+            read_rows=_slot("read_rows") if registry.has_slot("read_rows") else None,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
             attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(
                 static_num_tokens
@@ -2061,6 +2096,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_forward_batch.encoder_swa_compress_rows = (
             forward_batch.encoder_swa_compress_rows
         )
+        static_forward_batch.logits_index = forward_batch.logits_index
         static_forward_batch = self.model_runner.prepare_dummy_forward_batch(
             static_forward_batch
         )
@@ -2355,8 +2391,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
+            window = shape_key.variant_label == _LAST_LAYER_WINDOW_VARIANT
+            static_forward_batch.last_layer_window_rows = (_LAST_LAYER_WINDOW_ROWS if window else 0)
+            static_forward_batch.first_read_row_cpu = (self.model_runner.model.first_read_row_cpu(forward_batch) if window else None)
             # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            if shape_key.variant_label is not None and not window:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.

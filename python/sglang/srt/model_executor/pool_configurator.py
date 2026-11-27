@@ -116,6 +116,11 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     return int(cell_size) * get_parallel().attn_dcp_size
 
 
+def _dflash_draft_kv_on_window_slots(kvc, *, full_layers_num):
+    from sglang.srt.speculative.dflash_utils import dflash_draft_kv_fits_window_slots
+    draft_model_config = kvc.spec_aux_config.draft_model_config
+    return (draft_model_config is not None and full_layers_num > 0 and not get_memory().enable_unified_memory and get_parallel().attn_dcp_size == 1
+        and get_spec().speculative_draft_window_size is None and dflash_draft_kv_fits_window_slots(draft_model_config.hf_config, kvc.sliding_window_size))
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
     """Global layer ids represented by the local DSA pool's dense layer slots."""
     if kvc.mambaish_config and not kvc.is_draft_worker:
@@ -759,6 +764,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._draft_window_cell_size = 0
+        if self._draft_cell_size and _dflash_draft_kv_on_window_slots(kvc, full_layers_num=self._full_layers_num):
+            self._draft_window_cell_size = self._draft_cell_size
+            self._draft_cell_size = 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -782,6 +791,11 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
         return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+    def _swa_cell(self):
+        if self._fused_swa_entry is not None:
+            return self._fused_swa_entry
+        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num) + self._draft_window_cell_size
+    _swa_cell_bytes = _swa_cell
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else

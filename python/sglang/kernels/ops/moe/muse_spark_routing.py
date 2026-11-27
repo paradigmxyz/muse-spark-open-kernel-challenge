@@ -726,11 +726,20 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        self.row_offset = 0
+        self.expert_counts: Optional[torch.Tensor] = None
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
         self.local_expert_mapping = mapping
 
+    def set_expert_counts(self, expert_counts):
+        self.expert_counts = expert_counts
+    def _count_experts(self, topk_ids):
+        if self.expert_counts is None:
+            return
+        ids = topk_ids.flatten()
+        self.expert_counts.scatter_add_(0, ids.clamp(min=0).long(), (ids >= 0).int())
     def set_num_valid_tokens(self, num_valid_tokens: Optional[torch.Tensor]) -> None:
         """Set the device-scalar real token count for padded-row masking.
 
@@ -738,6 +747,10 @@ class FusedMuseSparkRouting(BaseFusedOp):
         non-padded count). ``None`` disables masking (all rows treated real).
         """
         self.num_valid_tokens = num_valid_tokens
+    def _set_valid(self, num_valid_tokens, row_offset=0):
+        self.num_valid_tokens = num_valid_tokens
+        self.row_offset = row_offset
+    set_num_valid_tokens = _set_valid
 
     def backend_eligible(
         self,
@@ -753,7 +766,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         ):
             return False
         if backend is not KernelBackend.JIT:
-            return True
+            return self.local_expert_mapping is None or self.local_expert_mapping.dim() == 1
         # 128-bit row loads need num_experts % 4; the rest are static_asserts
         # in routing.cuh that would otherwise fail at compile time.
         return (
@@ -800,6 +813,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            expert_counts=self.expert_counts,
+            row_offset=self.row_offset,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -855,18 +870,28 @@ class FusedMuseSparkRouting(BaseFusedOp):
         else:
             topk_scores = topk_scores / score_sum * self.route_scale
 
-        if self.local_expert_mapping is not None:
-            topk_indices = self.local_expert_mapping[topk_indices.long()]
+        mapping = self.local_expert_mapping
+        row = torch.arange(gating_output.shape[0], device=topk_indices.device).unsqueeze(1)
+        emitted_indices = None
+        if mapping is not None and mapping.dim() == 2:
+            phase = row % (mapping.shape[0] - 1)
+            emitted_indices = mapping[1 + phase, topk_indices.long()]
+            mapping = mapping[0]
+        if mapping is not None:
+            topk_indices = mapping[topk_indices.long()]
+        if emitted_indices is None:
+            emitted_indices = topk_indices
 
         # Padded rows (>= real token count) get topk_id=-1 so the MoE backend
         # skips them.
         if self.num_valid_tokens is not None:
-            num_tokens = gating_output.shape[0]
-            row = torch.arange(num_tokens, device=topk_indices.device).unsqueeze(1)
             pad_mask = row >= self.num_valid_tokens.to(row.device)
             topk_indices = torch.where(
                 pad_mask, torch.full_like(topk_indices, -1), topk_indices
             )
+            emitted_indices = torch.where(pad_mask, torch.full_like(topk_indices, -1), emitted_indices)
+        self._count_experts(topk_indices)
+        topk_indices = emitted_indices
 
         if want_packed:
             return (
@@ -935,6 +960,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             num_valid_tokens=self.num_valid_tokens,
             want_packed=want_packed,
         )
+        self._count_experts(topk_ids)
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids

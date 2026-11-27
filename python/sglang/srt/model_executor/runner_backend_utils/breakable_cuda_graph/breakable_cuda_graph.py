@@ -349,6 +349,41 @@ class BreakableCUDAGraph:
         self._segments.append(graph)
 
 
+_graph_prefix_var = ContextVar("graph_prefix", default=None)
+class GraphPrefix:
+    def __init__(self):
+        self._segments = self._first = self._resuming = None
+        self._carried = []
+    def __enter__(self):
+        self._token = _graph_prefix_var.set(self)
+        return self
+    def __exit__(self, *args):
+        _graph_prefix_var.reset(self._token)
+        self._carried.clear()
+    def split(self, *tensors):
+        capture = _current_capture_var.get()
+        if self._resuming is not None:
+            capture, self._resuming = self._resuming, None
+            capture.cuda_graph._segments = list(self._segments)
+            capture.cuda_graph._break_fns = list(self._break_fns)
+            capture._begin()
+            self._handed = iter(self._carried)
+        elif capture is not None and self._segments is None:
+            break_graph()
+            self._segments = list(capture.cuda_graph._segments)
+            self._break_fns = list(capture.cuda_graph._break_fns)
+            self._first = capture
+        return self.carry(tensors)
+    def carry(self, value):
+        capture = _current_capture_var.get()
+        if capture is None or self._first is None:
+            return value
+        if capture is self._first:
+            self._carried.append(value)
+            return value
+        return next(self._handed)
+def shared_graph_prefix():
+    return GraphPrefix()
 class BreakableCUDAGraphCapture:
     """Context manager that captures the enclosed code as one or more
     torch.cuda.CUDAGraph segments separated by eager break points.
@@ -388,6 +423,12 @@ class BreakableCUDAGraphCapture:
         if self._stream is not None:
             self._stream_ctx = get_device_module().stream(self._stream)
             self._stream_ctx.__enter__()
+        prefix = _graph_prefix_var.get()
+        if prefix is not None and prefix._segments is not None:
+            prefix._resuming = self
+            return self
+        return self._begin()
+    def _begin(self):
         self._capture_token = _current_capture_var.set(self)
         self._stream_token = _current_stream_var.set(
             self._stream or get_device_module().current_stream()
@@ -400,9 +441,10 @@ class BreakableCUDAGraphCapture:
         try:
             self._end_current_segment()
         finally:
-            _forked_streams_var.reset(self._forked_token)
-            _current_stream_var.reset(self._stream_token)
-            _current_capture_var.reset(self._capture_token)
+            if self._capture_token is not None:
+                _forked_streams_var.reset(self._forked_token)
+                _current_stream_var.reset(self._stream_token)
+                _current_capture_var.reset(self._capture_token)
             if self._stream_ctx is not None:
                 self._stream_ctx.__exit__(*args)
                 self._stream_ctx = None

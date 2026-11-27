@@ -280,6 +280,7 @@ def check_server_args(server_args: Any):
     # Check scheduling policy
     if cfg.enable_priority_scheduling:
         assert cfg.schedule_policy in [
+            None,
             "fcfs",
             "lof",
         ], (

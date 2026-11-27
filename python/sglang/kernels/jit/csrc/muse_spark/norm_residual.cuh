@@ -47,6 +47,13 @@ struct NormResidualParams {
   bool pre_norm_bf16;
 };
 
+namespace device::ptx{
+SGL_DEVICE void publish_cluster_barriers();
+SGL_DEVICE void cluster_arrive_relaxed();
+SGL_DEVICE void cluster_wait();
+SGL_DEVICE void mbar_wait_parity_acquire_cluster(uint64_t*barrier);
+SGL_DEVICE void st_async_remote4(float*,float,float,float,float,uint64_t*,int);
+}
 namespace device::norm_residual {
 
 // 16B per vectorized bf16 access; the fp32 tensors are covered by 256-bit
@@ -65,6 +72,32 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
 
+template<int kClusterSize,int kNumWarps>struct ClusterSums{
+  alignas(16)float slots[2][kClusterSize*kNumWarps][4];
+  alignas(8)uint64_t barriers[2];
+};
+template<int kNumThreads,int kClusterSize>SGL_DEVICE float cluster_reduce_sum(
+    float value,ClusterSums<kClusterSize,kNumThreads/kWarpThreads>&sums,int which,int cluster_rank){
+  constexpr int kNumWarps=kNumThreads/kWarpThreads;
+  constexpr int kRowWarps=kClusterSize*kNumWarps;
+  const int lane=threadIdx.x%kWarpThreads;
+  const int row_warp=cluster_rank*kNumWarps+threadIdx.x/kWarpThreads;
+  auto&slots=sums.slots[which];
+  value=warp::reduce_sum(value);
+  if(lane==cluster_rank){
+    slots[row_warp][0]=value;
+  }else if(lane<kClusterSize){
+    ptx::st_async_remote4(slots[row_warp],value,0.0f,0.0f,0.0f,&sums.barriers[which],lane);
+  }
+  __syncthreads();
+  ptx::mbar_wait_parity_acquire_cluster(&sums.barriers[which]);
+  return warp::reduce_sum(lane<kRowWarps?slots[lane][0]:0.0f);
+}
+template<typename Vec>SGL_DEVICE Vec load_before_wait(const void*p){
+  uint4 raw;
+  asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];":"=r"(raw.x),"=r"(raw.y),"=r"(raw.z),"=r"(raw.w):"l"(p));
+  return*reinterpret_cast<const Vec*>(&raw);
+}
 }  // namespace device::norm_residual
 
 // One CTA per row; the row stays in registers across both RMS reductions.
@@ -74,8 +107,10 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
 template <
     int64_t kHidden,
     int kNumThreads,
+    int kClusterSize,
     bool kUsePDL,
     bool kPrefetchWeights,
+    bool kWeightsBeforeWait,
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
@@ -85,15 +120,19 @@ __global__ void __launch_bounds__(kNumThreads)
   using namespace device;
   using namespace device::norm_residual;
 
-  constexpr int kPacks = kHidden / (kNumThreads * kVec);
+  constexpr int kRowThreads=kNumThreads*kClusterSize;
+  constexpr int kPacks=kHidden/(kRowThreads*kVec);
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
   constexpr int kPreSlots = kPrefetchWeights ? kPacks : 1;
-  static_assert(kHidden % (kNumThreads * kVec) == 0);
+  static_assert(kHidden%(kRowThreads*kVec)==0);
 
   using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
   using F32Vec = AlignedVector<fp32x2_t, kFPairs>;
 
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * kHidden;
+  int cluster_rank=0;
+  if constexpr(kClusterSize>1)cluster_rank=cooperative_groups::this_cluster().block_rank();
+  const int row_thread=cluster_rank*kNumThreads+threadIdx.x;
+  const int64_t base=static_cast<int64_t>(blockIdx.x/kClusterSize)*kHidden;
   const auto branch = static_cast<const bf16_t*>(params.branch) + base;
   const auto stream = static_cast<const fp32_t*>(params.stream) + base;
   const auto out = static_cast<bf16_t*>(params.output) + base;
@@ -107,6 +146,18 @@ __global__ void __launch_bounds__(kNumThreads)
   // [0, kNumWarps) and [kNumWarps, 2*kNumWarps) are the two reduction scratch
   // areas; separate areas keep the second reduction free of a WAR barrier.
   __shared__ float smem[kNumWarps == 1 ? 1 : 2 * kNumWarps];
+  __shared__ ClusterSums<kClusterSize,kNumWarps>cluster_sums;
+  if constexpr(kClusterSize>1){
+    if(threadIdx.x==0){
+#pragma unroll
+      for(int which=0;which<2;++which){
+        ptx::mbar_init(&cluster_sums.barriers[which],1);
+        ptx::mbar_arrive_expect_tx(&cluster_sums.barriers[which],(kClusterSize-1)*kNumWarps*sizeof(cluster_sums.slots[0][0]));
+      }
+      ptx::publish_cluster_barriers();
+    }
+    ptx::cluster_arrive_relaxed();
+  }
 
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
@@ -118,18 +169,32 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
+  if constexpr(kPrefetchWeights&&kWeightsBeforeWait){
+#pragma unroll
+    for(int p=0;p<kPacks;++p){
+      const int idx=row_thread+p*kRowThreads;
+      if(has_pre_weight)pre_w_pf[p]=load_before_wait<BF16Vec>(pre_weight+idx*kVec);
+      if(channel_wise){
+#pragma unroll
+        for(int j=0;j<kFParts;++j){
+          alpha_pf[p][j]=load_before_wait<F32Vec>(alpha_ptr+(idx*kFParts+j)*kFVec);
+          beta_pf[p][j]=load_before_wait<F32Vec>(beta_ptr+(idx*kFParts+j)*kFVec);
+        }
+      }
+    }
+  }
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx=row_thread+p*kRowThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
-    if constexpr (kPrefetchWeights) {
+    if constexpr(kPrefetchWeights&&!kWeightsBeforeWait){
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
         if (channel_wise) {
@@ -162,7 +227,12 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
+  if constexpr(kClusterSize==1){
+    sum_sq=cta::reduce_sum<kNumThreads>(sum_sq,smem);
+  }else{
+    ptx::cluster_wait();
+    sum_sq=cluster_reduce_sum<kNumThreads,kClusterSize>(sum_sq,cluster_sums,0,cluster_rank);
+  }
   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
 
   fp32x2_t gate_a = {1.0f, 1.0f};
@@ -177,7 +247,7 @@ __global__ void __launch_bounds__(kNumThreads)
   float pre_sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx=row_thread+p*kRowThreads;
     F32Vec alpha_v[kFParts], beta_v[kFParts];
     if constexpr (kGate) {
       if (channel_wise) {
@@ -228,12 +298,16 @@ __global__ void __launch_bounds__(kNumThreads)
       new_stream_v[j].store(new_stream, idx * kFParts + j);
   }
 
-  pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
+  if constexpr(kClusterSize==1){
+    pre_sum_sq=cta::reduce_sum<kNumThreads>(pre_sum_sq,kNumWarps==1?smem:smem+kNumWarps);
+  }else{
+    pre_sum_sq=cluster_reduce_sum<kNumThreads,kClusterSize>(pre_sum_sq,cluster_sums,1,cluster_rank);
+  }
   const float pre_rstd = math::rsqrt(pre_sum_sq / kHidden + params.pre_eps);
 
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx=row_thread+p*kRowThreads;
     BF16Vec weight_v;
     if (has_pre_weight) {
       if constexpr (kPrefetchWeights) {
@@ -615,6 +689,7 @@ template <
     bool kUsePDL,
     bool kPrefetchWeights,
     int kClusterSize,
+    bool kBitwiseCluster,bool kWeightsBeforeWait,
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
@@ -690,7 +765,7 @@ struct MuseSparkNormResidual {
     };
     const auto device = device_.unwrap();
 
-    if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
+    if constexpr(kClusterSize>1&&!kBitwiseCluster)RuntimeCheck(!pre_norm_bf16,"Cluster path requires FP32 pre-norm input");
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
       if constexpr (kClusterSize == 1) {
@@ -699,15 +774,20 @@ struct MuseSparkNormResidual {
                 muse_spark_norm_residual_kernel<
                     kHidden,
                     kNumThreads,
+                    1,
                     kUsePDL,
                     kPrefetchWeights,
+                    kWeightsBeforeWait,
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
                     kHasGate>,
                 params);
       } else {
-        constexpr auto kernel = muse_spark_norm_residual_cluster<
+        constexpr auto kernel=[]{
+          if constexpr(kBitwiseCluster)return muse_spark_norm_residual_kernel<kHidden,kNumThreads,kClusterSize,kUsePDL,kPrefetchWeights,
+                kWeightsBeforeWait,kPostNormIsInputScale,kHasRouter,kHasPostWeight,kHasGate>;
+          else return muse_spark_norm_residual_cluster<
             kHidden,
             kNumThreads,
             kClusterSize,
@@ -717,6 +797,7 @@ struct MuseSparkNormResidual {
             kHasRouter,
             kHasPostWeight,
             kHasGate>;
+        }();
         [[maybe_unused]] static const bool cluster_configured = [kernel] {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));

@@ -1747,6 +1747,7 @@ class RowParallelLinear(LinearBase):
         skip_all_reduce=False,
         forward_batch=None,
         output_tensor=None,
+        reduce_in_staging=False,
     ):
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
         if self.input_is_parallel:
@@ -1781,8 +1782,30 @@ class RowParallelLinear(LinearBase):
             symm_ctx = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
+        reduces = (
+            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            and not skip_all_reduce
+            and not should_skip_mlp_all_reduce()
+        )
         with symm_ctx:
-            if output_tensor is None:
+            if (
+                output_tensor is None
+                and reduces
+                and self.use_dp_attention_reduce
+                and bias_ is None
+                and input_parallel.ndim == 2
+                and input_parallel.dtype == self.weight.dtype
+                and not self.weight.requires_grad
+                and hasattr(self.quant_method, "apply_into")
+            ):
+                output_parallel = self.quant_method.apply(
+                    self,
+                    input_parallel,
+                    out=get_parallel().attn_tp_group.all_reduce_staging(
+                        (input_parallel.shape[0], self.weight.shape[0]), self.weight.dtype
+                    ),
+                )
+            elif output_tensor is None:
                 output_parallel = self.quant_method.apply(
                     self, input_parallel, bias=bias_
                 )
@@ -1800,13 +1823,14 @@ class RowParallelLinear(LinearBase):
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
         # should not thread it into modules.
-        if (
-            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
-            and not skip_all_reduce
-            and not should_skip_mlp_all_reduce()
-        ):
+        if reduces:
             if self.use_dp_attention_reduce:
-                output = get_parallel().attn_tp_group.all_reduce(output_parallel)
+                group = get_parallel().attn_tp_group
+                output = (
+                    group.all_reduce_in_staging(output_parallel)
+                    if reduce_in_staging
+                    else group.all_reduce(output_parallel)
+                )
             else:
                 quantize_communications = (
                     (

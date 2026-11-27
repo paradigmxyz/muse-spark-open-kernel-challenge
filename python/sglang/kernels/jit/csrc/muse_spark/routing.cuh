@@ -78,7 +78,10 @@ struct RoutingParams {
   int32_t* __restrict__ topk_ids;
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
+  const int32_t*__restrict__ replica_expert_mapping;
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  int32_t*__restrict__ expert_counts;
+  int replica_phases=1;
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
@@ -88,6 +91,7 @@ struct RoutingParams {
   float router_output_multiplier;
   float route_scale;
   float division_eps;
+  int row_offset;
 };
 
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
@@ -111,7 +115,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+  if(params.num_valid_tokens!=nullptr&&token+params.row_offset>=*params.num_valid_tokens){
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
@@ -269,6 +273,16 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     if (params.packed_topk_ids != nullptr) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
+    if(params.expert_counts!=nullptr&&id>=0){
+      atomicAdd(params.expert_counts+id,1);
+    }
+    if(params.replica_expert_mapping!=nullptr){
+      const int32_t replica_id=params.replica_expert_mapping[(token%params.replica_phases)*params.num_experts+out_id];
+      params.topk_ids[token*params.stride_im+lane]=replica_id;
+      if(params.packed_topk_ids!=nullptr){
+        params.packed_topk_ids[token*params.stride_pm+lane]=pack_id_weight(replica_id,weight);
+      }
+    }
   }
 }
 
@@ -283,9 +297,10 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+    tvm::ffi::Optional<tvm::ffi::TensorView>expert_counts,tvm::ffi::Optional<tvm::ffi::TensorView>replica_expert_mapping,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,int64_t row_offset){
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
@@ -329,6 +344,7 @@ void fused_muse_spark_routing(
       .router_output_multiplier = static_cast<float>(router_output_multiplier),
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
+      .row_offset=static_cast<int>(row_offset),
   };
 
   if (packed_topk_ids.has_value()) {
@@ -348,6 +364,11 @@ void fused_muse_spark_routing(
     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
   }
+  if(replica_expert_mapping.has_value()){
+    params.replica_expert_mapping=static_cast<const int32_t*>(replica_expert_mapping.value().data_ptr());
+    params.replica_phases=static_cast<int>(replica_expert_mapping.value().size(0));
+  }
+  if(expert_counts.has_value())params.expert_counts=static_cast<int32_t*>(expert_counts.value().data_ptr());
 
   if (num_tokens == 0) return;
 

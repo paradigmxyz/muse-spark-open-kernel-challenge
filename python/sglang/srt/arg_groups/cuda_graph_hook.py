@@ -492,11 +492,24 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         + list(range(4608, max_bs + 1, 512))
     )
 
+    low = 1024
+    while low < max_bs:
+        capture_sizes += range(low + low // 16, 2 * low, low // 16)
+        low *= 2
+    capture_sizes = sorted(set(capture_sizes))
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 
     return capture_sizes
 
 
+def default_prefill_cuda_graph_batch_sizes(max_bs, _all=generate_prefill_cuda_graph_batch_sizes):
+    sizes = _all(max_bs)
+    keep, low = set(sizes[-1:]), 1024
+    while low < max_bs:
+        keep.update(range(low, 2 * low + 1, low // 16))
+        low *= 2
+    return [s for s in sizes if s <= 1024 or s in keep]
+generate_prefill_cuda_graph_batch_sizes = default_prefill_cuda_graph_batch_sizes
 def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     """
     Generate the list of batch sizes for CUDA graph capture based on max_bs.

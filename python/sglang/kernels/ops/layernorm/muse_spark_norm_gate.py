@@ -224,6 +224,7 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run JIT CUDA without model-specific dispatch."""
         if x.numel() == 0:
@@ -241,6 +242,7 @@ class FusedRMSNormGate(BaseFusedOp):
             head_dim=self._head_dim,
             eps=self._eps,
             has_norm=self._use_o_norm,
+            out=out,
         )
 
     def _helion_eligible(

@@ -319,6 +319,8 @@ bool is_valid_config(
         kExpertIdsAreSorted,                                                                                           \
         kZeroInactiveOutput,                                                                                           \
         kHasInactivePrefixCount>;                                                                                      \
+    if (compiled_blocks_per_sm)                                                                                        \
+      *compiled_blocks_per_sm = kMinBlocksPerSM<W_TYPE.id(), S_TYPE.id(), NUM_THREADS, THREAD_M_BLOCKS>;               \
   }
 
 // COMMON: cases for (group_blocks in [-1, 2, 4, 8] and is_zp_float == false)
@@ -460,7 +462,7 @@ MarlinFuncPtr get_marlin_kernel(
     bool has_zp,
     int group_blocks,
     int num_threads,
-    bool is_zp_float) {
+    bool is_zp_float,int*compiled_blocks_per_sm=nullptr){
   int num_bits = q_type.size_bits();
   auto kernel = MarlinDefault;
   if (false) {
@@ -564,6 +566,7 @@ exec_config_t determine_exec_config(
       group_blocks = group_size == -1 ? -1 : (group_size / 16);
     }
 
+    int compiled_blocks_per_sm=0;
     auto kernel =
         get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
             q_type,
@@ -575,17 +578,15 @@ exec_config_t determine_exec_config(
             has_zp,
             group_blocks,
             th_config.num_threads,
-            is_zp_float);
+            is_zp_float,&compiled_blocks_per_sm);
 
     if (kernel == MarlinDefault) continue;
 
-    cudaFuncAttributes attr;
-    cudaFuncGetAttributes(&attr, kernel);
-    int reg_size = max(attr.numRegs, 1) * th_config.num_threads * 4;
+    int reg_count=0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&reg_count,kernel,th_config.num_threads,0);
     int allow_count =
-        min(device_max_reg_size / reg_size,
-            max_shared_mem / (cache_size + kSharedMemoryValidityMargin + kSharedMemoryLaunchReserve));
-    allow_count = max(min(allow_count, thread_m_blocks == 1 ? 4 : 2), 1);
+        min(reg_count, max_shared_mem / (cache_size + kSharedMemoryValidityMargin + kSharedMemoryLaunchReserve));
+    allow_count=max(min(allow_count,max(thread_m_blocks==1?4:2,compiled_blocks_per_sm)),1);
 
     if (thread_m_blocks > 1) {
       int problem_blocks = prob_n / th_config.thread_n * prob_m * top_k * 4;

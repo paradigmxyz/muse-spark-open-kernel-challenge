@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Callable, Optional
 
@@ -59,6 +60,46 @@ def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tenso
     return global_scale
 
 
+_NVFP4_MOE_FIELDS = (6, 7, 8, 15, 22, 23, 24, 31)
+def _nvfp4_moe_field_sources(reg, bit):
+    if reg == 0:
+        return [bit]
+    if reg == 1:
+        return [bit - 6]
+    if reg == 2:
+        return [(bit - 10) % 32]
+    return [b for b in (bit - 4, bit + 4) if 0 <= b < 32]
+@functools.cache
+def _nvfp4_moe_byte_tables():
+    rows, targets = [], []
+    for reg in range(4):
+        for bit in _NVFP4_MOE_FIELDS:
+            rows.append(sum(1 << b for b in _nvfp4_moe_field_sources(reg, bit)))
+            nibble = reg + 4 * (bit // 16)
+            targets.append(4 * nibble + (3 if bit % 16 == 15 else bit % 16 - 6))
+    eqs = [(rows[i], 1 << targets[i]) for i in range(32)]
+    for col in range(32):
+        pivot = next(i for i in range(col, 32) if eqs[i][0] >> col & 1)
+        eqs[col], eqs[pivot] = eqs[pivot], eqs[col]
+        for i in range(32):
+            if i != col and eqs[i][0] >> col & 1:
+                eqs[i] = (eqs[i][0] ^ eqs[col][0], eqs[i][1] ^ eqs[col][1])
+    tables = [[0] * 256 for _ in range(4)]
+    for j, (_, qbits) in enumerate(eqs):
+        for k in range(4):
+            for byte in range(256):
+                if bin(qbits >> 8 * k & byte & 0xFF).count("1") % 2:
+                    tables[k][byte] |= 1 << j
+    return tables
+
+
+def nvfp4_marlin_moe_encode_codes(qweight):
+    tables = torch.tensor([[v - (1 << 32) if v >> 31 else v for v in t] for t in _nvfp4_moe_byte_tables()], dtype=torch.int32, device=qweight.device)
+    q = qweight.contiguous().view(torch.uint8).view(*qweight.shape, 4)
+    out = tables[0][q[..., 0].long()]
+    for k in range(1, 4):
+        out ^= tables[k][q[..., k].long()]
+    return out
 def fake_apply_fp4_marlin_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -304,6 +345,7 @@ def _repack_moe_fp4_weight_for_marlin(
     size_n: int,
     size_k: int,
     perm: torch.Tensor,
+    encode=None,
 ) -> torch.Tensor:
     assert weight.shape == (num_experts, size_n, size_k // 2)
 
@@ -317,6 +359,8 @@ def _repack_moe_fp4_weight_for_marlin(
             size_n=size_n,
             num_bits=4,
         )
+        if encode is not None:
+            marlin_qweight = encode(marlin_qweight)
         tensor_list.append(marlin_qweight)
     return torch.stack(tensor_list)
 
@@ -519,6 +563,7 @@ def prepare_moe_nvfp4_layer_for_marlin(
     def _process_global_scale(global_scale: torch.Tensor) -> torch.Tensor:
         return nvfp4_marlin_process_global_scale(global_scale.to(param_dtype))
 
+    encode = nvfp4_marlin_moe_encode_codes if param_dtype == torch.bfloat16 else None
     def _permute_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
         if bias is None:
             return None
@@ -534,12 +579,13 @@ def prepare_moe_nvfp4_layer_for_marlin(
             size_n=w13_size_n,
             size_k=w13_size_k,
             perm=perm,
+            encode=encode,
         ),
         requires_grad=False,
     )
     layer.w2_weight = torch.nn.Parameter(
         _repack_moe_fp4_weight_for_marlin(
-            w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm
+            w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm, encode=encode,
         ),
         requires_grad=False,
     )

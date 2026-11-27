@@ -919,19 +919,22 @@ class ExecMoe(msgspec.Struct):
         "The algorithm to choose ranks for redundant experts in expert parallel.",
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
-    enable_eplb: A[bool, "Enable EPLB algorithm"] = False
+    enable_eplb: A[bool, Arg(resolvable=True), "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
         int, "Number of iterations to automatically trigger a EPLB re-balance."
     ] = 1000
     eplb_rebalance_layers_per_chunk: A[
         Optional[int],
+        Arg(resolvable=True),
         "Number of layers to rebalance per forward pass.",
     ] = None
     eplb_min_rebalancing_utilization_threshold: A[
         float,
+        Arg(resolvable=True),
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    eplb_rebalance_max_swaps_per_layer: A[Optional[int], Arg(resolvable=True)] = None
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",

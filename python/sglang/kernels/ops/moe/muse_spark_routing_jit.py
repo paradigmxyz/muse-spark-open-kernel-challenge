@@ -70,6 +70,8 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    expert_counts=None,
+    row_offset=0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
@@ -92,6 +94,9 @@ def fused_muse_spark_routing_jit(
     packed_view = (
         packed_topk_ids[:num_tokens, :topk] if packed_topk_ids is not None else None
     )
+    replica_expert_mapping = None
+    if local_expert_mapping is not None and local_expert_mapping.dim() == 2:
+        local_expert_mapping, replica_expert_mapping = local_expert_mapping[0], local_expert_mapping[1:]
 
     module = _jit_module(
         topk,
@@ -107,6 +112,8 @@ def fused_muse_spark_routing_jit(
         packed_view,
         local_expert_mapping,
         num_valid_tokens,
+        expert_counts,
+        replica_expert_mapping,
         float(
             router_output_multiplier if router_output_multiplier is not None else 1.0
         ),
@@ -114,5 +121,6 @@ def fused_muse_spark_routing_jit(
         float(
             router_score_division_eps if router_score_division_eps is not None else 0.0
         ),
+        row_offset,
     )
     return topk_weights_view, topk_ids_view, packed_view

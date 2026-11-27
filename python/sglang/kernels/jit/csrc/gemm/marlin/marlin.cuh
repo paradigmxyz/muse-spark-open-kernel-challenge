@@ -60,6 +60,16 @@ __device__ inline void cp_async4_pred(void* smem_ptr, const void* glob_ptr, bool
       "n"(BYTES));
 }
 
+__device__ inline uint64_t make_evict_first_policy(){
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n":"=l"(policy));
+  return policy;
+}
+__device__ inline void cp_async4(void*smem_ptr,const void*glob_ptr,uint64_t l2_policy){
+  const int BYTES=16;
+  uint32_t smem=static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], %2, %3;\n"::"r"(smem),"l"(glob_ptr),"n"(BYTES),"l"(l2_policy));
+}
 __device__ inline void cp_async4(void* smem_ptr, const void* glob_ptr) {
   const int BYTES = 16;
   uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -71,6 +81,10 @@ __device__ inline void cp_async4(void* smem_ptr, const void* glob_ptr) {
       "n"(BYTES));
 }
 
+__device__ inline void cp_async1(void*smem_ptr,const void*glob_ptr){
+  uint32_t smem=static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"::"r"(smem),"l"(glob_ptr));
+}
 __device__ inline void cp_async_fence() {
   asm volatile("cp.async.commit_group;\n" ::);
 }

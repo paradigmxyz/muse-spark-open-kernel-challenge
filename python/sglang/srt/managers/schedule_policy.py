@@ -11,6 +11,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_server_args,
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
@@ -137,6 +138,9 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+CHUNK_SKIP_MAX_IN_A_ROW = 3
+CHUNK_SKIP_MIN_REMAINDER = 8192
+CHUNK_SKIP_PASS_TOKENS = 8192
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -205,6 +209,8 @@ class SchedulePolicy:
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self._shortest_prefill_calls = 0
+        self._chunk_skips_in_a_row = 0
+        self.no_chunk_skips = False
         self._waiting_prefix_refresh_calls = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
@@ -330,7 +336,7 @@ class SchedulePolicy:
         try:
             policy_enum = CacheAwarePolicy(policy)
             if getattr(tree_cache, "disable", True):
-                if policy_enum == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                if policy_enum == CacheAwarePolicy.SHORTEST_PREFILL_FIRST and get_server_args().schedule_policy is not None:
                     raise ValueError(
                         "Experimental shortest-prefill-first requires prefix caching"
                     )
@@ -416,7 +422,7 @@ class SchedulePolicy:
         )
 
     def shortest_prefill_chunk_limit(
-        self, chunked_req: Req, waiting_queue: List[Req], budget: int, page_size: int
+        self, chunked_req: Req, waiting_queue: List[Req], budget: int, page_size: int, max_reqs: int
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for shorter waiting requests."""
         if (
@@ -426,17 +432,40 @@ class SchedulePolicy:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         reserved = 0
-        for req in waiting_queue:
+        for req in waiting_queue[: max(max_reqs, 0)]:
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
             if work >= remaining or reserved + charge > budget - page_size:
                 break
             reserved += charge
         if not reserved:
+            self._chunk_skips_in_a_row = 0
             return None
+        if (
+            self._chunk_skips_in_a_row < CHUNK_SKIP_MAX_IN_A_ROW
+            and remaining > CHUNK_SKIP_MIN_REMAINDER
+            and not self.no_chunk_skips
+        ):
+            self._chunk_skips_in_a_row += 1
+            return 0
+        self._chunk_skips_in_a_row = 0
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 
+    def chunk_open_may_wait(self):
+        if self.no_chunk_skips:
+            return False
+        return (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and CHUNK_SKIP_MAX_IN_A_ROW - self._chunk_skips_in_a_row > 0
+        )
+    def decode_interval_off(self, running_bs, cap):
+        return (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and 2 * running_bs >= cap
+        )
+    def count_chunk_open_wait(self, waited):
+        self._chunk_skips_in_a_row = self._chunk_skips_in_a_row + 1 if waited else 0
     @staticmethod
     def _sort_by_longest_prefix(
         waiting_queue: List[Req], temporary_deprioritized: Set[int]
@@ -638,6 +667,8 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        self.chunk_open_waits: Optional[bool] = None
+        self.chunk_open_refused = False
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         self.exact_chunk_fill = (
@@ -1649,6 +1680,9 @@ class PrefillAdder:
                 and get_schedule().schedule_policy == "shortest-prefill-first"
             ):
                 # Only one unfinished chunked request can be tracked.
+                return AddReqResult.OTHER
+            if self.chunk_open_waits and self.can_run_list:
+                self.chunk_open_refused = True
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly

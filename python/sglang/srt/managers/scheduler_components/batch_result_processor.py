@@ -291,6 +291,15 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if batch.verify_in_extend:
+                lens = result.accept_lens.tolist()
+                stride = _get_speculative_output_stride(result)
+                runs = [next_token_ids[i * stride : i * stride + n] for i, n in enumerate(lens)]
+                next_token_ids = [run[0] if len(run) == 1 else run for run in runs]
+                num_rows = len(batch.decoding_reqs)
+                num_tokens = sum(lens[-num_rows:])
+                self.metrics_reporter.num_generated_tokens += num_tokens
+                self.metrics_reporter.update_spec_metrics(num_rows, num_tokens - num_rows, num_tokens)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -362,11 +371,18 @@ class SchedulerBatchResultProcessor:
                         )
                     else:
                         # req output_ids are set here
-                        req.output_ids.append(next_token_id)
+                        new_tokens = next_token_id if isinstance(next_token_id, list) else [next_token_id]
+                        req.output_ids.extend(new_tokens)
 
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
-                        req.update_finish_state()
+                        if batch.verify_in_extend and req in batch.decoding_reqs:
+                            req.kv.kv_committed_len += len(new_tokens)
+                            req.spec_verify_ct += 1
+                            drafts = len(new_tokens) - 1
+                            req.spec_num_correct_drafts += drafts
+                            req.update_spec_correct_drafts_histogram(drafts)
+                        req.update_finish_state(len(new_tokens))
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
@@ -374,6 +390,7 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and not batch.verify_in_extend
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():

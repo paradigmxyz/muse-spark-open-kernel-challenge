@@ -22,6 +22,11 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_MOE_MARLIN_FUSED_MIN_TOKENS, 24),
+    (envs.SGLANG_MOE_EXPERT_STEAL, True),
+    (envs.SGLANG_MOE_EXPERT_REPLICA_GB, 1.24),
+    (envs.SGLANG_DFLASH_LOOKUP_MIN_MATCH, 4),
+    (envs.SGLANG_DFLASH_BEST_FIRST_TREE, True),
 )
 
 
@@ -55,6 +60,9 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    if "NCCL_NVLS_ENABLE" not in os.environ:
+        os.environ["NCCL_NVLS_ENABLE"] = "2"
+        applied.append("NCCL_NVLS_ENABLE=2")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"

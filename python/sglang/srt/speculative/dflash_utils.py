@@ -417,6 +417,10 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     return int(sliding_window) - 1
 
 
+def dflash_draft_kv_fits_window_slots(draft_config, target_window):
+    layer_types = get_dflash_layer_types(draft_config)
+    return (bool(layer_types) and all(kind == "sliding_attention" for kind in layer_types) and (target_window or 0) > 0
+        and 0 < get_dflash_attention_sliding_window_size(draft_config) <= target_window)
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)

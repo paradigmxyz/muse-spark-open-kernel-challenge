@@ -425,6 +425,17 @@ __device__ inline void dequant<nv_bfloat162, host::kFE2M1f.id(), false>(int q, n
   frag_b[0] = __hmul2(frag_b[0], bias_reg);
 }
 
+__device__ inline void dequant_fp4_moe_word(uint32_t w,nv_bfloat162*frag_b0,nv_bfloat162*frag_b1){
+  constexpr uint32_t FIELDS=0x81C081C0;
+  const uint32_t r0=w&FIELDS;
+  const uint32_t r1=(w<<6)&FIELDS;
+  const uint32_t r2=__funnelshift_l(w,w,10)&FIELDS;
+  const uint32_t r3=((w<<4)^(w>>4))&FIELDS;
+  frag_b0[0]=*reinterpret_cast<const nv_bfloat162*>(&r0);
+  frag_b0[1]=*reinterpret_cast<const nv_bfloat162*>(&r1);
+  frag_b1[0]=*reinterpret_cast<const nv_bfloat162*>(&r2);
+  frag_b1[1]=*reinterpret_cast<const nv_bfloat162*>(&r3);
+}
 template <typename scalar_t2>
 __device__ inline void dequant_fp8_scales(int q, scalar_t2* frag_b);
 

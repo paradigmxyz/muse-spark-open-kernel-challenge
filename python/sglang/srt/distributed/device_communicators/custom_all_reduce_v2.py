@@ -320,11 +320,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -453,7 +456,28 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
-    def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
+    def pull_staging(self, shape, dtype):
+        if self.disabled or self.override_algo is not None:
+            return None
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if nbytes == 0 or nbytes % 16 != 0:
+            return None
+        if not self._graph_mode_allowed:
+            plan = self._eager_plan(nbytes, dtype)
+            stages = plan is not None and plan[1].endswith("_pull")
+        else:
+            config = self._pick_config(nbytes, self._can_use_graph())
+            stages = (
+                config is not None
+                and not config.algo.is_push()
+                and not config.use_graph
+            )
+        if not stages or self._pull_workspace is None:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(*shape)
+    def custom_all_reduce(self, input: torch.Tensor, in_staging=False) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if (
             self.override_algo is None
@@ -463,7 +487,9 @@ class CustomAllReduceV2:
             plan = self._eager_plan(nbytes, input.dtype)
             assert plan is not None, f"No config for {nbytes = }"
             module, algo_name, use_multicast = plan
-            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
+            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast,
+                in_staging and algo_name == AllReduceAlgo.TWO_SHOT_PULL.algo_name,
+            )
             return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
         if self.override_algo is not None:
             # TODO: enhance this override pattern
@@ -481,6 +507,7 @@ class CustomAllReduceV2:
             algo=algo,
             graph_params=graph_params,
             use_multicast=use_multicast,
+            in_staging=in_staging and algo == AllReduceAlgo.TWO_SHOT_PULL and not use_graph,
         )
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:

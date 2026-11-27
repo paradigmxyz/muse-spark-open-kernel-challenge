@@ -83,6 +83,8 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     return cluster_size
 
 
+def _bitwise_cluster_size(hidden_size, num_tokens):
+    return 1 if num_tokens > 32 else min(8, _launch_config(hidden_size, num_tokens)[0] // 32)
 def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
@@ -116,6 +118,8 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    bitwise_cluster: bool,
+    weights_before_wait: bool,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,6 +127,8 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        bitwise_cluster,
+        weights_before_wait,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -183,27 +189,36 @@ def fused_norm_residual(
         return output, new_stream_out, router_out
 
     auto_cluster = cluster_size is None
+    bitwise_cluster = sm90_auto = False
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        capability = torch.cuda.get_device_capability(branch.device)[0]
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            if capability >= 10 and not pre_norm_bf16
             else 1
         )
+        sm90_auto = capability == 9 and launch_config is None
+        if sm90_auto:
+            cluster_size = _bitwise_cluster_size(hidden_size, m)
+            bitwise_cluster = cluster_size > 1
 
     assert cluster_size is not None
-    num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
+    if bitwise_cluster:
+        row_threads, prefetch_weights = _launch_config(hidden_size, m)
+        num_threads = row_threads // cluster_size
+    else:
+        num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
             num_threads,
             prefetch_weights,
         )
-    else:
+    elif not bitwise_cluster:
         if launch_config is not None:
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size, bitwise_cluster, sm90_auto and prefetch_weights)
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")

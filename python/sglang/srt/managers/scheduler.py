@@ -220,6 +220,7 @@ from sglang.srt.managers.schedule_batch import (
     retract_all,
 )
 from sglang.srt.managers.schedule_policy import (
+    CHUNK_SKIP_PASS_TOKENS,
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
@@ -1401,6 +1402,9 @@ class Scheduler(
         if self._prefill_decode_interval_remaining == 0:
             return False
 
+        if self.policy.decode_interval_off(running_batch.batch_size(), self.max_running_requests):
+            self._prefill_decode_interval_remaining = 0
+            return False
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs:
@@ -1683,6 +1687,9 @@ class Scheduler(
             self.req_to_token_pool,
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
+            mixed_tails_plan_on_device=getattr(
+                self.draft_worker, "verify_in_extend_plans_on_device", False
+            ),
         )
 
         self._confidence_budget_prepare = None
@@ -4110,6 +4117,7 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting=len(self.waiting_queue),
             )
         ):
             return None, running_batch
@@ -4162,7 +4170,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * self._decode_tokens_in_extend(running_batch),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4173,6 +4181,8 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        self.policy.no_chunk_skips = 2 * running_bs >= self.max_running_requests
+        chunk_sits_out = False
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
@@ -4180,8 +4190,17 @@ class Scheduler(
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
+                self.get_num_allocatable_reqs(running_bs, running_batch=running_batch),
             )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            chunk_sits_out = adder.chunked_req_limit == 0
+            if chunk_sits_out:
+                adder.rem_chunk_tokens = min(
+                    adder.rem_chunk_tokens, CHUNK_SKIP_PASS_TOKENS
+                )
+            else:
+                self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        else:
+            adder.chunk_open_waits = self.policy.chunk_open_may_wait()
 
         if self.enable_lora:
             running_loras = {
@@ -4299,6 +4318,9 @@ class Scheduler(
                         req.kv.mamba_pool_idx = None
                 break
 
+        if adder.chunk_open_waits is not None:
+            self.policy.count_chunk_open_wait(adder.chunk_open_refused)
+
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
@@ -4326,8 +4348,9 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        if self.chunked_req is not None:
-            self.chunked_req.inflight_middle_chunks += 1
+        batch_chunked_req = None if chunk_sits_out else self.chunked_req
+        if batch_chunked_req is not None:
+            batch_chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -4340,11 +4363,11 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            batch_chunked_req is None or len(can_run_list) != 1
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -4367,14 +4390,15 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
                 ),
             ),
         )
 
         # Mixed-style chunked prefill
+        verify_in_extend = self._decode_tokens_in_extend(running_batch) > 1 and self.model_worker.can_verify_in_extend(new_batch)
         if (
-            self.is_mixed_chunk
+            (self.is_mixed_chunk or verify_in_extend)
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -4394,6 +4418,7 @@ class Scheduler(
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
+                new_batch.verify_in_extend = verify_in_extend
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
@@ -4413,6 +4438,13 @@ class Scheduler(
 
         return new_batch, running_batch
 
+    def _decode_tokens_in_extend(self, running_batch):
+        if running_batch.is_empty():
+            return 0
+        can_verify = getattr(self.model_worker, "can_verify_in_extend", None)
+        if can_verify is not None and can_verify(running_batch):
+            return self.model_worker.speculative_num_draft_tokens
+        return 1 if self.is_mixed_chunk else 0
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
     ) -> bool:
@@ -4558,9 +4590,10 @@ class Scheduler(
         #       - for all non-future tensors (produced only by schedule stream),
         #       we shall keep its reference not being release during all the forwarding pass
         # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
-        attr_snapshot = [
-            getattr(batch, f.name, None) for f in dataclasses.fields(batch)
-        ]
+        try:
+            attr_snapshot = list(batch.snapshot_fields().values())
+        except AttributeError:
+            attr_snapshot = [getattr(batch, f.name, None) for f in dataclasses.fields(batch)]
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
@@ -4586,11 +4619,7 @@ class Scheduler(
         """
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
-        sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
-            if snapshot_v2_full
-            else None
-        )
+        sched_snapshot = batch.snapshot_fields() if snapshot_v2_full else None
         sched_sampling_info = batch.sampling_info
 
         # 2. sampling_info substitute
@@ -4605,8 +4634,7 @@ class Scheduler(
             yield
         finally:
             if snapshot_v2_full:
-                for name, value in sched_snapshot.items():
-                    setattr(batch, name, value)
+                batch.restore_fields(sched_snapshot)
             else:
                 batch.sampling_info = sched_sampling_info
 

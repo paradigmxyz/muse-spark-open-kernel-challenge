@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from math import prod
+from math import gcd, lcm
 from typing import TYPE_CHECKING, List, Optional, Sequence
 
 import torch
@@ -251,6 +252,17 @@ class KvVmmBufferOwner:
             [s.desc.prefix_span_bytes(num_tokens, self.page_size) for s in self._specs]
         )
 
+    def aligned_num_tokens(self, num_tokens):
+        gran = self._arena.granularity
+        period = lcm(
+            self.page_size,
+            *(
+                gran // gcd(gran, s.desc.row_bytes) * s.desc.tokens_per_row
+                for s in self._specs
+            )
+        )
+        aligned = (int(num_tokens) + self.page_size) // period * period - self.page_size
+        return aligned if aligned >= self.page_size else int(num_tokens)
     def finalize(self, final_num_tokens: int) -> None:
         """Back each buffer's final advertised span; set the final serving capacity."""
         final = int(final_num_tokens)

@@ -670,6 +670,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
+    logits_index: Optional[torch.Tensor] = None
+    first_logits_row_cpu: Optional[int] = None
+    first_read_row: Optional[torch.Tensor] = None
+    read_rows: Optional[torch.Tensor] = None
+    last_layer_window_rows: int = 0
+    first_read_row_cpu: Optional[int] = None
+    _attn_first_query_row: int = 0
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None

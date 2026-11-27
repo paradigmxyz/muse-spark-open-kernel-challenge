@@ -2009,6 +2009,8 @@ class KVCache(abc.ABC):
     # state lives on the request pool instead, and the caller has to move it.
     cpu_copy_carries_mamba: bool = False
 
+    def align_backing_config(self, config):
+        return config
     @abc.abstractmethod
     def __init__(
         self,
