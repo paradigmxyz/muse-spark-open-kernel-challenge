@@ -1165,6 +1165,12 @@ class Scheduler(
         )
         with device_module.stream(forward_stream):
             prewarm_graph_pool_borrow()
+            # Like the cuBLAS workspace above, before the final KV sizing below:
+            # the Muse Spark decode expert kernel's workspace for the serving
+            # stream (a no-op unless a layer runs that kernel).
+            from sglang.kernels.ops.moe import muse_spark_expert_stream
+
+            muse_spark_expert_stream.prewarm_stream_workspace(model_runner.device)
             if self.draft_worker is None:
                 model_runner.prewarm_sampling()
             else:

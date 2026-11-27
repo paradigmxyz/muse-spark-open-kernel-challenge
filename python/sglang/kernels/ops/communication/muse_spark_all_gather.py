@@ -8,6 +8,7 @@ lives in ``sglang.srt.layers.communication.muse_spark_gemm_ag``.
 
 Unlike ``communication.gemm_ag`` (Kimi-K3), whose producer fuses the GEMV for
 one fixed TP8 shape, this gathers slices an external GEMM already computed.
+``all_gather_rms_norm`` gathers the same way and RMS-normalizes each full row.
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ import torch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
+    is_hip_runtime,
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -42,9 +45,31 @@ def _jit_module(n: int, world_size: int) -> Module:
         "muse_spark_all_gather",
         *args,
         cuda_files=["muse_spark/all_gather.cuh"],
-        cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
+        cuda_wrappers=[
+            ("run", f"MuseSparkAllGather<{args}>::run"),
+            ("run_rms_norm", f"MuseSparkAllGather<{args}>::run_rms_norm"),
+        ],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def projection_split_max_bytes(device: Optional[torch.device] = None) -> int:
+    """Largest gathered ``[M, N]`` bf16 output split above the small bound.
+
+    B300 splits every ``M <= MAX_TOKENS``. Hopper gathers through the same push
+    workspace up to ``SGLANG_MUSE_SPARK_SM90_PROJECTION_SPLIT_MAX_KB``, which
+    the model reserves; a byte bound gives the 4096-wide pooler twice the
+    tokens of the 8192-wide unpooler for the same gather. 0 elsewhere, ROCm
+    included (MI200 also reports capability (9, 0)).
+    """
+    if is_hip_runtime():
+        return 0
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return MAX_TOKENS * 8192 * 2
+    if capability == (9, 0):
+        return envs.SGLANG_MUSE_SPARK_SM90_PROJECTION_SPLIT_MAX_KB.get() * 1024
+    return 0
 
 
 def gemm_ag_supported(
@@ -72,7 +97,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m * n * 2 <= projection_split_max_bytes(x.device)
             )
         )
         and weight.shape[1] == k
@@ -93,5 +118,35 @@ def all_gather(
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
         comm.obj, local.contiguous(), b, c, out
+    )
+    return out
+
+
+def all_gather_rms_norm_supported(n: int, weight: torch.Tensor) -> bool:
+    """Row widths the norm kernel covers with one 16-byte vector per thread."""
+    return (
+        n % (32 * _VEC) == 0
+        and n // _VEC <= 1024
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (n,)
+        and weight.is_contiguous()
+    )
+
+
+def all_gather_rms_norm(
+    comm: CustomAllReduceV2,
+    local: torch.Tensor,
+    out: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``out = F.rms_norm(gathered rows, (N,), weight, eps)``, PyTorch's arithmetic.
+
+    rstd = rsqrt(mean(x * x) + eps) and out = weight * (rstd * x), in FP32 per row;
+    only the order of the row sum differs. Callers guard with
+    ``all_gather_rms_norm_supported``.
+    """
+    _jit_module(out.shape[1], comm.world_size).run_rms_norm(
+        comm.obj, local.contiguous(), weight, out, eps
     )
     return out

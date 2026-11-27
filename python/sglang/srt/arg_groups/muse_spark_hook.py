@@ -4,14 +4,26 @@ import logging
 import os
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    model_config_of,
+    resolving_view,
+)
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.hf_transformers_utils import get_config
 
 logger = logging.getLogger(__name__)
 
 MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
+
+# Smallest prefill batch that runs LayerNorm SP under the Hopper default. Per
+# layer SP trades two all-reduces for four all-gathers / reduce-scatters plus
+# the route gathers, a fixed latency cost, against replicated projection, router
+# and norm work that grows with the token count. The crossover is modelled at a
+# few hundred tokens; 1024 keeps single short extends on the all-reduce path.
+MUSE_SPARK_HOPPER_SP_MIN_TOKENS = 1024
 
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
@@ -22,6 +34,10 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Target verify up to 32 requests (the kernel's largest batch) on the SM90 verify
+    # attention kernel; the FlashAttention backend applies it only to the FA3, FP8,
+    # page-size-1 target backend of a DFlash server and checks the kernel at startup.
+    (envs.SGLANG_MUSE_SPARK_VERIFY_ATTENTION_MAX_TOKENS, 256),
 )
 
 
@@ -64,6 +80,65 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+
+
+def apply_muse_spark_hopper_layernorm_sp_default(server_args: Any) -> None:
+    """LayerNorm SP prefill defaults for Muse Spark on Hopper with Marlin experts.
+
+    Without SP every TP rank runs the expert pooling and unpooling projections,
+    the router and the boundary norms over the whole prefill batch. With SP each
+    rank runs them on its 1/tp sequence shard for the same communication volume,
+    and the Marlin experts run on the gathered sequence.
+
+    A resolution step of its own, after the MoE and speculative resolution (so
+    the fields read here are final) and before handle_layernorm_sp validates.
+    It turns SP on unless --enable-layernorm-sp is given or
+    SGLANG_MUSE_SPARK_HOPPER_LAYERNORM_SP=0, and, whether SP is on by default or
+    by flag, resolves layernorm_sp_min_tokens to the small-batch threshold
+    unless SGLANG_LAYERNORM_SP_MIN_TOKENS is set. It writes nothing to the
+    environment, so a later engine in the same process starts from its own
+    arguments.
+    """
+    cfg = resolving_view(server_args)
+    if not (
+        get_platform().is_sm90
+        and cfg.moe_runner_backend == "marlin"
+        and cfg.quantization == "modelopt_fp4"
+        and cfg.moe_a2a_backend == "none"
+        # TP8/EP8 only: measured on H200; at EP4 the prompt expert kernel stays off.
+        and (cfg.tp_size, cfg.ep_size) == (8, 8)
+        and cfg.pp_size == 1
+        and cfg.attn_cp_size == 1
+        and cfg.dcp_size == 1
+        and not attn_dp_enabled_of(cfg)
+        and cfg.speculative_algorithm in (None, "DFLASH")
+    ):
+        return
+    if _muse_spark_arch_of(model_config_of(server_args).hf_config) is None:
+        return
+    by_default = not cfg.enable_layernorm_sp
+    if by_default and not envs.SGLANG_MUSE_SPARK_HOPPER_LAYERNORM_SP.get():
+        return
+    fields = {"enable_layernorm_sp": True} if by_default else {}
+    if envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.is_set():
+        min_tokens = envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.get()
+    else:
+        min_tokens = MUSE_SPARK_HOPPER_SP_MIN_TOKENS
+        fields["layernorm_sp_min_tokens"] = min_tokens
+    if fields:
+        declare_resolution(
+            server_args, "apply_muse_spark_hopper_layernorm_sp_default", **fields
+        )
+    logger.info(
+        "Muse Spark on Hopper with Marlin experts: LayerNorm SP prefill from %d "
+        "tokens, %s.",
+        min_tokens,
+        (
+            "on by default (SGLANG_MUSE_SPARK_HOPPER_LAYERNORM_SP=0 turns it off)"
+            if by_default
+            else "on by --enable-layernorm-sp"
+        ),
+    )
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

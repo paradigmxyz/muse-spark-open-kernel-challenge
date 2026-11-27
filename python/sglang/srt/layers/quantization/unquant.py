@@ -418,6 +418,44 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+# A kernel a model installs after checking it against F.linear at startup; called with
+# (x, weight), it returns x @ weight.T or None for F.linear.
+_dense_gemm: Optional[Callable] = None
+
+
+def set_dense_gemm(gemm: Optional[Callable]) -> None:
+    global _dense_gemm
+    _dense_gemm = gemm
+
+
+def _linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``F.linear``, or the installed kernel where it takes this bias-free call.
+
+    Only under ``--bf16-gemm-backend auto``: ``torch`` always means cuBLAS, and the
+    other backends keep their own dispatch. Batch-invariant mode keeps the aten
+    matmul it overrides. ``out`` takes a bias-free 2D call's ``F.linear``, which
+    is ``x.mm(weight.t())``: the same GEMM, written there. The installed kernel
+    returns its own tensor.
+    """
+    if (
+        _dense_gemm is not None
+        and bias is None
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+    ):
+        output = _dense_gemm(x, weight)
+        if output is not None:
+            return output
+    if out is not None and bias is None and x.dim() == 2:
+        return torch.mm(x, weight.t(), out=out)
+    return F.linear(x, weight, bias)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -455,7 +493,7 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        return _linear(x, weight, bias)
 
     if addend is not None:
         output.add_(addend)
@@ -574,7 +612,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``out``: where the cuBLAS route of ``_linear`` writes; any other
+        route returns its own tensor."""
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
@@ -611,7 +652,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        return _linear(x, layer.weight, bias, out)
 
     def apply_with_addend(
         self,
