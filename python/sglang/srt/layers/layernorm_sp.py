@@ -183,6 +183,26 @@ try:
 except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
+# enable_after_model_init's fused_gate: asked at each call of an otherwise
+# eligible linear, it keeps the calls it declines on the unfused path.
+_fused_gate = None
+
+
+def enable_after_model_init(*, fused_symm_mem: bool, fused_gate=None) -> None:
+    """Turn SP on for prefill once the model is built and loaded.
+
+    For a model that can decide only then (Muse Spark on Hopper); it skips
+    initialize_layernorm_sp's validation and setup. fused_symm_mem=False keeps
+    the participant linears on NCCL: torch's fused ops set up their workspace
+    at first use, which could fall inside a CUDA-graph capture. fused_gate,
+    alike on every TP rank, keeps them to the calls the caller warmed up.
+    """
+    global _HAS_TORCH_SYMM_MEM_FUSED, _fused_gate
+    get_flags().sp.enabled = True
+    if not fused_symm_mem:
+        _HAS_TORCH_SYMM_MEM_FUSED = False
+    _fused_gate = fused_gate
+
 
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
@@ -200,7 +220,9 @@ def sp_fused_matmul_eligible(linear) -> bool:
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
-    return linear.weight.dtype in (torch.bfloat16, torch.float16)
+    if linear.weight.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    return _fused_gate is None or bool(_fused_gate(linear))
 
 
 def column_parallel_g_matmul(

@@ -26,6 +26,7 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.muse_spark_hopper import prompt_lookup
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -540,6 +541,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
+        # The target model may compute the drafter's fc for it (None: its own).
+        if hasattr(target_model, "get_dflash_fc_override"):
+            self.draft_model.fc_override = target_model.get_dflash_fc_override(
+                self.draft_model
+            )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
@@ -750,6 +756,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        # Drafts copied from each request's history in greedy verify steps.
+        self._prompt_lookup = prompt_lookup.create(self)
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2411,6 +2419,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.extend(batch)
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2810,6 +2820,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.propose(batch, prefix_lens, draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2967,6 +2979,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 commit_lens=commit_lens,
             )
 
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(
+                batch, prefix_lens, draft_tokens, out_tokens, commit_lens
+            )
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:

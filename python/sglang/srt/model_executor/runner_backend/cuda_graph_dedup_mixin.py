@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 from dataclasses import dataclass, field
@@ -90,6 +91,12 @@ def kernel_attrs(node) -> tuple[tuple[str, object], ...]:
     return tuple(attrs)
 
 
+@functools.cache
+def preferred_clusters_supported() -> bool:
+    """Whether the GPU can launch preferred clusters (compute capability 10.0+)."""
+    return torch.cuda.get_device_capability()[0] >= 10
+
+
 def kernel_node_payload(node):
     assert cuda_drv is not None
     params = checkCudaErrors(cuda_drv.cuGraphKernelNodeGetParams(node))
@@ -103,9 +110,12 @@ def kernel_node_payload(node):
     # Verified on B300: driver 590.48.01 needs this fallback; user-space driver
     # 595.58.03 reads preferredClusterDim via the driver API and updates correctly,
     # so matching captures still share executables without a version check.
+    # Preferred clusters need compute capability 10.0+: below it (e.g. Hopper,
+    # where NCCL and cuBLAS launch clustered kernels) none can go stale.
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and preferred_clusters_supported()
     )
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
@@ -203,8 +213,14 @@ class DedupedCudaGraph:
 
 
 class DedupedCudaGraphRegistry:
+    # Opt-in: a graph whose update into its group's executable fails gets an
+    # executable of its own, as without dedup, instead of failing the assertion
+    # (e.g. NCCL collectives in prefill graphs).
+    private_exec_on_update_failure = False
+
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
+        self.private_groups: list[GraphExecGroup] = []
         self.sealed = False
 
     def instantiate(self, raw_graph: int) -> int:
@@ -218,6 +234,21 @@ class DedupedCudaGraphRegistry:
         assert cuda_rt is not None
         checkCudaErrors(cuda_rt.cudaGraphExecDestroy(graph_exec))
 
+    def _private_exec(self, graph: DedupedCudaGraph, detail: str) -> GraphExecGroup:
+        group = GraphExecGroup(
+            self.instantiate(graph.raw_graph), graph.raw_graph, [graph]
+        )
+        graph.group = group
+        self.private_groups.append(group)
+        if len(self.private_groups) == 1 or self.sealed:
+            logger.warning(
+                "[CudaGraph][dedup] update failed (%s): own executable %d%s",
+                detail,
+                len(self.private_groups),
+                " (after capture)" if self.sealed else "",
+            )
+        return group
+
     def register(self, captured_graph) -> DedupedCudaGraph:
         assert not self.sealed
         raw_graph = captured_graph.raw_cuda_graph()
@@ -228,6 +259,9 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
+            if not ok and self.private_exec_on_update_failure:
+                self._private_exec(graph, detail)
+                return graph
             assert ok, f"CUDA graph dedup register update failed ({detail})"
             group.current_raw_graph = graph.raw_graph
             graph.group = group
@@ -247,9 +281,8 @@ class DedupedCudaGraphRegistry:
         self.sealed = True
 
     def stats(self) -> tuple[int, int]:
-        return sum(len(group.graphs) for group in self.groups.values()), len(
-            self.groups
-        )
+        groups = [*self.groups.values(), *self.private_groups]
+        return sum(len(group.graphs) for group in groups), len(groups)
 
     def replay(self, graph: DedupedCudaGraph, stream: int) -> None:
         assert cuda_rt is not None
@@ -262,6 +295,10 @@ class DedupedCudaGraphRegistry:
         graph_exec = group.graph_exec
         if group.current_raw_graph != raw_graph:
             ok, detail = dedup_update(graph_exec, raw_graph)
+            if not ok and self.private_exec_on_update_failure:
+                group.graphs.remove(graph)
+                group = self._private_exec(graph, detail)
+                graph_exec, ok = group.graph_exec, True
             assert ok, (
                 "CUDA graph dedup replay update failed "
                 f"({detail}); captured graph is not compatible with its dedup group"
@@ -273,7 +310,7 @@ class DedupedCudaGraphRegistry:
     def close(self) -> None:
         self.sealed = True
 
-        for group in self.groups.values():
+        for group in [*self.groups.values(), *self.private_groups]:
             self.destroy_exec(group.graph_exec)
             for graph in group.graphs:
                 if graph.original_graph is not None:
@@ -283,6 +320,7 @@ class DedupedCudaGraphRegistry:
             group.graphs.clear()
 
         self.groups.clear()
+        self.private_groups.clear()
 
 
 class DedupedCudaGraphMixin:

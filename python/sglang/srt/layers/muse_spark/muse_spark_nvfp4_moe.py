@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers import muse_spark_hopper
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -138,8 +139,22 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_hopper_bank(self, layer):
+        # Repack into the bank Muse Spark's Hopper kernels read, dropping the
+        # checkpoint tensors as the Marlin path drops its originals. Release the
+        # cache first: the previous layer's blocks are still cached here, and a
+        # bank tensor carved out of a larger cached block would pin the rest.
+        torch.cuda.empty_cache()
+        muse_spark_hopper.hooks.build_expert_bank(layer)
+        for name in muse_spark_hopper.hooks.EXPERT_TENSORS:
+            delattr(layer, name)
+        # (the repack's temporaries)
+        torch.cuda.empty_cache()
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if muse_spark_hopper.hooks.use_expert_bank(layer):
+            return self._process_weights_for_hopper_bank(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

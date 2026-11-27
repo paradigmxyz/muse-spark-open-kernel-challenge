@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.layers import muse_spark_hopper
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -128,6 +129,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # The experts repacked for Muse Spark's Hopper kernels, once built.
+        self.hopper_bank = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -541,6 +544,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
+        return self._finalize_expert_outputs(
+            expert_outputs,
+            topk_scores,
+            local_topk_ids,
+            post_expert_norm,
+            hidden_states.dtype,
+        )
+
+    def _finalize_expert_outputs(
+        self,
+        expert_outputs: torch.Tensor,
+        topk_scores: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """The post-expert norm and the weighted sum over each token's routes
+        (local_topk_ids -1: another rank's expert)."""
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -556,8 +577,57 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
             post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
+            out_dtype=out_dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_hopper_bank(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+        ar_workspace: FinalizePushWorkspace | None = None,
+    ) -> torch.Tensor:
+        """_forward_marlin on Muse Spark's Hopper kernels (layers/muse_spark_hopper),
+        from the bank built in place of Marlin's weights."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        if ar_workspace is not None:
+            raise ValueError("The Hopper experts do not fuse the finalize all-reduce.")
+        if post_expert_norm is None:
+            raise ValueError(
+                "The Hopper experts, as Marlin, need moe_use_post_expert_norm=True."
+            )
+        output = muse_spark_hopper.hooks.small_batch_moe(
+            self.hopper_bank,
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            post_expert_norm,
+            pre_expert_norm,
+        )
+        if output is not None:
+            return output
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        expert_outputs = muse_spark_hopper.hooks.grouped_gemm_experts(
+            self.hopper_bank, hidden_states, local_topk_ids, pre_expert_norm
+        )
+        return self._finalize_expert_outputs(
+            expert_outputs,
+            topk_scores,
+            local_topk_ids,
+            post_expert_norm,
+            hidden_states.dtype,
         )
 
     def prepare_input(
@@ -645,6 +715,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.hopper_bank is not None:
+            return self._forward_hopper_bank(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
