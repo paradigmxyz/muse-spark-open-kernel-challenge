@@ -1,3 +1,5 @@
+# Changes (T049 review): non-SP retry for mismatched Muse body/tail layouts.
+# Changes (T046): Hopper auto SP, shape gate and checked tail layout.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -29,22 +31,27 @@ Everything SP lives here so the feature stays decoupled from model code and from
   - the entry-scatter / exit-gather collectives, and
   - the fused matmul + collective fast-paths for the participant linears.
 
-SP runs for prefill (EXTEND) only and is off by default; with the flag off,
-nothing in this module executes.
+SP runs for prefill (EXTEND) only. T046 adds configuration-gated Hopper
+Muse prefill with plain collectives above the custom all-reduce capacity.
 """
 
 from __future__ import annotations
 
+import logging
+from contextlib import contextmanager
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -59,30 +66,108 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
 
 
 def initialize_layernorm_sp(*, model_config) -> None:
-    """Materialize ``flags.sp.enabled``; runs once per worker after distributed
-    setup, alongside ``initialize_dp_attention``."""
+    """Resolve explicit SP or Hopper auto mode once, after distributed setup."""
+    parallel = get_parallel()
+    sp = get_flags().sp
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
+    sp.enabled = bool(
+        parallel.enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    sp.min_tokens = 0
+    sp.plain_collectives = False
+    if (
+        parallel.enable_layernorm_sp
+        or not architectures
+        or architectures[0] not in MUSE_SP_ARCHITECTURES
+        or not envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_SP_PREFILL.get()
+        or (parallel.tp_size, parallel.moe_ep_size) not in ((4, 4), (8, 8))
+        or parallel.moe_tp_size != 1
+        or parallel.attn_dp_enabled
+        or parallel.attn_cp_size != 1
+        or parallel.dcp_enabled
+        or parallel.pp_size != 1
+        or parallel.nnodes != 1
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+    ):
+        return
+    comm = parallel.tp_group.ca_comm
+    max_size = (
+        comm.max_size if comm is not None and not comm.disabled
+        else envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
+    )
+    # BF16 expert rows are the smaller of the two per-layer reductions.
+    row_bytes = 2 * model_config.hf_text_config.moe_hidden_size
+    sp.min_tokens = (max_size // row_bytes // parallel.tp_size + 1) * parallel.tp_size
+    sp.plain_collectives = True
+    sp.enabled = True
+    logger.info("Muse Spark Hopper SP prefill: min_tokens=%d, plain collectives", sp.min_tokens)
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Configuration/shape gate shared by the captured body and eager tails.
 
-    Code outside the CUDA-graph-captured region must use this and not
-    ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    Never read sp_active here: captured Python writes do not run on replay.
+    Explicit CLI SP preserves upstream's padding behavior.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    sp = get_flags().sp
+    if not sp.enabled or forward_mode != ForwardMode.EXTEND:
+        return False
+    if sp.min_tokens == 0:
+        return True
+    return (
+        num_tokens is not None
+        and num_tokens >= sp.min_tokens
+        and num_tokens % get_parallel().tp_size == 0
+    )
+
+
+def validate_sp_tail(hidden_states: torch.Tensor, num_tokens: int, active: bool) -> bool:
+    """Pure replicated-metadata predicate; a mismatch asks the model to retry."""
+    if not get_flags().sp.plain_collectives:
+        return True
+    rows = hidden_states.shape[0]
+    return (rows * get_parallel().tp_size if active else rows) == num_tokens
+
+
+_SP_TAIL_WARNED = False
+
+
+class SPTailMismatch(RuntimeError):
+    """Unwind a captured body before retrying through the stock eager runner."""
+
+
+@contextmanager
+def without_sp():
+    """Recompute one mismatched tail from original inputs with stock TP layout.
+
+    All ranks choose this path using the same replicated token/shape metadata.
+    The override covers the body AND logits helper, and is restored on exit.
+    No sharded hidden state is reinterpreted as a replicated activation.
+    """
+    if get_forward().sp_body_replay:
+        raise SPTailMismatch("SP retry requires the original body and fresh attention metadata")
+    global _SP_TAIL_WARNED
+    if not _SP_TAIL_WARNED:
+        logger.warning("Hopper SP body/tail layout mismatch; recomputing with stock non-SP path")
+        _SP_TAIL_WARNED = True
+    sp = get_flags().sp
+    enabled = sp.enabled
+    sp.enabled = False
+    get_forward().set("sp_active", False)
+    try:
+        yield
+    finally:
+        sp.enabled = enabled
+        get_forward().set("sp_active", False)
 
 
 class _SPForwardState:
@@ -156,9 +241,13 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None:
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
+    active = runs_sp(forward_mode, num_tokens)
+    # Muse validates/retries the body before entering this generic logits helper.
+    if not active:
+        return hidden_states, hidden_states_before_norm
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
     if hidden_states_before_norm is not None:
         hidden_states_before_norm = sp_exit_gather(
@@ -191,6 +280,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if get_flags().sp.plain_collectives:
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

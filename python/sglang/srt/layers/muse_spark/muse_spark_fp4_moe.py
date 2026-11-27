@@ -1,3 +1,4 @@
+# Changes (T049 review): post-expert norm is validated and cached before Hopper attach.
 """Packed NVFP4 routed experts for Muse Spark, on public SGLang + FlashInfer.
 
 Muse applies an RMSNorm to each expert's output *before* the top-k weighted sum.
@@ -13,6 +14,7 @@ as the no-post-norm fallback and reference.
 """
 
 from __future__ import annotations
+
 
 from typing import TYPE_CHECKING, Optional
 
@@ -175,6 +177,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # T045: attach before Marlin repacking, with one resident weight layout.
+        self._hopper_experts = None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -517,6 +521,20 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_hopper(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return self._hopper_experts.forward(
+            hidden_states, topk_ids, topk_scores, self._post_expert_norm_weight,
+            self._post_expert_norm_eps, self._post_expert_norm_weight_first,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +556,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._hopper_experts is not None:
+            return self._forward_hopper(hidden_states, topk_scores, topk_ids, post_expert_norm)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

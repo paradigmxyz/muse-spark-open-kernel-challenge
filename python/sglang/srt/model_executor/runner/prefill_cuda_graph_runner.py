@@ -1,3 +1,4 @@
+# Changes (T049 review): unwind SP tail mismatch into stock eager recomputation.
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -72,6 +73,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -130,6 +132,7 @@ from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_forward,
     get_memory,
     get_parallel,
     get_schedule,
@@ -2245,15 +2248,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch,
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
-            ):
+            ), get_forward().scoped(sp_body_replay=True):
                 return self.model_runner.model.forward(
                     tail_batch.input_ids,
                     tail_batch.positions,
                     tail_batch,
                     **model_kwargs,
                 )
+        except layernorm_sp.SPTailMismatch:
+            pass
         finally:
             self.layer_model.forward = original_layer_forward
+        # Discard padded graph metadata as well as its forward override.
+        # EagerRunner rebuilds metadata/embeddings from the original live batch.
+        retry_batch = copy.copy(forward_batch)
+        retry_batch.forward_metadata_ready = False
+        with layernorm_sp.without_sp():
+            return self.model_runner.eager_runner.execute(
+                retry_batch, pp_proxy_tensors=kwargs.get("pp_proxy_tensors")
+            )
 
     def _execute_tc_piecewise(
         self,

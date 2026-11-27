@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # T046: zero keeps explicit CLI SP behavior; auto mode uses BF16 row bytes.
+    min_tokens: int = 0
+    plain_collectives: bool = False
 
 
 class Flags(_FlagGroupBase):
@@ -700,6 +703,8 @@ class ForwardFlags:
         "lora_batch_layout": LoRABatchLayout.DP_LOCAL,
         # LayerNorm sequence parallelism region; see layers/layernorm_sp.py.
         "sp_active": False,
+        # Eager tail inside a temporarily replaced captured body.
+        "sp_body_replay": False,
         # This forward's MoE runs on attention-TP-local token slices (the
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.

@@ -2023,6 +2023,10 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # T046: large Hopper prefill with local norms and plain TP collectives.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_SP_PREFILL = EnvBool(True)
+    # Startup-only shared expert scratch; smaller budgets trade memory for subcalls.
+    SGLANG_MUSE_SPARK_HOPPER_MOE_SCRATCH_MIB = EnvInt(960)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)

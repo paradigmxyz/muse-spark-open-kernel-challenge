@@ -1,3 +1,5 @@
+from sglang.srt.speculative import prompt_lookup_draft
+
 import logging
 import math
 import os
@@ -614,6 +616,30 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Request pools do not exist during worker construction.
+        self._prompt_lookup = None
+
+    def _make_prompt_lookup(self) -> Optional[prompt_lookup_draft.NgramDraftHistory]:
+        if prompt_lookup_draft.MIN_MATCH <= 0 or not torch.cuda.is_available():
+            return None
+        req_to_token = self.target_worker.model_runner.req_to_token_pool.req_to_token
+        vocab_size = int(self.target_worker.model_runner.model_config.vocab_size)
+        if not (0 < vocab_size <= (1 << 31) and 0 < req_to_token.shape[0] < (1 << 31)
+                and 0 < int(self.block_size) - 1 < req_to_token.shape[1] < (1 << 30)):
+            return None
+        history = prompt_lookup_draft.NgramDraftHistory(
+            num_rows=req_to_token.shape[0],
+            width=req_to_token.shape[1],
+            num_drafts=int(self.block_size) - 1,
+            device=self.device,
+            vocab_size=vocab_size,
+        )
+        history.warmup()
+        logger.info(
+            "prompt_lookup_draft: ready rows=%d width=%d drafts=%d",
+            req_to_token.shape[0], req_to_token.shape[1], int(self.block_size) - 1,
+        )
+        return history
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +707,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+
+        # Target request rows are authoritative even with compact draft storage.
+        if self._prompt_lookup is None:
+            self._prompt_lookup = self._make_prompt_lookup()
 
     def init_attention_backends(self):
         with (
@@ -2412,6 +2442,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 extend_lens=ctx_lens,
             )
 
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.record_prompts(batch.reqs)
+
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
@@ -2810,6 +2843,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+
+        # Keep history current even while a mixed/grammar batch cannot use copy proposals.
+        # Under sampled verify, selector/LiLiCorr q must still describe the unchanged drafts.
+        if self._prompt_lookup is not None:
+            allow_proposals = not batch.has_grammar and (
+                _is_all_greedy(batch.sampling_info)
+                or (self.selector is None and self.lilicorr is None and not self._is_domino)
+            )
+            self._prompt_lookup.propose(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                allow_proposals=allow_proposals,
+                allow_short_proposals=_is_all_greedy(batch.sampling_info),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
