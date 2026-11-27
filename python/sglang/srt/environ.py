@@ -2026,6 +2026,9 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Target-verify attention as one fused op (QK norm, RoPE, FP8 KV store,
+    # paged attention, output norm and gate) on Hopper with the FA3 backend.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_VERIFY_ATTENTION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

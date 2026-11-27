@@ -51,6 +51,24 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Mean block fill; popular experts take several times the mean and spill into more passes.
+# From a per-pass cost model fitted to H200 timings of this path; re-tune when the kernel changes.
+_MARLIN_BLOCK_FILL_TARGET = 0.5
+# Marlin's mma.sync W4A16 GEMMs run near 150 TFLOP/s on H200 at 512 routes per expert, so large
+# batches dequantize the experts to BF16 once per layer and use the BF16 tensor-core MoE GEMM.
+# Break-even estimated from a ~1.5 ms per-layer dequantization cost; re-tune when either kernel changes.
+_DEQUANTIZED_GEMM_MIN_ROUTES_PER_EXPERT = 128
+# Bounds the BF16 copy of one column chunk of every local expert.
+_DEQUANTIZED_CHUNK_BYTES = 512 * 1024 * 1024
+# H200-tuned large-batch BF16 config of the Triton MoE GEMM (E=8,N=4096..14336 tables).
+_DEQUANTIZED_GEMM_CONFIG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 16,
+    "num_warps": 8,
+    "num_stages": 4,
+}
 
 
 def _resolve_moe_runner_backend():
@@ -407,8 +425,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes to experts on other ranks are skipped, so only topk / global_num_experts
+        # of them land on each local expert; every pass pays for a full block of rows.
+        routes_per_local_expert = num_tokens * topk / self.global_num_experts
+        if (
+            routes_per_local_expert >= _DEQUANTIZED_GEMM_MIN_ROUTES_PER_EXPERT
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            expert_outputs = self._dequantized_expert_outputs(
+                hidden_states=hidden_states, local_topk_ids=local_topk_ids
+            )
+            return expert_outputs.view(num_tokens, topk, size_k), local_topk_ids
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_local_expert / block_size_m < _MARLIN_BLOCK_FILL_TARGET:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -516,6 +545,142 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
+
+    def _dequantized_expert_outputs(
+        self, *, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Marlin's two expert GEMMs and SwiGLU over BF16 copies of the packed
+        weights, one column chunk at a time; rows of remote routes stay undefined."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids,
+            _DEQUANTIZED_GEMM_CONFIG["BLOCK_SIZE_M"],
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+        routing = dict(
+            local_topk_ids=local_topk_ids,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+        )
+        gate_up = torch.empty(
+            (num_tokens * topk, 2 * size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        self._dequantized_gemm(
+            a=hidden_states,
+            out=gate_up,
+            qweight=self.w13_weight,
+            scales=self.w13_weight_scale,
+            global_scale=self.w13_weight_scale_2,
+            size_k=size_k,
+            top_k=topk,
+            **routing,
+        )
+        intermediate = torch.empty(
+            (num_tokens * topk, size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        silu_and_mul(
+            gate_up, intermediate, expert_ids=local_topk_ids.view(-1), expert_step=1
+        )
+        del gate_up
+        out = torch.empty(
+            (num_tokens * topk, size_k),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        self._dequantized_gemm(
+            a=intermediate,
+            out=out,
+            qweight=self.w2_weight,
+            scales=self.w2_weight_scale,
+            global_scale=self.w2_weight_scale_2,
+            size_k=size_n,
+            top_k=1,
+            **routing,
+        )
+        return out
+
+    def _dequantized_gemm(
+        self,
+        *,
+        a: torch.Tensor,
+        out: torch.Tensor,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        global_scale: torch.Tensor,
+        size_k: int,
+        top_k: int,
+        local_topk_ids: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+    ) -> None:
+        import triton.language as tl
+
+        from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+            invoke_fused_moe_kernel,
+        )
+        from sglang.kernels.ops.moe.marlin_nvfp4_dequant import (
+            dequantize_marlin_nvfp4_experts,
+            marlin_nvfp4_output_scale,
+        )
+
+        size_n = out.shape[1]
+        chunk_n = _DEQUANTIZED_CHUNK_BYTES // (
+            self.num_local_experts * size_k * out.element_size()
+        )
+        # Chunks start and end on Marlin's 64-column tiles.
+        chunk_n = max(
+            chunk_n // _MARLIN_SHAPE_ALIGNMENT * _MARLIN_SHAPE_ALIGNMENT,
+            _MARLIN_SHAPE_ALIGNMENT,
+        )
+        # Marlin multiplies its output by the expert's global scale, as the routed weight does here.
+        route_scale = marlin_nvfp4_output_scale(global_scale)[
+            local_topk_ids.clamp(min=0)
+        ].view(-1, top_k)
+        for n_start in range(0, size_n, chunk_n):
+            n_count = min(chunk_n, size_n - n_start)
+            weight = dequantize_marlin_nvfp4_experts(
+                qweight,
+                scales,
+                size_k=size_k,
+                size_n=size_n,
+                n_start=n_start,
+                n_count=n_count,
+            )
+            invoke_fused_moe_kernel(
+                a,
+                weight,
+                None,
+                out[:, n_start : n_start + n_count],
+                None,
+                None,
+                None,
+                route_scale,
+                local_topk_ids,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight=True,
+                top_k=top_k,
+                config=_DEQUANTIZED_GEMM_CONFIG,
+                compute_type=tl.bfloat16,
+                use_fp8_w8a8=False,
+                use_int8_w8a8=False,
+                use_int8_w8a16=False,
+                use_int4_w4a16=False,
+                per_channel_quant=False,
+            )
 
     def _forward_marlin(
         self,
