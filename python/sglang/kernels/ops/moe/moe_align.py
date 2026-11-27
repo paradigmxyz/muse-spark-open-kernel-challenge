@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -8,6 +8,31 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+_SORT_BLOCK_SLOTS, _MAX_SORT_BLOCKS, _MAX_STABLE_BUCKETS = 2048, 128, 1024
+
+
+class StableSortRange(NamedTuple):
+    min_dropped_slots: int
+
+
+STABLE_SORT_RANGES = {(9, 0): StableSortRange(min_dropped_slots=12288)}
+
+
+@cache_once
+def _arch(device: torch.device) -> Optional[tuple[int, int]]:
+    if device.type != "cuda" or torch.version.hip:
+        return None
+    return torch.cuda.get_device_capability(device)
+
+
+def stable_sort_blocks(numel, num_buckets, checked, ep_size, arch) -> int:
+    edge = STABLE_SORT_RANGES.get(arch)
+    if edge is None or checked or num_buckets > _MAX_STABLE_BUCKETS:
+        return 0
+    if numel * (ep_size - 1) < edge.min_dropped_slots * ep_size:
+        return 0
+    return min(_MAX_SORT_BLOCKS, -(-numel // _SORT_BLOCK_SLOTS))
 
 
 @cache_once
@@ -48,6 +73,8 @@ def moe_align_block_size(
     write_inactive_prefix_count: bool = False,
     map_invalid_experts_to_sentinel: bool = False,
     pad_expert_ids: bool = False,
+    ep_size: int = 1,
+    foreign_last: bool = False,
 ) -> None:
     """Align +1-offset buckets, optionally publishing a padded-token/block pair.
 
@@ -62,6 +89,19 @@ def moe_align_block_size(
         map_invalid_experts_to_sentinel,
         pad_expert_ids,
     )
+    sort_blocks = stable_sort_blocks(
+        topk_ids.numel(),
+        num_experts,
+        map_invalid_experts_to_sentinel,
+        ep_size,
+        _arch(topk_ids.device),
+    )
+    if sort_blocks:
+        block_counts = torch.empty(
+            (sort_blocks, num_experts), dtype=torch.int32, device=topk_ids.device
+        )
+    else:
+        block_counts = cumsum_buffer[:0].view(0, num_experts)
     module.moe_align_block_size(
         topk_ids,
         num_experts,
@@ -71,4 +111,6 @@ def moe_align_block_size(
         num_tokens_post_pad,
         cumsum_buffer,
         pad_sorted_token_ids,
+        block_counts,
+        foreign_last,
     )

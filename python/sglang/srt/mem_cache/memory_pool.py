@@ -2316,6 +2316,19 @@ class MHATokenToKVPool(KVCache):
         self.model_layer_ids = tuple(
             range(self.start_layer, self.start_layer + self.layer_num)
         )
+        self._fp8_store_eligible = (
+            _is_cuda
+            and get_platform().is_sm90
+            and self.dtype == torch.float8_e4m3fn
+            and self.head_dim == self.v_head_dim
+            and not self.use_hnd
+            and self.kv_cache_layout != "vectorized_5d"
+            and not self.is_quantized_kv_cache
+        )
+        if self._fp8_store_eligible:
+            from sglang.srt.utils import print_info_once
+
+            print_info_once("Using the fused FP8 E4M3 cast-and-store for BF16 K / V")
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         """Describe persistent KV buffers for host assembly without allocating."""
@@ -2923,6 +2936,11 @@ class MHATokenToKVPool(KVCache):
             )
             return
 
+        if self._try_fused_fp8_store(
+            layer_id, loc, cache_k, cache_v, k_scale, v_scale, dcp_kv_mask
+        ):
+            return
+
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)
@@ -2983,6 +3001,35 @@ class MHATokenToKVPool(KVCache):
             return
 
         self._store_kv_layer(layer_id - self.start_layer, loc, cache_k, cache_v)
+
+    def fp8_store_eligible(self, layer_id: int) -> bool:
+        return self._fp8_store_eligible
+
+    def _try_fused_fp8_store(
+        self, layer_id, loc, cache_k, cache_v, k_scale, v_scale, dcp_kv_mask
+    ) -> bool:
+        if not (
+            self._fp8_store_eligible
+            and k_scale is None
+            and v_scale is None
+            and dcp_kv_mask is None
+            and cache_k.dtype == cache_v.dtype == torch.bfloat16
+            and cache_k.dim() == 3
+            and cache_k.shape == cache_v.shape
+            and cache_k.stride()[1:] == cache_v.stride()[1:] == (self.head_dim, 1)
+            and loc.numel() == cache_k.shape[0]
+        ):
+            return False
+        i = layer_id - self.start_layer
+        shape = (-1, 1, *cache_k.shape[1:])
+        launch_reshape_and_cache_flash(
+            cache_k,
+            cache_v,
+            self.k_buffer[i].view(self.dtype).view(shape),
+            self.v_buffer[i].view(self.dtype).view(shape),
+            loc,
+        )
+        return True
 
     def _store_kv_layer(
         self,

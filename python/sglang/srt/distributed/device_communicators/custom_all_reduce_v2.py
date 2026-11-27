@@ -278,6 +278,7 @@ class CustomAllReduceV2:
         total_bytes = push_bytes + pull_bytes + sem_bytes
         pull_offset = push_bytes
         sem_offset = push_bytes + pull_bytes
+        self._pull_offset = pull_offset
 
         self._symm_tensor, symm_mem = _allocate_symmetric_memory(
             total_bytes, device=self.device, group=self.group
@@ -452,6 +453,18 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_input(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if self.disabled or self.override_algo or not 0 < nbytes <= self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if nbytes % 16 or config is None or config.algo != AllReduceAlgo.TWO_SHOT_PULL:
+            return None
+        if config.use_graph:
+            return None
+        start = self._pull_offset
+        return self._symm_tensor[start : start + nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

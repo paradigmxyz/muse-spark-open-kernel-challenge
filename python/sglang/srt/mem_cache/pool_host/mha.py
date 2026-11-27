@@ -626,6 +626,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        registered=self.kv_buffer,
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

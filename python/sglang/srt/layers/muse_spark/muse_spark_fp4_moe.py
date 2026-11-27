@@ -14,6 +14,8 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,16 +28,24 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_ep_live import replica_local_ids
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.arg_groups.muse_spark_hook import auto_runner_is_marlin
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_ep_dynamic as dyn
+from sglang.srt.layers.muse_spark.muse_spark_moe_wgmma import (
+    MuseSparkMoeWgmmaKernel,
+    WgmmaPlacement,
+    places_weights_at_load,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils.common import get_device_capability, is_cuda
+from sglang.srt.utils.common import get_device_capability, is_cuda, print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
@@ -45,6 +55,8 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -57,7 +69,7 @@ def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
         return backend
-    if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
+    if is_cuda() and auto_runner_is_marlin(get_device_capability()):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
 
@@ -167,16 +179,31 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
+        held, live, self.replica_min_tokens = _live_replica_plan(
+            num_experts, num_local_experts, local_expert_offset, top_k
+        )
+        self.local_expert_ids = held if self.use_marlin else None
+        if self.local_expert_ids is not None:
+            self.num_experts = self.local_expert_ids.numel()
         expert_map = None
         if num_local_experts != num_experts:
             start = local_expert_offset
+            held = torch.arange(start, start + num_local_experts)
+            if self.local_expert_ids is not None:
+                held = self.local_expert_ids[:num_local_experts]
             expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
-            expert_map[start : start + num_local_experts] = torch.arange(
-                num_local_experts, dtype=torch.int32
-            )
+            expert_map[held] = torch.arange(num_local_experts, dtype=torch.int32)
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self._live = live if self.local_expert_ids is not None else None
+        self._live_table = self._live_stream = self._live_event = self._live_ids = None
+        self._live_unpulled = False
+        self._derived_weight_cache_error: Optional[str] = None
+        self.expert_kernel: Optional[MuseSparkMoeWgmmaKernel] = (
+            MuseSparkMoeWgmmaKernel.select(self)
+        )
+        self.wgmma_placement: Optional[WgmmaPlacement] = None
 
-        self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
+        self.quant_method = _NvFp4MoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
@@ -186,7 +213,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.quant_method._moe_runner_backend = self.moe_runner_backend
         self.quant_method.create_weights(
             layer=self,
-            num_experts=num_local_experts,
+            num_experts=self.num_experts,
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size,
             params_dtype=self.params_dtype,
@@ -377,39 +404,50 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
-    def _marlin_expert_outputs(
-        self,
-        hidden_states: torch.Tensor,
-        topk_scores: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
-        from sgl_kernel.scalar_type import scalar_types
+    def live_weights(self) -> list[torch.nn.Parameter]:
+        kinds = ("", "_scale", "_scale_2")
+        return [getattr(self, f"w{w}_weight{k}") for w in (13, 2) for k in kinds]
 
-        from sglang.kernels.ops.activation.activation import silu_and_mul
-        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+    def start_live_replicas(self, topk_ids: torch.Tensor) -> None:
+        from sglang.srt.runtime_context import get_exec
+
+        if self._live_table is not None or self._live_unpulled:
+            self._live.resident.fill_(-1)
+            self._live_table, self._live_unpulled = None, False
+            print_warning_once("Live EP replicas: a choice was not pulled; re-pulling")
+        if (
+            self._live_stream is None
+            or topk_ids.shape[0] < self.replica_min_tokens
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return
+        live = self._live
+        if live.replica is not None:
+            live.replica.fill_(-1)
+            live.next.fill_(-1)
+            live.hist.zero_()
+            live.step.fill_(dyn.VERIFY_EVERY - dyn.VERIFY_FIRST)
+        self._live_ids = ids = topk_ids.to(torch.int32).contiguous()
+        side = self._live_stream
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            table = self._live.choose(ids)
+        self._live_event.record(side)
+        self._live_table = table
+
+    def marlin_align(self, topk_ids: torch.Tensor) -> tuple:
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        hidden_states = hidden_states.contiguous()
-        num_tokens, size_k = hidden_states.shape
-        topk = topk_ids.shape[1]
-        size_n = self.intermediate_size_per_partition
-        gemm1_n = 2 * size_n
+        num_tokens, topk = topk_ids.shape
         expert_map = self._expert_map
-
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
+        local_topk_ids = topk_ids.to(torch.int32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        kernel = self.expert_kernel
+        if kernel is not None:
+            block_size_m = kernel.block_size(num_tokens)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -427,12 +465,86 @@ class MuseSpark1xFp4Experts(nn.Module):
                 if expert_map is not None
                 else self.num_local_experts
             )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids, align_map = _take_live_replica(
+                self, local_topk_ids, expert_map
+            )
+            mapped = torch.empty_like(local_topk_ids) if align_map is not None else None
+            live = self._live if mapped is not None else None
+            align = moe_align_block_size
+            if live is not None and live.replica is not None:
+                align = live.align
+            from sglang.kernels.ops.moe.moe_align_map import moe_align_map_supported
+
+            last = kernel is not None and not moe_align_map_supported(
+                topk_ids.numel(), align_num_experts + 1
+            )
+            sorted_token_ids, expert_ids, num_tokens_post_padded = align(
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
                 return_inactive_prefix_count=expert_map is None,
+                expert_map=align_map,
+                mapped_topk_ids=mapped,
+                ep_size=self.global_num_experts // self.num_local_experts,
+                foreign_last=last,
             )
+            if last:
+                rows = self.w13_weight.shape[0] - (-topk_ids.numel() // block_size_m)
+                sorted_token_ids = sorted_token_ids[: rows * block_size_m]
+            if mapped is not None:
+                local_topk_ids = mapped
+        return (
+            local_topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        )
+
+    def _marlin_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        aligned: Optional[tuple] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project local routes; finalization skips undefined inactive slots."""
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        expert_map = self._expert_map
+        topk_weights = topk_scores.to(torch.float32).contiguous()
+        (
+            local_topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        ) = aligned if aligned is not None else self.marlin_align(topk_ids)
+        spare = None
+        if self._live_unpulled:
+            self._live_unpulled, spare = False, self._live_stream
+            spare.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(spare):
+                self._live.pull()
+
+        kernel = self.expert_kernel
+        if kernel is None and spare is not None:
+            torch.cuda.current_stream().wait_stream(spare)
+        if kernel is not None:
+            routing = (sorted_token_ids, expert_ids, num_tokens_post_padded)
+            outputs = kernel.forward(
+                self, hidden_states, local_topk_ids, routing, block_size_m, spare=spare
+            )
+            return outputs.view(num_tokens, topk, size_k), local_topk_ids
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
@@ -524,6 +636,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        out: Optional[torch.Tensor] = None,
+        aligned: Optional[tuple] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +653,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, aligned
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -551,6 +665,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +759,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
+        aligned: Optional[tuple] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +769,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                out=out,
+                aligned=aligned,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
@@ -728,6 +847,41 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
 
 
+class _NvFp4MoEMethod(MuseSparkNvFp4FusedMoEMethod):
+    def _process_weights_for_marlin(self, layer):
+        result = super()._process_weights_for_marlin(layer)
+        if layer.expert_kernel is not None:
+            layer.expert_kernel.place_weights(layer)
+        return result
+
+
+def _live_replica_plan(num_experts, num_local, offset, top_k) -> tuple:
+    from sglang.srt.runtime_context import get_exec, get_platform
+
+    ep, rank = num_experts // num_local, offset // num_local
+    if ep == 1 or not get_exec().moe.enable_live_ep_replicas:
+        return None, None, 0
+    rows = dyn.live_replica_rule(get_platform().device_capability, ep)
+    if rows is None:
+        return None, None, 0
+    held = dyn.live_replica_experts(num_experts, ep, rank)
+    live = dyn.DynamicReplicas(num_experts, ep, rank, num_local, int(held[-1]))
+    return held, live, math.ceil(rows * ep / top_k)
+
+
+def _take_live_replica(
+    experts: MuseSpark1xFp4Experts,
+    local_topk_ids: torch.Tensor,
+    align_map: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    if experts._live_table is not None:
+        torch.cuda.current_stream().wait_event(experts._live_event)
+        local_topk_ids = replica_local_ids(local_topk_ids, experts._live_table)
+        experts._live_table, experts._live_unpulled = None, True
+        align_map = None
+    return local_topk_ids, align_map
+
+
 def finalize_with_post_expert_norm(
     *,
     gemm2_out: torch.Tensor,
@@ -790,3 +944,66 @@ __all__ = [
     "finalize_with_post_expert_norm",
     "finalize_identity_with_post_expert_norm",
 ]
+
+
+def prepare_live_replicas(experts) -> Optional[dyn.LiveReplicaPeers]:
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    parallel = get_parallel()
+    peers = None
+    if parallel.moe_ep_size > 1 and get_exec().moe.enable_live_ep_replicas:
+        peers = _open_live_replicas(experts, parallel.moe_ep_group.ranks)
+    if parallel.tp_rank == 0:
+        outcome = peers.outcome if peers is not None else "off (not enabled)"
+        logger.info("Live EP replicas (NVFP4 Marlin): %s", outcome)
+    return peers
+
+
+def _open_live_replicas(experts, ranks) -> dyn.LiveReplicaPeers:
+    from sglang.srt.runtime_context import get_exec, get_model
+
+    try:
+        live = [e for e in experts if e._live is not None]
+        weights = [e.live_weights() for e in live]
+    except Exception:  # noqa: BLE001 -- this rank votes no
+        live = weights = []
+    ok = places_weights_at_load(get_model().load_format)
+    peers = dyn.LiveReplicaPeers(ranks)
+    if not peers.prepare([e._live for e in live], weights, ok):
+        return peers
+    peers.stream = torch.cuda.Stream()
+    for e in live:
+        e._live_stream, e._live_event = peers.stream, torch.cuda.Event()
+        e._derived_weight_cache_error = (
+            "Online weight updates are not supported with live EP replicas "
+            "(--enable-live-ep-replicas): peers read the experts' weights by CUDA IPC"
+        )
+    if live:
+        _warm_live_kernels(live[0])
+        if not get_exec().deterministic.enable_deterministic_inference:
+            peers.verify = dyn.VerifyReplicas([e._live for e in live], peers.stream)
+    return peers
+
+
+def _warm_live_kernels(experts) -> None:
+    from sglang.kernels.ops.moe.muse_spark_ep_live import ep_live_choose
+
+    d = experts._live
+    counts, table, desc = (t.clone() for t in (d.counts, d.table, d.desc))
+    resident = d.resident.repeat(2)
+    tokens = max(experts.replica_min_tokens, 2)
+    ids = torch.zeros(tokens + 1, experts.top_k, dtype=torch.int32, device=table.device)
+    for n, i in ((tokens, 0), (tokens + 1, 1)):
+        ep_live_choose(
+            ids[:n],
+            counts,
+            table,
+            desc,
+            d.words,
+            resident[i : i + 1],
+            d.rank,
+            d.local,
+            dyn.MAX_GIVE,
+        )
+        replica_local_ids(ids[:n], table)
+    torch.cuda.synchronize()

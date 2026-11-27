@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -27,6 +27,15 @@ if _is_cuda:
 # Where the CUDA kernel's own small-batch single-block path stops: its
 # per-thread histogram costs 4 * (buckets + 1) ** 2 bytes of shared memory.
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
+_JIT_ALIGN_MAX_EXPERTS = 8191
+
+
+def _map_to_local(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor, mapped_topk_ids: torch.Tensor
+) -> torch.Tensor:
+    dropped, ids = topk_ids < 0, topk_ids.clamp_min(0).flatten()
+    torch.index_select(expert_map, 0, ids, out=mapped_topk_ids.view(-1))
+    return mapped_topk_ids.masked_fill_(dropped, -1)
 
 
 def moe_align_block_size(
@@ -37,6 +46,10 @@ def moe_align_block_size(
     *,
     return_inactive_prefix_count: bool = False,
     pad_expert_ids: bool = False,
+    expert_map: Optional[torch.Tensor] = None,
+    mapped_topk_ids: Optional[torch.Tensor] = None,
+    ep_size: int = 1,
+    foreign_last: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Aligns the token distribution across experts to be compatible with block
@@ -83,15 +96,26 @@ def moe_align_block_size(
         )
 
     if return_inactive_prefix_count:
-        if not _is_cuda or ignore_invalid_expert or num_experts > 8191:
+        if (
+            not _is_cuda
+            or ignore_invalid_expert
+            or num_experts > _JIT_ALIGN_MAX_EXPERTS
+        ):
             raise ValueError(
                 "Inactive-prefix counts require CUDA alignment with at most 8191 experts and the +1 bucket convention"
             )
+    if expert_map is not None:
+        if mapped_topk_ids is None:
+            raise ValueError("expert_map needs a mapped_topk_ids buffer")
+        topk_ids = _map_to_local(topk_ids, expert_map, mapped_topk_ids)
     # ===== TO BE REFACTORED ====
-    if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pad_expert_ids:
+    if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pad_expert_ids and not foreign_last:
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
-        if lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get() and num_experts <= 8191:
+        if (
+            lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get()
+            and num_experts <= _JIT_ALIGN_MAX_EXPERTS
+        ):
             from sglang.kernels.ops.lora.moe.virtual_experts import (
                 _align_block_size_jit,
             )
@@ -131,7 +155,6 @@ def moe_align_block_size(
         dtype=torch.int32,
         device=topk_ids.device,
     )
-
     # In EP, expert_ids for filtered experts are -1. We have num_experts + 1 ids in total.
     cumsum_buffer = torch.empty(
         (num_experts + 2,), dtype=torch.int32, device=topk_ids.device
@@ -162,7 +185,15 @@ def moe_align_block_size(
         return sorted_ids, expert_ids, num_tokens_post_pad
 
     # ===== TO BE REFACTORED ====
-    use_jit_align = return_inactive_prefix_count or pad_expert_ids
+    use_jit_align = (
+        return_inactive_prefix_count
+        or pad_expert_ids
+        or (
+            _is_cuda
+            and not ignore_invalid_expert
+            and num_experts <= _JIT_ALIGN_MAX_EXPERTS
+        )
+    )
     if _SGLANG_EXPERIMENTAL_LORA_OPTI:
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
@@ -185,6 +216,8 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            ep_size=ep_size,
+            foreign_last=foreign_last,
         )
     # ===== END TO BE REFACTORED ====
     else:

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+SM90_TP8_MAX_TOKENS = {4096: 1024, 8192: 896}
 _VEC = 8
 
 
@@ -66,13 +67,19 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        m >= 1
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
-                comm.world_size in (4, 8)
+                m <= MAX_TOKENS
+                and comm.world_size in (4, 8)
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
+            )
+            or (
+                comm.world_size == 8
+                and m <= SM90_TP8_MAX_TOKENS.get(n, 0)
+                and torch.cuda.get_device_capability(x.device) == (9, 0)
             )
         )
         and weight.shape[1] == k

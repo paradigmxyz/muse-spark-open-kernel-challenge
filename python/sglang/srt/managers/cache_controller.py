@@ -125,6 +125,7 @@ class CacheOperation:
         self.node_ids = [node_id]
         self.data = None
         self.pool_transfers = pool_transfers
+        self.fence = self.start = None
 
         self.id = CacheOperation.counter
         CacheOperation.counter += 1
@@ -876,31 +877,73 @@ class HiCacheController:
         host_indices = self.mem_pool_host.alloc(len(device_indices))
         if host_indices is None:
             return None
-        self.write_queue.append(
+        self.queue_write(
             CacheOperation(host_indices, device_indices, node_id, priority)
         )
         self.start_writing()
         return host_indices
 
+    def queue_write(self, op: CacheOperation) -> None:
+        if self.write_fence_stream is not None and self.write_policy != "write_back":
+            op.start, op.fence = device_module.Event(), device_module.Event()
+            op.start.record()
+            op.fence.record(self.write_fence_stream)
+        self.write_queue.append(op)
+
     def start_writing(self) -> None:
-        if len(self.write_queue) == 0:
+        if not self.write_queue:
             return
-
-        op = CacheOperation.merge_ops(self.write_queue)
-        host_indices, device_indices, pool_transfers = self._move_write_operation(op)
+        if op_fence := self.write_queue[-1].fence:
+            done = [op.fence is None or op.fence.query() for op in self.write_queue]
+            ready = [op for op, d in zip(self.write_queue, done) if d]
+            waiting = [op for op, d in zip(self.write_queue, done) if not d]
+            groups = [(ready, None, None), (waiting, op_fence, None)]
+        else:
+            groups = [(list(self.write_queue), None, self.write_fence_stream)]
         self.write_queue.clear()
+        for ops, event, stream in groups:
+            if ops:
+                self._submit_write(ops, event, stream)
+        if sum(bool(g[0]) for g in groups) > 1:
+            a, b = self.ack_write_queue[-2:]
+            p = b.num_tokens_by_pool
+            for k, v in a.num_tokens_by_pool.items():
+                p[k] = p.get(k, 0) + v
+            self.ack_write_queue[-2:] = [
+                b._replace(
+                    start_event=a.start_event,
+                    node_ids=a.node_ids + b.node_ids,
+                    num_tokens=a.num_tokens + b.num_tokens,
+                    num_bytes=a.num_bytes + b.num_bytes,
+                )
+            ]
 
-        if self.write_fence_stream is not None:
-            # The copy may read KV a forward is still writing: under overlap
-            # scheduling a finished request is cached while the next forward
-            # writes its last token, and an evicted SWA page can belong to an
-            # unfinished checkpoint. Later forwards still overlap with the copy.
-            self.l2_transfer_engine.device_to_host_stream.wait_stream(
-                self.write_fence_stream
-            )
+    def _submit_write(self, ops: List[CacheOperation], event, stream) -> None:
+        d2h, start = self.l2_transfer_engine.device_to_host_stream, []
+        if ops[-1].start is None or self.io_backend != "kernel":
+            op = CacheOperation.merge_ops(ops)
+            moved = self._move_write_operation(op)
+        else:
+            for o in ops:
+                pools = o.pool_transfers or []
+                for t in [o.host_indices, o.device_indices] + [
+                    i for x in pools for i in (x.host_indices, x.device_indices)
+                ]:
+                    if t is not None and t.is_cuda:
+                        t.record_stream(d2h)
+            d2h.wait_event(ops[-1].start)
+            with device_module.stream(d2h):
+                op = CacheOperation.merge_ops(ops)
+                moved = self._move_write_operation(op)
+                start = [device_module.Event()]
+                start[0].record()
+        if event is not None:
+            d2h.wait_event(event)
+        if stream is not None:
+            d2h.wait_stream(stream)
 
         completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers)
+            self._l2_transfers(*moved), *start
         )
 
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(

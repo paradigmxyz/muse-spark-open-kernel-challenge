@@ -19,10 +19,14 @@ MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
-    (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
+    (envs.SGLANG_ENABLE_DFLASH_FC_TP_SPLIT, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
+
+
+def auto_runner_is_marlin(capability) -> bool:
+    return (8, 0) <= tuple(capability) < (10, 0)
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:

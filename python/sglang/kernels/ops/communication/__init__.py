@@ -102,3 +102,12 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+register_kernel(
+    KernelSpec(
+        op="communication.muse_spark_ep_live_pull",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.communication.muse_spark_ep_live_pull:ep_live_pull",
+        capabilities=CUDA_ONLY,
+    )
+)

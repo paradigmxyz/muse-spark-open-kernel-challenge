@@ -568,7 +568,7 @@ class HybridCacheController(BaseHiCacheController):
             return None
         host_indices, pool_transfers = allocation
 
-        self.write_queue.append(
+        self.queue_write(
             CacheOperation(
                 host_indices,
                 device_indices,

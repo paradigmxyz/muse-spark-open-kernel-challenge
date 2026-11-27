@@ -1211,11 +1211,16 @@ class ModelConfig:
             self.hf_config.num_nextn_predict_layers = 1
 
     def _derive_hybrid_model(self):
+        self.is_window_only_dflash_draft = (
+            self.is_draft_model
+            and self.speculative_algorithm == "DFLASH"
+            and _draft_fits_target_swa_pool(self.hf_config)
+        )
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
-            and not self.disable_hybrid_swa_memory
-        )
+            or self.is_window_only_dflash_draft
+        ) and not self.disable_hybrid_swa_memory
         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
@@ -1233,7 +1238,10 @@ class ModelConfig:
                 for arch in self.hf_config.architectures
             )
 
-            if not self.is_deepseek_v4_arch:
+            if self.is_window_only_dflash_draft:
+                self.swa_attention_layer_ids = list(range(self.num_hidden_layers))
+                self.full_attention_layer_ids = []
+            elif not self.is_deepseek_v4_arch:
                 self.swa_attention_layer_ids, self.full_attention_layer_ids = (
                     get_hybrid_layer_ids(
                         self.hf_config.architectures,
@@ -2646,6 +2654,19 @@ def compute_mla_mscale_scaling(rope_scaling: dict, base_scaling: float) -> float
     scaling_factor = rope_scaling.get("factor", 1.0)
     mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
     return base_scaling * mscale * mscale
+
+
+def _draft_fits_target_swa_pool(hf_config) -> bool:
+    from sglang.srt.arg_groups.overrides import model_config_of
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+    from sglang.srt.runtime_context import get_memory, get_server_args
+    from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+    layer_types = set(get_dflash_layer_types(hf_config) or ())
+    if layer_types != {"sliding_attention"} or get_memory().enable_unified_memory:
+        return False
+    target = model_config_of(get_server_args())
+    return target.swa_attention_layer_ids is not None and not mambaish_config(target)
 
 
 def is_hybrid_swa_model(

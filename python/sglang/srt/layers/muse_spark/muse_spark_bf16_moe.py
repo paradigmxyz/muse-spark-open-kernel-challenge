@@ -396,6 +396,27 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
+            n, k = len(topk_ids), len(topk_ids) // 8192
+            if k > 1 and not torch.cuda.is_current_stream_capturing():
+                from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
+                    try_get_optimal_moe_config as pick,
+                )
+
+                w = self.gate_up_proj.shape, self.down_proj.shape, topk_ids.shape[1]
+                picks = [
+                    pick(*w, None, m, return_down_config=True)
+                    for m in (n // k, -(-n // k), n)
+                ]
+                if picks.count(picks[0]) == 3:
+                    out = hidden_states.new_empty(hidden_states.shape)
+                    for r in (slice(i * n // k, (i + 1) * n // k) for i in range(k)):
+                        out[r] = self._forward_triton(
+                            hidden_states[r],
+                            topk_scores[r],
+                            topk_ids[r],
+                            post_expert_norm,
+                        )
+                    return out
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
             )
@@ -541,6 +562,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

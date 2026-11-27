@@ -162,6 +162,8 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 
+HICACHE_SYNC_INTERVAL = 4
+
 
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
@@ -3648,7 +3650,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         return failed
 
-    def check_hicache_events(self) -> None:
+    def check_hicache_events(self, forward_ct: int = 0, must_sync: bool = True) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
             finish_counts = torch.tensor(
@@ -3678,7 +3680,11 @@ class UnifiedRadixCache(BasePrefixCache):
             load_finish_count,
             storage_queue_sizes,
             extra_pool_names,
-        ) = self._sync_hicache_ready_counts()
+        ) = (
+            self._sync_hicache_ready_counts()
+            if must_sync or forward_ct % HICACHE_SYNC_INTERVAL == 0
+            else (0, 0, (), ())
+        )
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 

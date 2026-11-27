@@ -62,6 +62,64 @@ __global__ void count_and_sort_expert_tokens_kernel(
   }
 }
 
+#ifndef USE_ROCM
+/// \brief Stable counting sort into expert buckets (slot order per bucket, no per-slot global atomic).
+template <typename scalar_t, bool kPlace>
+__global__ void stable_sort_expert_tokens_kernel(
+    const scalar_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ block_counts,
+    int32_t* __restrict__ cumsum_buffer,
+    size_t numel,
+    int32_t num_buckets) {
+  extern __shared__ int32_t smem[];
+  int32_t* warp_counts = smem + num_buckets;
+  const int32_t warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+  for (int32_t k = threadIdx.x; k < num_buckets; k += blockDim.x) {
+    int32_t start = kPlace ? cumsum_buffer[k] : 0;
+    for (uint32_t b = blockIdx.x; kPlace && b < gridDim.x; ++b)
+      start -= block_counts[b * num_buckets + k];
+    smem[k] = start;
+  }
+  for (int32_t k = threadIdx.x; kPlace && k < blockDim.x / WARP_SIZE * num_buckets; k += blockDim.x)
+    warp_counts[k] = 0;
+  __syncthreads();
+  const size_t chunk = CEILDIV(CEILDIV(numel, gridDim.x), blockDim.x) * blockDim.x;
+  const size_t begin = blockIdx.x * chunk, end = begin + chunk < numel ? begin + chunk : numel;
+  for (size_t t = begin; t < end; t += blockDim.x) {
+    const size_t i = t + threadIdx.x;
+    const bool valid = i < end;
+    const int32_t bucket = valid ? static_cast<int32_t>(topk_ids[i] + 1) : 0;
+    const uint32_t active = __ballot_sync(0xffffffffu, valid);
+    const uint32_t peers = valid ? __match_any_sync(active, bucket) : 0u;
+    const bool leader = valid && lane == __ffs(peers) - 1;
+    if constexpr (kPlace) {
+      if (leader) warp_counts[warp * num_buckets + bucket] = __popc(peers);
+      __syncthreads();
+      if (valid) {
+        int32_t pos = smem[bucket] + __popc(peers & ((1u << lane) - 1u));
+        for (int32_t w = 0; w < warp; ++w)
+          pos += warp_counts[w * num_buckets + bucket];
+        sorted_token_ids[pos] = i;
+      }
+      __syncthreads();
+    }
+    if (leader) atomicAdd(&smem[bucket], __popc(peers));
+    if constexpr (kPlace) {
+      if (leader) warp_counts[warp * num_buckets + bucket] = 0;
+      __syncwarp();
+    }
+  }
+  if constexpr (!kPlace) {
+    __syncthreads();
+    for (int32_t k = threadIdx.x; k < num_buckets; k += blockDim.x) {
+      block_counts[blockIdx.x * num_buckets + k] = smem[k];
+      if (smem[k] > 0) atomicAdd(&cumsum_buffer[k], smem[k]);
+    }
+  }
+}
+#endif
+
 template <typename scalar_t>
 __global__ void count_and_sort_checked_expert_tokens_kernel(
     const scalar_t* __restrict__ topk_ids,
@@ -92,6 +150,7 @@ __global__ void moe_align_block_size_kernel(
     bool pad_sorted_token_ids,
     const int32_t scan_size,
     int32_t max_num_tokens_padded,
+    bool foreign_last,
     int32_t max_num_m_blocks) {
   // Use a separate thread block to populate sorted_token_ids
   if (blockIdx.x == 1) {
@@ -257,13 +316,15 @@ __global__ void moe_align_block_size_kernel(
   __syncthreads();
 #endif
 
+  const int32_t foreign = foreign_last ? CEILDIV(shared_counts[0], block_size) * block_size : 0;
   if (tid <= num_experts) {
-    cumsum[tid] = prefix[tid];
+    cumsum[tid] = (foreign_last && tid == 0 ? s_total_tokens_post_pad : prefix[tid]) - foreign;
   }
+  if (foreign_last && tid == 0) *total_tokens_post_pad = s_total_tokens_post_pad - foreign;
   // fill expert_ids
-  const int32_t num_blocks = s_total_tokens_post_pad / block_size;
+  const int32_t num_blocks = (s_total_tokens_post_pad - foreign) / block_size;
   for (int32_t i = tid; i < num_blocks; i += stride) {
-    int32_t block_start = i * block_size;
+    int32_t block_start = i * block_size + foreign;
     int left = 0, right = num_experts;
     while (left < right) {
       int mid = (left + right) >> 1;
@@ -551,7 +612,9 @@ struct MoeAlignBlockSizeKernel {
       tvm::ffi::TensorView expert_ids,
       tvm::ffi::TensorView num_tokens_post_pad,
       tvm::ffi::TensorView cumsum_buffer,
-      bool pad_sorted_token_ids) {
+      bool pad_sorted_token_ids,
+      tvm::ffi::TensorView block_counts,
+      bool foreign_last) {
     using namespace host;
 
     auto device = topk_ids.device();
@@ -580,6 +643,8 @@ struct MoeAlignBlockSizeKernel {
     int32_t* expert_ids_ptr = static_cast<int32_t*>(expert_ids.data_ptr());
     int32_t* num_tokens_post_pad_ptr = static_cast<int32_t*>(num_tokens_post_pad.data_ptr());
     int32_t* cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_buffer.data_ptr());
+    TensorMatcher({-1, num_experts}).with_dtype<int32_t>().with_device(device).verify(block_counts);
+    const int64_t sort_blocks = block_counts.size(0);
     size_t numel = topk_ids.numel();
 
     bool small_batch_expert_mode = (numel < 1024) && (num_experts <= 64);
@@ -626,6 +691,7 @@ struct MoeAlignBlockSizeKernel {
           pad_sorted_token_ids,
           (int32_t)scan_size,
           (int32_t)max_num_tokens_padded,
+          foreign_last,
           static_cast<int32_t>(expert_ids.numel()));
 
       const int block_threads = std::min(256, threads);
@@ -643,6 +709,17 @@ struct MoeAlignBlockSizeKernel {
               cumsum_buffer_ptr,
               numel,
               static_cast<int32_t>(num_experts));
+#ifndef USE_ROCM
+        } else if (sort_blocks > 0) {
+          int32_t* counts = static_cast<int32_t*>(block_counts.data_ptr());
+          const size_t bytes = num_experts * sizeof(int32_t);
+          auto launch = [&](auto kernel, size_t smem) {
+            LaunchKernel(dim3(sort_blocks), dim3(block_threads), stream, smem)(
+                kernel, topk_ids_ptr, sorted_token_ids_ptr, counts, cumsum_buffer_ptr, numel, (int32_t)num_experts);
+          };
+          launch(moe::stable_sort_expert_tokens_kernel<scalar_t, false>, bytes);
+          launch(moe::stable_sort_expert_tokens_kernel<scalar_t, true>, (block_threads / WARP_SIZE + 1) * bytes);
+#endif
         } else {
           auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t>;
           LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(

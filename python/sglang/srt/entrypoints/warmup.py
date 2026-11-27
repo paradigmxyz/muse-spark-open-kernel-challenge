@@ -25,6 +25,60 @@ def warmup(name: str):
     return decorator
 
 
+def shape_stages(most, c, mixed, cap):
+    bs = sorted({1, 2, 3, 5, 9, 16, 17, 32, most} & set(range(1, most + 1)))
+    st = [(n, 0, 16, 0) for _ in (0, 1) for n in bs]
+    st.insert(len(bs), (0, 1001, 16, 0))
+    st += [(0, c, 8, 0), (0, c + c // 2, 8, 1), (0, c // 2, 8, 0)]
+    if mixed:
+        for r in sorted({1, 2, 3, 4, 7, 8, 10, 14, 24, 48} & set(range(1, most))):
+            st.append((r, c + 2049, 16, 0))
+        st.append((min(8, most - 1), 2 * c + 2048, 16, 0))
+    st.append((0, 1536, 64, 2))
+    cut = [(r, n, min(n, cap - 80 * r - 256), new, k) for r, n, new, k in st]
+    return [(r, max(0, m - (n - m) % 2), new, k) for r, n, m, new, k in cut]
+
+
+@warmup("serving_shapes")
+async def serving_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    from sglang.srt.runtime_context import get_schedule
+
+    if disaggregation_mode != "null":
+        return
+    tm, rng, p = tokenizer_manager, np.random.default_rng(0), []
+    ids = lambda n: rng.integers(100, 1000, n).tolist()  # noqa: E731
+    sp = {"temperature": 0.0, "ignore_eos": True}
+    try:
+        s, info = get_schedule(), (await tm.get_internal_state())[0]
+        mem, c = info["memory_usage"], max(s.chunked_prefill_size or 0, 0) or 8192
+        cap = int(0.8 * min(mem["token_capacity"], mem["token_capacity_swa"] or 1e12))
+        most = info["effective_max_running_requests_per_dp"]
+        st = shape_stages(most, c, s.enable_mixed_chunk, cap)
+        for i, (r, n, new, k) in enumerate(st):
+            e = "ok"
+            try:
+                p = (p + ids(n))[:n] if k == 1 else ids(512) * 3 if k else ids(n)
+                rows = [ids(64) for _ in range(r)] + [p][: n > 0]
+                req = GenerateReqInput(
+                    input_ids=rows, sampling_params={"max_new_tokens": new, **sp}
+                )
+                async for _ in tm.generate_request(req, None):
+                    pass
+            except Exception as x:
+                e = f"skipped: {x}"
+            logger.info(f"serving_shapes: stage {i} ({r} riders, {n} tokens): {e}")
+    except Exception as x:
+        logger.warning(f"serving_shapes: stopped: {x}")
+    finally:
+        ok = False
+        for _ in range(3):
+            try:
+                ok = ok or (await tm.flush_cache(timeout_s=60)).success
+            except Exception as x:
+                logger.warning(f"serving_shapes: flush: {x}")
+        logger.info(f"serving_shapes: cache flushed: {ok}")
+
+
 async def execute_warmups(
     disaggregation_mode: str,
     warmup_names: List[str],

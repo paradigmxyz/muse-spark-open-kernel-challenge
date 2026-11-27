@@ -67,7 +67,9 @@ def get_alloc_reserve_per_decode() -> int:
     The 2x is a double-buffer that absorbs the kv_committed_len lag in overlap
     mode; see eagle_utils.eagle_prepare_for_decode.
     """
-    return 2 * get_alloc_len_per_decode()
+    from sglang.srt.speculative.dflash_copy_extension import verify_width
+
+    return 2 * verify_width(get_alloc_len_per_decode())
 
 
 def page_aligned_decode_alloc_lens(
@@ -109,6 +111,10 @@ def get_req_to_token_extra_context_len() -> int:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
+        from sglang.srt.speculative import dflash_copy_extension as ce
+
+        if ce.enabled():
+            extra = max(extra, 4 + 2 * ce.verify_width(extra - 4))
         if page_size > 1 or spec_algo.is_uno():
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.

@@ -14,7 +14,7 @@ attention softmax scale, so no scale is applied here.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -25,6 +25,13 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
+_VEC_BITS = tl.constexpr(128)
+
+
+class FP8CastStore(NamedTuple):
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
 
 
 @triton.jit
@@ -49,6 +56,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    CAST_AS_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -61,6 +69,10 @@ def _qk_rms_norm_fwd_kernel(
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < n_rows
     cols = tl.arange(0, BD)
+    if CAST_AS_STORE:
+        cols = tl.max_contiguous(
+            cols, _VEC_BITS // QKV.dtype.element_ty.primitive_bitwidth
+        )
     col_mask = cols < D
     mask = row_mask[:, None] & col_mask[None, :]
 
@@ -102,15 +114,17 @@ def _qk_rms_norm_fwd_kernel(
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
-    if FP8_KV_STORE:
+    if CAST_AS_STORE:
+        x = x.to(QKV.dtype.element_ty)
+    elif FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
-        x = tl.where(is_v[:, None], raw.to(tl.float32), x)
+        x = tl.where(is_v[:, None], raw.to(x.dtype), x)
         if FP8_KV_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        kv_mask = mask & ((loc >= 0) if CAST_AS_STORE else (loc != 0))[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
@@ -121,6 +135,8 @@ def _qk_rms_norm_fwd_kernel(
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
+    if CAST_AS_STORE:
+        q_dst = tl.multiple_of(q_dst, D)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
@@ -208,12 +224,13 @@ class FusedQKNorm(BaseFusedOp):
         slots = cache_loc[: qkv.shape[0]].long()
         if torch.any((slots < 0) | (slots >= k_cache.shape[0])):
             raise ValueError("KV cache slot out of bounds")
+        plain = isinstance(kv_store, FP8CastStore)
         # Slot zero is reserved for CUDA-graph padding.
-        live = slots != 0
+        live = slots >= 0 if plain else slots != 0
         fp8 = k_cache.dtype == torch.float8_e4m3fn
 
         def cast(value):
-            if fp8:
+            if fp8 and not plain:
                 value = value.float().clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
             return value.to(k_cache.dtype)
 
@@ -320,6 +337,7 @@ class FusedQKNorm(BaseFusedOp):
 
         tokens = qkv.shape[0]
         d = self._head_dim
+        cast = isinstance(kv_store, FP8CastStore)
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
         q_out = torch.empty(
             tokens,
@@ -333,7 +351,9 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        block_m, num_warps = _triton_config(
+            tokens * (self._num_q_heads + self._num_kv_heads) if cast else n_rows
+        )
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -362,7 +382,8 @@ class FusedQKNorm(BaseFusedOp):
             block_m,
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
-            FP8_KV_STORE=fp8_kv,
+            FP8_KV_STORE=fp8_kv and not cast,
+            CAST_AS_STORE=cast,
             num_warps=num_warps,
             **pdl,
         )

@@ -21,6 +21,8 @@
 // input in and copies the result back out. Callers that already allocate
 // from symmetric memory (the K3 fused paths) reduce in place instead and
 // borrow the plane only to barrier on.
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -466,8 +468,12 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const auto local_ws = pull.workspaces[pull.rank];
+    const auto in_ptr = static_cast<uint8_t*>(in.data_ptr());
+    CHECK_HOST(in_ptr == local_ws || in_ptr + nbytes <= local_ws || in_ptr >= local_ws + pull.num_bytes)
+        << "an input that overlaps the pull workspace must start at it";
+    const auto staged = !use_graph && in_ptr != local_ws;
+    const auto is_inplace = !staged && algo == "2shot_pull";
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -516,7 +522,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (staged) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +541,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (staged) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }
