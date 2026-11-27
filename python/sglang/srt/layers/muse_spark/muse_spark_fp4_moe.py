@@ -37,6 +37,10 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
+# Recorded only on the serving path, not by the loader's self-check.
+_OKC_DISPATCH_LOGGED = set()
+_OKC_FALLBACK_LOGGED = set()
+
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
@@ -517,6 +521,43 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    @torch.no_grad()
+    def _validate_okc_fast_moe(self, bank) -> None:
+        """Compare optional SM90 path against stock Marlin before graph capture."""
+        device = self.w13_weight.device
+        generator = torch.Generator(device=device).manual_seed(0)
+        # Exact buckets, padded sizes (1, 72, 200, 300) and a chunked
+        # prefill-like size (1500). The bank replaces Marlin for every count.
+        for m in (8, 32, 128, 256, 1024, 1, 72, 200, 300, 1500):
+            x = torch.randn(
+                (m, self.hidden_size), device=device, dtype=torch.bfloat16,
+                generator=generator,
+            )
+            ids = torch.randint(
+                0, self.global_num_experts, (m, self.top_k),
+                device=device, dtype=torch.int32, generator=generator,
+            )
+            ids[0] = torch.arange(
+                self.local_expert_offset, self.local_expert_offset + self.top_k,
+                device=device, dtype=torch.int32,
+            )
+            scores = torch.rand(
+                (m, self.top_k), device=device, dtype=torch.float32,
+                generator=generator,
+            )
+            # The optional bank is not installed until every bucket passes.
+            stock = self._forward_marlin(x, scores, ids, self.post_expert_norm)
+            new = bank.run_padded(x, ids, scores)
+            if new.shape != stock.shape:
+                raise ValueError(f"fast MoE self-check at M={m}: shape {tuple(new.shape)}")
+            delta = (new.float() - stock.float()).norm()
+            relative = (delta / stock.float().norm().clamp_min(1e-6)).item()
+            if not torch.isfinite(new).all().item() or not (relative <= 0.01):
+                raise ValueError(f"fast MoE self-check at M={m}: relative error {relative:.4g}")
+            # All buckets share one scratch tuple; counters must end at zero.
+            if torch.count_nonzero(bank.workspaces[256][-1]).item():
+                raise ValueError(f"fast MoE left dirty counters at M={m}")
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +579,65 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        fast = getattr(self, "_okc_fast_moe", None)
+        released = getattr(self, "_okc_marlin_released", False)
+        if fast is not None and self._post_expert_norm is not post_expert_norm:
+            if released:
+                # No Marlin weights remain; bind the caller's norm to the bank
+                # (bind_norm rejects any norm form the kernel cannot apply).
+                fast.bind_norm(post_expert_norm)
+                self.set_post_expert_norm(post_expert_norm)
+            else:
+                # Never revalidate/rebind during graph capture. Retain stock Marlin.
+                self._okc_fast_moe = None
+                fast = None
+        if released and hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        if (fast is not None and hidden_states.ndim == 2
+                and hidden_states.shape[0] > 0
+                and (released or hidden_states.shape[0] <= 256)
+                and hidden_states.shape[1] == 4096
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.device == fast.gs13.device
+                and topk_ids.shape == (hidden_states.shape[0], 8)
+                and topk_scores.shape == (hidden_states.shape[0], 8)
+                and topk_ids.device == hidden_states.device
+                and topk_scores.device == hidden_states.device
+                and self._post_expert_norm_weight_first):
+            # Pads small batches to a bucket and splits prefill chunks.
+            output = fast.run_padded(hidden_states, topk_ids, topk_scores)
+            # This branch is reached during real forward/graph capture, not the
+            # loader's self-check. Log each decode-sized shape once per process.
+            shape = hidden_states.shape[0]
+            if shape <= 256 and shape not in _OKC_DISPATCH_LOGGED:
+                _OKC_DISPATCH_LOGGED.add(shape)
+                import logging
+                logging.getLogger(__name__).warning(
+                    "H200 fast MoE dispatch: M=%d expert_offset=%d",
+                    shape, fast.start,
+                )
+            return output
+        if released:
+            # Marlin weights were released; silently returning garbage or
+            # crashing inside Marlin would be worse than a clear error.
+            raise RuntimeError(
+                "fast MoE guard miss after Marlin release: "
+                f"shape={tuple(hidden_states.shape)} dtype={hidden_states.dtype} "
+                f"topk={tuple(topk_ids.shape)}")
+        # Distinguish absent banks from a serving-shape/guard miss. Restrict
+        # diagnostics to kernel-supported M so graph capture stays quiet.
+        m = hidden_states.shape[0]
+        key = (m, fast is not None)
+        if m in (8, 32, 128, 256) and key not in _OKC_FALLBACK_LOGGED:
+            _OKC_FALLBACK_LOGGED.add(key)
+            import logging
+            logging.getLogger(__name__).warning(
+                "H200 fast MoE fallback: M=%d prepared=%s norm_same=%s "
+                "weight_first=%s hidden_dtype=%s topk_shape=%s",
+                m, fast is not None, self._post_expert_norm is post_expert_norm,
+                self._post_expert_norm_weight_first, hidden_states.dtype,
+                tuple(topk_ids.shape),
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
