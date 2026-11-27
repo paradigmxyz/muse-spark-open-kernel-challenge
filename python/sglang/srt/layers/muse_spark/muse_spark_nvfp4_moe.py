@@ -138,10 +138,57 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_unit_kernel(self, layer):
+        """Repack the experts once for the Hopper decode kernel (muse_spark_nvfp4_decode_moe), whose
+        layout the grouped prefill path expands too. As on Marlin, gate and up share the gate's
+        global scale (the post-expert norm cancels the up half's constant gain) and the global
+        scales are rounded to BF16 (``w13_weight_scale_2`` / ``w2_weight_scale_2``, Marlin's
+        prepared values, which the prefill GEMMs use; ``unit_global_scales`` hold them in FP32)."""
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_decode_moe as unit_moe
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            nvfp4_marlin_process_global_scale,
+        )
+
+        gs13 = layer.gate_up_proj_weight_scale_2
+        if gs13.dim() == 2:
+            gs13 = gs13[:, 0]
+        # The staging context keeps the current layer's checkpoint storage live
+        # until this callback returns. Release the previous layer's unused blocks
+        # before differently sized packed weights can split and pin them.
+        if layer.gate_up_proj.is_cuda:
+            torch.cuda.empty_cache()
+        w13, w2 = unit_moe.pack_experts(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+        )
+        prepared = [
+            nvfp4_marlin_process_global_scale(gs.to(torch.bfloat16)).contiguous()
+            for gs in (gs13, layer.down_proj_weight_scale_2)
+        ]
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        for name, value in (("w13_weight", w13), ("w2_weight", w2), ("w13_weight_scale_2", prepared[0]),
+                            ("w2_weight_scale_2", prepared[1])):
+            layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+        layer.w13_weight_scale = layer.w2_weight_scale = None
+        # Marlin's prepared scale is the BF16 global scale times 2^119.
+        layer.unit_global_scales = tuple((gs.float() * 2.0**-119).contiguous() for gs in prepared)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            from sglang.kernels.ops.moe import muse_spark_nvfp4_decode_moe as unit_moe
+
+            if unit_moe.supports(
+                layer.hidden_size,
+                layer.intermediate_size_per_partition,
+                layer.num_local_experts,
+                layer.gate_up_proj.device,
+            ):
+                return self._process_weights_for_unit_kernel(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

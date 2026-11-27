@@ -108,6 +108,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # FA3 target_verify graphs: scheduler metadata per window_size, rebuilt in-graph each replay
+    verify_sched: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -407,9 +409,15 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self,
+        batch_size,
+        max_seq_len_k,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q=1,
+        window_size=(-1, -1),
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode and graph target_verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +425,11 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
+        # Decode keeps the defaults: only its non-SWA layers consume it (SWA
+        # layers skip it in forward_decode). Verify passes its q width/window.
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -431,6 +439,7 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
             causal=True,
+            window_size=window_size,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
@@ -495,6 +504,32 @@ class FlashAttentionBackend(AttentionBackend):
                 swa_v2p=None if swa is None else swa.read_v2p,
                 zero_tail=True,
             )
+            return
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and not self.is_draft_runner
+        ):
+            # One prepare_varlen_num_blocks per window per replay, not one per layer.
+            # It reads the cache_seqlens filled before replay, with the per-layer
+            # calls' seqlen_k (page-table width) and num_splits.
+            bs = forward_batch.batch_size
+            m = self.target_verify_metadata[bs]
+            if forward_batch.positions.numel() == bs * m.max_seq_len_q:
+                windows = [(-1, -1)]
+                if self.has_swa:
+                    windows.append((self.sliding_window_size, 0))
+                m.verify_sched = {
+                    w: self._compute_scheduler_metadata(
+                        bs,
+                        m.page_table.shape[1] * self.page_size,
+                        m.cache_seqlens_int32,
+                        m.cu_seqlens_q,
+                        m.max_seq_len_q,
+                        w,
+                    )
+                    for w in windows
+                }
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
@@ -1438,9 +1473,16 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, fp8_ok: bool = False):
+        fp8_writer = (
+            fp8_ok
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_writer)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1684,6 +1726,20 @@ class FlashAttentionBackend(AttentionBackend):
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
 
+        tree = getattr(self, "dflash_verify_tree", None)
+        if (
+            tree is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and q.shape[0] == forward_batch.batch_size * tree.width
+            and forward_batch.batch_size <= tree.max_bs
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        ):
+            key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+            q_heads = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            output = tree.attend(q_heads, key_cache, value_cache, page_table,
+                                 cu_seqlens_q, layer.sliding_window_size, layer.scaling)
+            return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
         # Use Flash Attention for prefill
         if not self.use_mla:
             # Do multi-head attention
@@ -1801,6 +1857,14 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
+                    scheduler_metadata=(
+                        metadata.verify_sched.get(window_size)
+                        if metadata.verify_sched
+                        and causal
+                        and not (use_local_attn or layer.is_cross_attention)
+                        and (layer.logit_cap > 0) == self.has_softcap
+                        else None
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

@@ -422,3 +422,7 @@ class SWAKVPool(BaseSWAKVPool):
                 swa_kv_cpu=swa_kv_cpu, row_mask=row_mask
             )
             self.swa_kv_pool.load_cpu_copy(swa_kv_cpu, swa_indices)
+
+
+class DFlashWindowKVPool(SWAKVPool):
+    """All draft layers store their native-window keys and values on target SWA pages."""

@@ -408,7 +408,7 @@ __global__ void Marlin(
       is_zp_float ? prob_n * prob_k / group_size / 8 : prob_n * prob_k / group_size / (pack_factor * 4);
   const int b_bias_expert_stride = prob_n / 8;
 
-  static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  static_assert(!kHasInactivePrefixCount || kExpertIdsAreSorted);
   int num_tokens_past_padded;
   int inactive_prefix_blocks = 0;
   if constexpr (kHasInactivePrefixCount) {
@@ -456,7 +456,7 @@ __global__ void Marlin(
       sorted_token_ids_ptr += first * moe_block_size;
     }
   } else {
-    // Generic and EP callers may have scattered inactive blocks.
+    // Callers without the sorted certificate may have scattered inactive blocks.
     for (int i = threadIdx.x % 32; i < parallel; i += 32) {
       num_invalid_blocks += expert_ids_ptr[i] == -1;
     }

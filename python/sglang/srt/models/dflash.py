@@ -48,7 +48,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -683,6 +683,12 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Shard the context projection `fc` by output columns over the draft TP group
+    # and gather the projected rows, instead of every rank streaming the whole
+    # [K * hidden, hidden] weight. Opt-in: subclasses that project target hidden
+    # states outside the draft's TP scope (DSpark's pre-gather projection) or that
+    # override `project_target_hidden` keep the replicated layer.
+    shard_context_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,19 +765,32 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        context_size = self.num_context_features * hidden_size
+        tp_size = int(get_parallel().tp_size)
+        self.context_projection_sharded = (
+            self.shard_context_projection
+            and not self.quantizable
+            and is_cuda()
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+        )
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
-                self.num_context_features * hidden_size,
+                context_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
-        else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+        elif self.context_projection_sharded:
+            # Each rank runs the full-K dot products for its output columns: the
+            # replicated layer's math, with a 1/tp share of its weight traffic.
+            self.fc = ColumnParallelLinear(
+                context_size, hidden_size, bias=False, gather_output=False, prefix="fc"
             )
+        else:
+            self.fc = nn.Linear(context_size, hidden_size, bias=False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -829,7 +848,9 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.in_features if isinstance(self.fc, nn.Linear) else self.fc.input_size
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,9 +860,16 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self.context_projection_sharded:
+            # Not the layer's forward: it reads the forward-wide `sp_active` flag,
+            # which a target prefill may leave set, while this input is the full row.
+            projected = tensor_model_parallel_all_gather(
+                F.linear(target_hidden, self.fc.weight), dim=-1
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +989,12 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        # A column-sharded fc loads its rows from the full matrix.
+                        expected_shape = (
+                            (int(self.fc.output_size), int(self.fc.input_size))
+                            if self.context_projection_sharded
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1264,6 +1297,9 @@ class CandidateSelector(nn.Module):
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
+    # Only the DFLASH worker projects its target context, inside the draft scope.
+    shard_context_projection = True
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         draft_config = self.draft_config
@@ -1280,6 +1316,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+
+    def project_token_shard(self, taps: torch.Tensor) -> torch.Tensor:
+        """Apply the checkpoint FC to the local token rows before their TP gather."""
+        weight = tensor_model_parallel_all_gather(self.fc.weight, dim=0)
+        return F.linear(taps, weight)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()

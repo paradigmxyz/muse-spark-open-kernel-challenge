@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _cluster_launch_config,
     norm_residual_launch_config,
 )
 
@@ -29,6 +30,20 @@ _VEC = 8
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+
+
+@cache_once
+def _runs_row_kernel() -> bool:
+    """Hopper: no cluster kernels here, but the single-CTA row kernel needs only multicast."""
+    return torch.cuda.get_device_capability()[0] == 9
+
+
+def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    """(cluster size, threads, prefetch). On Hopper the standalone norm-residual boundary runs
+    cluster size 1 with these threads, so the fused row kernel repeats its arithmetic exactly."""
+    if _supports_clusters():
+        return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    return (1, *_cluster_launch_config(hidden_size, num_tokens, 1))
 
 
 @cache_once
@@ -78,13 +93,11 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not (_supports_clusters() or _runs_row_kernel()):
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
-    except RuntimeError:
+        cluster_size, _, _ = _launch_config(hidden_size, num_tokens)
+    except (RuntimeError, ValueError):
         return False
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks
@@ -106,7 +119,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

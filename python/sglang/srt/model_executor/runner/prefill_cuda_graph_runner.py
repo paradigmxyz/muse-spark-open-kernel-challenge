@@ -740,6 +740,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.model_config.vocab_size, rows=rows
         )
 
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        capacity = getattr(
+            self.model_runner.model, "prefill_graph_output_capacity_rows", None
+        )
+        if capacity is None:
+            return super().cuda_graph_output_capacity_rows(output)
+        return capacity(self.max_num_tokens, self.capture_forward_mode)
+
     def _uses_eager_prefill_tail(self) -> bool:
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
@@ -2314,6 +2322,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,
+            dflash_context_projected=output.dflash_context_projected,
         )
 
     def _finalize_execute_output(

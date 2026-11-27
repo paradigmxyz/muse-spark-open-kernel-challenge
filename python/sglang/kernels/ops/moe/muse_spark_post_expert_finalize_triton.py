@@ -8,12 +8,14 @@ _MIN_TOKENS_FOR_FUSED = 32
 
 
 @triton.jit
-def _post_expert_norm_weighted_sum_kernel(
+def _finalize_token(
+    tok,
     x_ptr,
     w_ptr,
     s_ptr,
     out_ptr,
     ids_ptr,
+    rows_ptr,
     TOPK: tl.constexpr,
     H: tl.constexpr,
     eps,
@@ -21,10 +23,10 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    HAS_ROWS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
@@ -39,7 +41,11 @@ def _post_expert_norm_weighted_sum_kernel(
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
         if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_ROWS:
+                x_off = tl.load(rows_ptr + tok * TOPK + k).to(tl.int64) * H
+            else:
+                x_off = base
+            x = tl.load(x_ptr + x_off + offs, mask=mask, other=0.0).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -64,6 +70,92 @@ def _post_expert_norm_weighted_sum_kernel(
     tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _post_expert_norm_weighted_sum_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    ids_ptr,
+    rows_ptr,
+    TOPK: tl.constexpr,
+    H: tl.constexpr,
+    eps,
+    APPLY_NORM: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    WEIGHT_FIRST: tl.constexpr,
+    HAS_IDS: tl.constexpr,
+    HAS_ROWS: tl.constexpr,
+    ROUND_PRODUCT: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    _finalize_token(
+        tl.program_id(0),
+        x_ptr,
+        w_ptr,
+        s_ptr,
+        out_ptr,
+        ids_ptr,
+        rows_ptr,
+        TOPK,
+        H,
+        eps,
+        APPLY_NORM,
+        HAS_WEIGHT,
+        WEIGHT_FIRST,
+        HAS_IDS,
+        HAS_ROWS,
+        ROUND_PRODUCT,
+        BLOCK_H,
+    )
+
+
+@triton.jit
+def _finalize_window_kernel(
+    edges,
+    window,
+    programs,
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    ids_ptr,
+    rows_ptr,
+    TOPK: tl.constexpr,
+    H: tl.constexpr,
+    eps,
+    APPLY_NORM: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    WEIGHT_FIRST: tl.constexpr,
+    HAS_IDS: tl.constexpr,
+    HAS_ROWS: tl.constexpr,
+    ROUND_PRODUCT: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    start = tl.load(edges + window)
+    end = tl.load(edges + window + 1)
+    for tok in range(start + tl.program_id(0), end, programs):
+        _finalize_token(
+            tok,
+            x_ptr,
+            w_ptr,
+            s_ptr,
+            out_ptr,
+            ids_ptr,
+            rows_ptr,
+            TOPK,
+            H,
+            eps,
+            APPLY_NORM,
+            HAS_WEIGHT,
+            WEIGHT_FIRST,
+            HAS_IDS,
+            HAS_ROWS,
+            ROUND_PRODUCT,
+            BLOCK_H,
+        )
+
+
 def fused_post_expert_norm_weighted_sum(
     expert_output: torch.Tensor,
     topk_scores: torch.Tensor,
@@ -73,14 +165,26 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    route_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+
+    With ``route_rows``, ``expert_output`` is ``[rows, hidden]`` and route k of token t
+    reads row ``route_rows[t * topk + k]``; ``slot_expert_ids`` must mark the slots to skip.
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
+    if route_rows is None:
+        tokens, topk, hidden = x.shape
+    else:
+        if slot_expert_ids is None:
+            raise ValueError(
+                "route_rows requires slot_expert_ids to skip inactive slots"
+            )
+        tokens, topk = topk_scores.shape
+        hidden = x.shape[-1]
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
@@ -109,6 +213,7 @@ def fused_post_expert_norm_weighted_sum(
         topk_scores.contiguous(),
         out,
         slot_expert_ids.contiguous() if slot_expert_ids is not None else x,
+        route_rows.contiguous() if route_rows is not None else x,
         TOPK=topk,
         H=hidden,
         eps=eps,
@@ -116,6 +221,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
         HAS_IDS=slot_expert_ids is not None,
+        HAS_ROWS=route_rows is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
@@ -125,3 +231,47 @@ def fused_post_expert_norm_weighted_sum(
 
 
 __all__ = ["fused_post_expert_norm_weighted_sum"]
+
+
+def finalize_expert_window(
+    projected,
+    scores,
+    ids,
+    rows,
+    output,
+    edges,
+    window,
+    *,
+    norm_weight,
+    eps,
+    weight_first,
+    apply_norm,
+):
+    from sglang.kernels.ops.moe.muse_spark_nvfp4_prefill_moe import _num_programs
+
+    hidden = projected.shape[1]
+    block_h = triton.next_power_of_2(hidden)
+    programs = 4 * _num_programs(projected.device.index)
+    _finalize_window_kernel[(programs,)](
+        edges,
+        window,
+        programs,
+        projected,
+        norm_weight if norm_weight is not None else projected,
+        scores,
+        output,
+        ids,
+        rows,
+        TOPK=ids.shape[1],
+        H=hidden,
+        eps=eps,
+        APPLY_NORM=apply_norm,
+        HAS_WEIGHT=norm_weight is not None,
+        WEIGHT_FIRST=weight_first,
+        HAS_IDS=True,
+        HAS_ROWS=True,
+        ROUND_PRODUCT=False,
+        BLOCK_H=block_h,
+        num_warps=8 if block_h >= 4096 else 4,
+        num_stages=2,
+    )

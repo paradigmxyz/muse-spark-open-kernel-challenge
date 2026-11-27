@@ -292,6 +292,10 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # DFlash's private prefill context contains the FC result when token shards
+    # were projected inside the target. Other capture consumers retain raw taps.
+    dflash_context_projected: bool = False
+
     def finalize_input_logprobs(self) -> None:
         if self.input_logprobs_copy_done is None:
             return
@@ -544,6 +548,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+        projected_dflash_context: bool = False,
     ) -> LogitsProcessorOutput:
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
@@ -558,6 +563,34 @@ class LogitsProcessor(nn.Module):
         # DLLM / common dispatch so all three LM-head paths are skipped.
         if _autotune_run_lm_head is False:
             return LogitsProcessorOutput(next_token_logits=None)
+
+        # DFlash already owns the projected context for every prompt token.
+        # The target head consumes only the final hidden row of each request.
+        if (
+            projected_dflash_context
+            and input_ids is not None
+            and layernorm_sp.runs_sp(logits_metadata.forward_mode)
+            and logits_metadata.capture_hidden_mode.is_full()
+            and isinstance(aux_hidden_states, torch.Tensor)
+            and hidden_states_before_norm is None
+            and self.expected_aux_hidden_states is None
+            and not self.keep_last_hidden_states
+            and not logits_metadata.extend_return_logprob
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and multi_item_delimiter_indices is None
+            and token_indices_to_pool is None
+            and logits_metadata.extend_seq_lens is not None
+            and 0 < logits_metadata.extend_seq_lens.numel() * 4 < hidden_states.shape[0]
+        ):
+            last_rows = layernorm_sp.sp_gather_last_rows(
+                hidden_states, logits_metadata.extend_seq_lens, input_ids.shape[0]
+            )
+            get_forward().set("sp_active", False)
+            return LogitsProcessorOutput(
+                next_token_logits=self._get_logits(last_rows, lm_head, logits_metadata),
+                hidden_states=aux_hidden_states,
+                mm_input_embeds=logits_metadata.mm_input_embeds,
+            )
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
@@ -760,9 +793,16 @@ class LogitsProcessor(nn.Module):
             input_logprob_indices_pt = 0
             input_logprob_indices = []
             pt, pruned_states_list, pruned_states_before_norm_list = 0, [], []
+            first_row, contiguous_rows = None, True
             is_packed_aux_hidden_states = isinstance(aux_hidden_states, torch.Tensor)
             aux_pruned_states_lists = None
-            if aux_hidden_states is not None:
+            # Only LAST capture reads the pruned taps; FULL capture stores the
+            # unpruned ones. Under FULL (DFLASH) the pruned rows are every prompt
+            # token, so building them would copy the whole draft context once more.
+            if (
+                aux_hidden_states is not None
+                and logits_metadata.capture_hidden_mode.is_last()
+            ):
                 aux_pruned_states_lists = (
                     []
                     if is_packed_aux_hidden_states
@@ -785,6 +825,10 @@ class LogitsProcessor(nn.Module):
                 # We always need at least 1 token to sample because that's required
                 # by a caller.
                 assert extend_len > start_len
+                if idx == 0:
+                    first_row = start_len
+                elif start_len != 0:
+                    contiguous_rows = False
                 pruned_states_list.append(
                     hidden_states[pt + start_len : pt + extend_len]
                 )
@@ -816,7 +860,15 @@ class LogitsProcessor(nn.Module):
                 )
                 input_logprob_indices_pt += extend_len - start_len
 
-            pruned_states = torch.cat(pruned_states_list)
+            if (
+                contiguous_rows
+                and first_row is not None
+                and first_row >= 0
+                and hidden_states.is_contiguous()
+            ):
+                pruned_states = hidden_states[first_row:pt]
+            else:
+                pruned_states = torch.cat(pruned_states_list)
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = torch.cat(pruned_states_before_norm_list)
             if aux_pruned_states_lists is not None:

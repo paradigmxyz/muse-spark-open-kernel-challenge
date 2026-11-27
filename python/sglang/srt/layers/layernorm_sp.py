@@ -143,6 +143,24 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_gather_last_rows(hidden_states, extend_lens, num_tokens):
+    """Gather the final row of each request from a contiguous token partition."""
+    group = get_parallel().tp_group
+    rows = torch.cumsum(extend_lens, dim=0) - 1
+    # A padded empty prefix has the same -1 index as the full-gather path.
+    rows = torch.where(rows < 0, rows + num_tokens, rows)
+    if group.world_size == 1:
+        return hidden_states[:num_tokens].index_select(0, rows)
+    shard = hidden_states.shape[0]
+    local_rows = hidden_states.index_select(0, rows % shard)
+    batch = rows.numel()
+    gathered = local_rows.new_empty((group.world_size * batch, *local_rows.shape[1:]))
+    group.all_gather_into_tensor(gathered, local_rows)
+    owner = torch.div(rows, shard, rounding_mode="floor")
+    selected = owner * batch + torch.arange(batch, device=rows.device)
+    return gathered.index_select(0, selected)
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -188,11 +206,15 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    path. Both require an unquantized, bias-free bf16/fp16 linear. Muse on
+    Hopper marks its participants ``_sp_unfused``: the CUTLASS collectives are
+    Blackwell kernels, so those linears keep the plain all-gather /
+    reduce-scatter. The decision depends only on static layer properties and is
+    identical across TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_unfused", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
@@ -201,6 +223,40 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+def _exchange_projection_eligible(linear, x, bias, tokens, *, column):
+    if not getattr(linear, "_sp_exchange_attention", False) or bias is not None:
+        return False
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    group = get_parallel().tp_group
+    weight = linear.weight
+    if (
+        type(linear.quant_method) is not UnquantizedLinearMethod
+        or linear.tp_group is None
+        or getattr(linear.tp_group, "ranks", None) != group.ranks
+        or group.world_size not in (2, 4, 8)
+        or not x.is_cuda
+        or x.device != weight.device
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or x.ndim != 2
+        or weight.ndim != 2
+        or x.shape[1] != weight.shape[1]
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
+        or tokens < 8192
+    ):
+        return False
+    # Common BF16 byte and link factors cancel. Include both the live weight gather
+    # and the projected/input rows exchanged, with headroom for local reduction.
+    out_features, in_features = weight.shape
+    full_width = in_features if column else out_features
+    exchanged_width = out_features if column else in_features
+    cost = group.world_size * out_features * in_features + tokens * exchanged_width
+    return 100 * cost <= (85 if column else 55) * tokens * full_width
 
 
 def column_parallel_g_matmul(
@@ -214,6 +270,13 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    group = get_parallel().tp_group
+    if _exchange_projection_eligible(
+        linear, input_parallel, bias, group.world_size * input_parallel.shape[0], column=True
+    ):
+        from sglang.kernels.ops.communication.sequence_shard_projection import project_input_shard
+
+        return project_input_shard(group, input_parallel, linear.weight)[:num_tokens]
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -256,6 +319,10 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    if _exchange_projection_eligible(linear, x, bias, padded, column=False):
+        from sglang.kernels.ops.communication.sequence_shard_projection import project_output_shard
+
+        return project_output_shard(get_parallel().tp_group, x, linear.weight)
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
