@@ -71,6 +71,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -793,7 +794,7 @@ class MuseSpark1xMoE(nn.Module):
             # Measured to help up to 128 tokens (decode c<=128); untested above.
             and hidden_states.shape[0] <= 128
             and not sp_active
-            and not getattr(self.experts, "use_marlin", False)
+            and not getattr(self.experts, "use_w4a16", False)
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
@@ -858,9 +859,33 @@ class MuseSpark1xMoE(nn.Module):
                 )
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
         if getattr(get_forward(), "sp_active", False):
+            if self.sp_dispatcher is None and not self.use_megamoe:
+                return self._forward_sp_gathered_experts(
+                    expert_input, topk_scores, topk_ids
+                )
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
             )
+        return self._run_local_experts(
+            expert_input,
+            topk_scores,
+            topk_ids,
+            prepared_input=prepared_input,
+            packed_topk_ids=packed_topk_ids,
+            ar_workspace=ar_workspace,
+        )
+
+    def _run_local_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        prepared_input=None,
+        packed_topk_ids: Optional[torch.Tensor] = None,
+        ar_workspace=None,
+    ) -> torch.Tensor:
+        """This rank's experts over every row; [M, expert_hidden] partial sums."""
         if self.nvfp4_checkpoint:
             output = self.experts(
                 expert_input,
@@ -884,6 +909,33 @@ class MuseSpark1xMoE(nn.Module):
                 ar_workspace=ar_workspace,
             )
         return output
+
+    def _forward_sp_gathered_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """SP experts without an A2A dispatcher (e.g. Marlin on Hopper).
+
+        All-gather the padded row shards, run this rank's experts over every row
+        as the TP path does, and reduce-scatter the partial sums back to row
+        shards: the same bytes as the TP all-reduce, while the pre/post expert
+        projections and the router stay on this rank's rows.
+        """
+        tp_group = get_parallel().tp_group
+        gathered = []
+        for shard in (expert_input, topk_scores, topk_ids):
+            shard = shard.contiguous()
+            full = shard.new_empty(
+                (shard.shape[0] * tp_group.world_size, *shard.shape[1:])
+            )
+            tp_group.all_gather_into_tensor(full, shard)
+            gathered.append(full)
+        output = self._run_local_experts(*gathered)
+        local = output.new_empty((expert_input.shape[0], *output.shape[1:]))
+        tp_group.reduce_scatter_tensor(local, output.contiguous())
+        return local
 
     def _forward_sp_experts(
         self,
@@ -1161,15 +1213,23 @@ class MuseSpark1xModel(nn.Module):
         if layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            # The CUTLASS SP kernels are Blackwell-only; elsewhere Muse uses
+            # the unfused collective + GEMM path.
+            use_cutlass_sp = get_device_capability()[0] == 10
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
+                    linear._sp_use_cutlass = use_cutlass_sp
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
-                get_parallel(), "enable_megamoe_for_layernorm_sp", False
+            # Without FlashInfer A2A the experts all-gather their SP shards.
+            if (
+                moe_layers
+                and get_moe_a2a_backend().is_flashinfer()
+                and not getattr(
+                    get_parallel(), "enable_megamoe_for_layernorm_sp", False
+                )
             ):
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
                     FlashinferDispatcher,

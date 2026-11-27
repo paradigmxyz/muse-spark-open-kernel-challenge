@@ -11,6 +11,7 @@ from sglang.srt.eplb.lplb_solver import (
     clear_global_lplb_solvers,
     set_global_lplb_solver,
 )
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.topk import (
     TopK,
@@ -26,6 +27,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+
+
+def tune_moe_launch(*, model) -> None:
+    """Let the Humming expert layers time their decode-size launches. Runs after
+    the weights are loaded and before any CUDA graph is captured."""
+    if not get_moe_runner_backend().is_humming():
+        return
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+    from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+        tune_indexed_launch,
+    )
+
+    layers = [
+        module
+        for module in model.modules()
+        # Only layers whose weights are already in Humming's layout.
+        if isinstance(module, MuseSpark1xFp4Experts)
+        and module.use_humming
+        and "w13_weight" in module._parameters
+    ]
+    if layers:
+        tune_indexed_launch(layers=layers)
 
 
 def prepare_moe_topk(*, model, model_config: ModelConfig) -> None:

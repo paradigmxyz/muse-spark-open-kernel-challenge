@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
     rebuild_compact_draft_req_to_token_func,
 )
+from sglang.kernels.ops.speculative.prompt_lookup import apply_prompt_lookup
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
     _prepare_dflash_draft_block_unchecked,
@@ -109,6 +110,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
 )
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils.common import is_pin_memory_available
 
 _is_npu = is_npu()
 
@@ -581,6 +583,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
+        self._prompt_lookup_min_match = int(
+            get_spec().speculative_dflash_prompt_lookup_min_match
+        )
+        # [req_pool_size, max_context_len] int32 token ids, laid out like req_to_token.
+        self._prompt_lookup_history: Optional[torch.Tensor] = None
+        # req_pool_idx -> rid whose prompt the history row holds.
+        self._prompt_lookup_rids: dict = {}
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
         )
@@ -2333,6 +2342,42 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _prompt_lookup_buffer(self) -> torch.Tensor:
+        if self._prompt_lookup_history is None:
+            req_to_token = self.target_worker.model_runner.req_to_token_pool.req_to_token
+            self._prompt_lookup_history = torch.zeros(
+                req_to_token.shape, dtype=torch.int32, device=self.device
+            )
+        return self._prompt_lookup_history
+
+    def _prompt_lookup_rows_owned(self, batch: ScheduleBatch) -> bool:
+        # A row is only read once this request's own prefill wrote it, so a
+        # reused slot never proposes another request's tokens (e.g. a PD decode
+        # worker that receives KV without running the prefill here).
+        rids = self._prompt_lookup_rids
+        return all(rids.get(req.kv.req_pool_idx) == req.rid for req in batch.reqs)
+
+    def _record_prompt_lookup_prompts(self, batch: ScheduleBatch) -> None:
+        """Copy each extended request's prompt tokens into its history row."""
+        history = self._prompt_lookup_buffer()
+        max_len = history.shape[1]
+        pin = is_pin_memory_available(self.device)
+        for req, prefix_len, extend_len in zip(
+            batch.reqs, batch.prefix_lens, batch.extend_lens
+        ):
+            slot = req.kv.req_pool_idx
+            # A later chunk of the same request only adds its own tokens.
+            start = prefix_len if self._prompt_lookup_rids.get(slot) == req.rid else 0
+            fill_ids = req.full_untruncated_fill_ids
+            end = min(prefix_len + extend_len, max_len, len(fill_ids))
+            self._prompt_lookup_rids[slot] = req.rid
+            if end <= start:
+                continue
+            ids = torch.frombuffer(fill_ids[start:end], dtype=torch.int64)
+            host = torch.empty(end - start, dtype=torch.int32, pin_memory=pin)
+            host.copy_(ids)
+            history[slot, start:end].copy_(host, non_blocking=pin)
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2414,6 +2459,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+
+            if self._prompt_lookup_min_match > 0:
+                self._record_prompt_lookup_prompts(batch)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2858,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup_min_match > 0:
+            # Greedy verify accepts any point-mass draft, so swapping in the
+            # request's own continuation changes acceptance, never the output.
+            apply_prompt_lookup(
+                history=self._prompt_lookup_buffer(),
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                min_match=self._prompt_lookup_min_match,
+                replace=(
+                    _is_all_greedy(batch.sampling_info)
+                    and self._selector_sample is None
+                    and not batch.has_grammar
+                    and self._prompt_lookup_rows_owned(batch)
+                ),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
