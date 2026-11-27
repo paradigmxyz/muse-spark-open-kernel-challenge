@@ -4,6 +4,7 @@ import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
@@ -18,6 +19,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
@@ -59,6 +61,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -108,7 +111,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import async_h2d, get_bool_env_var, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
 
@@ -614,6 +617,76 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._shard_context_fc = self._can_shard_context_fc()
+        self._prompt_lookup_enabled = supports_gpu_triton and get_bool_env_var(
+            "SGLANG_DFLASH_PROMPT_LOOKUP", "true"
+        )
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
+
+    def _can_shard_context_fc(self) -> bool:
+        from sglang.srt.models.dflash import DFlashDraftModel
+
+        draft_model = self.draft_model
+        tp_size = int(get_parallel().tp_group.world_size)
+        return (
+            get_bool_env_var("SGLANG_DFLASH_SHARD_CONTEXT_FC", "true")
+            and tp_size > 1
+            and self.draft_parallel_layout.tp_group is None
+            and not draft_model.quantizable
+            and type(draft_model).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+            and draft_model.fc.out_features % tp_size == 0
+        )
+
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """fc is a replicated nn.Linear with K = num_context_features * hidden, so
+        each rank reads only its output columns and gathers the rows."""
+        draft_model = self.draft_model
+        if not self._shard_context_fc:
+            return draft_model.project_target_hidden(target_hidden)
+        tp_group = get_parallel().tp_group
+        shard_width = draft_model.fc.out_features // tp_group.world_size
+        weight_shard = draft_model.fc.weight.narrow(
+            0, tp_group.rank_in_group * shard_width, shard_width
+        )
+        projected = tensor_model_parallel_all_gather(
+            F.linear(target_hidden, weight_shard), dim=-1
+        )
+        return draft_model.hidden_norm(projected)
+
+    def _ensure_prompt_lookup(self) -> DFlashPromptLookup:
+        if self._prompt_lookup is None:
+            req_to_token = self.model_runner.req_to_token_pool.req_to_token
+            self._prompt_lookup = DFlashPromptLookup(
+                num_rows=int(req_to_token.shape[0]),
+                max_seq_len=int(req_to_token.shape[1]),
+                block_size=int(self.block_size),
+                vocab_size=int(self.model_runner.model_config.vocab_size),
+                device=req_to_token.device,
+            )
+        return self._prompt_lookup
+
+    def _record_prompt_lookup_prefill(
+        self,
+        *,
+        batch: ScheduleBatch,
+        extend_lens: torch.Tensor,
+        positions: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+    ) -> None:
+        # A row that misses tokens only loses lookup hits; verify stays exact.
+        if batch.input_ids is None or batch.input_ids.numel() != positions.numel():
+            return
+        self._ensure_prompt_lookup().record_prefill(
+            reqs=batch.reqs,
+            prefix_lens=batch.prefix_lens,
+            req_pool_indices=batch.req_pool_indices,
+            extend_lens=extend_lens,
+            input_ids=batch.input_ids,
+            positions=positions,
+            seq_lens=batch.seq_lens,
+            bonus_tokens=bonus_tokens,
+        )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1926,7 +1999,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2223,10 +2296,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         else:
+            # deferred_argmax selects from gathered maxima, identical on every rank.
+            needs_tp_sync = target_predict is None
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if needs_tp_sync:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2411,6 +2487,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+            if self._prompt_lookup_enabled:
+                self._record_prompt_lookup_prefill(
+                    batch=batch,
+                    extend_lens=ctx_lens,
+                    positions=positions,
+                    bonus_tokens=next_token_ids,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2810,6 +2893,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Sampled verify needs the q each proposal was drawn from; only greedy
+        # verify is indifferent to where a proposal came from.
+        if (
+            self._prompt_lookup is not None
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+        ):
+            self._prompt_lookup.splice(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2971,6 +3066,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+            )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states

@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.local_attention import (
 )
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.muse_spark import muse_attn_verify
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
@@ -1405,6 +1406,52 @@ class FlashAttentionBackend(AttentionBackend):
             )
         return key_cache, value_cache
 
+    def _muse_verify_applies(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        max_seqlen_q,
+        kwargs: dict,
+        is_swa_layer: bool,
+        plain: bool,
+        out: Optional[torch.Tensor],
+    ) -> bool:
+        """Verify blocks over a contiguous FP8 cache with nothing but (optional) scalar descales."""
+        if not (
+            plain
+            and forward_batch.forward_mode.is_target_verify()
+            and self.fa_impl_ver == 3
+            and not self.use_mla
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and key_cache.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.float8_e4m3fn
+            and key_cache.is_contiguous()
+            and set(kwargs) <= {"k_descale", "v_descale"}
+            and isinstance(max_seqlen_q, int)
+            and page_table.dim() == 2
+            and q.shape[0] == page_table.shape[0] * max_seqlen_q
+            and (out is None or (out.is_contiguous() and out.dtype == torch.bfloat16))
+        ):
+            return False
+        if layer.k_scale is not None and (
+            layer.k_scale.numel() != 1 or layer.v_scale.numel() != 1
+        ):
+            return False
+        return muse_attn_verify.supported(
+            q_len=max_seqlen_q,
+            batch=page_table.shape[0],
+            window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+            head_dim=layer.head_dim,
+            num_q_heads=layer.tp_q_head_num,
+            num_kv_heads=layer.tp_k_head_num,
+            page_size=key_cache.shape[1],
+        )
+
     def prepare_paged_mha_query(
         self,
         q: torch.Tensor,
@@ -1729,6 +1776,31 @@ class FlashAttentionBackend(AttentionBackend):
                     self.device,
                     _fa_cp_attn,
                     attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
+                )
+            elif self._muse_verify_applies(
+                layer=layer,
+                forward_batch=forward_batch,
+                q=q,
+                key_cache=key_cache,
+                page_table=page_table,
+                max_seqlen_q=max_seqlen_q,
+                kwargs=kwargs,
+                is_swa_layer=is_swa_layer,
+                plain=not (use_cascade_attn or use_local_attn or return_lse),
+                out=_fa_out,
+            ):
+                result = muse_attn_verify.attend(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    q_len=max_seqlen_q,
+                    window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+                    sm_scale=layer.scaling,
+                    k_scale=layer.k_scale,
+                    v_scale=layer.v_scale,
+                    out=_fa_out,
                 )
             elif self.fa_skip_kv_cache:
                 # Embedding mode: skip KV cache read and use raw K/V tensors
