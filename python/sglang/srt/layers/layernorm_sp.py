@@ -17,8 +17,8 @@ Under pure tensor parallelism the row-parallel ``all_reduce`` is algebraically a
 ``reduce_scatter`` (g-bar) followed by an ``all_gather`` (g). Splitting it that
 way lets the LayerNorm / residual regions run on sequence-sharded activations --
 each rank holds 1/tp of the tokens -- which cuts the transient activation memory
-of long-context prefill with no extra communication volume (all_reduce and
-reduce_scatter+all_gather move the same bytes).
+of long-context prefill. Muse Spark with Marlin keeps the ordinary all-reduces
+and slices the reduced outputs. It also gathers expert inputs and routes.
 
 Everything SP lives here so the feature stays decoupled from model code and from
 ``dp_attention.py``:
@@ -128,6 +128,18 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
+def sp_local_shard(full: torch.Tensor) -> torch.Tensor:
+    """Take this TP rank's rows after an ordinary full-sequence reduction."""
+    group = get_parallel().tp_group
+    rows = ceil_align(full.shape[0], group.world_size) // group.world_size
+    start = group.rank_in_group * rows
+    shard = full[start : start + rows]
+    # Pad only the local shard. Some ranks can have zero real rows.
+    if shard.shape[0] < rows:
+        return torch.nn.functional.pad(shard, (0, 0, 0, rows - shard.shape[0]))
+    return shard.contiguous()
+
+
 def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
     """g: all-gather the per-rank shards back to the full sequence along dim 0,
     then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
@@ -187,10 +199,13 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark with Marlin selects the plain collectives; its other SP paths
+    select CUTLASS. Other models keep the Torch symmetric-memory path. Both
+    fused paths require an unquantized, bias-free bf16/fp16 linear. The
+    decision depends only on static layer properties shared by the TP ranks.
     """
+    if getattr(linear, "_sp_use_plain_collectives", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

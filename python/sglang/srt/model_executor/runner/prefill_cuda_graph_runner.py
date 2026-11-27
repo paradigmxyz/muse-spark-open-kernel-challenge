@@ -351,7 +351,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self._qwen_bcg_hc_sidechannel = qwen_bcg and not model_runner.is_draft_worker
         self._qwen_bcg_mtp_draft = qwen_bcg and model_runner.is_draft_worker
+        # A FULL graph replays the EXTEND body, then runs a MIXED eager tail.
+        # LayerNorm SP would leave that tail holding ungathered sequence shards.
         self.prefer_eager_mixed_prefill = (
+            self.prefill_backend_name == Backend.FULL
+            and not model_runner.is_draft_worker
+            and get_flags().sp.enabled
+        ) or (
             self.prefill_backend_name == Backend.BREAKABLE
             and get_parallel().attn_dp_enabled
             and getattr(
