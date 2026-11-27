@@ -73,6 +73,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,7 +82,27 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if out is None and x.is_cuda and x.dtype == torch.bfloat16:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        try:
+            group = parallel.tp_group
+        except RuntimeError:
+            group = None
+        large = getattr(getattr(group, "ca_comm", None), "_large_multicast", None)
+        if large is not None:
+            out = large.output(tokens, hidden, x.dtype)
+    caller_output = out is not None
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    elif (
+        out.shape != (tokens, hidden)
+        or out.dtype != x.dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Invalid caller-owned finalize output")
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
@@ -100,7 +121,8 @@ def fused_post_expert_norm_weighted_sum(
         else:
             y = y.float()
         y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
+        result = y.sum(dim=1).to(x.dtype)
+        return out.copy_(result) if caller_output else result
 
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](

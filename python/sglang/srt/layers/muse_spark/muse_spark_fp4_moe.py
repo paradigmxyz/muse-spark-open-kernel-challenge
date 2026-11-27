@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -195,6 +196,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._marlin_weight_overlap = envs.SGLANG_ENABLE_MARLIN_MOE_WEIGHT_OVERLAP.get()
+        self._route_tile_decode = False
+        self._wgmma_prefill = False
+        if self.use_marlin and capability is not None:
+            from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_decode import (
+                decode_experts_enabled,
+            )
+            from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+                prefill_experts_enabled,
+            )
+
+            self._route_tile_decode = decode_experts_enabled(self, hidden_size, top_k)
+            self._wgmma_prefill = prefill_experts_enabled(self, hidden_size)
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -543,6 +557,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        output_allocator = getattr(self, "_large_ar_output", None)
+        output = (
+            output_allocator(
+                hidden_states.shape[0], self.hidden_size, hidden_states.dtype
+            )
+            if output_allocator is not None
+            else None
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -551,6 +573,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=output,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -646,6 +669,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if hidden_states.shape[0] > 256:
+                if self._wgmma_prefill:
+                    from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+                        prefill_experts_forward,
+                        prefill_experts_supported,
+                    )
+
+                    if prefill_experts_supported(
+                        self,
+                        hidden_states,
+                        topk_ids,
+                        post_expert_norm,
+                        prepared_input,
+                        ar_workspace,
+                    ):
+                        return prefill_experts_forward(
+                            self,
+                            hidden_states,
+                            topk_scores,
+                            topk_ids,
+                            post_expert_norm,
+                            pre_expert_norm=pre_expert_norm,
+                        )
+            elif self._route_tile_decode:
+                from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_decode import (
+                    decode_experts_forward,
+                )
+
+                return decode_experts_forward(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm=pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

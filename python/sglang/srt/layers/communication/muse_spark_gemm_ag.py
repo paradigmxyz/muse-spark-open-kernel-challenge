@@ -18,11 +18,15 @@ from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
 )
+from sglang.kernels.ops.gemm.decode_projection import decode_dense
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+
+_decode_projection_kernel = envs.SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL.get()
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -53,7 +57,12 @@ def gemm_local(
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    if _decode_projection_kernel:
+        output = decode_dense(x, w_slice, None)
+        if output is not None:
+            return output
+    return bf16_gemm_dispatch(x, w_slice, None)
 
 
 def gemm_ag(
