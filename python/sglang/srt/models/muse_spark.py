@@ -53,7 +53,11 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
+    prefill_row_projection,
+    prefill_row_projection_supported,
     reserve_projection_workspace,
+    small_projection,
+    small_projection_supported,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -221,28 +225,30 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        self._split2_weight = None
         self._split2_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
-        w = self.weight.data
-        key = (w.data_ptr(), w.shape, w._version)
+        w = self.weight
+        # Keep the parameter's version counter: .data hides in-place weight
+        # updates and could leave the packed router stale after a reload.
+        key = (w.data_ptr(), w.shape, w.dtype, w.device, w._version)
         if self._split2_key == key:
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        # Share the input read and GEMM launch while retaining separate FP32
+        # accumulators for the high and low BF16 components.
+        self._split2_weight = torch.cat((hi, lo)).t().contiguous()
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        acc = torch.mm(x, self._split2_weight, out_dtype=torch.float32)
+        hi, lo = acc.chunk(2, dim=-1)
+        return hi + lo
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -609,6 +615,22 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        if (
+            self.pre_expert_proj is not None
+            and self.tp_size in (4, 8)
+            and getattr(self.experts, "use_marlin", False)
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+        ):
+            # This shared group workspace grows only on the first layer.
+            # Reserve before any forward, workspace binding or graph capture.
+            reserve_projection_workspace(
+                parallel.tp_group.ca_comm,
+                max(self.expert_hidden_size, self.hidden_size),
+            )
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -735,8 +757,38 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if self._can_shard_prefill_row_projection(output, self.post_expert_proj.weight):
+                return prefill_row_projection(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
+            if self._can_shard_small_projection(output, self.post_expert_proj.weight):
+                return small_projection(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
+
+    def _can_shard_prefill_row_projection(self, x, weight) -> bool:
+        parallel = get_parallel()
+        return (
+            getattr(self.experts, "use_marlin", False)
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and not getattr(get_forward(), "sp_active", False)
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and prefill_row_projection_supported(parallel.tp_group, x, weight)
+        )
+
+    def _can_shard_small_projection(self, x, weight) -> bool:
+        parallel = get_parallel()
+        return (
+            getattr(self.experts, "use_marlin", False)
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and not getattr(get_forward(), "sp_active", False)
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and small_projection_supported(parallel.tp_group, x, weight)
+        )
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -815,6 +867,18 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif self._can_shard_prefill_row_projection(
+                hidden_states, self.pre_expert_proj.weight
+            ):
+                expert_input = prefill_row_projection(
+                    get_parallel().tp_group, hidden_states, self.pre_expert_proj.weight
+                )
+            elif self._can_shard_small_projection(
+                hidden_states, self.pre_expert_proj.weight
+            ):
+                expert_input = small_projection(
+                    get_parallel().tp_group, hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None

@@ -28,6 +28,9 @@ def _moe_align_small_numel_kernel(
     num_experts,  # E + 1 (the "+1 offset" convention's bucket count)
     block_size,
     numel,
+    expert_map_ptr,
+    local_ids_ptr,
+    HAS_EXPERT_MAP: tl.constexpr,
     NP: tl.constexpr,  # power-of-2 >= numel
     NB: tl.constexpr,  # power-of-2 >= max blocks used
     USE_GDC: tl.constexpr = False,
@@ -60,6 +63,11 @@ def _moe_align_small_numel_kernel(
     offs_p = tl.arange(0, NP)
     mask_p = offs_p < numel
     ids = tl.load(topk_ids_ptr + offs_p, mask=mask_p, other=-2)
+    if HAS_EXPERT_MAP:
+        ids = tl.load(
+            expert_map_ptr + tl.maximum(ids, 0), mask=mask_p & (ids >= 0), other=-1
+        )
+        tl.store(local_ids_ptr + offs_p, ids.to(tl.int32), mask=mask_p)
     # Padded lanes get an out-of-range bucket and are masked out everywhere.
     bucket = tl.where(mask_p, (ids + 1).to(tl.int32), num_experts)
 
@@ -126,6 +134,8 @@ def moe_align_small_numel(
     num_tokens_post_pad: torch.Tensor,
     *,
     write_inactive_prefix_count: bool = False,
+    expert_map: torch.Tensor | None = None,
+    local_topk_ids: torch.Tensor | None = None,
 ) -> None:
     """Align and sort expert token ids into block-padded buffers, in one launch.
 
@@ -133,11 +143,19 @@ def moe_align_small_numel(
     (minus its ``cumsum_buffer``, which a single CTA does not need):
     ``num_experts`` is the bucket count ``E + 1`` under the "+1 offset"
     convention, and the three output buffers are written in place.
+    With expert_map, map global IDs and publish local_topk_ids in the same
+    launch. Negative IDs remain inactive; original route slots are preserved.
 
     Callers gate on ``topk_ids.numel() <= SMALL_NUMEL_LIMIT``; the kernel stays
     correct above it, but its pairwise tensors spill and it stops being faster
     than the two-kernel path.
     """
+    if expert_map is not None:
+        assert topk_ids.is_contiguous() and expert_map.is_contiguous()
+        assert local_topk_ids is not None
+        assert local_topk_ids.shape == topk_ids.shape
+        assert local_topk_ids.dtype == torch.int32 and local_topk_ids.is_contiguous()
+        assert local_topk_ids.device == topk_ids.device == expert_map.device
     if write_inactive_prefix_count:
         assert num_tokens_post_pad.shape == (2,)
         assert num_tokens_post_pad.dtype == torch.int32
@@ -154,6 +172,9 @@ def moe_align_small_numel(
         num_experts,
         block_size,
         numel,
+        expert_map if expert_map is not None else topk_ids,
+        local_topk_ids if local_topk_ids is not None else topk_ids,
+        HAS_EXPERT_MAP=expert_map is not None,
         NP=triton.next_power_of_2(max(numel, 2)),
         NB=triton.next_power_of_2(max(expert_ids.numel(), 2)),
         WRITE_INACTIVE_PREFIX_COUNT=write_inactive_prefix_count,

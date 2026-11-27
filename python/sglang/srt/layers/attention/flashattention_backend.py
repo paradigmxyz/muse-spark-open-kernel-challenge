@@ -407,9 +407,10 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q,
+        max_seq_len_q=1,
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for causal full attention.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -421,7 +422,7 @@ class FlashAttentionBackend(AttentionBackend):
         # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seq_len_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -433,6 +434,25 @@ class FlashAttentionBackend(AttentionBackend):
             causal=True,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
+        )
+
+    def _compute_verify_scheduler_metadata(self, metadata, batch_size):
+        # Local and distributed attention can change the effective geometry.
+        # Retain their per-layer scheduler path.
+        if (
+            self.local_attn_builder is not None
+            or self._kv_shard_pool is not None
+            or self.topk > 1
+        ):
+            return None
+        return self._compute_scheduler_metadata(
+            batch_size,
+            # FA3 derives its maximum K extent from this same paged-table
+            # capacity. A shorter live host bound can change metadata shape.
+            metadata.page_table.shape[1] * self.page_size,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            max_seq_len_q=metadata.max_seq_len_q,
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -719,6 +739,17 @@ class FlashAttentionBackend(AttentionBackend):
                         self._sched_meta_buf[:n] = sched
                         self._sched_meta_buf[n:] = 0
                         metadata.scheduler_metadata = self._sched_meta_buf[:n]
+
+            if forward_mode.is_target_verify() and self.topk <= 1:
+                metadata = self.target_verify_metadata[bs]
+                if self._verify_sched_meta_buf is not None:
+                    sched = self._compute_verify_scheduler_metadata(metadata, bs)
+                    if sched is not None:
+                        n = sched.numel()
+                        assert n <= self._verify_sched_meta_buf.numel()
+                        self._verify_sched_meta_buf[:n].copy_(sched)
+                        self._verify_sched_meta_buf[n:].zero_()
+                        metadata.scheduler_metadata = self._verify_sched_meta_buf[:n]
 
             if forward_mode.is_draft_extend_v2():
                 # CUDA graph bakes max_seq_len_q as a constant. replay() sets it to
@@ -1368,6 +1399,12 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        # The page table must already have been converted to pages, so
+        # scheduler capacity matches the table passed to FA3 exactly.
+        if forward_batch.forward_mode.is_target_verify() and self.topk <= 1:
+            metadata.scheduler_metadata = self._compute_verify_scheduler_metadata(
+                metadata, batch_size
+            )
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1786,6 +1823,29 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                # Only reuse a scheduler for exactly the geometry it describes.
+                # SWA, cross/local attention and custom masks retain stock paths.
+                sched_meta = None
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and self.topk <= 1
+                    and metadata.scheduler_metadata is not None
+                    and causal
+                    and not is_swa_layer
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and sinks is None
+                    and score_mod is None
+                    and rel_bias is None
+                    and metadata.image_token_ranges is None
+                    and q.dtype == self.kv_cache_dtype
+                    and layer.tp_q_head_num == self.num_attention_heads
+                    and layer.tp_k_head_num == self.num_kv_heads
+                    and layer.head_dim == self.head_dim
+                    and layer.v_head_dim == self.head_dim
+                    and bool(layer.logit_cap > 0) == self.has_softcap
+                ):
+                    sched_meta = metadata.scheduler_metadata
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1794,6 +1854,7 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                    scheduler_metadata=sched_meta,
                     max_seqlen_q=max_seqlen_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
@@ -2457,8 +2518,14 @@ class FlashAttentionBackend(AttentionBackend):
             self._sched_meta_buf = torch.zeros(
                 1 + b_rounded * 4, dtype=torch.int32, device=self.device
             )
+            # Verify has max_seqlen_q > 1 and needs four rounded vectors.
+            # Keep its storage separate from decode's captured views.
+            self._verify_sched_meta_buf = torch.zeros(
+                1 + b_rounded * 4, dtype=torch.int32, device=self.device
+            )
         else:
             self._sched_meta_buf = None
+            self._verify_sched_meta_buf = None
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
@@ -3185,12 +3252,18 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_lens = seq_lens
                     verify_delta = self.speculative_num_draft_tokens
 
-                # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # Both attention and its scheduler use the page-table capacity;
+                # live lengths remain device data and need no host maximum.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                if metadata.scheduler_metadata is not None:
+                    sched = self._compute_verify_scheduler_metadata(metadata, bs)
+                    if sched is not None:
+                        n = sched.numel()
+                        assert n == metadata.scheduler_metadata.numel()
+                        self._verify_sched_meta_buf[:n].copy_(sched)
+                        self._verify_sched_meta_buf[n:].zero_()
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens
