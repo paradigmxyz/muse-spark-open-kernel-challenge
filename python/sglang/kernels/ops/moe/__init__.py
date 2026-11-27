@@ -257,6 +257,18 @@ register_kernel(
     )
 )
 
+# Single-CTA align for expert-parallel Marlin and Humming: maps global ids
+# through the expert map and drops non-local routes instead of sorting them
+# into blocks of expert -1.
+register_kernel(
+    KernelSpec(
+        op="moe.moe_align_ep_local",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_align_ep_local:moe_align_ep_local",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # One gather for a quantized activation and its group scales: replaces the pair
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.

@@ -11,6 +11,9 @@ from sglang.srt.runtime_context import attn_dp_enabled_of
 
 logger = logging.getLogger(__name__)
 
+# Muse Spark MoE runners that execute NVFP4 experts as W4A16 GEMMs before SM100.
+_MUSE_SP_W4A16_RUNNER_BACKENDS = ("marlin", "humming")
+
 
 def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """Validate --enable-layernorm-sp against the resolved parallelism config.
@@ -98,7 +101,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -153,22 +156,11 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
-            if moe_a2a_backend not in ("none", "flashinfer"):
-                raise ValueError(
-                    "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
-                    "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
-                )
-        elif moe_a2a_backend != "flashinfer":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
-            )
-        if moe_runner_backend != "flashinfer_trtllm":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
-            )
+        _validate_muse_sp_moe_backends(
+            moe_a2a_backend=moe_a2a_backend,
+            moe_runner_backend=moe_runner_backend,
+            enable_megamoe_for_layernorm_sp=enable_megamoe_for_layernorm_sp,
+        )
     if attn_dp_enabled:
         raise ValueError(
             "--enable-layernorm-sp is not compatible with attention DP: "
@@ -188,6 +180,42 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp is not compatible with pipeline parallelism: "
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
+        )
+
+
+def _validate_muse_sp_moe_backends(
+    *,
+    moe_a2a_backend: str,
+    moe_runner_backend: str,
+    enable_megamoe_for_layernorm_sp: bool,
+) -> None:
+    if moe_runner_backend in _MUSE_SP_W4A16_RUNNER_BACKENDS:
+        # W4A16 experts cannot consume FlashInfer A2A dispatch output; each
+        # rank runs its local experts on the all-gathered sequence instead.
+        if enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none":
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with "
+                f"--moe-runner-backend {moe_runner_backend} requires "
+                "--moe-a2a-backend none and no MegaMoE."
+            )
+        return
+    if enable_megamoe_for_layernorm_sp:
+        if moe_a2a_backend not in ("none", "flashinfer"):
+            raise ValueError(
+                "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
+                "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
+            )
+    elif moe_a2a_backend != "flashinfer":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-a2a-backend flashinfer, or --moe-runner-backend marlin or "
+            "humming with --moe-a2a-backend none."
+        )
+    if moe_runner_backend != "flashinfer_trtllm":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-runner-backend flashinfer_trtllm, or marlin or humming with "
+            "--moe-a2a-backend none."
         )
 
 

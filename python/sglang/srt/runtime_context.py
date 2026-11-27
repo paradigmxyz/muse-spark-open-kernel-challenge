@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Prefills below this many tokens stay replicated; the model sets it at
+    # construction when its SP collectives are latency-bound at small M.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

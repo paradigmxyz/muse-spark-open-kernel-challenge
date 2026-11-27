@@ -248,7 +248,9 @@ class Parallel(msgspec.Struct):
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "NVLink/NVSwitch, or the marlin or humming W4A16 runner with "
+        "--moe-a2a-backend none, which runs the experts on all-gathered tokens "
+        "and keeps short prefills replicated.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,
