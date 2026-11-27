@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,11 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+
+# Set once the SM90 grouped MoE kernel fails to build, so later layers go straight to Marlin.
+_sm90_grouped_moe_unavailable = False
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +144,55 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_sm90_grouped(self, layer) -> bool:
+        """Repack the experts for the SM90 grouped W4A16 kernel; False leaves them for Marlin."""
+        from sglang.kernels.ops.moe import nvfp4_w4a16_sm90
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            repack_modelopt_nvfp4_moe_for_sm90,
+        )
+
+        global _sm90_grouped_moe_unavailable
+        if _sm90_grouped_moe_unavailable:
+            return False
+        try:
+            # Build (and hazard-check) the kernel before touching the checkpoint tensors.
+            nvfp4_w4a16_sm90._module()
+            experts = repack_modelopt_nvfp4_moe_for_sm90(
+                layer.gate_up_proj.data,
+                layer.gate_up_proj_weight_scale.data,
+                layer.gate_up_proj_weight_scale_2.data,
+                layer.down_proj.data,
+                layer.down_proj_weight_scale.data,
+                layer.down_proj_weight_scale_2.data,
+            )
+        except Exception:
+            logger.warning(
+                "SM90 grouped NVFP4 MoE kernel unavailable; using Marlin.", exc_info=True
+            )
+            _sm90_grouped_moe_unavailable = True
+            return False
+        layer.sm90_experts = experts
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[name]
+        # The repacked tensors are sized differently from the checkpoint's, so the allocator would
+        # carve later layers' buffers out of these freed blocks and strand the remainders; hand them
+        # back now (weight memory is measured, and the KV cache sized, right after loading).
+        torch.cuda.empty_cache()
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(
+                layer, "use_sm90_grouped_moe", False
+            ) and self._process_weights_for_sm90_grouped(layer):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
