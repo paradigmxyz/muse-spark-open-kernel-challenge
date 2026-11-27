@@ -27,6 +27,9 @@
 
 #include "kernel.h"
 #include "marlin_template.h"
+#if SGL_CUDA_ARCH == 900
+#include "sparse_marlin.cuh"
+#endif
 
 namespace sglang {
 
@@ -1167,6 +1170,88 @@ void moe_wna16_marlin_gemm(
           use_atomic_add,
           use_fp32_reduce,
           is_zp_float);
+}
+
+// Attempt a stock-format NVFP4 projection for one expert-parallel rank.
+// False leaves the caller's output buffer untouched and selects its native Marlin call.
+template <typename T>
+bool try_muse_nvfp4_projection(
+    tvm::ffi::TensorView input, tvm::ffi::TensorView output, tvm::ffi::TensorView weights,
+    tvm::ffi::TensorView scales, tvm::ffi::TensorView global, tvm::ffi::TensorView sorted,
+    tvm::ffi::TensorView experts, tvm::ffi::TensorView padded, int64_t tile, int64_t top_k, bool fuse_gate) {
+#if SGL_CUDA_ARCH == 900
+  using namespace host;
+  static_assert(std::is_same_v<T, __nv_bfloat16>);
+  const DLDevice device = input.device();
+  if (device.device_type != kDLCUDA || input.dim() != 2 || output.dim() != 2 ||
+      weights.dim() != 3 || scales.dim() != 3 || (global.dim() != 1 && (global.dim() != 2 || global.size(1) != 1)) || sorted.dim() != 1 ||
+      experts.dim() != 1 || padded.dim() != 1 || padded.size(0) < 1 || top_k < 1 ||
+      (tile != 8 && tile != 16 && tile != 32 && tile != 48 && tile != 64)) return false;
+  for (const auto& t : {input, output, weights, scales, global, sorted, experts, padded}) {
+    if (t.device().device_type != device.device_type || t.device().device_id != device.device_id ||
+        !t.is_contiguous() || t.byte_offset() != 0) return false;
+  }
+  if (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 != 0) return false;
+  if (!is_type<T>(input.dtype()) || !is_type<T>(output.dtype()) || !is_type<T>(global.dtype()) ||
+      !is_type<int32_t>(weights.dtype()) || !is_type<int32_t>(sorted.dtype()) ||
+      !is_type<int32_t>(experts.dtype()) || !is_type<int32_t>(padded.dtype()) ||
+      (scales.dtype().code != kDLFloat8_e4m3fn && scales.dtype().code != kDLUInt) || scales.dtype().bits != 8 || scales.dtype().lanes != 1) return false;
+  const int64_t m = input.size(0), k = input.size(1), out_n = output.size(1), e = weights.size(0);
+  if (m <= 0 || m > INT_MAX / top_k || k < 64 || k > INT_MAX || k % 64 ||
+      out_n <= 0 || out_n > INT_MAX / 2 || out_n % 128 || e <= 0 || e > INT_MAX ||
+      e > INT_MAX / (k / 16)) return false;
+  const int64_t n = fuse_gate ? 2 * out_n : out_n, routes = m * top_k;
+  if (n % 256 || (!fuse_gate && top_k != 1)) return false;
+  const int64_t capacity = std::min(experts.size(0), sorted.size(0) / tile);
+  if (routes > 64 * e || capacity < 1 || capacity > 512 || output.size(0) != routes ||
+      weights.size(1) != k / 16 || weights.size(2) != 2 * n ||
+      scales.size(0) != e || scales.size(1) != k / 16 || scales.size(2) != n || global.size(0) != e) return false;
+
+  int sms, shared_bytes;
+  RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device.device_id));
+  RuntimeDeviceCheck(cudaDeviceGetAttribute(&shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
+  const auto cfg = device::marlin_moe::determine_exec_config<T, true, false, false, false, false>(
+      kFE2M1f, m, n, k, top_k, (tile + 15) / 16, tile == 8, 4, 16, false, true, false, false, shared_bytes, sms);
+  const auto shape = cfg.tb_cfg;
+  if (shape.thread_k != 64 || (shape.thread_n != 128 && shape.thread_n != 256) ||
+      shape.num_threads != shape.thread_n || capacity * (n / shape.thread_n) > INT_MAX / (k / 64)) return false;
+  const int blocks = cfg.blocks_per_sm * sms;
+  sparse_marlin::Projection p{static_cast<const T*>(input.data_ptr()), static_cast<const uint4*>(weights.data_ptr()),
+      static_cast<const uint2*>(scales.data_ptr()), static_cast<const T*>(global.data_ptr()),
+      static_cast<T*>(output.data_ptr()), static_cast<const int*>(sorted.data_ptr()),
+      static_cast<const int*>(experts.data_ptr()), static_cast<const int*>(padded.data_ptr()),
+      static_cast<int>(routes), static_cast<int>(top_k), static_cast<int>(n), static_cast<int>(k),
+      static_cast<int>(tile), shape.thread_n, blocks};
+  // A failed tensor-map encoding leaves both the stream and output untouched.
+  sparse_marlin::TensorMaps maps;
+  if (!sparse_marlin::encode_maps(maps, p, e)) return false;
+  const int columns = out_n / 128;
+  const int native_columns = fuse_gate ? columns : static_cast<int>(n / 256);
+  const int workers = std::min(static_cast<int>(capacity * (tile / 8)), std::max(1, blocks / native_columns));
+  const auto stream = LaunchKernel::resolve_device(device);
+  if (fuse_gate) {
+    // Keep both accumulators in registers. More physical workers than can
+    // reside together trade parallel work for another scheduling wave.
+    int resident;
+    RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &resident, sparse_marlin::paired_gate::projection<2>, 160, 0));
+    const int paired_workers = resident >= 2
+        ? static_cast<int>(std::min<int64_t>(workers, static_cast<int64_t>(resident) * sms / columns))
+        : 0;
+    sparse_marlin::paired_gate::TensorMaps paired;
+    if (paired_workers > 0 && sparse_marlin::paired_gate::encode_maps(paired, maps, p, static_cast<int>(e))) {
+      sparse_marlin::paired_gate::projection<2><<<dim3(columns, paired_workers), 160, 0, stream>>>(p, paired);
+    } else {
+      sparse_marlin::projection<2, true><<<dim3(columns, workers), 160, 0, stream>>>(p, maps);
+    }
+  } else {
+    sparse_marlin::projection<2, false><<<dim3(columns, workers), 160, 0, stream>>>(p, maps);
+  }
+  RuntimeDeviceCheck();
+  return true;
+#else
+  return false;
+#endif
 }
 
 }  // namespace sglang
