@@ -700,6 +700,8 @@ class ForwardFlags:
         "lora_batch_layout": LoRABatchLayout.DP_LOCAL,
         # LayerNorm sequence parallelism region; see layers/layernorm_sp.py.
         "sp_active": False,
+        "okc_moe_decode": False,
+        "okc_pool_extend": False,
         # This forward's MoE runs on attention-TP-local token slices (the
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
@@ -720,6 +722,8 @@ class ForwardFlags:
             "defer_moe_finalize",
             "lora_batch_layout",
             "sp_active",
+            "okc_moe_decode",
+            "okc_pool_extend",
             "attn_tp_sequence_sharded",
         }
     )

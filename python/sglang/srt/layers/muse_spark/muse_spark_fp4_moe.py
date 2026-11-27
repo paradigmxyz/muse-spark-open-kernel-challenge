@@ -34,7 +34,9 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark.okc_d2u import direct_output, raw_slots
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -229,7 +231,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=(
+                    self.w13_weight.device
+                    if getattr(self, "_okc_d2u", None) is not None
+                    else self.gate_up_proj.device
+                ),
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -384,6 +390,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if getattr(self, "_okc_d2u", None) is not None:
+            return raw_slots(self, hidden_states, topk_ids)
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -538,11 +546,33 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        d2u = getattr(self, "_okc_d2u", None)
+        if (
+            d2u is not None
+            and d2u.get("direct_finalize", False)
+            and self._post_expert_norm_weight is not None
+        ):
+            if 2 <= hidden_states.shape[0] <= 256 and get_forward().okc_moe_decode:
+                from .okc_moe_public import decode_output
+                return decode_output(
+                    self, hidden_states, topk_ids, topk_scores,
+                    self._post_expert_norm_weight, self._post_expert_norm_eps,
+                    self._post_expert_norm_weight_first,
+                )
+            return direct_output(
+                self,
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                norm_weight=self._post_expert_norm_weight,
+                eps=self._post_expert_norm_eps,
+                weight_first=self._post_expert_norm_weight_first,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

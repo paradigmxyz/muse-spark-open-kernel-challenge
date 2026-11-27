@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+MAX_TOKENS = 2048
 _VEC = 8
 
 
@@ -54,6 +54,7 @@ def gemm_ag_supported(
         CustomAllReduceV2,
     )
 
+    from sglang.srt.runtime_context import get_forward
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
@@ -72,7 +73,14 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    (m <= 512 and torch.cuda.get_device_capability(x.device) == (10, 3))
+                    or (torch.cuda.get_device_capability(x.device) == (9, 0) and (
+                        (m <= 256 and get_forward().okc_moe_decode)
+                        or (257 <= m < MAX_TOKENS and (n, k) in ((4096, 8192), (8192, 4096))
+                            and get_forward().okc_pool_extend and not get_forward().sp_active)
+                    ))
+                )
             )
         )
         and weight.shape[1] == k

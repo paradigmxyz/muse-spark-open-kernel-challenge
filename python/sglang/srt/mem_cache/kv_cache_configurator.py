@@ -482,6 +482,8 @@ class KVCacheConfigurator:
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
         )
+        if not self.is_draft_worker and config.hicache_device_capacities is not None:
+            pools.token_to_kv_pool.configure_host_capacity(config)
 
         swa_max_total_num_tokens = sizes.swa_max_total_num_tokens
         alloc = pools.token_to_kv_pool_allocator
@@ -774,12 +776,23 @@ class KVCacheConfigurator:
             is_dsa_model, is_dsv4_model, current_platform
         )
 
+        okc_swa_host, pool_sizes = None, sizes
+        if self.is_draft_worker and getattr(self.memory_pool_config, "okc_dkv", False):
+            assert isinstance(token_to_kv_pool_allocator, SWATokenToKVPoolAllocator)
+            assert not token_to_kv_pool_allocator.swa_req_ring
+            okc_swa_host = token_to_kv_pool_allocator.get_kvcache()
+            swa_tokens = okc_swa_host.swa_kv_pool.size
+            pool_sizes = msgspec.structs.replace(sizes, max_total_num_tokens=swa_tokens)
+
         token_to_kv_pool = self._build_token_to_kv_pool(
-            sizes=sizes,
+            sizes=pool_sizes,
             is_dsa_model=is_dsa_model,
             is_dsv4_model=is_dsv4_model,
             req_to_token_pool=req_to_token_pool,
         )
+        if okc_swa_host is not None:
+            assert isinstance(token_to_kv_pool, MHATokenToKVPool)
+            token_to_kv_pool.okc_swa_host = okc_swa_host
 
         if self.kv_shard_rank is not None:
             if not isinstance(token_to_kv_pool, PageInterleaveKVPoolMixin):

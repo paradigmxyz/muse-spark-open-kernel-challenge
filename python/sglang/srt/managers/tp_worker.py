@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.model_executor import okc_pair
+from sglang.srt import okc_flags
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
@@ -656,8 +658,11 @@ class TpModelWorker(BaseTpWorker):
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
             )
+            forward_batch.okc_skip_taps = folded is None and okc_flags.dskip(batch)
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
+            else:
+                okc_pair.mark(batch, forward_batch, capture_hidden_mode, self.model_runner)
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None

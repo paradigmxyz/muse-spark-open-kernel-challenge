@@ -25,6 +25,7 @@ from typing import List, Optional, Union
 import torch
 import torch.distributed as dist
 
+from sglang.srt.model_executor import okc_pair
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
@@ -2033,6 +2034,9 @@ class ModelRunner:
                     reinit_attn_backend=reinit_attn_backend,
                     forward_count=split_forward_count,
                 )
+            elif getattr(forward_batch, "okc_pair_src", None) is not None:
+                with device_timer_ctx(self.device_timer, "extend"):
+                    ret, can_run_graph = okc_pair.execute(self, forward_batch), True
             elif (
                 forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)

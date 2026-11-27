@@ -41,6 +41,8 @@ def _qk_rms_norm_fwd_kernel(
     stride_qkv,  # row stride of QKV, in elements
     n_rows,  # T * (NUM_Q_HEADS + NUM_KV_HEADS [+ NUM_KV_HEADS for V])
     kv_capacity,
+    stride_k_cache,
+    stride_v_cache,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     D: tl.constexpr,
@@ -49,6 +51,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    STOCK_FP8_STORE: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -107,17 +110,24 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
+            raw_x = x
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            if STOCK_FP8_STORE:
+                x = tl.where(raw_x != raw_x, raw_x, x)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
-        kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
+        kv_dst = kv_head * D
         tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
+            K_CACHE + loc[:, None] * stride_k_cache + kv_dst[:, None] + cols[None, :],
+            x,
+            mask=kv_mask & is_k[:, None],
         )
         tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
+            V_CACHE + loc[:, None] * stride_v_cache + kv_dst[:, None] + cols[None, :],
+            x,
+            mask=kv_mask & is_v[:, None],
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
@@ -315,6 +325,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        stock_fp8_store: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -333,14 +344,17 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        norm_rows = tokens * (self._num_q_heads + self._num_kv_heads)
+        block_m, num_warps = _triton_config(norm_rows if stock_fp8_store else n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
             k_cache, v_cache, cache_loc = kv_store
-            assert k_cache.is_contiguous() and v_cache.is_contiguous()
+            if not stock_fp8_store:
+                assert k_cache.is_contiguous() and v_cache.is_contiguous()
+            assert k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
             cache_loc = cache_loc.contiguous()
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
@@ -355,6 +369,8 @@ class FusedQKNorm(BaseFusedOp):
             qkv.stride(0),
             n_rows,
             k_cache.shape[0] if has_kv else 0,
+            k_cache.stride(0) if has_kv else 0,
+            v_cache.stride(0) if has_kv else 0,
             self._num_q_heads,
             self._num_kv_heads,
             d,
@@ -363,6 +379,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            STOCK_FP8_STORE=stock_fp8_store,
             num_warps=num_warps,
             **pdl,
         )

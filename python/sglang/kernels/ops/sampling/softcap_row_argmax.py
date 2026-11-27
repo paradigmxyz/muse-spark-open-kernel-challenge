@@ -50,7 +50,7 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         valid_width,
         col_offset,
         final_logit_softcapping,
-        BLOCK_SIZE=4096,
-        num_warps=8,
+        BLOCK_SIZE=32768,
+        num_warps=32,
     )
     return out

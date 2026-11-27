@@ -12,11 +12,13 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt import okc_flags
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+okc_flags.init_native_defaults()
 _is_hip = is_hip_runtime()
 
 # ROCm needs a wider grid to saturate mapped-host transfers; CUDA keeps the legacy quota.

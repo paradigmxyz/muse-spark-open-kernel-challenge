@@ -162,7 +162,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 "shuffled for TRT-LLM, and per-expert loading needs the "
                 "checkpoint layout"
             )
-        local_id = expert_id - self.local_expert_offset
+        local_id = param._a1.get(expert_id, -1) if hasattr(param, "_a1") else expert_id - self.local_expert_offset
         if not 0 <= local_id < self.num_local_experts:
             return
         target = param.data[local_id]
@@ -399,6 +399,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
             )
+        if hasattr(self, "_a1_map"):
+            topk_ids = self._a1_map[topk_ids]+self.local_expert_offset
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -514,7 +516,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
+        local_topk_ids = self._a1_map[topk_ids] if hasattr(self, "_a1_map") else torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
             topk_ids - offset,
             -1,

@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
 import torch
+from sglang.srt import okc_flags
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
@@ -569,6 +570,15 @@ class CustomAllReduceV2:
         if hasattr(self, "_vmm_graph_input_manager"):
             self._vmm_graph_input_manager.close()
 
+    def ar_input(self, shape, dtype, device):
+        if self.disabled or okc_flags.get("OKC_AR_NOCOPY") != "1" or device != self.device or dtype != torch.bfloat16 or torch.compiler.is_compiling():
+            return None
+        size = dtype.itemsize
+        for dim in shape: size *= dim
+        cfg = self._pick_config(size, self._can_use_graph()) if 0 < size <= self.max_pull_size and size % 16 == 0 and not self.override_algo else None
+        if cfg and cfg.use_multicast:
+            start = 2 * self.world_size * self.max_push_size
+            return self._symm_tensor[start:start+size].view(dtype).view(shape)
     def __del__(self):
         self.close()
 

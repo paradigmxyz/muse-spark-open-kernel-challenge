@@ -688,6 +688,8 @@ def capture_prefill_graph(
     )
 
     prefill_runner = PrefillCudaGraphRunner(model_runner)
+    from sglang.srt.model_executor import okc_pair
+    okc_pair.setup(model_runner, prefill_runner)
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem

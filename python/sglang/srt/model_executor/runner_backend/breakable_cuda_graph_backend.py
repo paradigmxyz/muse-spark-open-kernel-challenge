@@ -278,7 +278,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         **kwargs,
     ) -> Any:
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            tail_mode = getattr(static_forward_batch, "okc_tail_mode", 0)
+            self._graphs[shape_key].replay(tail_mode=tail_mode, skip_taps=getattr(static_forward_batch, "okc_skip_taps", False))
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:

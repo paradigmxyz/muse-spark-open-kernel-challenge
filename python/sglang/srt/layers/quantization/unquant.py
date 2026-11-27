@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.srt import okc_flags
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -418,12 +419,30 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_D1_TACTICS = None
+def _d1_projection(x, w, b=None, out=None):
+    global _D1_TACTICS, _W
+    if _D1_TACTICS is None:
+        _D1_TACTICS = {}
+        if get_bf16_gemm_backend().is_auto() and get_platform().is_sm90:
+            from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk as _W
+            D = {(2304,8192):(32,256,(8,7,1),(16,7,1),(32,6,2),(32,6,2)),(512,8192):(16,256,(8,8,2),(8,8,1),(8,7,1),(16,9,2)),(1024,4096):(16,256,(8,16,2),(8,8,1),(16,7,2),(16,7,2)),(8192,1024):(32,128,(8,4,1),(16,4,1),(32,4,2),(32,4,2))}
+            _D1_TACTICS = {(m, *s): _W.WarpSplitKTactic(p, c, q, *e) for s, (p, q, *v) in D.items() for m, (c, *e) in zip((8,16,24,32), v)}
+    t = _D1_TACTICS.get((*x.shape[:-1], *w.shape))
+    if t and x.is_contiguous() and x.data_ptr() % 32 == 0:
+        return _W.run_warp_splitk_dense(x, w.T, x.new_empty(x.shape[0], w.shape[0]) if out is None else out, False, t, b)
+    from sglang.srt.layers.okc_k2_decode import try_projection
+    return try_projection(x, w, b, out)
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if okc_flags.get("OKC_K2") == "1" and addend is None:
+        output = _d1_projection(x, weight, bias)
+        if output is not None:
+            return output
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
@@ -575,6 +594,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if okc_flags.get("OKC_K2") == "1":
+            output = _d1_projection(x, layer.weight, bias)
+            if output is not None:
+                return output
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
@@ -613,6 +636,18 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
         return F.linear(x, layer.weight, bias)
 
+    def apply_ar(self, layer, x, group, bias=None):
+        if torch.compiler.is_compiling() or is_batch_invariant_mode_enabled() or torch.is_autocast_enabled("cuda") or not get_bf16_gemm_backend().is_auto():
+            return None
+        if bias is not None or x.ndim != 2 or not x.is_cuda or x.dtype != torch.bfloat16 or layer.weight.dtype != x.dtype or x.requires_grad or layer.weight.requires_grad:
+            return None
+        borrow = getattr(group.ca_comm, "ar_input", None)
+        out = borrow((x.shape[0], layer.weight.shape[0]), x.dtype, x.device) if borrow else None
+        if out is None or group._can_use_flashinfer_allreduce(out) or group._resolve_outplace_all_reduce_method(out) != "ca": return None
+        if okc_flags.get("OKC_K2") == "1":
+            result = _d1_projection(x, layer.weight, bias, out)
+            if result is not None: return result
+        return torch.ops.aten.linear.out(x, layer.weight, bias, out=out)
     def apply_with_addend(
         self,
         layer: torch.nn.Module,

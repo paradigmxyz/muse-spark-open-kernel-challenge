@@ -28,6 +28,7 @@ from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
+from sglang.srt.model_executor import okc_pair
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -299,6 +300,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -1232,7 +1234,8 @@ class Scheduler(
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
+                min_free_slots=min_free_slots,
+                gang_min_active=self.max_running_requests // 2 + 1,
             )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -4110,6 +4113,8 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting=len(self.waiting_queue),
+                forward_ct=self.forward_ct,
             )
         ):
             return None, running_batch
@@ -4131,6 +4136,15 @@ class Scheduler(
             running_batch,
             processed_tokens=self.processed_tokens_counter,
         )
+        # OKC_ADMIT: prefills <= chunk/4 first, alone; a longer one waits for their first decode
+        okc_a, okc_w, okc_n, okc_m = okc_pair.okc_flags.get("OKC_ADMIT"), SchedulePolicy._shortest_prefill_work, running_bs + len(self.waiting_queue), self.max_running_requests // 4
+        okc_t = (okc_a == "1" or okc_n > okc_m and (okc_a == "2" or okc_a == "3" and okc_n <= 2 * okc_m)) and self.chunked_req is None and max(self.chunked_prefill_size, 0) // 4
+        if okc_t:
+            for r in self.waiting_queue:
+                match_kv_cache(r, self.tree_cache)
+            self.waiting_queue.sort(key=lambda r: okc_w(r) > okc_t)
+            if okc_w(self.waiting_queue[0]) > okc_t and any(len(r.output_ids) < 2 and len(r.origin_input_ids) - r.cached_tokens <= okc_t for r in running_batch.reqs):
+                return None, running_batch
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4154,13 +4168,14 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        chunked_prefill_size, max_prefill_tokens = okc_pair.budget(self, chunked_prefill_size, self.max_prefill_tokens)
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
             self.new_token_ratio_tracker.current,
-            self.max_prefill_tokens,
+            max_prefill_tokens,
             chunked_prefill_size,
             running_bs if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
@@ -4204,7 +4219,7 @@ class Scheduler(
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
-            if adder.budget_state() == AddReqResult.OTHER:
+            if adder.budget_state() == AddReqResult.OTHER or okc_t and adder.can_run_list and okc_w(req) > okc_t:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue

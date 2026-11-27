@@ -1783,9 +1783,15 @@ class RowParallelLinear(LinearBase):
             )
         with symm_ctx:
             if output_tensor is None:
-                output_parallel = self.quant_method.apply(
-                    self, input_parallel, bias=bias_
-                )
+                output_parallel = None
+                if not torch.compiler.is_compiling() and self.use_dp_attention_reduce and ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp) and not (skip_all_reduce or should_skip_mlp_all_reduce() or get_forward().sp_active or get_forward().multi_stream):
+                    apply_ar = getattr(self.quant_method, "apply_ar", None)
+                    if apply_ar is not None:
+                        output_parallel = apply_ar(self, input_parallel, get_parallel().attn_tp_group, bias_)
+                if output_parallel is None:
+                    output_parallel = self.quant_method.apply(
+                        self, input_parallel, bias=bias_
+                    )
             else:
                 apply_into = getattr(self.quant_method, "apply_into", None)
                 if apply_into is None:

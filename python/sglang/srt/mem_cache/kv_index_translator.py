@@ -200,6 +200,12 @@ class KVIndexTranslator:
             else:
                 localize = None
                 self._spaces[IdSpaceKind.FULL] = IdSpace(key=(IdSpaceKind.FULL, None))
+            swa_host = getattr(token_to_kv_pool, "okc_swa_host", None)
+            if swa_host is not None:
+                self._spaces[IdSpaceKind.FULL] = IdSpace(
+                    key=(IdSpaceKind.SLIDING_WINDOW, id(swa_host)),
+                    write=swa_host.translate_loc_from_full_to_swa,
+                )
             # `translate_loc_from_full_to_swa` is abstract on `BaseSWAKVPool`,
             # which is also what the backends' `_resolve_swa_kv_pool` keys on.
             # Reads stay in `req_to_token`; the backends map them themselves.
