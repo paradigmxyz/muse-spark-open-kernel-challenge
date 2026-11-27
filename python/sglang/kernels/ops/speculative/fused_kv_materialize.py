@@ -22,6 +22,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+
 
 @triton.jit
 def _fused_norm_rope_kernel_stacked(
@@ -123,6 +125,12 @@ def _fused_norm_rope_kernel_stacked(
     tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
 
 
+_fused_norm_rope_kernel_stacked_stable = triton.jit(
+    do_not_specialize=["total_ctx"],
+    do_not_specialize_on_alignment=["positions_ptr"],
+)(_fused_norm_rope_kernel_stacked.fn)
+
+
 def _fused_norm_rope_stacked(
     kv: torch.Tensor,  # [total_ctx, n_layers, kv_size*2]
     k_norm_weight: torch.Tensor,  # [n_layers, head_dim]
@@ -209,7 +217,12 @@ def _fused_norm_rope_stacked(
                 f"expected device={kv.device}, dtype={kv.dtype}."
             )
 
-    _fused_norm_rope_kernel_stacked[(total_ctx, num_kv_heads, n_layers)](
+    kernel = (
+        _fused_norm_rope_kernel_stacked_stable
+        if envs.SGLANG_ENABLE_MUSE_SPARK_WARMUP.get()
+        else _fused_norm_rope_kernel_stacked
+    )
+    kernel[(total_ctx, num_kv_heads, n_layers)](
         kv,
         k_norm_weight,
         eps,

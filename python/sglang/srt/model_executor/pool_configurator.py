@@ -19,6 +19,7 @@ from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
     AttentionArch,
+    dflash_draft_kv_on_swa,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -766,6 +767,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._draft_swa_layers_num = 0
             self._draft_swa_full_layers_num = 0
             self._draft_cell_size = 0
+        self._draft_swa_token_bytes = 0
+        if (
+            self._full_layers_num
+            and self._draft_cell_size
+            and dflash_draft_kv_on_swa(
+                kvc.spec_aux_config.draft_model_config, kvc.model_config
+            )
+        ):
+            self._draft_swa_token_bytes = self._draft_cell_size
+            self._draft_cell_size = 0
 
         self._recompute_cell_size()
 
@@ -781,7 +792,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (
+            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            + self._draft_swa_token_bytes
+        )
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else

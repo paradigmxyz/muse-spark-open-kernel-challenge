@@ -2049,6 +2049,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.kv_index_translator,
             slots=out_cache_loc,
         )
+        static_forward_batch.ride = forward_batch.ride
         # The n-gram hasher runs outside the graph and reads this at replay.
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
         static_forward_batch.engram_history = forward_batch.engram_history

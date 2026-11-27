@@ -16,7 +16,9 @@ import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
+    agree_multicast,
     all_gather,
+    multicast_ok,
 )
 
 if TYPE_CHECKING:
@@ -38,11 +40,14 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
     if (
         isinstance(comm, CustomAllReduceV2)
         and not comm.disabled
-        and comm.has_multicast
+        and multicast_ok(comm)
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
+        before = comm.max_push_size
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        if comm.max_push_size != before and comm.multicast_agreed is not None:
+            agree_multicast(comm, comm.group)
 
 
 def gemm_local(
@@ -53,7 +58,8 @@ def gemm_local(
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    return bf16_gemm_dispatch(x, w_slice, None)
 
 
 def gemm_ag(

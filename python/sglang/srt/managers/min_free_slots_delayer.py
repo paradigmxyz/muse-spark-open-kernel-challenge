@@ -1,5 +1,7 @@
 from typing import Optional
 
+from sglang.srt.environ import envs
+
 
 def resolve_min_free_slots(
     user_value: Optional[int],
@@ -33,6 +35,16 @@ class MinFreeSlotsDelayer:
 
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
+        self._max_hold_steps = envs.SGLANG_MIN_FREE_SLOTS_MAX_HOLD_STEPS.get()
+        self._held_steps = 0
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        if running_bs == 0 or num_allocatable_reqs >= self._min_free_slots:
+            self._held_steps = 0
+            return False
+        if num_allocatable_reqs > 0:
+            if 0 < self._max_hold_steps <= self._held_steps:
+                self._held_steps = 0
+                return False
+            self._held_steps += 1
+        return True

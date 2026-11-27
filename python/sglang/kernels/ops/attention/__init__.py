@@ -435,6 +435,14 @@ for _bk in ("torch", "triton", "helion"):
         )
     )
 del _bk
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:verify_attention",
+        capabilities=CUDA_ONLY,
+    )
+)
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),

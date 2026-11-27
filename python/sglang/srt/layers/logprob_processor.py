@@ -16,6 +16,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_utils.pool import (
     borrow_graph_pool,
     graph_pool_borrow_largest_run,
+    plan_graph_pool_borrow,
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import async_d2h, is_pin_memory_available
@@ -500,6 +501,8 @@ class InputLogprobProcessor:
             envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
             and not _deterministic_inference_enabled()
         )
+        if envs.SGLANG_ENABLE_PRECARVE_BORROW_FLOOR.get() and self.enable_logprobs_chunk:
+            plan_graph_pool_borrow(3 * vocab_size * 4 * self.logprobs_chunk_size + _GRAPH_POOL_BORROW_SLACK_BYTES)
 
     def forward(
         self,

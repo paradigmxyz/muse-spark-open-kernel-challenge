@@ -48,6 +48,7 @@ struct Params {
   uint32_t rank;
   uint32_t local_vecs;
   uint32_t residual_is_local;
+  uint32_t push_first;
 };
 
 /// The 16 B staging vector, viewed as the 4 u32 words the lamport marker
@@ -90,8 +91,9 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
   const auto phase_offset = phase * kWorldSize * params.stride_bytes;
   const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
 
-  // Each vector goes only to the rank that owns its row shard.
-  for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
+  const uint32_t num_vecs = kWorldSize * params.local_vecs;
+  for (uint32_t i = tid; i < num_vecs; i += num_threads) {
+    const uint32_t vid = (i + params.push_first) % num_vecs;
     const uint32_t dst_rank = vid / params.local_vecs;
     const uint32_t local_vid = vid - dst_rank * params.local_vecs;
     vec_t vec;
@@ -296,6 +298,7 @@ struct SPCollectiveKernel {
         .rank = comm.get_rank(),
         .local_vecs = static_cast<uint32_t>(local_elems.unwrap() * sizeof(bf16_t) / 16),
         .residual_is_local = static_cast<uint32_t>(residual_is_local),
+        .push_first = comm.get_rank() * static_cast<uint32_t>(local_elems.unwrap() * sizeof(bf16_t) / 16),
     };
   }
 

@@ -454,6 +454,21 @@ class LogitsMetadata:
         )
 
 
+def _sp_exit_gather_last_rows(
+    hidden_states: torch.Tensor, extend_seq_lens: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    last = torch.cumsum(extend_seq_lens, dim=0) - 1
+    shard_rows, bs = hidden_states.shape[0], last.shape[0]
+    rows = layernorm_sp.sp_all_gather_rows(hidden_states[last % shard_rows])
+    get_forward().set("sp_active", False)
+    owner = torch.div(last, shard_rows, rounding_mode="floor")
+    rows = rows.view(-1, bs, rows.shape[-1])[
+        owner, torch.arange(bs, device=last.device)
+    ]
+    out = hidden_states.new_empty((num_tokens, hidden_states.shape[-1]))
+    return out.index_copy_(0, last, rows)
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -500,6 +515,7 @@ class LogitsProcessor(nn.Module):
             self.final_logit_softcapping = None
 
         self.return_full_logits = return_full_logits
+        self.sp_last_rows = envs.SGLANG_ENABLE_SP_LAST_ROWS_EXIT_GATHER.get()
         self.enable_mis = get_exec().features.enable_mis
         features = get_exec().features
         self.keep_last_hidden_states = features.aux_hidden_state_capture is not None
@@ -561,10 +577,29 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
+        last_rows = (
+            self.sp_last_rows
+            and input_ids is not None
+            and layernorm_sp.runs_sp(logits_metadata.forward_mode)
+            and hidden_states_before_norm is None
+            and token_indices_to_pool is None
+            and multi_item_delimiter_indices is None
+            and not logits_metadata.extend_return_logprob
+            and not self.keep_last_hidden_states
+            and 0 not in (logits_metadata.extend_seq_lens_cpu or (0,))
+            and not (
+                logits_metadata.capture_hidden_mode.is_full()
+                and aux_hidden_states is None
+            )
+        )
+        if last_rows:
+            hidden_states = _sp_exit_gather_last_rows(
+                hidden_states, logits_metadata.extend_seq_lens, input_ids.shape[0]
+            )
         hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
             hidden_states=hidden_states,
             hidden_states_before_norm=hidden_states_before_norm,
-            input_ids=input_ids,
+            input_ids=None if last_rows else input_ids,
             forward_mode=logits_metadata.forward_mode,
         )
 

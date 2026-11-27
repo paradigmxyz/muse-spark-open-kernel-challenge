@@ -36,6 +36,7 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+_ENTRY_TRIGGER_MAX_ROWS = 8
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -154,6 +155,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    entry_trigger: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -203,6 +205,7 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
+    entry_trigger = entry_trigger and cluster_size == 1 and m <= _ENTRY_TRIGGER_MAX_ROWS
     module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
     fn = getattr(
         module,
@@ -222,5 +225,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        entry_trigger,
     )
     return output, new_stream_out, router_out

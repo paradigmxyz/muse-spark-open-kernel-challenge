@@ -465,7 +465,7 @@ class _GenerationStreamAccumulator:
                 should_output = (
                     stream_interval == 1
                     or num_unsent >= stream_interval
-                    or (req.send_token_offset == 0 and num_unsent > 0)
+                    or (req.send_token_offset < stream_interval and num_unsent > 0)
                 )
 
                 if should_output:

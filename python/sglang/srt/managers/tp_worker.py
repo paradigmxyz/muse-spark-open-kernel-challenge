@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+    from sglang.srt.speculative.dflash_ride import RideRows
 
 logger = logging.getLogger(__name__)
 
@@ -629,6 +630,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        riders: Optional[RideRows] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -658,6 +660,8 @@ class TpModelWorker(BaseTpWorker):
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
+            if riders is not None:
+                riders.attach(forward_batch, self.model_runner.attn_backend)
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None

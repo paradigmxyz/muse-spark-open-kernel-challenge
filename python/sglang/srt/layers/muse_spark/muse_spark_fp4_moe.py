@@ -14,8 +14,10 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import logging
+from typing import TYPE_CHECKING, Optional, Sequence
 
+import msgspec
 import torch
 from torch import nn
 
@@ -26,15 +28,28 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_moe_s6 as moe_s6
+from sglang.kernels.ops.moe import muse_spark_moe_s6_prefill as moe_s6_prefill
+from sglang.kernels.ops.moe import muse_spark_s6_layout as s6_layout
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_decode_copies
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark.muse_spark_rank_agree import (
+    all_ranks,
+    first_failed_step,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -45,12 +60,18 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.layers.muse_spark.muse_spark_moe_comm_overlap import ExpertPush
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# SP prefill chunks from this many padded tokens take the comm overlap paths (measured crossover on 8xH200).
+_COMM_OVERLAP_MIN_TOKENS = 6144
 
 
 def _resolve_moe_runner_backend():
@@ -60,6 +81,64 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+class _S6DecodeScales(msgspec.Struct, frozen=True):
+    w13_global: torch.Tensor
+    w2_global: torch.Tensor
+    norm_weight: torch.Tensor
+
+
+def setup_s6(
+    layers: Sequence[MuseSpark1xFp4Experts], tp_group, *, max_prefill_tokens: int
+) -> None:
+    if not layers or not envs.SGLANG_ENABLE_MUSE_SPARK_MOE_S6.get():
+        return
+    cpu_group, rank = tp_group.cpu_group, tp_group.rank_in_group
+    device = layers[0].w13_weight.device
+
+    def supported() -> Optional[str]:
+        if all(e.s6_supported() and e._s6_post_norm_supported() for e in layers):
+            return None
+        return "shape, dtype, post-expert norm or device"
+
+    failed = first_failed_step(
+        what="Muse S6 MoE",
+        steps=(
+            ("support", supported),
+            ("prefill kernel", moe_s6_prefill.warm),
+            ("decode kernel", lambda: moe_s6.warm(device)),
+            (
+                "prefill workspace",
+                lambda: moe_s6_prefill.make_workspace(device, max_prefill_tokens),
+            ),
+        ),
+        cpu_group=cpu_group,
+        rank=rank,
+    )
+    converted = 0
+    torch.cuda.reset_peak_memory_stats()
+    for experts in layers if failed is None else ():
+        state = None
+        try:
+            state = experts._s6_weights()
+        except Exception as e:
+            logger.warning("Muse S6 MoE: conversion failed on this rank: %r", e)
+        if all_ranks(state is not None, cpu_group):
+            experts._adopt_s6(*state)
+            converted += 1
+        del state
+        torch.cuda.empty_cache()
+    if converted == 0:
+        moe_s6.release(device)
+        moe_s6_prefill.release(device)
+        torch.cuda.empty_cache()
+    muse_spark_decode_copies.setup(layers, tp_group)
+    if rank == 0 and converted and max_prefill_tokens <= 0:
+        logger.warning(
+            "Muse S6 MoE: no chunked prefill size, so no prefill workspace; prefill MoE calls "
+            "allocate their buffers per call"
+        )
 
 
 class _DirectDispatcher:
@@ -140,6 +219,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "--moe-runner-backend marlin, or with auto, which selects marlin "
                 "on SM80-SM90."
             )
+        self.s6: Optional[_S6DecodeScales] = None
+        self._s6_local_ids: Optional[torch.Tensor] = None
+        self.expert_push: Optional[ExpertPush] = None
+        self.expert_replicas = None
+        self.decode_copies = None
+        self.replica_plan = None
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -517,6 +602,211 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def s6_supported(self) -> bool:
+        return (
+            self.use_marlin
+            and self.params_dtype == torch.bfloat16
+            and self.w13_weight_scale_2.dtype == torch.bfloat16
+            and torch.cuda.is_available()
+            and moe_s6_prefill.supports(
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+                num_local_experts=self.num_local_experts,
+                top_k=self.top_k,
+            )
+        )
+
+    def _s6_post_norm_supported(self) -> bool:
+        self.set_post_expert_norm(self.post_expert_norm)
+        return (
+            self._post_expert_norm_weight is not None
+            and self._post_expert_norm_weight_first
+            and self._post_expert_norm_eps == 1e-8
+        )
+
+    @torch.no_grad()
+    def _s6_weights(self) -> Optional[tuple]:
+        if not (
+            s6_layout.scales_fit(self.w13_weight_scale)
+            and s6_layout.scales_fit(self.w2_weight_scale)
+        ):
+            return None
+        w13, w2 = s6_layout.convert(
+            w13=self.w13_weight,
+            w13_scale=self.w13_weight_scale,
+            w2=self.w2_weight,
+            w2_scale=self.w2_weight_scale,
+        )
+        local_ids = None
+        if self._expert_map is not None:
+            local_ids = torch.cat(
+                [self._expert_map, self._expert_map.new_full((1,), -1)]
+            )
+        scales = _S6DecodeScales(
+            w13_global=s6_layout.global_scales(self.w13_weight_scale_2),
+            w2_global=s6_layout.global_scales(self.w2_weight_scale_2),
+            norm_weight=self._post_expert_norm_weight.float().contiguous(),
+        )
+        return w13, w2, w13.new_empty((0,)), local_ids, scales
+
+    def _adopt_s6(self, w13, w2, empty, local_ids, scales) -> None:
+        for name, value in (
+            ("w13_weight", w13),
+            ("w2_weight", w2),
+            ("w13_weight_scale", empty),
+            ("w2_weight_scale", empty),
+        ):
+            setattr(self, name, nn.Parameter(value, requires_grad=False))
+        self._s6_local_ids = local_ids
+        self.s6 = scales
+
+    def local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        ids = topk_ids.to(torch.int32)
+        if self._s6_local_ids is not None:
+            ids = self._s6_local_ids[ids]
+        return ids.contiguous()
+
+    def _s6_prefill_weights(self) -> dict[str, torch.Tensor]:
+        return dict(
+            w13=self.w13_weight,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2=self.w2_weight,
+            w2_global_scale=self.w2_weight_scale_2,
+        )
+
+    def _post_expert_finalize(
+        self,
+        expert_outputs: torch.Tensor,
+        topk_scores: torch.Tensor,
+        *,
+        slot_expert_ids: Optional[torch.Tensor],
+        out: torch.Tensor,
+    ) -> None:
+        fused_post_expert_norm_weighted_sum(
+            expert_outputs,
+            topk_scores,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+            slot_expert_ids=slot_expert_ids,
+            out=out,
+        )
+
+    @eager_on_graph
+    def _s6_prefill(self, hidden_states, topk_scores, topk_ids, output) -> None:
+        local_topk_ids = self.local_topk_ids(topk_ids)
+        expert_outputs = moe_s6_prefill.expert_outputs(
+            hidden_states.contiguous(), local_topk_ids, **self._s6_prefill_weights()
+        )
+        self._post_expert_finalize(
+            expert_outputs, topk_scores, slot_expert_ids=local_topk_ids, out=output
+        )
+
+    @eager_on_graph
+    def _s6_push(
+        self, hidden_states, topk_scores, topk_ids, local_topk_ids, output, plan=None
+    ) -> None:
+        push = self.expert_push
+        tokens_per_owner = output.shape[0]
+        call, ids = self.expert_replicas, dict(topk_ids=topk_ids)
+        if plan is not None:
+            ids["plan"] = plan
+        if call is None or torch.cuda.is_current_stream_capturing():
+            call, ids = moe_s6_prefill.expert_outputs_push, {}
+        call(
+            hidden_states.contiguous(),
+            local_topk_ids,
+            **self._s6_prefill_weights(),
+            dsts=push.dsts,
+            tokens_per_owner=tokens_per_owner,
+            **ids,
+        )
+        push.barrier()
+        own = slice(push.rank * tokens_per_owner, (push.rank + 1) * tokens_per_owner)
+        self._post_expert_finalize(
+            push.recv(tokens_per_owner),
+            topk_scores[own],
+            slot_expert_ids=None,
+            out=output,
+        )
+
+    def overlaps_comm(self, num_tokens: int) -> bool:
+        return (
+            self.s6 is not None
+            and num_tokens >= _COMM_OVERLAP_MIN_TOKENS
+            and (
+                not torch.cuda.is_current_stream_capturing()
+                or is_in_breakable_cuda_graph()
+            )
+        )
+
+    def wants_expert_push(self, num_tokens: int) -> bool:
+        return (
+            self.expert_push is not None
+            and self.expert_push.fits(num_tokens)
+            and self.overlaps_comm(num_tokens)
+        )
+
+    def forward_expert_push(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        replica_plan: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if local_topk_ids is None:
+            local_topk_ids = self.local_topk_ids(topk_ids)
+        output = hidden_states.new_empty(
+            (
+                hidden_states.shape[0] // self.expert_push.world_size,
+                hidden_states.shape[1],
+            )
+        )
+        self._s6_push(
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            local_topk_ids,
+            output,
+            plan=replica_plan,
+        )
+        return output
+
+    def _forward_s6(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        assert post_expert_norm is self._post_expert_norm, (
+            "the S6 layout fuses the post-expert norm bound at load"
+        )
+        num_tokens = hidden_states.shape[0]
+        if num_tokens == 0:
+            return torch.empty_like(hidden_states)
+        output = torch.empty_like(hidden_states)
+        if num_tokens > moe_s6.MAX_TOKENS:
+            self._s6_prefill(hidden_states, topk_scores, topk_ids, output)
+            return output
+        ids = topk_ids.to(torch.int32).contiguous()
+        if ids.data_ptr() % 16:
+            ids = ids.clone()
+        return moe_s6.moe_forward(
+            x=hidden_states.contiguous(),
+            topk_ids=ids,
+            topk_weights=topk_scores.to(torch.float32).contiguous(),
+            out=output,
+            w13=self.w13_weight,
+            w2=self.w2_weight,
+            gs13=self.s6.w13_global,
+            gs2=self.s6.w2_global,
+            norm_weight=self.s6.norm_weight,
+            local_start=self.local_expert_offset,
+            copies=self.decode_copies,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +828,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.s6 is not None:
+            return self._forward_s6(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

@@ -3,6 +3,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.srt.environ import envs
+
 
 @triton.jit
 def softcap_inplace_logits_kernel(
@@ -91,7 +93,6 @@ def cast_to_float32_logits(logits, output):
     return _softcap_logits(logits, None, output)
 
 
-@triton.jit
 def _gathered_softcap_logits_kernel(
     gathered_ptr,
     output_ptr,
@@ -119,6 +120,12 @@ def _gathered_softcap_logits_kernel(
     tl.store(output_ptr + row * output_row_stride + cols, x, mask=mask)
 
 
+_gathered_softcap_logits_kernel_stable = triton.jit(do_not_specialize=["num_tokens"])(
+    _gathered_softcap_logits_kernel
+)
+_gathered_softcap_logits_kernel = triton.jit(_gathered_softcap_logits_kernel)
+
+
 def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     """Softcap rank-major all-gathered logits ``[world, tokens, shard]`` into
     vocab-major ``output[tokens, :vocab]`` in one pass."""
@@ -128,7 +135,12 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_tokens)
-    _gathered_softcap_logits_kernel[grid](
+    kernel = (
+        _gathered_softcap_logits_kernel_stable
+        if envs.SGLANG_ENABLE_MUSE_SPARK_WARMUP.get()
+        else _gathered_softcap_logits_kernel
+    )
+    kernel[grid](
         gathered,
         output,
         num_tokens,

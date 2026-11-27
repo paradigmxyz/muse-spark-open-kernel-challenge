@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -143,9 +144,16 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if envs.SGLANG_ENABLE_DFLASH_TP_SPLIT_PROJ.get():
+        n = vals.shape[0]
+        global_ids = ids.int() + int(lm_head.shard_indices.org_vocab_start_index)
+        packed = torch.cat([vals.float().view(torch.int32), global_ids])
+        packed = tensor_model_parallel_all_gather(packed, dim=-1)
+        gathered_vals, gathered_ids = packed[:n].view(torch.float32), packed[n:]
+    else:
+        global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -561,6 +569,7 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = nn.Linear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
+        self.tp_split_proj = envs.SGLANG_ENABLE_DFLASH_TP_SPLIT_PROJ.get()
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -578,8 +587,21 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
+    def _project_kernel(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.tp_split_proj:
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (
+                gemm_ag_supported,
+            )
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+            comm = get_parallel().tp_group.ca_comm
+            weight = self.kernel_projection.weight
+            if gemm_ag_supported(comm, hidden_states, weight):
+                return gemm_ag(comm, hidden_states, weight)
+        return self.kernel_projection(hidden_states)
+
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self._project_kernel(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -773,6 +795,12 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self.tp_split_proj = (
+            envs.SGLANG_ENABLE_DFLASH_TP_SPLIT_PROJ.get() and not self.quantizable
+        )
+        self.tap_preproj = (
+            self.tp_split_proj and self.fc.in_features != self.fc.out_features
+        )
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -829,6 +857,12 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.tap_preproj
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,6 +873,17 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.tp_split_proj:
+            group = get_parallel().tp_group
+            rows, rest = divmod(self.fc.out_features, group.world_size)
+            if group.world_size > 1 and rest == 0:
+                start = group.rank_in_group * rows
+                projected = F.linear(
+                    target_hidden, self.fc.weight[start : start + rows]
+                )
+                return self.hidden_norm(
+                    tensor_model_parallel_all_gather(projected, dim=-1)
+                )
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
@@ -1070,6 +1115,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
                 for _ in range(self.num_context_features)
             ]
         )
+        self.tap_preproj = False
 
     def prepare_context_hidden_for_kv(
         self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor

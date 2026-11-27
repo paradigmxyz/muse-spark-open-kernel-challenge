@@ -20,8 +20,11 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _MIN_TOKENS_FOR_FUSED,
     fused_post_expert_norm_weighted_sum,
+    gather_sorted_rows,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
@@ -42,6 +45,9 @@ if TYPE_CHECKING:
 
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
+
+_GROUPED_MIN_TOKENS = 8192
+_GROUPED_BLOCK = 16
 
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
@@ -125,6 +131,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self.skip_remote_routes = False
+        self.grouped_gemm = False
+        self.masks_unread_rows = False
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -192,6 +201,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.skip_remote_routes = envs.SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_SKIP_REMOTE.get()
+                self.grouped_gemm = envs.SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_GROUPED.get()
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -513,6 +524,22 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        slice_tokens = self._triton_slice_tokens(hidden_states.shape[0])
+        if slice_tokens < hidden_states.shape[0]:
+            output = hidden_states.new_empty(
+                (hidden_states.shape[0], self.down_proj.shape[1])
+            )
+            for start in range(0, hidden_states.shape[0], slice_tokens):
+                rows = slice(start, start + slice_tokens)
+                output[rows] = self._forward_triton(
+                    hidden_states[rows],
+                    topk_scores[rows],
+                    topk_ids[rows],
+                    post_expert_norm,
+                )
+            return output
+
+        skip_remote = self.skip_remote_routes and hidden_states.shape[0] >= _MIN_TOKENS_FOR_FUSED
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
@@ -520,6 +547,10 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        if self._takes_grouped(hidden_states.shape[0]):
+            return self._forward_grouped(
+                hidden_states, topk_scores, local_topk_ids, post_expert_norm
+            )
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -531,6 +562,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            ignore_invalid_expert=skip_remote,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,7 +573,93 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if skip_remote else None,
         ).to(hidden_states.dtype)
+
+    def _takes_grouped(self, num_tokens: int) -> bool:
+        return (
+            self.grouped_gemm
+            and num_tokens >= _GROUPED_MIN_TOKENS
+            and not self.masks_unread_rows
+        )
+
+    def _forward_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+            moe_align_block_size,
+        )
+
+        experts, block = self.num_local_experts, _GROUPED_BLOCK
+        sorted_ids, block_experts, num_padded = moe_align_block_size(
+            local_topk_ids, block, experts, ignore_invalid_expert=True
+        )
+        rows, slot_rows = gather_sorted_rows(
+            hidden_states, sorted_ids, num_padded, top_k=self.top_k
+        )
+        starts = torch.arange(
+            0, block_experts.shape[0] * block, block, dtype=torch.int32, device=rows.device
+        )
+        keys = torch.where(starts < num_padded, block_experts, experts)
+        expert_ids = torch.arange(experts, dtype=torch.int32, device=rows.device)
+        offs = torch.searchsorted(keys, expert_ids, right=True, out_int32=True) * block
+        up = torch._grouped_mm(rows, self.gate_up_proj.transpose(1, 2), offs=offs)
+        del rows
+        act = up.new_empty((up.shape[0], self.intermediate_size))
+        silu_and_mul(
+            up,
+            act,
+            block_experts,
+            block,
+            sorted_token_ids=sorted_ids,
+            num_tokens_post_padded=num_padded,
+            num_valid_tokens=local_topk_ids.numel(),
+        )
+        del up
+        down = torch._grouped_mm(act, self.down_proj.transpose(1, 2), offs=offs)
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(
+            down,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_rows=slot_rows,
+        ).to(hidden_states.dtype)
+
+    def _triton_slice_tokens(self, num_tokens: int) -> int:
+        max_tokens = envs.SGLANG_MUSE_SPARK_BF16_MOE_MAX_TOKENS.get()
+        if max_tokens <= 0 or num_tokens <= max_tokens:
+            return num_tokens
+        num_slices = -(-num_tokens // max_tokens)
+        slice_tokens = -(-num_tokens // num_slices)
+        last_tokens = (num_tokens - 1) % slice_tokens + 1
+        if last_tokens < _MIN_TOKENS_FOR_FUSED:
+            return num_tokens
+        whole = self._triton_configs(num_tokens)
+        if any(self._triton_configs(m) != whole for m in (slice_tokens, last_tokens)):
+            return num_tokens
+        return slice_tokens
+
+    def _triton_configs(self, num_tokens: int):
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            try_get_optimal_moe_config,
+        )
+
+        return try_get_optimal_moe_config(
+            self.gate_up_proj.shape,
+            self.down_proj.shape,
+            self.top_k,
+            None,
+            num_tokens,
+            return_down_config=True,
+        )
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

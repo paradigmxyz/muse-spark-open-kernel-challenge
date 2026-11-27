@@ -664,6 +664,8 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Passes after which an admission held by --min-free-slots-delay runs anyway; 0 = no limit.
+    SGLANG_MIN_FREE_SLOTS_MAX_HOLD_STEPS = EnvInt(0)
     # Charge the chunked-prefill compute budget in tokens, not page-ceiled
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
@@ -726,6 +728,8 @@ class Envs:
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Tokens kept behind the sliding window when its out-of-window SWA slots are freed; 0: none.
+    SGLANG_SWA_OUT_OF_WINDOW_RETAIN_MARGIN = EnvInt(0)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -1567,6 +1571,29 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Draft the continuation of an earlier occurrence of the request's last tokens.
+    SGLANG_ENABLE_DFLASH_SUFFIX_DRAFT = EnvBool(False)
+    # Under TP, split the draft's replicated projections across ranks; one selector all-gather.
+    SGLANG_ENABLE_DFLASH_TP_SPLIT_PROJ = EnvBool(False)
+    # A DFLASH draft whose layers all slide writes and reads its KV at the target's SWA slot ids.
+    SGLANG_ENABLE_DFLASH_DRAFT_KV_ON_SWA = EnvBool(False)
+    # With draft KV on SWA slots, prefill skips the draft K/V of middle-chunk rows the next tree checkpoint frees unread.
+    SGLANG_ENABLE_DFLASH_SKIP_UNREAD_DRAFT_KV = EnvBool(False)
+    # With that skip, a one-request prefill's last target layer runs no attention or experts for those rows.
+    SGLANG_ENABLE_DFLASH_SKIP_UNREAD_TARGET_ROWS = EnvBool(False)
+    # The running requests' verify blocks ride inside a small extend's target forward.
+    SGLANG_ENABLE_DFLASH_RIDE_ALONG = EnvBool(False)
+    # Largest extend (tokens) they ride in; past ~4K rows an extend is compute-bound and a rider adds its full cost.
+    SGLANG_DFLASH_RIDE_MAX_EXTEND_TOKENS = EnvInt(4096)
+    # DFLASH greedy batches, 8-row blocks: up to this many of the 7 drafts become a branch from the drafter's
+    # second-best candidate where its confidence falls (speculative/dflash_tree.py); 0 off.
+    SGLANG_DFLASH_FORK_ROWS = EnvInt(0)
+    # With FORK_ROWS on: the fork draft and branch length by expected tokens; off, the first draft whose running
+    # product of p falls under 0.5.
+    SGLANG_ENABLE_DFLASH_FORK_BY_VALUE = EnvBool(True)
+    # With FORK_ROWS and the suffix drafter on: a request-local match the suffix rule does not use (4+ tokens, or
+    # declined) puts its continuation in the tree's branch rows.
+    SGLANG_ENABLE_DFLASH_SUFFIX_GRAFT = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1651,6 +1678,8 @@ class Envs:
     # Mint capture's measured footprint as one span so the graph pool is carved
     # out of a single contiguous region instead of grown segment by segment.
     SGLANG_ENABLE_GRAPH_POOL_PRECARVE = EnvBool(False)
+    # The pre-carved span is at least the largest graph-pool borrow planned (a chunk of input logprobs).
+    SGLANG_ENABLE_PRECARVE_BORROW_FLOOR = EnvBool(False)
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)
@@ -2026,6 +2055,91 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Muse Spark levers: most are off here and turned on for Muse Spark by MUSE_SPARK_ENV_DEFAULTS
+    # (arg_groups/muse_spark_hook.py); each one off is the stock path or the lever's fall-back.
+    # SM90 decode collectives: GEMM + multicast all-gather up to 512 tokens,
+    # two-shot push all-reduce up to 4 MB, NCCL NVLS.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_COLLECTIVES = EnvBool(False)
+    # Decode / verify paths for small row counts: router hi | lo weight halves in one
+    # GEMM (9-256 tokens), pre-expert norm ahead of the router join; on SM90 the
+    # K-major split-K router GEMM (<= 8 tokens), BF16 projections up to 16 rows,
+    # boundary norm releasing its PDL dependents at entry, row RMSNorm.
+    SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_KERNELS = EnvBool(False)
+    # Attention on the FA3 backend with an FP8 KV cache. Verify: split-KV kernel with
+    # fused output norm and gate, a cluster kernel on sliding-window layers (SM90).
+    SGLANG_ENABLE_MUSE_SPARK_ATTENTION_KERNELS = EnvBool(False)
+    # Prefill under the breakable graph, FA3 with an FP8 KV cache: the QK norm (+RoPE), the FP8 q and the
+    # FP8 K / V store run as one kernel in the attention break; off: the norm, then FA3's casts and store.
+    SGLANG_ENABLE_MUSE_SPARK_QK_PROLOGUE = EnvBool(False)
+    # Prefill on full-attention layers over long contexts: FA3 sizes its key splits for twice the
+    # SMs (sm_margin -SMs) where that takes clearly fewer tile rounds.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_SPLIT_FILL = EnvBool(False)
+    # SWA slots more than SGLANG_SWA_OUT_OF_WINDOW_RETAIN_MARGIN (256) tokens behind
+    # the window are freed, for an SWA pool sized by --swa-full-tokens-ratio.
+    SGLANG_ENABLE_MUSE_SPARK_KV_SIZING = EnvBool(False)
+    # S6 expert weight layout with its decode and prefill MoE kernels (8xH200, Marlin NVFP4); in SP prefill,
+    # pooled rows and routing gathered through a multicast buffer in pieces and expert outputs pushed to their
+    # owners by the prefill GEMM2. Off: Marlin, the all-gather and the reduce-scatter.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_S6 = EnvBool(False)
+    # S6 expert push: per layer of an SP prefill chunk, idle ranks copy the busiest ranks' hottest experts and
+    # serve part of their routes; off: every route on its owner.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_REPLICAS = EnvBool(False)
+    # Expert replicas: ranks time their own expert calls and the plan relieves a rank measured slower than the
+    # median (at most 6.25% fewer routes); off: equal shares of routes.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_SPEED_WEIGHTS = EnvBool(False)
+    # S6 decode (<= 32 tokens): this many experts per layer get a second copy on another rank (TP 8), chosen
+    # once from the run's own routing counts; a step reads a hit copy on its holder when that evens out the
+    # ranks' expert counts. 0: off, every route on its owner; at most 4.
+    SGLANG_MUSE_SPARK_DECODE_EXPERT_COPIES = EnvInt(0)
+    # With the decode expert copies: S6 decode calls of > 512 tokens move a copied expert's routes to its holder
+    # when that lowers the busiest rank's modelled time (route and tile counts); off: those calls route at home.
+    SGLANG_ENABLE_MUSE_SPARK_WIDE_DECODE_COPIES = EnvBool(False)
+    # Extend passes: the rows padding a pass up to its CUDA graph bucket route to no expert.
+    SGLANG_ENABLE_MUSE_SPARK_SKIP_PAD_ROUTES = EnvBool(True)
+    # S6 SP prefill gather: pooled rows put in up to this many pieces, two or more of >= 1024 rows each.
+    SGLANG_MUSE_SPARK_MOE_GATHER_PIECES = EnvInt(2)
+    # S6 SP prefill gather: the routing is put ahead of the last piece of rows, so its prep runs while they land;
+    # off: after all rows.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_GATHER_ROUTING_FIRST = EnvBool(False)
+    # Expert replicas in a gathered chunk: the plan is queued on main once the routing is in, while the rows
+    # land; off: after the rows.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_PLAN_FIRST = EnvBool(False)
+    # SP prefill: the first layers keep a full BF16 o_proj weight and all-to-all its input rows; off: the
+    # reduce-scatter.
+    SGLANG_ENABLE_MUSE_SPARK_WGO_RES = EnvBool(False)
+    # SP prefill: a reduce-scatter the custom all-reduce would take runs as a reduce-scatter on its push
+    # plane (FP32 sum of the owner's rows only); off: the full all-reduce, keeping this rank's rows.
+    SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_REDUCE_SCATTER = EnvBool(False)
+    # SP prefill, with the push reduce-scatter on: every shard that fits a push slot takes the push plane,
+    # also of tensors larger than the custom all-reduce takes; off: those go to NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_REDUCE_SCATTER_FULL_SLOT = EnvBool(False)
+    # SP prefill, with the push reduce-scatter on: BF16 row all-gathers whose shard fits a push slot
+    # take the multicast push plane (bit copies, +0 may arrive as -0); off: NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_ALL_GATHER = EnvBool(False)
+    # With the push all-gather on: the SP exit gathers (qkv / gate_up input below the fused sizes, the
+    # last hidden states, the DFLASH taps) take it too; off: NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_EXIT_GATHER = EnvBool(False)
+    # With the push all-gather on: the packed (rows, scores, ids) SP expert-input gathers take it too, their
+    # 32-bit words coded so the push marker cannot touch them; off: NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_PACKED_GATHER = EnvBool(False)
+    # SP prefill, with the push reduce-scatter on: the text embedding is reduce-scattered from each rank's
+    # vocabulary shard and normalized on this rank's rows only; off: the all-reduce and the norm on every row.
+    SGLANG_ENABLE_MUSE_SPARK_SP_EMBED_REDUCE_SCATTER = EnvBool(False)
+    # Nothing compiles while serving: synthetic start-up requests at every decode batch size
+    # (entrypoints/muse_spark_warmup.py), and Triton kernels keep one build per shape class.
+    SGLANG_ENABLE_MUSE_SPARK_WARMUP = EnvBool(False)
+    # BF16 experts on Triton (layers 0 and 61): a call of more tokens runs in equal slices of at most this
+    # many, which bounds the prefill graph pool; 0 runs every call whole. Muse Spark sets 16384 for a chunk above 16K.
+    SGLANG_MUSE_SPARK_BF16_MOE_MAX_TOKENS = EnvInt(0)
+    # BF16 experts on Triton: routes to experts of other ranks are left out of the GEMMs instead of written as zeros.
+    SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_SKIP_REMOTE = EnvBool(False)
+    # BF16 experts on Triton: a call of 8,192 tokens or more runs its local routes as grouped GEMMs.
+    SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_GROUPED = EnvBool(False)
+    # Prefill CUDA graphs: extra buckets at 1/16 of the power of two below, 512 to 8K tokens.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_GRAPH_LADDER = EnvBool(False)
+    # LayerNorm SP prefill: when only each request's last row reaches the LM head, the
+    # exit gather moves those rows instead of the whole sequence.
+    SGLANG_ENABLE_SP_LAST_ROWS_EXIT_GATHER = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

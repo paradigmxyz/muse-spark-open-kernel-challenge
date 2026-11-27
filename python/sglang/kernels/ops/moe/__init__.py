@@ -342,6 +342,25 @@ for _bk in ("torch", "jit", "triton"):
         )
     )
 del _bk
+for _op, _target in (
+    ("moe.muse_spark_s6_experts", "muse_spark_moe_s6:moe_forward"),
+    ("moe.muse_spark_s6_prefill_experts", "muse_spark_moe_s6_prefill:expert_outputs"),
+    (
+        "moe.muse_spark_s6_prefill_experts_push",
+        "muse_spark_moe_s6_prefill:expert_outputs_push",
+    ),
+):
+    register_kernel(
+        KernelSpec(
+            op=_op,
+            backend=KernelBackend.JIT,
+            target="sglang.kernels.ops.moe." + _target,
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+            ),
+        )
+    )
+del _op, _target
 register_kernel(
     KernelSpec(
         op="moe.muse_spark_post_expert_finalize",

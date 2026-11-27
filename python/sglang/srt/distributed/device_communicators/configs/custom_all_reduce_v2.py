@@ -345,4 +345,17 @@ def get_all_reduce_config(world_size: int) -> AllReduceConfig:
     Only SM90, SM100 and SM107 are benchmarked so far; other archs get a
     conservative default (1 MB one-shot crossovers, no multicast).
     """
-    return _get_all_reduce_configs()[world_size]
+    return _with_muse_two_shot_push(_get_all_reduce_configs()[world_size])
+
+
+def _with_muse_two_shot_push(config: AllReduceConfig) -> AllReduceConfig:
+    from sglang.srt.environ import envs
+
+    limit = 4 * MB
+    if (
+        not envs.SGLANG_ENABLE_MUSE_SPARK_SM90_COLLECTIVES.get()
+        or limit <= config.graph.one_shot_push_threshold
+        or torch.cuda.get_device_capability()[0] != 9
+    ):
+        return config
+    return config._replace(graph=config.graph._replace(two_shot_push_threshold=limit))

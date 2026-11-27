@@ -763,6 +763,27 @@ def assign_req_to_token_pool_func(
     )
 
 
+def prewarm_assign_req_to_token_pool(
+    *, req_to_token: torch.Tensor, max_batch_size: int
+) -> list[int]:
+    if _is_cpu:
+        return []
+    device = req_to_token.device
+    classes = sorted({next_power_of_2(bs) for bs in range(1, max_batch_size + 1)})
+    slots = torch.zeros((2,), dtype=torch.int64, device=device)
+    for bs in classes:
+        for out_cache_loc in (slots[:1], slots[1:]):
+            assign_req_to_token_pool_func(
+                req_pool_indices=torch.zeros((bs,), dtype=torch.int64, device=device),
+                req_to_token=req_to_token,
+                start_offset=torch.zeros((bs,), dtype=torch.int32, device=device),
+                end_offset=torch.zeros((bs,), dtype=torch.int32, device=device),
+                out_cache_loc=out_cache_loc,
+                batch_size=bs,
+            )
+    return classes
+
+
 def _alloc_paged_token_slots_extend_npu(*args, **kwargs):
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import (
         alloc_paged_token_slots_extend_npu,

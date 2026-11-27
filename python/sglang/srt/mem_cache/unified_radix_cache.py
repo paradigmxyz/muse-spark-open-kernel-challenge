@@ -1209,9 +1209,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         if (
-            not is_finished
-            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
-        ):
+            not is_finished or envs.SGLANG_ENABLE_DFLASH_SKIP_UNREAD_DRAFT_KV.get()
+        ) and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
             # be where the insert stops, or the leaf it creates keeps less than a
             # sliding window of live SWA and the match after the insert rejects it.
