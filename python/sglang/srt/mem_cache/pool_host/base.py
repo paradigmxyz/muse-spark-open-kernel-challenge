@@ -28,6 +28,9 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Device staging budget of one MHA write-back relayout pass; with too few tokens per pass, a long
+# backup overflows the driver queue and blocks the scheduler. Arbitrary.
+_WRITE_BACK_STAGING_BYTES = 64 << 20
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

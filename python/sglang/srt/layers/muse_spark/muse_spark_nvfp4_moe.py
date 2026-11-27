@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -81,8 +82,72 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+# (hidden, intermediate, local experts, exact scales) already compiled and launched.
+_SGL_W4A16_WARMED: set[tuple[int, int, int, bool]] = set()
+
+
+def _warmup_sgl_w4a16_experts(layer) -> None:
+    """Compile and launch every kernel configuration the forward can select, so that no JIT compile
+    or first-launch shared-memory attribute setup happens inside CUDA graph capture.
+    """
+    from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import (
+        FUSED_MAX_TOKENS,
+        GEMM_CONFIG_ROW_BOUNDS,
+        nvfp4_w4a16_moe_sm90,
+    )
+
+    device = layer.w13_sm90_weight.device
+    # Grouped GEMMs at every configuration (a batch above the fused range), then the fused kernel at its extremes.
+    calls = [(FUSED_MAX_TOKENS + 1, rows) for rows in GEMM_CONFIG_ROW_BOUNDS]
+    calls += [(1, 1), (FUSED_MAX_TOKENS, 1)]
+    for num_tokens, rows in calls:
+        x = torch.zeros(
+            (num_tokens, layer.hidden_size), dtype=torch.bfloat16, device=device
+        )
+        ids = torch.arange(num_tokens * layer.top_k, dtype=torch.int32, device=device)
+        ids = (ids % layer.num_local_experts).view(num_tokens, layer.top_k)
+        nvfp4_w4a16_moe_sm90(
+            x,
+            ids,
+            layer.w13_sm90_weight,
+            layer.w13_sm90_global_scale,
+            layer.w2_sm90_weight,
+            layer.w2_sm90_global_scale,
+            num_local_experts=layer.num_local_experts,
+            intermediate_size=layer.intermediate_size_per_partition,
+            exact_scales=layer.sm90_exact_scales,
+            expected_local_rows=rows,
+        )
+    torch.cuda.synchronize(device)
+
+
+def _release_storage(tensor: torch.Tensor) -> None:
+    """Free a replaced checkpoint tensor's device memory now.
+
+    Post-load staging keeps a reference to every original tensor until the whole model is
+    processed, so dropping the parameter alone leaves a second copy of the experts resident.
+    Shrinking an exclusively owned storage returns its memory; a shared one is left alone.
+    """
+    storage = tensor.untyped_storage()
+    if tensor.is_cuda and storage.nbytes() == tensor.numel() * tensor.element_size():
+        storage.resize_(0)
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
+
+    def __init__(self, quant_config):
+        backend = get_moe_runner_backend()
+        if not backend.is_experimental_sgl_w4a16():
+            super().__init__(quant_config)
+            return
+        # The base check admits only Marlin before Blackwell; Muse prepares and runs
+        # these W4A16 experts itself, so skip it.
+        self.quant_config = quant_config
+        self._lora_marlin = False
+        self.enable_flashinfer_trtllm_moe = False
+        self.use_flashinfer_trtllm_weight_layout = False
+        self._cache_permute_indices = {}
 
     def create_weights(
         self,
@@ -113,6 +178,19 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 ),
             )
 
+    _SGL_W4A16_REPACKED_NAMES = (
+        "gate_up_proj",
+        "down_proj",
+        "gate_up_proj_weight_scale",
+        "down_proj_weight_scale",
+    )
+    _NATIVE_PARAM_NAMES = _SGL_W4A16_REPACKED_NAMES + (
+        "gate_up_proj_weight_scale_2",
+        "down_proj_weight_scale_2",
+        "gate_up_proj_input_scale",
+        "down_proj_input_scale",
+    )
+
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
     # underneath it, address the experts by their pre-rename names.
     _MARLIN_PARAM_ALIASES = (
@@ -138,11 +216,63 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_sgl_w4a16(self, layer):
+        from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import (
+            repack_nvfp4_w4a16_moe_sm90_weights,
+        )
+
+        w13, exact13 = repack_nvfp4_w4a16_moe_sm90_weights(
+            layer.gate_up_proj.data, layer.gate_up_proj_weight_scale.data, gated=True
+        )
+        w2, exact2 = repack_nvfp4_w4a16_moe_sm90_weights(
+            layer.down_proj.data, layer.down_proj_weight_scale.data, gated=False
+        )
+        num_experts = layer.num_local_experts
+        for name, tensor in (
+            ("w13_sm90_weight", w13),
+            ("w2_sm90_weight", w2),
+            # FP32 (gate, up) and down global scales, applied to the FP32 accumulators.
+            (
+                "w13_sm90_global_scale",
+                layer.gate_up_proj_weight_scale_2.data.float().reshape(num_experts, 2),
+            ),
+            (
+                "w2_sm90_global_scale",
+                layer.down_proj_weight_scale_2.data.float().reshape(num_experts, 1),
+            ),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(tensor.contiguous(), requires_grad=False)
+            )
+        # Zero, subnormal or negative block scales need the exact (slower) scale decode.
+        layer.sm90_exact_scales = exact13 or exact2
+        # The repack kernels read the checkpoint tensors asynchronously.
+        torch.cuda.current_stream().synchronize()
+        for name in self._NATIVE_PARAM_NAMES:
+            replaced = layer._parameters.pop(name)
+            # Only the copied weights and block scales: the global scales above may alias theirs.
+            if name in self._SGL_W4A16_REPACKED_NAMES:
+                _release_storage(replaced)
+        key = (
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            num_experts,
+            layer.sm90_exact_scales,
+        )
+        if key not in _SGL_W4A16_WARMED:
+            _warmup_sgl_w4a16_experts(layer)
+            _SGL_W4A16_WARMED.add(key)
+        torch.cuda.empty_cache()
+        if layer.expert_balancer is not None:
+            layer.expert_balancer.weights_ready(layer)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_experimental_sgl_w4a16():
+            return self._process_weights_for_sgl_w4a16(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

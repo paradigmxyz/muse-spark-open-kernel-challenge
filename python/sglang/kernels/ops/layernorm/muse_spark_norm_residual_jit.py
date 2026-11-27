@@ -66,6 +66,17 @@ def cluster_size_for_num_tokens(num_tokens: int) -> int:
     return 1
 
 
+def sm90_cluster_size_for_num_tokens(num_tokens: int) -> int:
+    """Return the measured H100 decode dispatch policy (hidden_size 8192).
+
+    One CTA per row is latency bound at small M; an 8-CTA cluster per row cuts a call from ~4.2 to
+    ~1.9 us at M=8 and still wins at M=40. From M=48 one CTA per row is as fast or faster.
+    """
+    if num_tokens < 0:
+        raise ValueError("num_tokens must be non-negative")
+    return 8 if 0 < num_tokens <= 40 else 1
+
+
 def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     if cluster_size == 1:
         return None
@@ -76,18 +87,24 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, sm90: bool = False
+) -> int:
+    cluster_size = (
+        sm90_cluster_size_for_num_tokens(num_tokens)
+        if sm90
+        else cluster_size_for_num_tokens(num_tokens)
+    )
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
 
 
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, sm90: bool = False
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens, sm90=sm90)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -184,10 +201,10 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            _cluster_size_for_shape(hidden_size, m, sm90=major == 9)
+            if major >= 9 and not pre_norm_bf16
             else 1
         )
 

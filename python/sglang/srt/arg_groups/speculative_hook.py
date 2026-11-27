@@ -172,6 +172,13 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_mixed_verify_max_tokens and (
+        cfg.speculative_algorithm != "DFLASH" or cfg.disable_overlap_schedule
+    ):
+        raise ValueError(
+            "--speculative-mixed-verify-max-tokens requires DFLASH and the overlap scheduler."
+        )
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(

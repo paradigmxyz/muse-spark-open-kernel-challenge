@@ -122,6 +122,10 @@ class Spec(msgspec.Struct):
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
     ] = False
+    speculative_mixed_verify_max_tokens: A[
+        int,
+        "Run the running requests' verify blocks inside a prefill batch's target forward when both total at most this many tokens, so decoding does not wait for the prefill. DFLASH with the overlap scheduler only. Set to 0 to disable.",
+    ] = 0
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",

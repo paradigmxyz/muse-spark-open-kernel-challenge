@@ -292,6 +292,16 @@ register_kernel(
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(
     KernelSpec(
+        op="attention.paged_fp8_verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.paged_fp8_verify_sm90:paged_fp8_verify_attention",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.get_block_table",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.minicpm_sala.get_block_table:get_block_table",

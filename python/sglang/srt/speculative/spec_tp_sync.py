@@ -33,6 +33,8 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    # The drafted block: ranks commit accepted drafts from their own copy, so it must be rank 0's before verify.
+    DFLASH_DRAFT = 18
 
     @property
     def slug(self) -> str:
@@ -49,6 +51,8 @@ _RNG = frozenset(
         SpecTpSyncSite.DFLASH_SELECTOR,
         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
         SpecTpSyncSite.DFLASH_TARGET,
+        # The sampled selector draws its path in the draft graph.
+        SpecTpSyncSite.DFLASH_DRAFT,
     }
 )
 

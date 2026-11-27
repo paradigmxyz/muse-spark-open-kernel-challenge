@@ -669,6 +669,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_prefix_lens_cpu: Optional[List[int]] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
+    # Trailing extend rows that are speculative verify blocks: every position
+    # of such a row returns logits, not only its last.
+    num_extend_verify_rows: int = 0
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
 
     # For DP attention (MLP sync sizes)

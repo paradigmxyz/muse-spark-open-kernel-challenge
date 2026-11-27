@@ -82,6 +82,7 @@ struct RoutingParams {
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
+  int64_t lo_offset;  // > 0: a logit is row[e] + row[lo_offset + e] (split-precision halves)
   int64_t stride_wm;
   int64_t stride_im;
   int64_t stride_pm;
@@ -132,7 +133,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (params.lo_offset > 0) {
+        const float4 lo = *reinterpret_cast<const float4*>(row + params.lo_offset + base);
+        g = make_float4(g.x + lo.x, g.y + lo.y, g.z + lo.z, g.w + lo.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -295,7 +302,8 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  SymbolicSize G{"logit_columns"};  // E, or 2E for hi | lo halves
+  TensorMatcher({T, G}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -323,6 +331,7 @@ void fused_muse_spark_routing(
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
+      .lo_offset = G.unwrap() - num_experts,
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
       .stride_pm = 0,
@@ -330,6 +339,7 @@ void fused_muse_spark_routing(
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
   };
+  RuntimeCheck(params.lo_offset == 0 || params.lo_offset == num_experts, "gating_output must be [T, E] or [T, 2E]");
 
   if (packed_topk_ids.has_value()) {
     const auto& packed = packed_topk_ids.value();

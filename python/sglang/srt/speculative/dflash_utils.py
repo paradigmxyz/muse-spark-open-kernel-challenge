@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, List, Optional, Tuple
 
+import msgspec
 import torch
 import torch.nn.functional as F
 
@@ -902,6 +903,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
+    target_topk: Optional[VerifyTopKLogits] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
 
@@ -916,6 +918,8 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         )
     if candidates.ndim != 2:
         raise ValueError(f"candidates must be 2D, got shape={tuple(candidates.shape)}")
+    if target_topk is not None:
+        next_token_logits = target_topk.values
     if next_token_logits.ndim != 2:
         raise ValueError(
             f"next_token_logits must be 2D, got shape={tuple(next_token_logits.shape)}."
@@ -1002,6 +1006,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             max_top_k=max_top_k,
             uniform_top_k_value=uniform_top_k_value,
             use_sparse_topk=use_sparse_topk,
+            target_topk=target_topk,
         )
         draft_probs = torch.zeros_like(target_probs)
         candidates_i64 = (
@@ -1035,6 +1040,49 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
+class VerifyTopKLogits(msgspec.Struct, frozen=True):
+    """Top-``k`` of the temperature-scaled verify logits, sorted descending per
+    row: ``values`` fp32 ``[rows, k]``, vocab ``ids`` int64 ``[rows, k]``."""
+
+    values: torch.Tensor
+    ids: torch.Tensor
+    vocab_size: int
+
+
+def _target_probs_from_topk(
+    *,
+    target_topk: VerifyTopKLogits,
+    sampling_info: Any,
+    draft_token_num: int,
+    bs: int,
+    uniform_top_k_value: Optional[int],
+) -> torch.Tensor:
+    """The sparse top-k branch of ``build_speculative_verify_target_probs``."""
+    topk_logits = target_topk.values
+    max_top_k = topk_logits.shape[1]
+    if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
+        repeated_top_ks = torch.repeat_interleave(
+            sampling_info.top_ks, draft_token_num, dim=0
+        ).to(dtype=torch.int64)
+        repeated_top_ks.clamp_(min=1, max=target_topk.vocab_size)
+        ranks = torch.arange(max_top_k, device=topk_logits.device, dtype=torch.int64)
+        valid = ranks[None, :] < repeated_top_ks.unsqueeze(1)
+        topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
+    topk_probs = F.softmax(topk_logits, dim=-1)
+    if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+        repeated_top_ps = torch.repeat_interleave(
+            sampling_info.top_ps, draft_token_num, dim=0
+        )
+        topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
+    target_probs = torch.zeros(
+        (topk_probs.shape[0], target_topk.vocab_size),
+        dtype=topk_probs.dtype,
+        device=topk_probs.device,
+    )
+    target_probs.scatter_(1, target_topk.ids, topk_probs)
+    return target_probs.view(bs, draft_token_num, -1).contiguous()
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1044,7 +1092,18 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    target_topk: Optional[VerifyTopKLogits] = None,
 ) -> torch.Tensor:
+    """``target_topk`` replaces ``next_token_logits`` when the caller already
+    holds the top-``max_top_k`` of the temperature-scaled logits."""
+    if target_topk is not None:
+        return _target_probs_from_topk(
+            target_topk=target_topk,
+            sampling_info=sampling_info,
+            draft_token_num=draft_token_num,
+            bs=bs,
+            uniform_top_k_value=uniform_top_k_value,
+        )
     device = next_token_logits.device
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))

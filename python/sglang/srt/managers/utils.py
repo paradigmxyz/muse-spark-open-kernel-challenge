@@ -110,6 +110,9 @@ class GenerationBatchResult:
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
+    # The running batch's result, when its verify blocks rode this extend.
+    spec_verify_result: Optional[GenerationBatchResult] = None
+
     # PP+spec: tail-drafted chain tokens (flat bs*num_draft_tokens, root =
     # bonus) for the NEXT verify round, relayed last stage -> all stages,
     # with the tree topology the tokens were arranged by (parent_list and

@@ -322,6 +322,7 @@ class LogitsMetadata:
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None
+    num_extend_verify_rows: int = 0
     top_logprobs_nums: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
     sample_indices_cpu: Optional[List[int]] = None
@@ -405,6 +406,7 @@ class LogitsMetadata:
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
             extend_logprob_pruned_lens_cpu=extend_logprob_pruned_lens_cpu,
+            num_extend_verify_rows=forward_batch.num_extend_verify_rows,
             top_logprobs_nums=forward_batch.top_logprobs_nums,
             token_ids_logprobs=forward_batch.token_ids_logprobs,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
@@ -720,6 +722,13 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if num_verify_rows := logits_metadata.num_extend_verify_rows:
+                # The trailing verify rows keep every position.
+                lens = logits_metadata.extend_seq_lens_cpu
+                verify_index = torch.arange(
+                    sum(lens[:-num_verify_rows]), sum(lens), device=last_index.device
+                )
+                last_index = torch.cat([last_index[:-num_verify_rows], verify_index])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1011,9 +1020,9 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify()
+                or logits_metadata.num_extend_verify_rows
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1117,6 +1126,41 @@ class LogitsProcessor(nn.Module):
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+    def deferred_topk(
+        self, logits: torch.Tensor, row_temperatures: torch.Tensor, k: int
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Top-``k`` of the full softcapped, temperature-scaled logits from a target-verify vocab
+        shard, as ``(values, vocab ids)`` sorted descending.
+
+        Softcap and temperature are elementwise and monotonic, so each rank takes its shard's
+        top-``k`` and only ``world * k`` candidates per row are gathered. Returns None when a shard
+        holds fewer than ``k`` columns.
+        """
+        group = get_parallel().tp_group
+        num_tokens, shard_width = logits.shape
+        col_offset = group.rank_in_group * shard_width
+        valid_width = self.vocab_size - (group.world_size - 1) * shard_width
+        if min(shard_width, valid_width) < k:
+            return None
+        fused_softcap(logits, self.final_logit_softcapping)
+        scaled = logits / row_temperatures.view(-1, 1)
+        if group.rank_in_group == group.world_size - 1 and valid_width < shard_width:
+            scaled[:, valid_width:] = float("-inf")
+        values, ids = torch.topk(scaled, k, dim=-1)
+        local = torch.stack(
+            [values, (ids + col_offset).to(torch.int32).view(torch.float32)], dim=-1
+        )
+        gathered = torch.empty(
+            (group.world_size, num_tokens, k, 2),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1, k * 2), local.view(-1, k * 2))
+        candidates = gathered.permute(1, 0, 2, 3).reshape(num_tokens, -1, 2)
+        values, pos = torch.topk(candidates[..., 0], k, dim=-1)
+        ids = candidates[..., 1].contiguous().view(torch.int32).gather(1, pos)
+        return values, ids.long()
 
     def _gather_softcap_fused(
         self,

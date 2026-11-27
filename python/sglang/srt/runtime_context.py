@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Smallest prefill that runs SP; set by a model whose SP collectives match its non-SP ones from some size up.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

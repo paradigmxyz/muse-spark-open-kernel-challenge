@@ -171,6 +171,9 @@ class _MoeRunnerBackendPredicates:
     def is_experimental_sgl_marlin(self):
         return self.value == MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN.value
 
+    def is_experimental_sgl_w4a16(self):
+        return self.value == MoeRunnerBackend.EXPERIMENTAL_SGL_W4A16.value
+
     def is_lora(self):
         return self.value in (
             MoeRunnerBackend.LORA_CUTEDSL.value,
@@ -208,6 +211,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     MARLIN = "marlin"
     HUMMING = "humming"
     EXPERIMENTAL_SGL_MARLIN = "experimental_sgl_marlin"
+    EXPERIMENTAL_SGL_W4A16 = "experimental_sgl_w4a16"
     LORA_CUTEDSL = "lora_cutedsl"
     LORA_TRITON = "lora_triton"
     LORA_MARLIN = "lora_marlin"
