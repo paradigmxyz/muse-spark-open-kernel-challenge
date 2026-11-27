@@ -538,6 +538,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        fused = getattr(self, "_fused_w4a16", None)
+        if fused is not None:
+            return self._forward_fused_w4a16(
+                fused, hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +563,30 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_fused_w4a16(
+        self, fused, hidden_states, topk_scores, topk_ids, post_expert_norm
+    ) -> torch.Tensor:
+        """Every local expert, SwiGLU, the post-expert norm and the weighted sum in one fused kernel launch."""
+        from sglang.srt.layers.moe import fused_nvfp4_w4a16
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if fused["eps"] is None:
+            if not self._post_expert_norm_weight_first:
+                raise ValueError(
+                    "The fused NVFP4 W4A16 kernel applies the weight-first post-expert norm "
+                    "(rms_norm(weight * y)); this checkpoint uses the standard form. Set "
+                    "SGLANG_FUSED_NVFP4_W4A16=0 to use Marlin."
+                )
+            fused_nvfp4_w4a16.set_post_norm(
+                fused,
+                self._post_expert_norm_weight.float() - 1.0,
+                self._post_expert_norm_eps,
+            )
+        return fused_nvfp4_w4a16.forward(
+            fused, hidden_states, topk_ids, topk_scores, self.local_expert_offset
         )
 
     def prepare_input(

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -251,6 +252,39 @@ class MuseSpark1xRouter(nn.Module):
         return F.linear(hidden_states, self.weight)
 
 
+_FUSED_ATTENTION_UNIT_SCALE: dict = {}
+
+
+def _prepare_fused_attention() -> None:
+    """Compile the fused decode/verify attention kernel and size its buffers on
+    this rank's GPU, before any CUDA graph is captured (SM90 only; set
+    SGLANG_FUSED_MUSE_ATTENTION=0 to keep FA3)."""
+    if (
+        os.environ.get("SGLANG_FUSED_MUSE_ATTENTION", "1") != "1"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+    ):
+        return
+    from sglang.srt.layers.attention import fused_muse_attention
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if str(device) in _FUSED_ATTENTION_UNIT_SCALE:
+        return
+    fused_muse_attention.preallocate(device)
+    # The pool's FP8 rows carry no scale (k_scale / v_scale unset): 1.0.
+    _FUSED_ATTENTION_UNIT_SCALE[str(device)] = torch.ones(
+        (), dtype=torch.float32, device=device
+    )
+
+
+def _fused_attention_ready() -> bool:
+    return bool(_FUSED_ATTENTION_UNIT_SCALE)
+
+
+def _unit_scale(device: torch.device) -> torch.Tensor:
+    return _FUSED_ATTENTION_UNIT_SCALE[str(device)]
+
+
 class MuseSpark1xAttention(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
@@ -260,7 +294,8 @@ class MuseSpark1xAttention(nn.Module):
         self.use_o_gate = True
         self.use_o_norm = True
         self.use_qk_norm = True
-        self.use_rope = config.layer_rope_theta[layer_idx] > 0
+        self.rope_theta = config.layer_rope_theta[layer_idx]
+        self.use_rope = self.rope_theta > 0
         sliding_window = (
             config.sliding_window - 1
             if config.layer_types[layer_idx] == "sliding_attention"
@@ -410,6 +445,10 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output = self._fused_gated_attention(qkv, forward_batch)
+        if output is not None:
+            output, _ = self.o_proj(output)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -435,6 +474,104 @@ class MuseSpark1xAttention(nn.Module):
         output = self._fused_o_norm_gate(output, o_gate)
         output, _ = self.o_proj(output)
         return output
+
+    def _fused_gated_attention(
+        self, qkv: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Decode and verify steps on the FA3 backend with an FP8 cache, as one
+        fused SM90 kernel (QK norm, RoPE, KV store, paged attention, output norm
+        and gate) that reads FA3's own step metadata. None when it does not apply."""
+        if not _fused_attention_ready():
+            return None
+        from sglang.srt.layers.attention import fused_muse_attention
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        mode = forward_batch.forward_mode
+        backend = get_attn_backend()
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend._select_backend(mode)
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.fa_impl_ver == 3
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and backend.local_attn_builder is None
+            and backend._kv_shard_pool is None
+            and not backend.is_prefill_aware_swa
+            and not backend.fa_skip_kv_cache
+            and self.use_qk_norm
+            and self.use_o_norm
+            and self.use_o_gate
+            and self.norm_eps == fused_muse_attention.RMS_EPS
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and qkv.is_contiguous()
+        ):
+            return None
+        metadata = backend.forward_metadata
+        batch = forward_batch.batch_size
+        if mode.is_decode():
+            if forward_batch.spec_info is not None:
+                return None
+            q_len = 1
+        elif mode.is_target_verify():
+            if backend.topk > 1 or (
+                getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+                is not None
+            ):
+                return None
+            q_len = metadata.max_seq_len_q
+        else:
+            return None
+        tokens = batch * q_len
+        if batch == 0 or qkv.shape[0] != tokens:
+            return None
+        is_swa = self.attn.sliding_window_size > -1
+        if is_swa and backend.use_sliding_window_kv_pool:
+            page_table, cache_loc = metadata.swa_page_table, metadata.swa_out_cache_loc
+        else:
+            page_table, cache_loc = metadata.page_table, forward_batch.out_cache_loc
+        cache_seqlens = metadata.cache_seqlens_int32
+        if page_table is None or cache_loc is None or cache_loc.shape[0] < tokens:
+            return None
+        k_cache, v_cache = backend.get_paged_mha_kv_cache(self.attn)
+        if not (
+            page_table.dtype == torch.int32
+            and page_table.is_contiguous()
+            and cache_loc.dtype == torch.int64
+            and cache_seqlens.dtype == torch.int32
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
+        unit = _unit_scale(qkv.device)
+        return fused_muse_attention.gated_attention(
+            qkv,
+            cache_seqlens[:batch],
+            cache_loc[:tokens],
+            k_cache,
+            v_cache,
+            page_table[:batch],
+            unit,
+            unit,
+            batch=batch,
+            q_len=q_len,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            page_size=backend.page_size,
+            # FA3's left window plus the query token itself.
+            window=self.attn.sliding_window_size + 1 if is_swa else 0,
+            rope_theta=self.rope_theta if self.use_rope else 0.0,
+            qk_scale_factor=self.scale_query_by,
+            sm_scale=self.head_dim**-0.5,
+            # FA3's cache_seqlens count this step's tokens; the kernel subtracts them.
+            seq_off=q_len,
+        )
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -1635,6 +1772,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        _prepare_fused_attention()
 
 
 __all__ = [
