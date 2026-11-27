@@ -2694,7 +2694,16 @@ def is_hybrid_swa_model(
     # so custom hybrid-SWA architectures don't need to be added to the allowlist.
     if hf_text_config is not None and getattr(hf_text_config, "is_hybrid_swa", False):
         return True
-    return False
+    return _is_dflash_swa_draft(model_architectures, hf_text_config)
+
+
+def _is_dflash_swa_draft(model_architectures: List[str], hf_text_config) -> bool:
+    layer_types = getattr(hf_text_config, "layer_types", None) or ()
+    return (
+        "DFlash2DraftModel" in model_architectures
+        and envs.SGLANG_OPT_DFLASH_DRAFT_SWA_POOL.get()
+        and set(layer_types) == {"sliding_attention"}
+    )
 
 
 def get_hybrid_layer_ids(
@@ -2809,6 +2818,9 @@ def get_hybrid_layer_ids(
             for i, kind in enumerate(hf_text_config.layer_types)
             if kind == "full_attention"
         ]
+    elif _is_dflash_swa_draft(model_architectures, hf_text_config):
+        swa_attention_layer_ids = list(range(num_hidden_layers))
+        full_attention_layer_ids = []
     elif getattr(hf_text_config, "hybrid_layer_pattern", None) is not None:
         # Generic fallback for custom hybrid SWA models that opt in via
         # hf_text_config.is_hybrid_swa and expose a hybrid_layer_pattern

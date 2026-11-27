@@ -63,6 +63,24 @@ register_kernel(
 # all-reduce) is built per layer: inventoried through its class methods.
 register_kernel(
     KernelSpec(
+        op="communication.expert_peer_copy",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.communication.expert_peer_copy:copy_lent_experts",
+        capabilities=CUDA_ONLY,
+    )
+)
+for _fn in ("ipc_dispatch_rows", "ipc_combine_rows", "ipc_all_to_all_rows"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.ipc_row_exchange:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+register_kernel(
+    KernelSpec(
         op="communication.muse_spark_all_gather",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.muse_spark_all_gather:all_gather",

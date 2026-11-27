@@ -2524,6 +2524,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    mix_tail_committed: Optional[torch.Tensor] = None
+    mix_tail_tokens: int = 1
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -3264,9 +3266,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
+    def mix_with_running(self, running_batch: ScheduleBatch, tail_tokens: int = 1):
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
+        self.mix_tail_tokens = tail_tokens
 
         # Same invariant as convert_decode_to_extend: the caller ran
         # prepare_for_decode, so a tail's prefix is its row length - 1.
@@ -3290,19 +3293,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
             )
+            tail_slots = tail_base.unsqueeze(1) + torch.arange(tail_tokens, dtype=torch.int64, device=tail_base.device)
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
-                tail_base,
-            ].to(self.out_cache_loc.dtype)
+                running_batch.req_pool_indices.long().unsqueeze(1), tail_slots].reshape(-1).to(self.out_cache_loc.dtype)
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
             running_seq_lens_cpu = torch.tensor(
-                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+                [int(r.seqlen) + tail_tokens - 1 for r in running_batch.reqs], dtype=torch.int64
             )
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
@@ -3351,13 +3353,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Spec seq_lens sit at the committed base (bonus token pending);
             # this step commits it, so tails carry base + 1 or attention drops the row.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + tail_tokens
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [tail_tokens] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + tail_tokens * running_bs
         # TODO (lianmin): Revisit this. It should be seq_len - 1
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs

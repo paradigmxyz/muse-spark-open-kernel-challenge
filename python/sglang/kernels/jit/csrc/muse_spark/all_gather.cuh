@@ -40,6 +40,7 @@ struct Params {
   const bf16_t* c;      // [M, N] or null
   bf16_t* out;          // [M, N]
   uint32_t num_rows;
+  uint32_t pushed;
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
@@ -69,7 +70,8 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
 
   // Bound the grid to the existing AR counters; larger batches use a stride.
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
-  for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
+  for (uint32_t local_elem = tid * kVec; !params.pushed && local_elem < params.num_rows * kNLocal;
+       local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
@@ -128,7 +130,12 @@ struct MuseSparkAllGather {
   static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
 
   static void
-  run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
+  run(CommunicatorRef ref,
+      TensorView local,
+      std::optional<TensorView> b,
+      std::optional<TensorView> c,
+      TensorView out,
+      bool pushed) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -158,6 +165,7 @@ struct MuseSparkAllGather {
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .num_rows = num_tokens,
+        .pushed = pushed,
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";

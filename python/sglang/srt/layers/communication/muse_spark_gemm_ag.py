@@ -10,7 +10,7 @@ full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -47,13 +47,12 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
 
 def gemm_local(
     comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
-) -> torch.Tensor:
-    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
-    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+) -> Tuple[torch.Tensor, bool]:
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch_push
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    return bf16_gemm_dispatch_push(x.contiguous(), w_slice, comm)
 
 
 def gemm_ag(
@@ -65,7 +64,7 @@ def gemm_ag(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
-    local = gemm_local(comm, x, weight)
+    local, pushed = gemm_local(comm, x, weight)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
-    return all_gather(comm, local, out, b, c)
+    return all_gather(comm, local, out, b, c, pushed=pushed)

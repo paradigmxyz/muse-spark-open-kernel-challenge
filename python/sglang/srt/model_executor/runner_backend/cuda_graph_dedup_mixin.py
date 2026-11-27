@@ -125,7 +125,8 @@ def graph_node_payload(node):
             payload = kernel_node_payload(node)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
             params = checkCudaErrors(cuda_drv.cuGraphMemcpyNodeGetParams(node))
-            payload = (int(params.srcMemoryType), int(params.dstMemoryType))
+            multi_dim = int(params.Height) > 1 or int(params.Depth) > 1
+            payload = (int(params.srcMemoryType), int(params.dstMemoryType), int(node) if multi_dim else None)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
             params = checkCudaErrors(cuda_drv.cuGraphMemsetNodeGetParams(node))
             payload = (int(params.elementSize),)

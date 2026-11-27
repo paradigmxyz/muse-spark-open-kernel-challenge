@@ -111,6 +111,7 @@ __global__ __launch_bounds__(
   }
   const auto gate_row = kHasGate ? (static_cast<const T*>(params.gate) + gate_head_offset) : 0;
 
+  PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   Storage wv, gv, yv;
@@ -131,8 +132,6 @@ __global__ __launch_bounds__(
     if constexpr (kHasGate) {
       gv.load(gate_row + token * params.gate_stride_token, lane);
     }
-    // ---- PDL: Trigger next kernel here to increase overlap
-    PDLTriggerSecondary<kUsePDL>();
     float rstd = 0.0f;
     if constexpr (kHasNorm) {
       sum_of_squares = warp::reduce_sum<kThreadsPerRow>(sum_of_squares);

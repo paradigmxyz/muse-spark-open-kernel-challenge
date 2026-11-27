@@ -667,6 +667,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_prefix_lens: Optional[torch.Tensor] = None
     extend_start_loc: Optional[torch.Tensor] = None
     extend_prefix_lens_cpu: Optional[List[int]] = None
+    mix_tail_rows: int = 0
+    mix_tails: int = 0
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
@@ -1237,8 +1239,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = torch.tensor(
                     extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
                 ).to(device, non_blocking=True)
+                if batch.mix_tail_committed is not None:
+                    n = batch.mix_tail_committed.shape[0]
+                    ret.extend_prefix_lens = torch.cat(
+                        [ret.extend_prefix_lens[:-n], batch.mix_tail_committed.to(torch.int32)])
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
+                if batch.mix_tail_tokens > 1 and batch.decoding_reqs:
+                    ret.mix_tails = len(batch.decoding_reqs)
+                    ret.mix_tail_rows = ret.mix_tails * batch.mix_tail_tokens
             else:
                 # gpu_only: device tensors handed in directly; leave *_cpu unset.
                 assert isinstance(extend_seq_lens, torch.Tensor)

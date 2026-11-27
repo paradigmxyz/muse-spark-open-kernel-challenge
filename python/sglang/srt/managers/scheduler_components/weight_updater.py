@@ -314,6 +314,14 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error as refusal,
+        )
+
+        for _, runner in self._select_runners(recv_req.selector):
+            model = runner.weight_updater.get_model()
+            if isinstance(model, torch.nn.Module) and (error := refusal(model)):
+                return BeginWeightUpdateReqOutput(success=False, message=error)
         for _, runner in self._select_runners(recv_req.selector):
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)

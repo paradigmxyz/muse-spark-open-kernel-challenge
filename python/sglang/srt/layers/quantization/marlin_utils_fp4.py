@@ -44,6 +44,78 @@ def nvfp4_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
     return marlin_scales[:, 1::2].contiguous()
 
 
+def marlin_fp4_slot_encode(words: torch.Tensor) -> torch.Tensor:
+    w = words.to(torch.int64) & 0xFFFFFFFF
+    r0_lo, r2_lo, r1_lo, r3_lo, r0_hi, r2_hi, r1_hi, r3_hi = ((w >> (4 * p)) & 0xF for p in range(8))
+
+    def place(code: torch.Tensor, sign: int, mag_top: int) -> torch.Tensor:
+        return (((code >> 3) & 1) << sign) | ((code & 7) << (mag_top - 2))
+
+    q = (
+        place(r0_lo, 15, 8) | place(r0_hi, 31, 24) | place(r1_lo, 19, 12) | place(r1_hi, 3, 28)
+        | place(r2_lo, 9, 2) | place(r2_hi, 25, 18))
+
+    def bit(x: torch.Tensor, i: int) -> torch.Tensor:
+        return (x >> i) & 1
+
+    q29 = bit(r3_hi, 3)
+    q21 = bit(r3_hi, 1) ^ q29
+    q13 = bit(r3_lo, 3) ^ q21
+    q5 = bit(r3_lo, 1) ^ q13
+    q14 = bit(r3_lo, 2) ^ bit(q, 6)
+    q4 = bit(r3_lo, 0) ^ bit(q, 12)
+    q30 = bit(r3_hi, 2) ^ bit(q, 22)
+    q20 = bit(r3_hi, 0) ^ bit(q, 28)
+    q = q | (q29 << 29) | (q21 << 21) | (q13 << 13) | (q5 << 5) | (q14 << 14)
+    q = q | (q4 << 4) | (q30 << 30) | (q20 << 20)
+    return torch.where(q >= (1 << 31), q - (1 << 32), q).to(torch.int32)
+
+
+def marlin_fp4_slot_encode_(weight: torch.Tensor) -> None:
+    for i in range(weight.shape[0]):
+        weight[i].copy_(marlin_fp4_slot_encode(weight[i]))
+
+
+def _unit_major_order(tiles: torch.Tensor, gemm1: bool) -> torch.Tensor:
+    k16, num_tiles, b = tiles.shape
+    if gemm1:
+        half = num_tiles // 2
+        units = torch.cat(
+            [tiles[:, :half].reshape(k16, half // 2, 2, b), tiles[:, half:].reshape(k16, half // 2, 2, b)], dim=2)
+    else:
+        units = tiles.reshape(k16, num_tiles // 4, 4, b)
+    return units.permute(1, 0, 2, 3)
+
+
+def fp4_kperm_(t, dim=0):
+    pos = torch.arange(t.shape[dim], device=t.device)
+    r = pos & 63
+    index = pos - r + 16 * ((r >> 1) & 3) + 4 * (r >> 4) + 2 * ((r >> 3) & 1) + (r & 1)
+    t.copy_(t.index_select(dim, index))
+
+
+def fp4_kperm_codes_(packed):
+    codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(-2)
+    fp4_kperm_(codes, -1)
+    packed.copy_(codes[..., 0::2] | (codes[..., 1::2] << 4))
+
+
+def marlin_fp4_unit_major_(weight: torch.Tensor, scale: torch.Tensor, gemm1: bool) -> None:
+    k16 = weight.shape[1]
+    num_tiles = weight.shape[2] // 128
+    scale_bytes = scale.view(torch.uint8)
+    for i in range(weight.shape[0]):
+        words = _unit_major_order(weight[i].view(k16, num_tiles, 128), gemm1).reshape(-1, k16 // 4, 2, 2, 4, 32, 2, 2)
+        weight[i].copy_(words.permute(0, 1, 4, 3, 6, 5, 7, 2).reshape(k16, num_tiles * 128))
+        scales = _unit_major_order(scale_bytes[i].view(k16, num_tiles, 64), gemm1).reshape(-1, k16 // 4, 4, 4, 8, 8)
+        scale_bytes[i].copy_(scales.permute(0, 1, 3, 4, 2, 5).reshape(k16, num_tiles * 64))
+
+
+def marlin_fp4_canonical_scales_(scale: torch.Tensor) -> None:
+    scale_bytes = scale.view(torch.uint8)
+    scale_bytes.masked_fill_(scale_bytes < 0x80, 0)
+
+
 def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tensor:
     assert global_scale.dtype in [torch.half, torch.bfloat16]
     global_scale_shape = global_scale.shape

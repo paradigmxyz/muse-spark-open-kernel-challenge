@@ -54,6 +54,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -623,6 +624,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 get_parallel().cp_strategy,
                 get_parallel().attn_cp_size,
             )
+        architectures = model_runner.model_config.hf_config.architectures
+        layernorm_sp.align_sp_min_tokens(self.capture_num_tokens, architectures[0] if architectures else None)
 
         if self.max_context_size is not None and not (
             model_runner.attn_backend.supports_prefill_cuda_graph_max_context_size
@@ -701,6 +704,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         self.raw_num_tokens = 0
         self.raw_bs = 0
+        self.raw_logits_rows = 0
 
     def _is_mamba_track_enabled(self) -> bool:
         return get_exec().mamba.enable_mamba_extra_buffer and (
@@ -739,6 +743,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return graph_shared_output.get_logits_buffer(
             self.model_runner.model_config.vocab_size, rows=rows
         )
+
+    def cuda_graph_output_capacity_rows(self, output):
+        rows = min([t.shape[0] for t in torch.utils._pytree.tree_leaves(output) if torch.is_tensor(t)], default=None)
+        tp_rows = min(self.max_num_tokens, layernorm_sp.tp_form_max_tokens())
+        return rows if rows is None or not tp_rows else max(rows, tp_rows)
 
     def _uses_eager_prefill_tail(self) -> bool:
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
@@ -1879,6 +1888,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         bs = forward_batch.batch_size
         self.raw_bs = bs
+        self.raw_logits_rows = bs - getattr(forward_batch, "mix_tails", 0) + getattr(forward_batch, "mix_tail_rows", 0)
 
         self.buffer_registry.fill_from(
             forward_batch,
@@ -2007,6 +2017,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             extend_start_loc=forward_batch.extend_start_loc,
             extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            mix_tail_rows=forward_batch.mix_tail_rows, mix_tails=forward_batch.mix_tails,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
             top_logprobs_nums=forward_batch.top_logprobs_nums,
             token_ids_logprobs=forward_batch.token_ids_logprobs,
@@ -2286,7 +2297,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and output.mm_input_embeds is not None
         ):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
-        logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
+        logits_rows = getattr(self, "raw_logits_rows", self.raw_bs) if self._is_full_backend else self.raw_num_tokens
         return LogitsProcessorOutput(
             next_token_logits=(
                 output.next_token_logits[:logits_rows]

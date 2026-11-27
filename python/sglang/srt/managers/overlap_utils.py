@@ -116,6 +116,7 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
     - Prefill: H2D copy from pinned CPU staging (prefill_input_ids_cpu).
     - Decode/spec_v2: gather from FutureMap (last iter's sampled token).
     """
+    batch.mix_tail_committed = None
     if batch.prefill_input_ids_cpu is not None:
         prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
         if batch.mix_running_indices is not None:
@@ -129,6 +130,8 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
             if batch.enable_overlap and not batch.spec_algorithm.is_none():
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
+            if batch.mix_tail_tokens > 1:
+                decode_gpu = decode_gpu.unsqueeze(1).expand(-1, batch.mix_tail_tokens).reshape(-1)
             if _DEBUG_ASSERT:
                 _assert_nonneg_and_invalidate(
                     decode_gpu,
@@ -554,14 +557,26 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        tokens = batch.mix_tail_tokens
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tokens
         batch.seq_lens = seq_lens
+        slots = fresh.long().unsqueeze(1) + torch.arange(tokens, dtype=torch.int64, device=fresh.device)
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        out_cache_loc[-n * tokens :] = (
+            self.req_to_token[idx.long().unsqueeze(1), slots].reshape(-1).to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
+        if tokens > 1:
+            batch.mix_tail_committed = fresh
+            if batch.seq_lens_cpu is not None:
+                from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
+
+                seq_lens_cpu = batch.seq_lens_cpu.clone()
+                seq_lens_cpu[-n:] += get_alloc_len_per_decode()
+                batch.seq_lens_cpu = seq_lens_cpu
+                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            return
 
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA

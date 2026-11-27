@@ -83,6 +83,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _riding_token_runs(token_ids: List[int], *, accept_lens: List[int], stride: int) -> List[Union[int, List[int]]]:
+    fresh = len(token_ids) - len(accept_lens) * stride
+    runs = [token_ids[fresh + i * stride : fresh + i * stride + n] for i, n in enumerate(accept_lens)]
+    return token_ids[:fresh] + runs
+
+
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
     stride = result.speculative_output_stride
@@ -291,6 +297,10 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if getattr(result, "accept_lens", None) is not None and batch.decoding_reqs:
+                next_token_ids = _riding_token_runs(
+                    next_token_ids, accept_lens=result.accept_lens.tolist(),
+                    stride=_get_speculative_output_stride(result))
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -303,6 +313,7 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            riding_runs = []
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 should_commit_output = (
@@ -360,6 +371,15 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):
+                        req.output_ids.extend(next_token_id)
+                        req.kv.kv_committed_len += len(next_token_id)
+                        req.spec_verify_ct += 1
+                        req.spec_num_correct_drafts += len(next_token_id) - 1
+                        req.update_spec_correct_drafts_histogram(len(next_token_id) - 1)
+                        riding_runs.append(len(next_token_id))
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +391,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and not isinstance(next_token_id, list)
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -450,6 +471,10 @@ class SchedulerBatchResultProcessor:
                     auxiliary_output,
                     auxiliary_output_starts,
                 )
+            if riding_runs:
+                self.metrics_reporter.num_generated_tokens += sum(riding_runs)
+                self.metrics_reporter.update_spec_metrics(
+                    len(riding_runs), sum(riding_runs) - len(riding_runs), num_accept_tokens=sum(riding_runs))
 
         else:  # embedding or reward model
             if result.copy_done is not None:

@@ -432,6 +432,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        output=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Fused JIT CUDA implementation for the BF16/FP32 path."""
         if branch.numel() == 0 or not self._triton_supported(
@@ -455,6 +456,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            output=output,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
