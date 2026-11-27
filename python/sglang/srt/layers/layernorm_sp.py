@@ -143,6 +143,25 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_all_gather_padded(shard: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    if tp_group.world_size == 1:
+        return shard
+    shard = shard.contiguous()
+    output = shard.new_empty((shard.shape[0] * tp_group.world_size, *shard.shape[1:]))
+    tp_group.all_gather_into_tensor(output, shard)
+    return output
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    if tp_group.world_size == 1:
+        return full
+    output = full.new_empty((full.shape[0] // tp_group.world_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full.contiguous())
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -184,7 +203,7 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, total_rows: int) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
@@ -193,6 +212,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_unfused", False)
+        or total_rows < getattr(linear, "_sp_fused_min_rows", 0)
         or linear.bias is not None
     ):
         return False
@@ -214,7 +235,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
+    if sp_fused_matmul_eligible(linear, total_rows=input_parallel.shape[0] * tp_size):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +278,12 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    from sglang.srt.layers.muse_spark import muse_spark_oproj_pull
+
+    pulled = muse_spark_oproj_pull.try_matmul(linear, x)
+    if pulled is not None:
+        return pulled
+    if sp_fused_matmul_eligible(linear, total_rows=padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

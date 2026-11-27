@@ -221,6 +221,7 @@ class CustomAllReduceV2:
         self._graph_counter = 0
         self._graph_mode_allowed = False
         self._capture_started = False
+        self.pull_ar = None
         self.disabled = False
 
     def supports_push(self, *, nbytes: int, num_blocks: int) -> bool:
@@ -455,6 +456,16 @@ class CustomAllReduceV2:
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
+        if (
+            self.pull_ar is not None
+            and self._graph_mode_allowed
+            and self.override_algo is None
+        ):
+            config = self._pick_config(nbytes, self._can_use_graph())
+            if config is not None and not config.algo.is_push():
+                out = self.pull_ar.try_all_reduce(input, nbytes)
+                if out is not None:
+                    return out
         if (
             self.override_algo is None
             and not self._graph_mode_allowed

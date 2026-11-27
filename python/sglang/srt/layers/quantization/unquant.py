@@ -26,6 +26,7 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import xpu_moe_ld_padding_elems
+from sglang.srt.layers.muse_spark.muse_spark_dense_pins import pinned_linear
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -455,7 +456,8 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        output = pinned_linear(x, weight) if bias is None and x.is_cuda else None
+        return F.linear(x, weight, bias) if output is None else output
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +613,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        output = pinned_linear(x, layer.weight) if bias is None and x.is_cuda else None
+        return F.linear(x, layer.weight, bias) if output is None else output
 
     def apply_with_addend(
         self,
