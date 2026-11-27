@@ -111,6 +111,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -193,6 +194,7 @@ from sglang.srt.managers.io_struct import (
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers import okc_admission
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -221,6 +223,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    CacheAgnosticPolicy,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
@@ -299,6 +302,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -1441,6 +1445,19 @@ class Scheduler(
             self.enable_hierarchical_cache,
             self.enable_priority_scheduling,
             self.schedule_low_priority_values_first,
+        )
+        self.okc_admission = okc_admission.create(
+            rank0=get_parallel().tp_rank == 0,
+            fcfs=self.policy.policy == CacheAgnosticPolicy.FCFS,
+            supported=(
+                is_muse_spark_architecture(self.model_config.hf_config.architectures[0])
+                and not self.enable_priority_scheduling
+                and not self.enable_lora
+                and not self.is_mixed_chunk
+                and getattr(self, "dllm_config", None) is None
+                and self.chunked_prefill_size is not None
+                and get_disagg().disaggregation_mode == "null"
+            ),
         )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.prefill_bs_tracker = RecentPrefillBatchSizeTracker(
@@ -4050,6 +4067,8 @@ class Scheduler(
         return res
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        if self.okc_admission is not None:
+            self.okc_admission.maybe_log()
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
@@ -4075,6 +4094,10 @@ class Scheduler(
                 )
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _okc_probe_work(self, req: Req) -> int:
+        match_kv_cache(req, self.tree_cache)
+        return SchedulePolicy._shortest_prefill_work(req)
 
     def _get_new_batch_prefill_raw(
         self,
@@ -4146,6 +4169,7 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
+        okc_chunk = None
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -4171,6 +4195,7 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
+            single_chunked_req=self.okc_admission is not None,
         )
 
         if self.chunked_req is not None:
@@ -4181,6 +4206,15 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
+            okc_chunk = self.chunked_req
+            if self.okc_admission is not None and adder.chunked_req_limit is None:
+                self.waiting_queue, adder.chunked_req_limit = self.okc_admission.plan(
+                    chunked_req=okc_chunk,
+                    waiting_queue=self.waiting_queue,
+                    budget=adder.rem_chunk_tokens or 0,
+                    page_size=self.page_size,
+                    probe=self._okc_probe_work,
+                )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:
@@ -4310,6 +4344,8 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
             return None, running_batch
+        if self.okc_admission is not None and okc_chunk is not None:
+            self.okc_admission.note_batch(can_run_list, okc_chunk)
 
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries

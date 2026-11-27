@@ -47,9 +47,11 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.okc_hicache_writeback import WriteBackStats
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -91,6 +93,14 @@ if _is_npu:
     from sgl_kernel_npu.kvcacheio import TransferDirection, transfer_kv_dim_exchange
 
 logger = logging.getLogger(__name__)
+
+
+def _is_tp_rank_0() -> bool:
+    # Host pools can be built with no parallel context published, as base.py's lookups allow.
+    try:
+        return get_parallel().tp_rank == 0
+    except (RuntimeError, ValueError):
+        return False
 
 
 def prepare_mha_write_back_staging(
@@ -365,6 +375,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_k_buffer = None
         self.staging_v_buffer = None
         self.can_use_write_back_jit = False
+        self._write_back_stats: WriteBackStats | None = None
         # The staged kernel reads whole device pages, so it needs packed rows.
         if (
             self.layout != "page_first"
@@ -387,6 +398,12 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_token_capacity = page_capacity * self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
+        )
+        self._write_back_stats = WriteBackStats(
+            log=_is_tp_rank_0(),
+            layers=self.layer_num,
+            chunk_pages=page_capacity,
+            page_size=self.page_size,
         )
 
     @property
@@ -576,6 +593,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
             layer_start = layer_end
 
+    def _record_staged_write_back(self, host_indices: torch.Tensor) -> None:
+        self._write_back_stats.record(
+            num_pages=host_indices.numel() // self.page_size,
+            first_rows=lambda: host_indices[:: self.page_size].tolist(),
+        )
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
@@ -627,6 +650,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
                     )
+                    self._record_staged_write_back(host_indices)
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit
                     # `layout_dim` apart, which the all-layer kernel can step.

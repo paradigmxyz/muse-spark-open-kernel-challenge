@@ -21,7 +21,6 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
 
@@ -62,6 +61,11 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
+    # NCCL picks NVLS itself (2); --enable-nccl-nvls / --enable-symm-mem still force 1.
+    if "NCCL_NVLS_ENABLE" not in os.environ:
+        os.environ["NCCL_NVLS_ENABLE"] = "2"
+        os.environ["SGLANG_NVLS_AUTO"] = "1"
+        applied.append("NCCL_NVLS_ENABLE=2")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 

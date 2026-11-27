@@ -318,6 +318,11 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        # Out-of-window SWA slots are freed as prefill advances, so the
+        # sliding-window layers need a fraction of the full layers' tokens.
+        overrides["swa_full_tokens_ratio"] = 0.15
+        logger.info("Set swa_full_tokens_ratio to 0.15 by default for Muse Spark")
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.

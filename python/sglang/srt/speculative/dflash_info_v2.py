@@ -1,6 +1,8 @@
 """DFLASH spec-v2 overlap scheduling data structures."""
 
 import contextlib
+import logging
+import time
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -10,11 +12,46 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import page_aligned_decode_alloc_lens
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.common import is_pin_memory_available
 
+logger = logging.getLogger(__name__)
+
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
+
+# [dflash-host] engagement counters (backport of sgl-project/sglang e32f88502e, PR #47678).
+_HOST_STATS = {"bulk_fills": 0, "rows": 0, "last_log": 0.0}
+
+
+def _decode_len_stats(committed_lens, top_ks, nxt_kv_lens):
+    """Batch sums and top-k summary for one decode step; same values as a per-request loop."""
+    n = len(top_ks)
+    uniform = top_ks.count(top_ks[0]) == n
+    return (
+        sum(committed_lens),
+        sum(nxt_kv_lens),
+        max(max(top_ks), 1),
+        top_ks[0] if uniform else None,
+    )
+
+
+def _log_host_stats(n_rows: int) -> None:
+    st = _HOST_STATS
+    st["bulk_fills"] += 1
+    st["rows"] += n_rows
+    now = time.monotonic()
+    if now - st["last_log"] < 10.0:
+        return
+    st["last_log"] = now
+    if get_parallel().tp_rank == 0:
+        logger.info(
+            "[dflash-host] tp_sync=%s bulk_fills=%d rows=%d last_bs=%d",
+            envs.SGLANG_SPEC_TP_SYNC.get(),
+            st["bulk_fills"],
+            st["rows"],
+            n_rows,
+        )
 
 
 def _get_overlap_plan_stream(
@@ -153,30 +190,21 @@ class DFlashDraftInputV2(SpecInput):
             page_size=page_size,
         )
 
-        max_top_k = 1
-        uniform_top_k_value = None
-        uniform_top_k = True
-        nxt_kv_lens_sum = 0
-        committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
-            committed_len = int(req.kv.kv_committed_len)
-            committed_seq_lens_sum += committed_len
-            top_k = int(req.sampling_params.top_k)
-
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
-
-            nxt_kv_lens_sum += nxt
-            if top_k > max_top_k:
-                max_top_k = top_k
-            if i == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
+        committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
+        top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+        batch_seq_lens_cpu_t.numpy()[:] = committed_lens
+        cur_kv_lens_cpu_t.numpy()[:] = cur_kv_lens
+        nxt_kv_lens_cpu_t.numpy()[:] = nxt_kv_lens
+        (
+            committed_seq_lens_sum,
+            nxt_kv_lens_sum,
+            max_top_k,
+            uniform_top_k_value,
+        ) = _decode_len_stats(committed_lens, top_ks, nxt_kv_lens)
+        _log_host_stats(bs)
 
         self.max_top_k = max(max_top_k, 1)
-        self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+        self.uniform_top_k_value = uniform_top_k_value
 
         caller_stream = None
         if plan_stream is not None:

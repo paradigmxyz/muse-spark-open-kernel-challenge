@@ -54,6 +54,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -2353,6 +2354,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch, **kwargs
             )
             static_num_tokens = len(static_forward_batch.input_ids)
+            if not self.model_runner.is_draft_worker:
+                layernorm_sp.record_gathered_sp_prefill(
+                    forward_batch.forward_mode, static_num_tokens
+                )
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
             # The only variants this runner records are chunked-prefix ones.

@@ -27,7 +27,9 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back launch: a 16K-token prefill chunk at page size 1 takes 16 launches
+# per host pool, not 256, for under 20 MiB of staging per rank on Muse Spark at TP8.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

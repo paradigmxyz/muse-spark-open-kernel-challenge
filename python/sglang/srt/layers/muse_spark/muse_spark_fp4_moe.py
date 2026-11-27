@@ -128,6 +128,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set by MuseSparkNvFp4FusedMoEMethod when the OKC W4A16 kernel repacked this layer
+        # (layers/okc_moe_w4a16/); okc_marlin_too: Marlin's repack is also resident.
+        self.okc_moe = False
+        self.okc_marlin_too = False
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -517,6 +521,34 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_okc(
+        self,
+        okc_moe,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Experts, post-expert norm and weighted sum in the OKC kernel: stands in for
+        _marlin_expert_outputs + fused_post_expert_norm_weighted_sum."""
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        # The kernel compiles in weight-first RMSNorm with this eps.
+        if (
+            self._post_expert_norm_weight is None
+            or not self._post_expert_norm_weight_first
+            or self._post_expert_norm_eps != okc_moe.repack.KERNEL_EPS
+            or hidden_states.dtype != torch.bfloat16
+        ):
+            raise RuntimeError(
+                "The OKC MoE kernel supports only the weight-first post-expert norm with "
+                f"eps={okc_moe.repack.KERNEL_EPS} on BF16 activations; launch with "
+                "SGLANG_OKC_MOE=0 to use Marlin."
+            )
+        return okc_moe.forward(
+            self, hidden_states, topk_scores, topk_ids, self._post_expert_norm_weight
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +570,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.okc_moe:
+            from sglang.srt.layers.okc_moe_w4a16 import runtime as okc_moe
+
+            # With KEEP_MARLIN, calls above MAX_M run stock (the kernel is unmeasured at
+            # prefill sizes); otherwise this layer has no Marlin weights and every M runs here.
+            if not (
+                self.okc_marlin_too and hidden_states.shape[0] > okc_moe.max_marlin_m()
+            ):
+                return self._forward_okc(
+                    okc_moe, hidden_states, topk_scores, topk_ids, post_expert_norm
+                )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

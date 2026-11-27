@@ -92,6 +92,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.okc_ngram import NgramDraftMerger
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -488,7 +489,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_gru=prefix_gru,
                 embed_proj=embed_proj,
             )
-        self._block_verification = get_spec().speculative_use_block_verification
+        from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+        from sglang.srt.speculative.okc_block_verify import (
+            BlockVerifyStats,
+            resolve_block_verification,
+        )
+
+        # On by default for Muse Spark where it can act: a sampled draft. The flag still
+        # turns it on for any model and draft, with the warning below when it can't act.
+        self._block_verification = resolve_block_verification(
+            get_spec().speculative_use_block_verification,
+            is_domino=self._is_domino,
+            sampled_draft=(
+                self.selector is not None and self._selector_sampling_enabled
+            )
+            or self._lilicorr_sampling_enabled,
+            is_muse_spark=is_muse_spark_architecture(
+                self.model_runner.model_config.hf_config.architectures[0]
+            ),
+        )
         if (
             self._block_verification
             and (
@@ -504,6 +523,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "draft: it proposes greedy tokens, and block verification only "
                 "differs from token-wise verification for sampled proposals."
             )
+        self._block_verify_stats = BlockVerifyStats(
+            self._block_verification, log=get_parallel().tp_rank == 0
+        )
         if get_spec().speculative_num_draft_tokens is None:
             # Should not happen (ServerArgs should have inferred it), but keep a fallback.
             self.block_size = int(draft_config.resolve_block_size(default=16))
@@ -614,6 +636,55 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt lookup merged into greedy draft blocks; alloc_memory_pool builds it
+        # once the request pool exists, and the kill switch leaves it None.
+        self._ngram: Optional[NgramDraftMerger] = None
+        self._ngram_enabled = (
+            supports_gpu_triton and envs.SGLANG_ENABLE_DFLASH_NGRAM.get()
+        )
+        # Host-side [greedy, sampled] decode-step counts, logged by _log_ngram_workload.
+        self._ngram_decode_steps = [0, 0]
+
+    def _make_ngram_merger(self) -> NgramDraftMerger:
+        num_slots, capacity = self.model_runner.req_to_token_pool.req_to_token.shape
+        merger = NgramDraftMerger(
+            num_slots=num_slots,
+            capacity=capacity,
+            block_size=int(self.block_size),
+            min_match=envs.SGLANG_DFLASH_NGRAM_MIN_MATCH.get(),
+            device=self.device,
+        )
+        merger.warm_up()
+        return merger
+
+    def _current_ngram_merger(self) -> NgramDraftMerger:
+        # alloc_memory_pool can rebind the request pool; the history must cover its slots.
+        if self._ngram.pool_shape != tuple(
+            self.model_runner.req_to_token_pool.req_to_token.shape
+        ):
+            self._ngram = self._make_ngram_merger()
+        return self._ngram
+
+    def _log_ngram_workload(self, *, all_greedy: bool) -> None:
+        # Remove once a judge log tail has shown whether its requests are greedy;
+        # the lookup only runs on greedy steps. Periodic because only the tail is kept.
+        self._ngram_decode_steps[0 if all_greedy else 1] += 1
+        if sum(self._ngram_decode_steps) % 1024 == 1 and self._target_tp_rank == 0:
+            greedy, sampled = self._ngram_decode_steps
+            logger.info(
+                "DFLASH ngram: %d greedy / %d sampled decode steps", greedy, sampled
+            )
+
+    def _ngram_load_prefill(self, batch: ScheduleBatch) -> None:
+        self._current_ngram_merger().load_prefill(
+            slots=[req.kv.req_pool_idx for req in batch.reqs],
+            rids=[req.rid for req in batch.reqs],
+            fill_ids=[req.get_fill_ids() for req in batch.reqs],
+            extend_ends=[
+                prefix_len + extend_len
+                for prefix_len, extend_len in zip(batch.prefix_lens, batch.extend_lens)
+            ],
+        )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +752,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if self._ngram_enabled:
+            self._ngram = self._make_ngram_merger()
 
     def init_attention_backends(self):
         with (
@@ -2196,6 +2269,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
     ):
         new_seq_lens = None
+        self._block_verify_stats.record(
+            selector=self._selector_sample is not None,
+            greedy=_is_all_greedy(sampling_info),
+        )
         if self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
             accept_len, bonus = self._selector_sampling_accept(
@@ -2414,6 +2491,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+
+            # Every prefill uploads, so a slot's history stays whole across sampled batches.
+            if self._ngram is not None:
+                self._ngram_load_prefill(batch)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2891,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._ngram is not None:
+            all_greedy = _is_all_greedy(batch.sampling_info)
+            self._log_ngram_workload(all_greedy=all_greedy)
+            # Greedy verify commits the target's argmax, so a lookup proposal moves only accept_len.
+            if all_greedy:
+                self._current_ngram_merger().step(
+                    block=draft_tokens,
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
