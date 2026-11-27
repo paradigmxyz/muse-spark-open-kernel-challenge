@@ -100,6 +100,22 @@ struct LoadStoreImpl {
     vec = device::reduce_vec(vecs);
   }
 
+  /// `load_reduce` for inputs that are known to be +0.0 on every rank whose bit in `mask` is clear: those ranks
+  /// are not read and enter the same `reduce_vec` as zero-filled vectors, so the result is bit-identical to
+  /// `load_reduce` on the full inputs.
+  SGL_DEVICE void load_reduce_masked(V& vec, uint32_t vid, uint32_t mask) const {
+    V vecs[kWorldSize];
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if ((mask >> i) & 1u) {
+        vecs[i].load(m_data[i], vid);
+      } else {
+        vecs[i] = V{};
+      }
+    }
+    vec = device::reduce_vec(vecs);
+  }
+
   SGL_DEVICE void store_multi(const V& val, uint32_t vid) const {
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -382,6 +398,81 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+// Reduce-scatter: the first phase of 2shot_pull without its all-gather. Rank r
+// reduces vectors [r * n, (r + 1) * n) of the staged inputs, n = num_vecs /
+// kWorldSize, and stores them to its own output. Each element is summed in fp32
+// over ranks 0..kWorldSize-1 and rounded once (device::reduce_vec). Reads peers'
+// workspaces and writes only local memory, so it barriers like 1shot_pull.
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void reduce_scatter_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  const auto num_vecs = params.num_vecs / kWorldSize;
+  const auto impl = Impl{params, params.rank * num_vecs};
+  PDLWaitPrimary<kUsePDL>();
+  const auto barrier = distributed::Barrier<kWorldSize>{
+      params.ws.semaphores.data(),
+      params.rank,
+      /*num_arrives=*/2,
+  };
+  barrier.arrive_relaxed(/*n=*/0);
+  __syncthreads();
+
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    vec_t vec;
+    impl.load_reduce(vec, vid);
+    vec.store(params.output, vid);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  barrier.arrive_relaxed(/*n=*/1);
+}
+
+template <uint32_t kWorldSize>
+struct ReduceScatterMaskedParams {
+  AllReducePullParams<kWorldSize> pull;
+  const uint8_t* __restrict__ row_mask;  // this rank's rows: bit i set = rank i's row may be nonzero
+  uint32_t row_shift;                    // log2(vectors per row)
+};
+
+// reduce_scatter_pull_kernel with a per-row rank mask. A rank whose bit is clear for a row staged exactly +0.0
+// there (callers guarantee it), so its row is not read: no NVLink load for it. Output bits equal the unmasked
+// kernel's. Vectors per row are a power of two and a multiple of the warp size, so the mask is uniform per warp.
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void reduce_scatter_pull_masked_kernel(
+    const __grid_constant__ ReduceScatterMaskedParams<kWorldSize> mparams) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  const auto num_vecs = mparams.pull.num_vecs / kWorldSize;
+  const auto impl = Impl{mparams.pull, mparams.pull.rank * num_vecs};
+  PDLWaitPrimary<kUsePDL>();
+  const auto barrier = distributed::Barrier<kWorldSize>{
+      mparams.pull.ws.semaphores.data(),
+      mparams.pull.rank,
+      /*num_arrives=*/2,
+  };
+  barrier.arrive_relaxed(/*n=*/0);
+  __syncthreads();
+
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    const uint32_t mask = mparams.row_mask[vid >> mparams.row_shift];
+    vec_t vec;
+    impl.load_reduce_masked(vec, vid, mask);
+    vec.store(mparams.pull.output, vid);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  barrier.arrive_relaxed(/*n=*/1);
+}
+
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -538,6 +629,93 @@ struct AllReduceKernel {
       if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
+  }
+};
+
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+struct ReduceScatterKernel {
+ private:
+  using Tensor = tvm::ffi::Tensor;
+  using TensorView = tvm::ffi::TensorView;
+  using PullParams = AllReducePullParams<kWorldSize>;
+  using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
+
+ public:
+  // `out` receives this rank's contiguous 1/kWorldSize share of the summed `in`.
+  // The input is staged through the pull workspace, so it must fit there. An `in` that already is the head of
+  // this rank's pull workspace (the caller wrote it there) is not copied.
+  static void run(const CommunicatorRef comm_ref, const TensorView in, const TensorView out) {
+    launch(comm_ref, in, out, nullptr, 0);
+  }
+
+  // `run` for a 2-D `out` [rows, cols] with a per-row rank mask: `mask` is uint8 [rows * kWorldSize] over the rows
+  // of `in`, identical on every rank; bit i of mask[row] clear promises that rank i's `in` row is all +0.0. Those
+  // rows are not read. The result is bit-identical to `run`.
+  static void run_masked(const CommunicatorRef comm_ref, const TensorView in, const TensorView out,
+                         const TensorView mask) {
+    using namespace host;
+    CHECK_HOST(out.dim() == 2) << out.dim();
+    const auto rows = out.size(0);
+    const auto row_bytes = static_cast<int64_t>(out.size(1) * sizeof(T));
+    CHECK_HOST(row_bytes % 16 == 0 && row_bytes >= 16 * 32) << row_bytes;
+    const auto row_vecs = static_cast<uint32_t>(row_bytes / 16);
+    CHECK_HOST((row_vecs & (row_vecs - 1)) == 0) << "vectors per row must be a power of two: " << row_vecs;
+    uint32_t row_shift = 0;
+    while ((1u << row_shift) < row_vecs) ++row_shift;
+    CHECK_HOST(mask.IsContiguous() && is_type<uint8_t>(mask.dtype()) && mask.device().device_type == kDLCUDA);
+    CHECK_HOST(mask.numel() == rows * kWorldSize) << mask.numel() << " " << rows;
+    launch(comm_ref, in, out, static_cast<const uint8_t*>(mask.data_ptr()), row_shift);
+  }
+
+ private:
+  // `mask` is null for the dense kernel, else the per-row rank mask of all rows of `in`.
+  static void launch(const CommunicatorRef comm_ref, const TensorView in, const TensorView out, const uint8_t* mask,
+                     uint32_t row_shift) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
+    CHECK_HOST(out.IsContiguous() && is_type<T>(out.dtype()) && out.device().device_type == kDLCUDA);
+    const auto num_elems_int64 = in.numel();
+    const auto num_elems = static_cast<uint32_t>(num_elems_int64);
+    const auto nbytes = static_cast<int64_t>(num_elems_int64 * sizeof(T));
+    CHECK_HOST(static_cast<int64_t>(num_elems) == num_elems_int64) << num_elems_int64;
+    constexpr int64_t kVecBytes = 16;
+    CHECK_HOST(nbytes % (kVecBytes * kWorldSize) == 0) << nbytes;
+    CHECK_HOST(out.numel() * kWorldSize == num_elems_int64) << out.numel() << " " << num_elems_int64;
+    CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0);
+    CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+    const auto num_vecs = static_cast<uint32_t>(nbytes / kVecBytes);
+    const auto stream = LaunchKernel::resolve_device(in.device());
+
+    const auto& pull = comm.get_pull_obj();
+    const auto params = PullParams{
+        .output = out.data_ptr(),
+        .num_vecs = num_vecs,
+        .rank = pull.rank,
+        .graph_params = nullptr,
+        .ws = pull.get_workspace<kWorldSize>(nbytes),
+    };
+    const auto local_workspace = params.ws.workspaces[pull.rank];
+    if (in.data_ptr() != static_cast<const void*>(local_workspace)) {
+      CHECK_CUDA(cudaMemcpyAsync(local_workspace, in.data_ptr(), nbytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    const uint32_t num_blocks = comm.get_pull_blocks();
+    const uint32_t block_size = choose_block_size(num_vecs / kWorldSize);
+    if (mask == nullptr) {
+      const auto kernel = reduce_scatter_pull_kernel<LS, T, kWorldSize, kUsePDL>;
+      LaunchKernel(num_blocks, block_size, stream).enable_pdl(kUsePDL)(kernel, params);
+    } else {
+      const auto rows = static_cast<uint32_t>((num_vecs / kWorldSize) >> row_shift);
+      const auto mparams = ReduceScatterMaskedParams<kWorldSize>{
+          .pull = params,
+          .row_mask = mask + static_cast<size_t>(pull.rank) * rows,
+          .row_shift = row_shift,
+      };
+      const auto kernel = reduce_scatter_pull_masked_kernel<LS, T, kWorldSize, kUsePDL>;
+      LaunchKernel(num_blocks, block_size, stream).enable_pdl(kUsePDL)(kernel, mparams);
+    }
   }
 };
 

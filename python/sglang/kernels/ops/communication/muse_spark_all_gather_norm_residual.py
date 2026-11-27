@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _cluster_launch_config,
     norm_residual_launch_config,
 )
 
@@ -29,6 +30,24 @@ _VEC = 8
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+
+
+# Measured kernel crossover on 8x H200, H=8192: the fused gather is faster than the
+# separate all_gather + norm_residual up to 128 rows and slower from 192 rows.
+_SM90_MAX_TOKENS = 128
+
+
+@cache_once
+def _is_sm90() -> bool:
+    return torch.cuda.get_device_capability() == (9, 0)
+
+
+def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    if _supports_clusters():
+        return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    # Cluster 1 keeps sm90 bitwise equal to the separate path, which never clusters there.
+    num_threads, prefetch_weights = _cluster_launch_config(hidden_size, num_tokens, 1)
+    return 1, num_threads, prefetch_weights
 
 
 @cache_once
@@ -78,12 +97,12 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_clusters() and not (
+        _is_sm90() and num_tokens <= _SM90_MAX_TOKENS
+    ):
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _launch_config(hidden_size, num_tokens)
     except RuntimeError:
         return False
     return comm.config.num_push_blocks >= 2 and (
@@ -106,7 +125,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

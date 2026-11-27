@@ -40,6 +40,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     PullPlane,
     PushPlane,
     custom_all_reduce,
+    custom_reduce_scatter,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
@@ -320,11 +321,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspaces = None
+        self._pull_staging_views = {}
         if self.pull_enabled:
+            self._pull_workspaces = slice_all([pull_bytes], pull_offset)
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=self._pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +456,65 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    # ------------------------------------------------------------------
+    # Reduce-scatter
+    # ------------------------------------------------------------------
+
+    def can_reduce_scatter(self, input: torch.Tensor) -> bool:
+        """Whether reduce_scatter can take this input: the pull plane must hold all of it."""
+        if self.disabled or not self.pull_enabled:
+            return False
+        nbytes = input.numel() * input.element_size()
+        return (
+            input.dtype in (torch.bfloat16, torch.float16)
+            and input.is_contiguous()
+            and 0 < nbytes <= self.max_pull_size
+            and nbytes % (16 * self.world_size) == 0
+            and input.data_ptr() % 16 == 0
+        )
+
+    def reduce_scatter(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        row_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        """output = this rank's contiguous 1/world share of the sum of input over ranks.
+
+        Pull reduce-scatter over the pull plane: each element is summed in fp32 in
+        rank order and rounded once. Check can_reduce_scatter first.
+
+        row_mask (uint8 per input row, identical on all ranks): bit r clear promises rank r's
+        row is all +0.0; such rows are not read and the result does not change.
+        An input obtained from pull_staging_view is reduced without a staging copy.
+        """
+        custom_reduce_scatter(self.obj, input, output, row_mask)
+
+    def pull_staging_view(
+        self, rows: int, cols: int, dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """A [rows, cols] view of the head of this rank's pull buffer, or None if it cannot hold one.
+
+        Peers read this buffer only inside a reduce-scatter (between its two barrier
+        arrivals), so the owner may write it between reduce-scatters on the same stream
+        and then pass the view as the reduce_scatter input.
+        """
+        if self.disabled or not self.pull_enabled or self._pull_workspaces is None:
+            return None
+        key = (rows, cols, dtype)
+        view = self._pull_staging_views.get(key)
+        if view is None:
+            nbytes = rows * cols * 2
+            if (
+                dtype not in (torch.bfloat16, torch.float16)
+                or not 0 < nbytes <= self.max_pull_size
+            ):
+                return None
+            local = self._pull_workspaces[self.rank]
+            view = local[:nbytes].view(dtype).view(rows, cols)
+            self._pull_staging_views[key] = view
+        return view
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -191,10 +191,11 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
-    if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
-    ):
+    use_cutlass = getattr(linear, "_sp_use_cutlass", None)
+    if use_cutlass is False:
+        # The model chose its participants' path and it is not CUTLASS: unfused.
+        return False
+    if not (_HAS_TORCH_SYMM_MEM_FUSED or use_cutlass) or linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -280,6 +281,20 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             group_name=group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
+    if _row_reduce_scatter is not None:
+        return _row_reduce_scatter(full)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output
+
+
+# Optional replacement for the unfused g-bar reduce-scatter above: maps a padded
+# [M_pad, h] partial sum to this rank's [M_pad / tp, h] row shard. A model sets it
+# when it has a reduce-scatter that sums in FP32 and rounds once (NCCL's BF16
+# reduce-scatter rounds at every ring hop).
+_row_reduce_scatter = None
+
+
+def set_row_reduce_scatter(fn) -> None:
+    global _row_reduce_scatter
+    _row_reduce_scatter = fn

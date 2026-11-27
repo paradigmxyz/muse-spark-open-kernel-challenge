@@ -124,7 +124,56 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_grouped(self, layer):
+        """Repack the experts for the grouped Hopper kernels and free the checkpoint tensors (one copy per rank).
+
+        As on the Marlin path: one global scale per expert for gate and up (the gate column) and both global scales
+        rounded to BF16; the post-expert RMSNorm cancels the gate/up scale ratio. Block scales and codes are only
+        permuted, never requantized."""
+        from sglang.kernels.ops.moe.muse_spark_grouped_moe import (
+            expert_fast_scales_ok,
+            fast_scales_ok,
+            repack,
+        )
+
+        gs13 = layer.gate_up_proj_weight_scale_2.data
+        gs13 = gs13[:, 0] if gs13.dim() == 2 else gs13
+        layer.register_buffer(
+            "grouped_gs13", gs13.to(torch.bfloat16).float().contiguous(), persistent=False
+        )
+        layer.register_buffer(
+            "grouped_gs2",
+            layer.down_proj_weight_scale_2.data.reshape(-1)
+            .to(torch.bfloat16)
+            .float()
+            .contiguous(),
+            persistent=False,
+        )
+        layer.grouped_fast_scales = fast_scales_ok(
+            layer.gate_up_proj_weight_scale.data, layer.down_proj_weight_scale.data
+        )
+        # The same test per expert: an online placement change may only move an expert onto a rank whose kernels
+        # use the fast block-scale decode if that expert passes it too.
+        layer.grouped_expert_fast_ok = expert_fast_scales_ok(
+            layer.gate_up_proj_weight_scale.data, layer.down_proj_weight_scale.data
+        )
+        for dst, codes, scales, gated in (
+            ("grouped_w13r", "gate_up_proj", "gate_up_proj_weight_scale", True),
+            ("grouped_w2r", "down_proj", "down_proj_weight_scale", False),
+        ):
+            packed = repack(getattr(layer, codes).data, getattr(layer, scales).data, gated)
+            # Free before the next repack.
+            del layer._parameters[codes], layer._parameters[scales]
+            layer.register_buffer(dst, packed, persistent=False)
+            # The repack's temporaries and the freed checkpoint tensors would otherwise stay in the caching
+            # allocator and shrink the KV pool.
+            torch.cuda.empty_cache()
+        for native in ("gate_up_proj_weight_scale_2", "down_proj_weight_scale_2"):
+            del layer._parameters[native]
+
     def _process_weights_for_marlin(self, layer):
+        if getattr(layer, "use_grouped_moe", False):
+            return self._process_weights_for_grouped(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

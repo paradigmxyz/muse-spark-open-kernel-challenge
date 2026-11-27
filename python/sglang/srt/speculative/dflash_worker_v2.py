@@ -33,6 +33,10 @@ from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.speculative.dflash_prompt_lookup import (
+    DFlashPromptLookup,
+    build_prompt_lookup,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
@@ -400,6 +404,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
         self._need_mamba_verify_commit = False
+        self._prompt_lookup_state = None
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
@@ -2333,6 +2338,46 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _prompt_lookup(self) -> Optional[DFlashPromptLookup]:
+        """The per-request token table, built on first use; None when disabled."""
+        if self._prompt_lookup_state is None:
+            lookup = None
+            if envs.SGLANG_DFLASH_PROMPT_LOOKUP.get():
+                req_to_token = self.model_runner.req_to_token_pool.req_to_token
+                lookup = build_prompt_lookup(
+                    req_to_token_pool_size=req_to_token.shape[0],
+                    context_len=req_to_token.shape[1],
+                    block_size=int(self.block_size),
+                    device=req_to_token.device,
+                    min_match=envs.SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH.get(),
+                    max_match=envs.SGLANG_DFLASH_PROMPT_LOOKUP_MAX_MATCH.get(),
+                )
+            self._prompt_lookup_state = (lookup,)
+        return self._prompt_lookup_state[0]
+
+    def _apply_prompt_lookup(
+        self,
+        *,
+        lookup: DFlashPromptLookup,
+        draft_tokens: torch.Tensor,
+        rows: torch.Tensor,
+        anchor_pos: torch.Tensor,
+    ) -> None:
+        """Replace the drafts of rows with a lookup hit; their draft distribution is one-hot."""
+        lookup_tokens, hit = lookup.propose(rows=rows, anchor_pos=anchor_pos)
+        hit_rows = hit.view(-1, 1)
+        draft_tokens[:, 1:] = torch.where(hit_rows, lookup_tokens, draft_tokens[:, 1:])
+        if self._selector_sample is not None:
+            # Every candidate slot of a hit row names the lookup token with q = 1, so the
+            # dense scatter in _selector_sampling_accept writes exactly 1.0 there.
+            candidate_ids, q_rows = self._selector_sample
+            hit_slots = hit.view(-1, 1, 1)
+            candidate_ids = torch.where(
+                hit_slots, lookup_tokens.unsqueeze(-1).to(candidate_ids.dtype), candidate_ids
+            )
+            q_rows = torch.where(hit_slots, torch.ones_like(q_rows), q_rows)
+            self._selector_sample = (candidate_ids, q_rows)
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2414,6 +2459,18 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+
+            lookup = self._prompt_lookup()
+            if lookup is not None:
+                lookup.write_prompts(
+                    rows=[req.kv.req_pool_idx for req in batch.reqs], reqs=batch.reqs
+                )
+                lookup.write_tokens(
+                    rows=batch.req_pool_indices,
+                    start=new_seq_lens,
+                    tokens=next_token_ids.view(-1, 1),
+                    counts=torch.ones_like(new_seq_lens),
+                )
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2867,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        lookup = self._prompt_lookup()
+        if lookup is not None and not batch.has_grammar:
+            self._apply_prompt_lookup(
+                lookup=lookup,
+                draft_tokens=draft_tokens,
+                rows=batch.req_pool_indices,
+                anchor_pos=prefix_lens,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2971,6 +3036,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
+        if lookup is not None:
+            lookup.write_tokens(
+                rows=batch.req_pool_indices,
+                start=prefix_lens + 1,
+                tokens=out_tokens,
+                counts=commit_lens,
+            )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states

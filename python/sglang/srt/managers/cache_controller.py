@@ -948,6 +948,16 @@ class HiCacheController:
         # move indices to GPU if using kernels, to host if using direct indexing
         if self.io_backend == "kernel":
             if not host_indices.is_cuda:
+                # From pageable memory the host waits until the copy runs, i.e.
+                # until the work already queued on this stream is done; under
+                # overlap scheduling that is the in-flight forward, so the
+                # scheduler could not prepare the next batch meanwhile. From
+                # pinned memory the copy stays asynchronous.
+                if (
+                    torch.device(self.device).type == "cuda"
+                    and not host_indices.is_pinned()
+                ):
+                    host_indices = host_indices.pin_memory()
                 host_indices = host_indices.to(self.device, non_blocking=True)
             return host_indices, device_indices
         elif self.io_backend == "direct":

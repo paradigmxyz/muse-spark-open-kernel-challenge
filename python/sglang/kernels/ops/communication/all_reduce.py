@@ -236,6 +236,42 @@ def custom_all_reduce(
 
 
 @cache_once
+def get_reduce_scatter_module(dtype: torch.dtype, world_size: int) -> Module:
+    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    return load_jit(
+        "custom_reduce_scatter",
+        *args,
+        cuda_files=["distributed/custom_all_reduce.cuh"],
+        cuda_wrappers=[
+            ("reduce_scatter", f"ReduceScatterKernel<{args}>::run"),
+            ("reduce_scatter_masked", f"ReduceScatterKernel<{args}>::run_masked"),
+        ],
+    )
+
+
+@debug_kernel_api
+def custom_reduce_scatter(
+    comm: Communicator,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    row_mask: torch.Tensor | None = None,
+) -> None:
+    """Write this rank's contiguous 1/world share of sum(input over ranks) to output.
+
+    The pull plane must hold the whole input; sums accumulate in fp32. An input that is the head of this rank's
+    pull buffer is reduced in place of being staged.
+
+    row_mask: uint8 [input rows], the same on every rank; bit r of row_mask[i] clear promises that rank r's input
+    row i is all +0.0, and that row is then not read. The output is bit-identical with or without the mask.
+    """
+    module = get_reduce_scatter_module(input.dtype, comm.world_size)
+    if row_mask is None:
+        module.reduce_scatter(comm, input, output)
+    else:
+        module.reduce_scatter_masked(comm, input, output, row_mask)
+
+
+@cache_once
 def get_fused_parallel_qknorm_module(
     dtype: torch.dtype, world_size: int, q_dim: int, k_dim: int
 ) -> Module:
