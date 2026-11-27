@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -151,6 +151,7 @@ def _prepare_dflash_draft_block_contig_kernel(
     block_ids_out_ptr,
     positions_out_ptr,
     cache_loc_out_ptr,
+    draft_tokens_out_ptr,
     bonus_tokens_stride,
     prefix_lens_stride,
     req_pool_indices_stride,
@@ -158,9 +159,11 @@ def _prepare_dflash_draft_block_contig_kernel(
     block_ids_row_stride,
     positions_row_stride,
     cache_loc_row_stride,
+    draft_tokens_row_stride,
     req_to_token_width,
     block_size,
     mask_token_id,
+    WRITE_DRAFT_COL0: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -191,6 +194,11 @@ def _prepare_dflash_draft_block_contig_kernel(
         slot_ids.to(tl.int64),
         mask=row_mask,
     )
+    if WRITE_DRAFT_COL0:
+        tl.store(
+            draft_tokens_out_ptr + row * draft_tokens_row_stride,
+            bonus_token.to(tl.int64),
+        )
 
 
 def _prepare_dflash_draft_block_unchecked(
@@ -202,6 +210,7 @@ def _prepare_dflash_draft_block_unchecked(
     positions_out: torch.Tensor,
     cache_loc_out: torch.Tensor,
     mask_token_id: int,
+    draft_tokens_out: Optional[torch.Tensor] = None,
 ) -> None:
     batch_size = int(bonus_tokens.numel())
     if batch_size == 0:
@@ -222,6 +231,10 @@ def _prepare_dflash_draft_block_unchecked(
             "DFLASH Triton prepare_block requires contiguous cache_loc_out."
         )
 
+    write_col0 = draft_tokens_out is not None
+    if write_col0 and not _is_row_major_contiguous_2d(draft_tokens_out):
+        raise ValueError("DFLASH Triton prepare_block requires contiguous draft_tokens_out.")
+    dt_ptr = draft_tokens_out if write_col0 else block_ids_out
     block_size = int(block_ids_out.shape[1])
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
@@ -233,6 +246,7 @@ def _prepare_dflash_draft_block_unchecked(
         block_ids_out,
         positions_out,
         cache_loc_out,
+        dt_ptr,
         bonus_tokens.stride(0),
         prefix_lens.stride(0),
         req_pool_indices.stride(0),
@@ -240,12 +254,53 @@ def _prepare_dflash_draft_block_unchecked(
         block_ids_out.stride(0),
         positions_out.stride(0),
         cache_loc_out.stride(0),
+        dt_ptr.stride(0),
         int(req_to_token.shape[1]),
         block_size,
         int(mask_token_id),
+        WRITE_DRAFT_COL0=write_col0,
         BLOCK_SIZE=block,
         num_warps=num_warps,
     )
+
+
+@triton.jit
+def _build_dflash_noise_embed_kernel(
+    bonus_ptr, mask_ptr, out_ptr, bonus_stride_row,
+    hidden_size, block_size, scale, HAS_SCALE: tl.constexpr, BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offs < hidden_size
+    b = row // block_size
+    if row == b * block_size:
+        val = tl.load(bonus_ptr + b * bonus_stride_row + offs, mask=mask, other=0.0)
+        if HAS_SCALE:
+            val = (val.to(tl.float32) * scale).to(val.dtype)
+    else:
+        val = tl.load(mask_ptr + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + row * hidden_size + offs, val, mask=mask)
+
+
+def build_dflash_noise_embed_triton(
+    bonus_emb: torch.Tensor, scaled_mask_embed: torch.Tensor, block_size: int, scale: float, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    bs, hidden_size = int(bonus_emb.shape[0]), int(bonus_emb.shape[-1])
+    if out is None or out.shape != (bs, block_size, hidden_size) or out.dtype != bonus_emb.dtype or out.device != bonus_emb.device:
+        out = torch.empty((bs, block_size, hidden_size), dtype=bonus_emb.dtype, device=bonus_emb.device)
+    if bs == 0:
+        return out
+    bonus_2d, mask_1d = bonus_emb.view(bs, hidden_size), scaled_mask_embed.view(hidden_size)
+    has_scale = scale != 1.0
+    if not bonus_2d.is_cuda:
+        out[:, 0] = (bonus_2d.float() * float(scale)).to(bonus_2d.dtype) if has_scale else bonus_2d
+        out[:, 1:] = mask_1d
+        return out
+    _build_dflash_noise_embed_kernel[(bs * block_size, triton.cdiv(hidden_size, 1024))](
+        bonus_2d, mask_1d, out, bonus_2d.stride(0), hidden_size,
+        int(block_size), float(scale), HAS_SCALE=has_scale, BLOCK_H=1024, num_warps=4,
+    )
+    return out
 
 
 @triton.jit

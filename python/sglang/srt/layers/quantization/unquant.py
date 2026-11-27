@@ -372,7 +372,323 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    _init_sm90_warp_splitk(backend)
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        try:
+            torch._C._cuda_setCublasLtWorkspaceSize(32 * 1024 * 1024)
+        except Exception:
+            pass
     _BF16_GEMM_BACKEND = backend
+
+
+_sm90_warp_splitk_enabled = False
+_sm90_warp_default_tactic = None
+_sm90_run_warp_splitk = None
+_sm90_direct_def = None
+_sm90_direct_run = None
+_sm90_sgl_ws_def = None
+_sm90_sgl_ws_run = None
+_sm90_tactic_cache: dict[tuple[int, int, int], object] = {}
+_sm90_direct_tactic_cache: dict[tuple[int, int, int], object] = {}
+_sm90_fp32_tactic_cache: dict[tuple[int, int, int], object] = {}
+_sm90_warmed_keys: set[tuple[int, int, object, bool]] = set()
+_sm90_warmed_nk: set[tuple[int, int, bool]] = set()
+_sm90_direct_warmed: set[tuple[int, int, int]] = set()
+_sm90_fp32_ws_warmed: set[tuple[int, int, int]] = set()
+_sm90_fp32_nk_warmed: set[tuple[int, int]] = set()
+
+
+def _init_sm90_warp_splitk(backend: str = "auto") -> None:
+    global _sm90_warp_splitk_enabled, _sm90_warp_default_tactic, _sm90_run_warp_splitk
+    global _sm90_direct_def, _sm90_direct_run, _sm90_sgl_ws_def, _sm90_sgl_ws_run
+    import os
+
+    _sm90_warp_splitk_enabled = False
+    if (
+        backend == "torch"
+        or torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+        or get_exec().deterministic.enable_deterministic_inference
+        or os.environ.get("SGLANG_MUSE_SM90_WARP_SPLITK", "1") == "0"
+    ):
+        return
+    try:
+        from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+            default_tactic,
+            run_warp_splitk_dense,
+        )
+
+        _sm90_warp_default_tactic = default_tactic
+        _sm90_run_warp_splitk = run_warp_splitk_dense
+        _sm90_warp_splitk_enabled = True
+    except Exception:
+        _sm90_warp_splitk_enabled = False
+    try:
+        from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
+            default_tactic as _dd,
+            run_direct_dense as _dr,
+        )
+
+        _sm90_direct_def, _sm90_direct_run = _dd, _dr
+    except Exception:
+        pass
+    try:
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+            default_tactic as _sd,
+            run_warp_splitk_dense as _sr,
+        )
+
+        _sm90_sgl_ws_def, _sm90_sgl_ws_run = _sd, _sr
+    except Exception:
+        pass
+
+
+def _get_sm90_warp_tactic(m: int, n: int, k: int):
+    m_bucket = 8 if m <= 8 else 16 if m <= 16 else 32
+    key = (m_bucket, n, k)
+    tactic = _sm90_tactic_cache.get(key)
+    if tactic is None:
+        try:
+            tactic = _sm90_warp_default_tactic(m_bucket, n, k)
+        except Exception:
+            tactic = False
+        _sm90_tactic_cache[key] = tactic
+    return None if tactic is False else tactic
+
+
+def _maybe_warm_sm90_warp_nk(
+    weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> None:
+    if not _sm90_warp_splitk_enabled or torch.cuda.is_current_stream_capturing():
+        return
+    n, k = weight.shape
+    has_bias = bias is not None
+    nk_key = (n, k, has_bias)
+    if nk_key in _sm90_warmed_nk:
+        return
+    if (
+        weight.dtype != torch.bfloat16
+        or n < 256
+        or n % 16 != 0
+        or k < 512
+        or k > 16384
+        or k % 128 != 0
+        or not weight.is_contiguous()
+        or weight.data_ptr() % 32 != 0
+    ):
+        return
+    if has_bias and (
+        bias.dtype != torch.bfloat16
+        or bias.ndim != 1
+        or bias.shape[0] != n
+        or not bias.is_contiguous()
+        or bias.data_ptr() % 32 != 0
+    ):
+        return
+    _sm90_warmed_nk.add(nk_key)
+    for mb in (8, 16, 32):
+        tb = _get_sm90_warp_tactic(mb, n, k)
+        wkey = (n, k, tb, has_bias)
+        if tb is not None and wkey not in _sm90_warmed_keys:
+            xb_raw = torch.zeros(mb * k + 16, dtype=torch.bfloat16, device=weight.device)
+            ob_raw = torch.empty(mb * n + 16, dtype=torch.bfloat16, device=weight.device)
+            xb_off = (16 - (xb_raw.data_ptr() % 32) // 2) % 16
+            ob_off = (16 - (ob_raw.data_ptr() % 32) // 2) % 16
+            xb = xb_raw[xb_off : xb_off + mb * k].view(mb, k)
+            ob = ob_raw[ob_off : ob_off + mb * n].view(mb, n)
+            _sm90_run_warp_splitk(xb, weight.T, ob, True, tb, bias)
+            _sm90_warmed_keys.add(wkey)
+    if not has_bias:
+        if _sm90_direct_run is not None and n <= 8192:
+            for dmb in ((1, 8) if n <= 512 else (1,)):
+                try:
+                    dt = _sm90_direct_tactic_cache.get((dmb, n, k))
+                    if dt is None:
+                        dt = _sm90_direct_def(dmb, n, k)
+                        _sm90_direct_tactic_cache[(dmb, n, k)] = dt
+                    if dt is not None and (dmb, n, k) not in _sm90_direct_warmed:
+                        xd = torch.zeros((dmb, k), dtype=torch.bfloat16, device=weight.device)
+                        od = torch.empty((dmb, n), dtype=torch.bfloat16, device=weight.device)
+                        if xd.data_ptr() % 32 == 0 and od.data_ptr() % 32 == 0:
+                            _sm90_direct_run(xd, weight.T, od, True, dt)
+                            _sm90_direct_warmed.add((dmb, n, k))
+                except Exception:
+                    _sm90_direct_tactic_cache[(dmb, n, k)] = False
+
+
+def _try_sm90_warp_splitk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    m: int,
+) -> Optional[torch.Tensor]:
+    _maybe_warm_sm90_warp_nk(weight, bias)
+    n, k = weight.shape
+    if (
+        not (1 <= m <= (16 if (n > 16384 or k < 2048) else 32))
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or n < 256
+        or n % 16 != 0
+        or k < 512
+        or k > 16384
+        or k % 128 != 0
+    ):
+        return None
+    if (
+        not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 32 != 0
+        or weight.data_ptr() % 32 != 0
+    ):
+        return None
+    x_2d = x.view(-1, k)
+    if bias is not None and (
+        bias.dtype != torch.bfloat16
+        or bias.ndim != 1
+        or bias.shape[0] != n
+        or not bias.is_contiguous()
+        or bias.data_ptr() % 32 != 0
+    ):
+        return None
+    tactic = _get_sm90_warp_tactic(m, n, k)
+    if tactic is None:
+        return None
+    has_bias = bias is not None
+    warm_key = (n, k, tactic, has_bias)
+    if warm_key not in _sm90_warmed_keys and torch.cuda.is_current_stream_capturing():
+        return None
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if out.data_ptr() % 32 != 0:
+        return None
+    _sm90_run_warp_splitk(x_2d, weight.T, out, True, tactic, bias)
+    _sm90_warmed_keys.add(warm_key)
+    return out.view(*x.shape[:-1], n)
+
+
+def _try_sm90_direct_bf16(
+    x: torch.Tensor, weight: torch.Tensor, m: int
+) -> Optional[torch.Tensor]:
+    if _sm90_direct_run is None:
+        return None
+    n, k = weight.shape
+    dmb = 1 if m == 1 else (8 if (m == 8 and n <= 512) else 0)
+    if dmb == 0 or (dmb, n, k) not in _sm90_direct_warmed:
+        return None
+    if (
+        x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+        or not x.is_contiguous() or not weight.is_contiguous()
+        or x.data_ptr() % 32 != 0 or weight.data_ptr() % 32 != 0
+    ):
+        return None
+    dt = _sm90_direct_tactic_cache.get((dmb, n, k))
+    if not dt or m % dt.rows_per_block != 0:
+        return None
+    x_2d = x.view(-1, k)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if out.data_ptr() % 32 != 0:
+        return None
+    _sm90_direct_run(x_2d, weight.T, out, True, dt)
+    return out.view(*x.shape[:-1], n)
+
+
+def warm_sm90_fp32_weight(weight: torch.Tensor) -> None:
+    if (
+        not _sm90_warp_splitk_enabled or not weight.is_cuda or weight.ndim != 2
+        or weight.dtype != torch.bfloat16 or not weight.is_contiguous()
+        or weight.data_ptr() % 32 != 0 or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if (n, k) in _sm90_fp32_nk_warmed or n < 256 or n % 16 != 0 or k < 512 or k > 16384 or k % 128 != 0:
+        return
+    _sm90_fp32_nk_warmed.add((n, k))
+    if _sm90_sgl_ws_run is not None and _sm90_sgl_ws_def is not None:
+        mbs = (1, 2, 4, 8) if n > 16384 else (1, 2, 4, 8, 16, 24, 32)
+        for mb in mbs:
+            try:
+                tac = _sm90_sgl_ws_def(mb, n, k)
+                _sm90_fp32_tactic_cache[(mb, n, k)] = tac
+                if tac is not None:
+                    xb = torch.zeros((mb, k), dtype=torch.bfloat16, device=weight.device)
+                    ob = torch.empty((mb, n), dtype=torch.float32, device=weight.device)
+                    if xb.data_ptr() % 32 == 0 and ob.data_ptr() % 32 == 0:
+                        _sm90_sgl_ws_run(xb, weight.T, ob, True, tac)
+                        _sm90_fp32_ws_warmed.add((mb, n, k))
+            except Exception:
+                _sm90_fp32_tactic_cache[(mb, n, k)] = False
+
+
+def try_sm90_fp32_gemm(
+    x: torch.Tensor, weight: torch.Tensor, *, out: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    if not _sm90_warp_splitk_enabled or not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return None
+    if not x.is_contiguous() or not weight.is_contiguous():
+        return None
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    m = x.numel() // k
+    if out is not None and (out.dtype != torch.float32 or not out.is_contiguous()):
+        return None
+    if (n, k) not in _sm90_fp32_nk_warmed and not torch.cuda.is_current_stream_capturing():
+        warm_sm90_fp32_weight(weight)
+    max_ws_m = 8 if n > 16384 else 32
+    if 1 <= m <= max_ws_m and (m, n, k) in _sm90_fp32_ws_warmed and x.data_ptr() % 32 == 0 and weight.data_ptr() % 32 == 0:
+        tac = _sm90_fp32_tactic_cache.get((m, n, k))
+        if tac:
+            out_2d = out.view(-1, n) if out is not None else torch.empty((m, n), dtype=torch.float32, device=x.device)
+            if out_2d.data_ptr() % 32 == 0:
+                _sm90_sgl_ws_run(x.view(-1, k), weight.T, out_2d, True, tac)
+                return out if out is not None else out_2d.view(*x.shape[:-1], n)
+    return None
+
+
+def warm_module_sm90_bf16_weights(
+    module: torch.nn.Module, *, side_stream: Optional[torch.cuda.Stream] = None
+) -> None:
+    """Eagerly pre-warm all 2D BF16 weights (and TP-local shards) on a module before capture."""
+    if not _sm90_warp_splitk_enabled or torch.version.cuda is None or not torch.cuda.is_available():
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    tp_size = 1
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        tp_size = max(1, int(get_parallel().tp_size))
+    except Exception:
+        tp_size = 1
+    seen_shapes: set[tuple[int, int]] = set()
+    for t in list(module.parameters()) + list(module.buffers()):
+        if (
+            isinstance(t, torch.Tensor)
+            and t.is_cuda
+            and t.ndim == 2
+            and t.dtype == torch.bfloat16
+            and t.is_contiguous()
+        ):
+            n, k = int(t.shape[0]), int(t.shape[1])
+            if (n, k) not in seen_shapes:
+                seen_shapes.add((n, k))
+                _maybe_warm_sm90_warp_nk(t, None)
+            if tp_size in (4, 8) and n % tp_size == 0:
+                n_loc = n // tp_size
+                if n_loc >= 256 and n_loc % 16 == 0 and (n_loc, k) not in seen_shapes:
+                    seen_shapes.add((n_loc, k))
+                    _maybe_warm_sm90_warp_nk(t[:n_loc], None)
+    for sub in module.modules():
+        if hasattr(sub, "_build_split2"):
+            try:
+                sub._build_split2()
+                sc = getattr(sub, "_split2_cat", None)
+                if isinstance(sc, torch.Tensor):
+                    warm_sm90_fp32_weight(sc)
+            except Exception:
+                pass
+    for t in module.parameters():
+        if isinstance(t, torch.Tensor) and t.is_cuda and t.ndim == 2 and t.dtype == torch.bfloat16 and t.shape[0] > 16384:
+            warm_sm90_fp32_weight(t)
 
 
 def _bf16_gemm_dispatch_fake(
@@ -412,7 +728,7 @@ def _bf16_splitk_gemm_out(
 def _bf16_splitk_gemm(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
-    x_2d = x.view(-1, x.shape[-1])
+    x_2d = x.contiguous().view(-1, x.shape[-1])
     out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
     _bf16_splitk_gemm_out(x_2d, weight, bias, out)
     return out.view(*x.shape[:-1], weight.shape[0])
@@ -425,10 +741,16 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    if _sm90_warp_splitk_enabled:
+        _maybe_warm_sm90_warp_nk(weight, bias)
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
+    elif _sm90_warp_splitk_enabled and bias is None and (_dir_out := _try_sm90_direct_bf16(x, weight, m)) is not None:
+        output = _dir_out
+    elif _sm90_warp_splitk_enabled and (_ws_out := _try_sm90_warp_splitk(x, weight, bias, m)) is not None:
+        output = _ws_out
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -443,8 +765,10 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
+    elif (
+        _use_cutedsl_bf16_gemm is not None
+        and x.is_contiguous()
+        and _use_cutedsl_bf16_gemm(m, weight.shape[0], weight.shape[1])
     ):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
@@ -595,7 +919,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv() or _sm90_warp_splitk_enabled)
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

@@ -29,25 +29,27 @@ def _experts_per_cta(tokens: int) -> int:
 
 
 @cache
-def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+def _device_sm_major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
-
-    With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
-    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
-    only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
-    """
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90/SM100 GPUs."""
+    if torch.version.cuda is None or not x.is_cuda:
+        return False
+    sm_major = _device_sm_major(x.device.index)
     return (
-        x.is_cuda
+        sm_major in (9, 10)
         and x.dtype == torch.float32
         and w.dtype == torch.float32
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (
+            sm_major == 9
+            or x.shape[0] == 1
+            or torch.get_float32_matmul_precision() == "highest"
+        )
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +59,6 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
     )
 
 
@@ -136,9 +137,6 @@ def _kernel_type():
             warp = tidx // 32
             lane = tidx % 32
             n0 = bidx * self.experts
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
-                cute.arch.griddepcontrol_launch_dependents()
             atom = cute.make_copy_atom(
                 cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128
             )
@@ -153,7 +151,7 @@ def _kernel_type():
                 ),
                 (1, _THREADS * _VEC),
             ).get_slice(tidx)
-            # Every weight load of this thread goes out before the first FMA.
+            # Hoist static weight loads above PDL wait to overlap predecessor epilogue.
             ws = []
             for e in cutlass.range_constexpr(self.experts):
                 for i in cutlass.range_constexpr(self.iters):
@@ -163,6 +161,8 @@ def _kernel_type():
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
                     ws.append(frag)
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             acc = []  # index t * experts + e
             for t in cutlass.range_constexpr(self.tokens):
                 xs = []
@@ -179,6 +179,8 @@ def _kernel_type():
                         for j in cutlass.range_constexpr(_VEC):
                             s = s + xs[i][j] * ws[e * self.iters + i][j]
                     acc.append(s)
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
             for v in cutlass.range_constexpr(self.outputs):
                 for step in cutlass.range_constexpr(5):
                     acc[v] = acc[v] + cute.arch.shuffle_sync_bfly(

@@ -550,6 +550,10 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
+        if tokenizer_backend == "fastokens":
+            _ft = getattr(tokenizer, "_tokenizer", None)
+            if _ft is not None and hasattr(_ft, "enable_segment_cache"):
+                _ft.enable_segment_cache(512 * 1024 * 1024)
         return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
     except Exception as e:
         if tokenizer_backend == "fastokens":

@@ -195,7 +195,9 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
+    PrefillTokenCoalescer,
     resolve_min_free_slots,
+    resolve_prefill_coalesce_config,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
@@ -1376,6 +1378,14 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.prefill_token_coalescer: Optional[PrefillTokenCoalescer] = None
+        if not self.require_mlp_sync and not self.enable_priority_scheduling:
+            coal_cfg = resolve_prefill_coalesce_config(
+                self.chunked_prefill_size,
+                is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            )
+            if coal_cfg is not None:
+                self.prefill_token_coalescer = PrefillTokenCoalescer(*coal_cfg)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4098,6 +4108,8 @@ class Scheduler(
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            if self.prefill_token_coalescer is not None and len(self.waiting_queue) == 0:
+                self.prefill_token_coalescer.reset()
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -4131,6 +4143,17 @@ class Scheduler(
             running_batch,
             processed_tokens=self.processed_tokens_counter,
         )
+        if self.prefill_token_coalescer is not None:
+            if self.chunked_req is not None:
+                self.prefill_token_coalescer.reset()
+            elif self.prefill_token_coalescer.should_delay(
+                running_bs=running_bs,
+                waiting_queue=self.waiting_queue,
+                waiting_prefix_matched=self.policy.waiting_queue_prefix_matched(
+                    self.waiting_queue
+                ),
+            ):
+                return None, running_batch
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4558,9 +4581,7 @@ class Scheduler(
         #       - for all non-future tensors (produced only by schedule stream),
         #       we shall keep its reference not being release during all the forwarding pass
         # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
-        attr_snapshot = [
-            getattr(batch, f.name, None) for f in dataclasses.fields(batch)
-        ]
+        attr_snapshot = list(batch.__dict__.values())
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
@@ -4586,11 +4607,7 @@ class Scheduler(
         """
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
-        sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
-            if snapshot_v2_full
-            else None
-        )
+        sched_snapshot = batch.__dict__.copy() if snapshot_v2_full else None
         sched_sampling_info = batch.sampling_info
 
         # 2. sampling_info substitute
@@ -4605,8 +4622,8 @@ class Scheduler(
             yield
         finally:
             if snapshot_v2_full:
-                for name, value in sched_snapshot.items():
-                    setattr(batch, name, value)
+                batch.__dict__.clear()
+                batch.__dict__.update(sched_snapshot)
             else:
                 batch.sampling_info = sched_sampling_info
 

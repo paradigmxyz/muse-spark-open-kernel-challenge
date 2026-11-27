@@ -166,7 +166,7 @@ def _build_plan(tokenizer):
     backend = getattr(tokenizer, "_tokenizer", None)
     if not getattr(tokenizer, "is_fast", False) or backend is None:
         return None
-    if not hasattr(backend, "encode_batch") or not hasattr(backend, "to_str"):
+    if hasattr(backend, "enable_segment_cache") or not hasattr(backend, "encode_batch") or not hasattr(backend, "to_str"):
         return None
     # Only the stock HF fast path: encode -> _encode_plus -> backend.encode_batch.
     if type(tokenizer).encode is not PreTrainedTokenizerBase.encode:
@@ -199,7 +199,7 @@ def _build_plan(tokenizer):
     intra = _INTRA_CUT if _intra_cut_safe(cfg) else None
     if pattern is None and npattern is None and intra is None:
         return None
-    pp = backend.post_processor
+    pp = getattr(backend, "post_processor", None)
     specials_added = pp.num_special_tokens_to_add(False) if pp is not None else 0
     return backend, specials_added, pattern, npattern, intra
 

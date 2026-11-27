@@ -49,14 +49,19 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     )
 
 
+@cache_once
+def _use_dsmem_clusters() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+
+
 def cluster_size_for_num_tokens(num_tokens: int) -> int:
-    """Return the measured GB300 decode dispatch policy."""
+    """Return the SM90/SM100 decode DSMEM cluster dispatch policy."""
     if num_tokens < 0:
         raise ValueError("num_tokens must be non-negative")
-    if num_tokens == 0:
+    if num_tokens == 0 or not _use_dsmem_clusters():
         return 1
     if num_tokens <= 8:
-        return 16
+        return 8 if torch.cuda.get_device_capability()[0] == 9 else 16
     if num_tokens <= 16:
         return 8
     if num_tokens <= 32:
@@ -184,7 +189,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16
@@ -209,6 +214,10 @@ def fused_norm_residual(
         ("run_scale" if post_norm_is_input_scale else "run_std")
         + ("_router" if want_router else ""),
     )
+    if alpha is not None and alpha.ndim == 0:
+        alpha = alpha.reshape(1)
+    if beta is not None and beta.ndim == 0:
+        beta = beta.reshape(1)
     fn(
         branch,
         stream,

@@ -42,18 +42,18 @@ __global__ void __launch_bounds__(kNumWarps * 32)
     hopper_bf16_gemv_kernel(bf16_t* __restrict__ out, const bf16_t* __restrict__ x, const bf16_t* __restrict__ w) {
   __shared__ bf16_t sx[K];
 
-  PDLTriggerSecondary<kUsePDL>();
   const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / 32;
+  const uint32_t lane = tid % 32;
+  const uint32_t r0 = (blockIdx.x * kNumWarps + warp) * kRows;
   PDLWaitPrimary<kUsePDL>();
   for (uint32_t i = tid * kGemvVecSize; i < K; i += kNumWarps * 32 * kGemvVecSize) {
     *reinterpret_cast<float4*>(sx + i) = *reinterpret_cast<const float4*>(x + i);
   }
   __syncthreads();
 
-  const uint32_t warp = tid / 32;
-  const uint32_t lane = tid % 32;
-  const uint32_t r0 = (blockIdx.x * kNumWarps + warp) * kRows;
   if (r0 >= N) {
+    PDLTriggerSecondary<kUsePDL>();
     return;
   }
 
@@ -103,6 +103,7 @@ __global__ void __launch_bounds__(kNumWarps * 32)
     }
   }
 
+  PDLTriggerSecondary<kUsePDL>();
 #pragma unroll
   for (uint32_t r = 0; r < kRows; ++r) {
 #pragma unroll

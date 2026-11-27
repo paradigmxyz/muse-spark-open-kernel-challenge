@@ -114,6 +114,18 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            not _is_cpu
+            and x.is_cuda
+            and weight is not None
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == x.dtype
+        ):
+            from sgl_kernel import rmsnorm as _sgl_rmsnorm
+
+            return _sgl_rmsnorm(
+                x.contiguous().view(-1, self.hidden_size), weight, self.eps
+            ).view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

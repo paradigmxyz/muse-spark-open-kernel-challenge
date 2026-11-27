@@ -340,6 +340,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.dllm_uses_input_embeds = (
             self.is_dllm and self.dllm_config.requires_separate_context_encoding
         )
+        self.dflash_input_preparation = getattr(model_runner, "_dflash_input_preparation", None)
         self.attn_backend = attn_backend or model_runner.attn_backend
         self.speculative_num_steps = (
             get_spec().speculative_num_steps
@@ -572,7 +573,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._skips_prefilled_inputs = self._resolve_skips_prefilled_inputs()
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._metadata_glue = MetadataGlueGraph(self.device)
-        self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        self._skip_glued_replay_view = bool(self._draft_metadata_glue or self._target_metadata_glue or envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get())
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
@@ -1443,7 +1444,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         and "input_embeds" in inspect.signature(forward).parameters
                         and not hasattr(self.model_runner.model, "forward_embed")
                     ):
-                        if self.dllm_input_preparation is None:
+                        if self.dflash_input_preparation is not None:
+                            kwargs["input_embeds"] = self.dflash_input_preparation(
+                                forward_batch.input_ids,
+                                self.buffers.input_embeds[:num_tokens],
+                            )
+                        elif self.dllm_input_preparation is None:
                             kwargs["input_embeds"] = self.buffers.input_embeds[
                                 :num_tokens
                             ]
@@ -1652,6 +1658,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         if (
             not is_ragged
+            and self.dflash_input_preparation is None
             and (
                 self.dllm_uses_input_embeds
                 or (
@@ -1661,7 +1668,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             and forward_batch.input_embeds is not None
         ):
-            buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
+            if buffers.input_embeds[:raw_num_token].data_ptr() != forward_batch.input_embeds.data_ptr():
+                buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)

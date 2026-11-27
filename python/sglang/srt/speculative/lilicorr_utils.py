@@ -264,6 +264,7 @@ class LiLiCorrDraftSampler:
         max_rows = self.max_bs * self.slots
 
         self.out = torch.empty((max_rows,), dtype=torch.int64, device=device)
+        self.block_tokens_buf = torch.empty((self.max_bs, self.block_size), dtype=torch.int64, device=device)
         self.anchor = torch.zeros(
             (self.max_bs, int(anchor_features)), dtype=dtype, device=device
         )
@@ -365,7 +366,7 @@ class LiLiCorrDraftSampler:
         if self.sampling_enabled:
             self.q_out[:bs].copy_(q_rows)
             self.candidate_out[:bs].copy_(candidate_tokens)
-        self.out[:rows].copy_(selected.reshape(-1).to(torch.int64))
+        self.block_tokens_buf[:bs, 1:].copy_(selected.to(torch.int64))
 
 
 def draft_graph_batch_sizes() -> list[int]:

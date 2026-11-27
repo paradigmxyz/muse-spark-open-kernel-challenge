@@ -496,6 +496,7 @@ if HAS_CUTEDSL:
             ar_world_size: int = 0,
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
+            identity_permuted: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
@@ -511,7 +512,7 @@ if HAS_CUTEDSL:
             self.weight_first = bool(weight_first)
             self.ar_world_size = ar_world_size
             self.ar_multicast = ar_multicast
-            self.num_tokens = num_tokens
+            self.identity_permuted = bool(identity_permuted)
             self.is_persistent = (
                 ar_world_size > 0 and num_tokens * cluster_size > ar_controller_count
             )
@@ -540,8 +541,6 @@ if HAS_CUTEDSL:
             hidden_dim = cfg.N
             topk = self.topk
             hidden_dim_padded = self.hidden_dim_padded
-            # Both paths specialize M; the runtime argument is retained for the ABI.
-            num_tokens = self.num_tokens
 
             mGemm2 = cute.make_tensor(
                 gemm2_ptr,
@@ -571,10 +570,12 @@ if HAS_CUTEDSL:
                 cute.make_layout((num_tokens * topk,), stride=(1,)),
             )
 
-            num_blocks = num_tokens * self.cluster_size
-            if cutlass.const_expr(self.is_persistent):
-                num_blocks = min(self.ar_controller_count, num_blocks)
-            self.kernel(mGemm2, mOut, mW, mExpW, mIdx, ar).launch(
+            num_blocks = (
+                Int32(self.ar_controller_count)
+                if cutlass.const_expr(self.is_persistent)
+                else num_tokens * self.cluster_size
+            )
+            self.kernel(mGemm2, mOut, mW, mExpW, mIdx, num_tokens, ar).launch(
                 grid=[num_blocks, 1, 1],
                 block=[cfg.num_threads, 1, 1],
                 cluster=[self.cluster_size, 1, 1],
@@ -591,6 +592,7 @@ if HAS_CUTEDSL:
             mW: cute.Tensor,
             mExpW: cute.Tensor,
             mIdx: cute.Tensor,
+            num_tokens: Int32,
             ar=None,
         ):
             """Device kernel using tiled copies vectorized up to 128 bits."""
@@ -641,7 +643,7 @@ if HAS_CUTEDSL:
             token_stride = 1
             token_iterations = 1
             if cutlass.const_expr(self.is_persistent):
-                token_end = self.num_tokens
+                token_end = num_tokens
                 token_stride = self.ar_controller_count
                 token_iterations = (
                     token_end - token_start + token_stride - 1
@@ -701,7 +703,15 @@ if HAS_CUTEDSL:
                 # Extract metadata parallelly for the current token.
                 if cutlass.const_expr(topk <= min(32, threads_per_row)):
                     if lane < topk:
-                        lane_row = mIdx[token_idx * topk + lane]
+                        raw_idx = mIdx[token_idx * topk + lane]
+                        if cutlass.const_expr(self.identity_permuted):
+                            lane_row = (
+                                token_idx * topk + lane
+                                if raw_idx >= 0
+                                else Int32(-1)
+                            )
+                        else:
+                            lane_row = raw_idx
                         lane_weight = Float32(mExpW[token_idx * topk + lane])
                     remaining = cute.arch.vote_ballot_sync(lane_row >= 0)
                 next_expert = Int32(0)
@@ -728,7 +738,10 @@ if HAS_CUTEDSL:
                             while next_expert < topk and searching:
                                 candidate = mIdx[token_idx * topk + next_expert]
                                 if candidate >= 0:
-                                    row = candidate
+                                    if cutlass.const_expr(self.identity_permuted):
+                                        row = token_idx * topk + next_expert
+                                    else:
+                                        row = candidate
                                     route = Float32(
                                         mExpW[token_idx * topk + next_expert]
                                     )
@@ -873,10 +886,12 @@ if HAS_CUTEDSL:
                         self.cluster_size,
                         epoch,
                     )
-            # Keep shared memory alive until peer DSMEM accesses finish.
+            # Keep shared memory & epoch read alive before controller flip (B5: C==1 too!).
             if cutlass.const_expr(self.cluster_size > 1):
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+            else:
+                cute.arch.barrier()
             if cutlass.const_expr(self.ar_world_size > 0):
                 # One writer per active worker; all CTAs share unused controllers.
                 next_epoch = epoch ^ cutlass.Uint32(1)
@@ -913,12 +928,17 @@ if HAS_CUTEDSL:
         ar_world_size: int = 0,
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
+        identity_permuted: bool = False,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
         if ar_world_size:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
+        is_persistent = bool(
+            ar_world_size > 0 and num_tokens * cluster_size > ar_controller_count
+        )
+        sample_tokens = ar_controller_count + 8 if is_persistent else 2
         key = (
             dtype,
             hidden_dim,
@@ -932,8 +952,9 @@ if HAS_CUTEDSL:
             cluster_size,
             ar_world_size,
             ar_controller_count,
-            num_tokens,
+            is_persistent,
             ar_multicast,
+            bool(identity_permuted),
         )
         if key not in _compile_cache:
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
@@ -942,7 +963,7 @@ if HAS_CUTEDSL:
                 )
             kernel_obj = MOEFinalizeRMSNormKernel(
                 dtype,
-                num_tokens,
+                sample_tokens,
                 hidden_dim,
                 topk,
                 hidden_dim_padded,
@@ -954,6 +975,7 @@ if HAS_CUTEDSL:
                 ar_world_size=ar_world_size,
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
+                identity_permuted=identity_permuted,
             )
             compiled = cute.compile(
                 kernel_obj,
@@ -972,7 +994,7 @@ if HAS_CUTEDSL:
                 ),
                 make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
                 make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-                Int32(1),  # num_tokens
+                Int32(sample_tokens),  # dynamic num_tokens
                 stream,
                 make_ar_compile_args(ar_world_size),
                 options="--enable-tvm-ffi",

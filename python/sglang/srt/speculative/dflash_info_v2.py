@@ -32,6 +32,10 @@ def _get_overlap_plan_stream(
     return stream, torch.get_device_module(device_str).stream(stream)
 
 
+_PREPARE_BUF_RING: dict[str, list] = {}
+_PREPARE_BUF_CURSOR: dict[str, int] = {}
+
+
 @dataclass
 class DFlashDraftInputV2(SpecInput):
     """Draft-side state carried across overlap iterations (spec-v2)."""
@@ -47,6 +51,8 @@ class DFlashDraftInputV2(SpecInput):
     nxt_kv_lens_cpu: Optional[torch.Tensor] = None
     nxt_kv_lens_sum: Optional[int] = None
     _prepare_batch_seq_lens_cpu_buf: Optional[torch.Tensor] = None
+    _prepare_kv_lens_packed_cpu_buf: Optional[torch.Tensor] = None
+    _prepare_kv_lens_packed_gpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
@@ -66,40 +72,47 @@ class DFlashDraftInputV2(SpecInput):
     def _ensure_prepare_length_buffers(
         self, bs: int, device: torch.device | str
     ) -> None:
-        pin_memory = is_pin_memory_available(device)
-
-        def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs
-
-        def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
-
-        def grown_capacity(buf: Optional[torch.Tensor]) -> int:
-            current = 0 if buf is None else int(buf.numel())
-            return max(bs, 32, current * 2 if current > 0 else 0)
-
-        # The three CPU scratch buffers grow together; capacity is the only
-        # invariant (batch is int64 non-pinned, cur/nxt are int32 pinned).
-        if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf):
-            capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf)
-            self._prepare_batch_seq_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int64, device="cpu"
+        if (
+            self._prepare_batch_seq_lens_cpu_buf is not None
+            and self._prepare_cur_kv_lens_gpu_buf is not None
+            and self._prepare_batch_seq_lens_cpu_buf.numel() >= bs
+            and self._prepare_cur_kv_lens_gpu_buf.numel() >= bs
+            and str(self._prepare_cur_kv_lens_gpu_buf.device) == str(device)
+        ):
+            return
+        dev_key = str(device)
+        ring = _PREPARE_BUF_RING.get(dev_key)
+        slot_idx = _PREPARE_BUF_CURSOR.get(dev_key, 0)
+        _PREPARE_BUF_CURSOR[dev_key] = (slot_idx + 1) & 3
+        if ring is None:
+            ring = [None, None, None, None]
+            _PREPARE_BUF_RING[dev_key] = ring
+        entry = ring[slot_idx]
+        if entry is None or entry[0].numel() < bs:
+            pin_memory = is_pin_memory_available(device)
+            cur_cap = 0 if entry is None else int(entry[0].numel())
+            capacity = max(bs, 64, cur_cap * 2 if cur_cap > 0 else 0)
+            packed_cpu = torch.empty((2, capacity), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+            packed_gpu = torch.empty((2, capacity), dtype=torch.int32, device=device)
+            entry = (
+                torch.empty((capacity,), dtype=torch.int64, device="cpu"),
+                packed_cpu,
+                packed_gpu,
+                packed_cpu[0],
+                packed_cpu[1],
+                packed_gpu[0],
+                packed_gpu[1],
             )
-            self._prepare_cur_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
-            )
-            self._prepare_nxt_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
-            )
-
-        if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
-            capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
-            self._prepare_cur_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
-            )
-            self._prepare_nxt_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
-            )
+            ring[slot_idx] = entry
+        (
+            self._prepare_batch_seq_lens_cpu_buf,
+            self._prepare_kv_lens_packed_cpu_buf,
+            self._prepare_kv_lens_packed_gpu_buf,
+            self._prepare_cur_kv_lens_cpu_buf,
+            self._prepare_nxt_kv_lens_cpu_buf,
+            self._prepare_cur_kv_lens_gpu_buf,
+            self._prepare_nxt_kv_lens_gpu_buf,
+        ) = entry
 
     @classmethod
     def create_idle_input(cls, device: torch.device) -> "DFlashDraftInputV2":
@@ -191,8 +204,18 @@ class DFlashDraftInputV2(SpecInput):
 
             cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
             nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+            if num_needed_tokens > 0:
+                if (
+                    self._prepare_kv_lens_packed_gpu_buf is not None
+                    and self._prepare_kv_lens_packed_cpu_buf is not None
+                    and self._prepare_kv_lens_packed_gpu_buf.shape[1] <= 256
+                ):
+                    self._prepare_kv_lens_packed_gpu_buf.copy_(
+                        self._prepare_kv_lens_packed_cpu_buf, non_blocking=True
+                    )
+                else:
+                    cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                    nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
 
             alloc_for_spec_decode(
                 batch.tree_cache,

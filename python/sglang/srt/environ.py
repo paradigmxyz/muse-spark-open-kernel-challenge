@@ -2306,9 +2306,33 @@ def _handle_deprecated_envs():
 
 
 def third_party_cache_defaults() -> Dict[str, str]:
+    import tempfile
+
     base = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
-    return {
+    try:
+        os.makedirs(base, exist_ok=True)
+        if not os.access(base, os.W_OK):
+            raise PermissionError(base)
+    except OSError:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        base = os.path.join(tempfile.gettempdir(), f"sglang_cache_{uid}")
+        os.makedirs(base, exist_ok=True)
+    paths = {
         "TRITON_CACHE_DIR": os.path.join(base, "triton"),
+        "TRITON_HOME": base,
+        "TVM_FFI_CACHE_DIR": os.path.join(base, "tvm_ffi"),
+        "TORCH_EXTENSIONS_DIR": os.path.join(base, "torch_extensions"),
+        "XDG_CACHE_HOME": base,
+        "NUMBA_CACHE_DIR": os.path.join(base, "numba"),
+        "FLASHINFER_AUTOTUNE_CACHE_DIR": os.path.join(base, "flashinfer_autotune"),
+        "CUTE_DSL_CACHE_DIR": os.path.join(base, "cute_dsl"),
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": os.path.join(base, "fa_cute_dsl"),
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",
+        "HUMMING_CACHE_DIR": os.path.join(base, "humming"),
+        "HUMMING_TMP_DIR": os.path.join(base, "humming_tmp"),
+        "QUACK_HOME": base,
+        "QUACK_CACHE_DIR": os.path.join(base, "quack"),
+        "DG_JIT_CACHE_DIR": os.path.join(base, "deep_gemm"),
         "TORCHINDUCTOR_CACHE_DIR": os.path.join(base, "inductor"),
         "CUDA_CACHE_PATH": os.path.join(base, "nv"),
         # TileLang compiles the DeepSeek-V4 MHC prenorm kernels; left at its own
@@ -2319,6 +2343,13 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # is the base dir rather than the final cache dir.
         "FLASHINFER_WORKSPACE_BASE": base,
     }
+    for key, val in paths.items():
+        if key != "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED":
+            try:
+                os.makedirs(val, exist_ok=True)
+            except OSError:
+                pass
+    return paths
 
 
 def redirect_third_party_caches():
@@ -2337,6 +2368,7 @@ def redirect_third_party_caches():
 
 
 _handle_deprecated_envs()
+redirect_third_party_caches()
 
 # Trigger auto-injection of CUDA coredump env vars when SGLANG_CUDA_COREDUMP=1.
 # Best-effort; for strict guarantees, set CUDA_* env vars in the shell before

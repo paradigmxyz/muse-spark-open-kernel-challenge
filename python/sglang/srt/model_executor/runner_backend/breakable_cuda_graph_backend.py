@@ -118,7 +118,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         warmup_out = None
-        for _ in range(2):
+        _nw = 1 if getattr(self, '_warmed_once', False) else 2
+        self._warmed_once = True
+        for _ in range(_nw):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():

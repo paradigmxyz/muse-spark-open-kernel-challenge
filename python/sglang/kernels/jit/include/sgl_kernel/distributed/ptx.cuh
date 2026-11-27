@@ -55,9 +55,68 @@ SGL_DEVICE void st_global_16B(const V& x, void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   const uint4 val = *reinterpret_cast<const uint4*>(&x);
   addr = static_cast<uint8_t*>(addr) + vec_offset * sizeof(V);
-  asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
-               :  //
+#if SGL_ARCH_HOPPER_OR_GREATER
+  asm volatile("st.global.L1::no_allocate.v4.b32 [%4], {%0, %1, %2, %3};"
+               :
                : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+#else
+  asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :
+               : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+#endif
+}
+
+SGL_DEVICE uint64_t l2_policy_evict_first() {
+#if SGL_ARCH_HOPPER_OR_GREATER
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+#else
+  return 0;
+#endif
+}
+
+SGL_DEVICE uint64_t l2_policy_evict_last() {
+#if SGL_ARCH_HOPPER_OR_GREATER
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+#else
+  return 0;
+#endif
+}
+
+template <typename V>
+SGL_DEVICE void ld_na_l2_16B(V& x, const void* addr, int64_t vec_offset, uint64_t pol) {
+  static_assert(alignof(V) == 16 && sizeof(V) == 16);
+  addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(V);
+  uint4 val;
+#if SGL_ARCH_HOPPER_OR_GREATER
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(addr), "l"(pol));
+#else
+  asm volatile("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(addr));
+#endif
+  x = *reinterpret_cast<const V*>(&val);
+}
+
+template <typename V>
+SGL_DEVICE void st_na_l2_16B(const V& x, void* addr, int64_t vec_offset, uint64_t pol) {
+  static_assert(alignof(V) == 16 && sizeof(V) == 16);
+  const uint4 val = *reinterpret_cast<const uint4*>(&x);
+  addr = static_cast<uint8_t*>(addr) + vec_offset * sizeof(V);
+#if SGL_ARCH_HOPPER_OR_GREATER
+  asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.b32 [%4], {%0, %1, %2, %3}, %5;"
+               :
+               : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr), "l"(pol));
+#else
+  asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :
+               : "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(addr));
+#endif
 }
 
 /// Peer-visible load. Relaxed: ordering comes from the surrounding barrier or
@@ -150,9 +209,10 @@ SGL_DEVICE void st_multimem_16B(const V& x, void* mc_addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   const auto val = *reinterpret_cast<const float4*>(&x);
   mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
-  asm volatile("multimem.st.weak.global.v4.f32 [%4], {%0, %1, %2, %3};"
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
                :
-               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr));
+               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr)
+               : "memory");
 #else
   assert(false && "multimem store is only supported on Hopper or later architecture");
 #endif
