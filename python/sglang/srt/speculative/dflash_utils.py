@@ -1044,7 +1044,13 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
-) -> torch.Tensor:
+    return_sparse_topk: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+    """Build target probabilities, optionally retaining their compact top-k support.
+
+    The compact form uses the same selection and normalization as the dense form,
+    and requires a bounded top-k smaller than the vocabulary.
+    """
     device = next_token_logits.device
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
@@ -1086,11 +1092,19 @@ def build_speculative_verify_target_probs(
                 )
                 topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
 
+            if return_sparse_topk:
+                return (
+                    topk_indices.view(bs, draft_token_num, max_top_k),
+                    topk_probs.view(bs, draft_token_num, max_top_k),
+                )
+
             target_probs = torch.zeros_like(scaled_logits, dtype=topk_probs.dtype)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
+        if return_sparse_topk:
+            raise ValueError("Compact verification requires a bounded sparse top-k.")
         target_probs = F.softmax(scaled_logits, dim=-1)
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(

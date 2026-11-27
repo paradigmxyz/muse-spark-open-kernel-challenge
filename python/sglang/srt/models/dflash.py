@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from functools import partial
+from math import isfinite
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -839,6 +840,29 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if (
+            not self.quantizable
+            and type(self.fc) is nn.Linear
+            and self.fc.bias is None
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.bfloat16
+            and self.fc.weight.dtype == torch.bfloat16
+        ):
+            # The caller enters draft_tp_context: token rows are replicated
+            # within this group, including the narrowed attention-DP layout.
+            tp_group = get_parallel().tp_group
+            tp_size = tp_group.world_size
+            if tp_size > 1 and self.fc.out_features % tp_size == 0:
+                # Keep the checkpoint intact. Each output uses the complete
+                # input dot product; gathering adds no floating-point reduction.
+                width = self.fc.out_features // tp_size
+                start = tp_group.rank_in_group * width
+                projected = F.linear(
+                    target_hidden, self.fc.weight[start : start + width]
+                )
+                projected = tp_group.all_gather(projected, dim=-1)
+                return self.hidden_norm(projected)
+
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
@@ -1139,6 +1163,20 @@ def _follow_maps(maps, initial_indices, edges: int):
     return torch.stack(path, dim=1)
 
 
+def _selector_proposal_settings(default_top_k: int) -> Tuple[int, float]:
+    """Freeze proposal settings before selector buffers and graphs are built."""
+    spec = get_spec()
+    top_k = spec.speculative_dflash_selector_top_k
+    if top_k is None:
+        top_k = int(default_top_k)
+    elif not 1 <= top_k <= 128 or top_k & (top_k - 1):
+        raise ValueError("DFLASH selector top-k override must be a power of two <= 128")
+    alpha = spec.speculative_dflash_proposal_alpha
+    if alpha is None or not isfinite(alpha) or not 0.25 <= alpha <= 4.0:
+        raise ValueError("DFLASH selector proposal alpha must be in [0.25, 4.0]")
+    return top_k, float(alpha)
+
+
 class CandidateSelector(nn.Module):
     """Scores the K x K transitions between adjacent proposal slots, then walks them.
 
@@ -1153,6 +1191,7 @@ class CandidateSelector(nn.Module):
         vocab_size: int,
         state_rank: int,
         top_k: int,
+        proposal_alpha: float = 1.0,
     ) -> None:
         super().__init__()
         if _flashinfer_top_k is None:
@@ -1163,6 +1202,7 @@ class CandidateSelector(nn.Module):
             )
         state_rank = int(state_rank)
         self.top_k = int(top_k)
+        self.proposal_alpha = float(proposal_alpha)
         self.predecessor_codebook = nn.Parameter(
             torch.zeros(int(vocab_size), state_rank), requires_grad=False
         )
@@ -1211,6 +1251,10 @@ class CandidateSelector(nn.Module):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
+        if self.proposal_alpha != 1.0:
+            # Change only the proposal. Both paths return the exact q rows used
+            # to draw this path, including the realized predecessor at each slot.
+            temperatures = temperatures / self.proposal_alpha
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -1271,11 +1315,15 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError(
                 "DFlash selector draft requires dflash_config.selector_rank."
             )
+        selector_top_k, proposal_alpha = _selector_proposal_settings(
+            draft_config.selector_top_k
+        )
         self.candidate_selector = CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             state_rank=draft_config.selector_rank,
-            top_k=draft_config.selector_top_k,
+            top_k=selector_top_k,
+            proposal_alpha=proposal_alpha,
         )
         # The draft has no head of its own; the worker points this at the target's
         # before capture.

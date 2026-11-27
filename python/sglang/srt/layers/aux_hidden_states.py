@@ -49,19 +49,21 @@ class AuxHiddenStatePacker:
     ) -> AuxHiddenStatePacker:
         return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
 
-    def slot(self, like: torch.Tensor) -> torch.Tensor:
-        """Take the next capture's view of the packed buffer, shaped like ``like``,
-        for a producer that writes it in place."""
+    def slot(
+        self, like: torch.Tensor, *, dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        """Take the next capture's view for a producer that writes it in place."""
+        dtype = like.dtype if dtype is None else dtype
         feature_size = int(like.shape[-1])
         if self._feature_size is None:
             self._feature_size = feature_size
             shape = (*like.shape[:-1], feature_size * self._num_captures)
             if self._buffer is None:
-                self._buffer = like.new_empty(shape)
-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
+                self._buffer = like.new_empty(shape, dtype=dtype)
+            elif self._buffer.shape != shape or self._buffer.dtype != dtype:
                 raise ValueError(
                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
+                    f"{self._buffer.dtype}, captures need {shape} {dtype}"
                 )
         start = self._idx * self._feature_size
         self._idx += 1

@@ -71,6 +71,17 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_selector_top_k: A[
+        Optional[int],
+        Arg(
+            help="DFLASH2 only. Override proposal candidate support before graph capture. Target sampling and exact correction are unchanged. Default follows the draft checkpoint.",
+            choices=[1, 2, 4, 8, 16, 32, 64, 128],
+        ),
+    ] = None
+    speculative_dflash_proposal_alpha: A[
+        float,
+        "DFLASH2 only. Proposal score exponent in [0.25, 4.0]. Values below one flatten the proposal; exact correction uses the actual sampled probabilities. Target temperature is unchanged.",
+    ] = 1.0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
@@ -166,6 +177,12 @@ class Spec(msgspec.Struct):
         Optional[int],
         "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
     ] = None
+    speculative_draft_physical_swa_cache: A[
+        bool,
+        "Experimental DFLASH cache placement: store a window-only draft in the "
+        "target sliding-window slot space. Requires FA4, page size 1, a static "
+        "hybrid-SWA target and a draft window no larger than the target window.",
+    ] = False
     speculative_draft_sink_size: A[
         Optional[int],
         "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",

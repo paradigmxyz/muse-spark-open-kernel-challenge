@@ -20,11 +20,27 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
+
+
+@triton.jit
+def _torch_e4m3fn(x, SIGNED_NAN: tl.constexpr):
+    cast = x.to(tl.float8e4nv)
+    if SIGNED_NAN:
+        # Torch uses software E4M3FN conversion before CUDA 13. That path
+        # preserves the sign of NaN. CUDA 13 uses the hardware cast above.
+        bits = x.to(tl.uint32, bitcast=True)
+        nan = ((bits >> 24) | 0x7F).to(tl.uint8)
+        cast = tl.where(
+            (bits & 0x7FFFFFFF) > 0x7F800000,
+            nan,
+            cast.to(tl.uint8, bitcast=True),
+        ).to(tl.float8e4nv, bitcast=True)
+    return cast
 
 
 @triton.jit
@@ -49,6 +65,8 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    FA3_FP8_STORE: tl.constexpr = False,
+    SIGNED_FP8_NAN: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -66,7 +84,7 @@ def _qk_rms_norm_fwd_kernel(
 
     # Q, K (and V when storing the cache) are adjacent in the projection, so
     # one combined head index addresses all of them with one offset.
-    if HAS_KV_STORE:
+    if HAS_KV_STORE and not FA3_FP8_STORE:
         HEADS: tl.constexpr = NUM_Q_HEADS + 2 * NUM_KV_HEADS
     else:
         HEADS: tl.constexpr = NUM_Q_HEADS + NUM_KV_HEADS
@@ -104,6 +122,27 @@ def _qk_rms_norm_fwd_kernel(
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    if FA3_FP8_STORE:
+        # Keep the original Q/K row geometry. Each K row also stores its
+        # corresponding raw V row, with no intermediate BF16 K/V tensors.
+        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+        kv_mask = mask & (is_k & (loc > 0) & (loc < kv_capacity))[:, None]
+        v = tl.load(
+            QKV + src[:, None] + NUM_KV_HEADS * D + cols[None, :],
+            mask=kv_mask,
+            other=0.0,
+        ).to(tl.float32)
+        kv_dst = (loc * NUM_KV_HEADS + head - NUM_Q_HEADS) * D
+        q_dst = (token * NUM_Q_HEADS + head) * D
+        x = _torch_e4m3fn(x, SIGNED_FP8_NAN)
+        tl.store(K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask)
+        tl.store(
+            V_CACHE + kv_dst[:, None] + cols[None, :],
+            _torch_e4m3fn(v, SIGNED_FP8_NAN),
+            mask=kv_mask,
+        )
+        tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+        return
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
@@ -309,12 +348,34 @@ class FusedQKNorm(BaseFusedOp):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
 
+    def forward_fa3_fp8_store(
+        self,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor],
+        cos_sin_cache: Optional[torch.Tensor],
+        kv_store: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Return the FP8 query after writing unit-scale FA3 K/V caches."""
+        if get_fused_op_backend() not in (
+            None,
+            KernelBackend.TRITON,
+        ) or not self.backend_eligible(
+            KernelBackend.TRITON, qkv, positions, cos_sin_cache, kv_store
+        ):
+            return None
+        q, _ = self._forward_triton(
+            qkv, positions, cos_sin_cache, kv_store, fa3_fp8_store=True
+        )
+        return q
+
     def _forward_triton(
         self,
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        fa3_fp8_store: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -327,14 +388,24 @@ class FusedQKNorm(BaseFusedOp):
             dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
             device=qkv.device,
         )
-        k_out = torch.empty(
-            tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
+        k_out = (
+            None
+            if fa3_fp8_store
+            else torch.empty(
+                tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
+            )
         )
         has_kv = kv_store is not None
-        heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
+        heads = self._num_q_heads + self._num_kv_heads * (
+            2 if has_kv and not fa3_fp8_store else 1
+        )
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
         has_rope = positions is not None
+        cuda_version = torch.version.cuda
+        signed_fp8_nan = fa3_fp8_store and (
+            cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13
+        )
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
@@ -345,7 +416,7 @@ class FusedQKNorm(BaseFusedOp):
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,
-            k_out,
+            k_out if k_out is not None else q_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
             k_cache if has_kv else qkv,
@@ -363,6 +434,8 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FA3_FP8_STORE=fa3_fp8_store,
+            SIGNED_FP8_NAN=signed_fp8_nan,
             num_warps=num_warps,
             **pdl,
         )

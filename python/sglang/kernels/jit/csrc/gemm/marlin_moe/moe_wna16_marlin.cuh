@@ -460,7 +460,39 @@ MarlinFuncPtr get_marlin_kernel(
     bool has_zp,
     int group_blocks,
     int num_threads,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool full_k_grid_stride,
+    bool fuse_gate_activation) {
+#if SGL_CUDA_ARCH == 900
+  if constexpr (std::is_same_v<scalar_t, nv_bfloat16> && !kIsEP && !kHasBias && kExpertIdsAreSorted &&
+                !kZeroInactiveOutput && kHasInactivePrefixCount) {
+    if (full_k_grid_stride && q_type == host::kFE2M1f && group_blocks == 1 && !has_act_order && !has_zp &&
+        !is_zp_float && thread_m_blocks == 4 && !m_block_size_8 && thread_k_blocks == 4) {
+      if (thread_n_blocks == 16 && num_threads == 256) {
+        if (fuse_gate_activation) {
+          return Marlin<
+              scalar_t, host::kFE2M1f.id(), host::kFE4M3fn.id(), 256, 4, 16, 4, false, pipe_stages, 1, false, false,
+              false, true, false, true, true, true>;
+        }
+        return Marlin<
+            scalar_t, host::kFE2M1f.id(), host::kFE4M3fn.id(), 256, 4, 16, 4, false, pipe_stages, 1, false, false,
+            false, true, false, true, true>;
+      }
+      if (thread_n_blocks == 8 && num_threads == 128) {
+        if (fuse_gate_activation) {
+          return Marlin<
+              scalar_t, host::kFE2M1f.id(), host::kFE4M3fn.id(), 128, 4, 8, 4, false, pipe_stages, 1, false, false,
+              false, true, false, true, true, true>;
+        }
+        return Marlin<
+            scalar_t, host::kFE2M1f.id(), host::kFE4M3fn.id(), 128, 4, 8, 4, false, pipe_stages, 1, false, false,
+            false, true, false, true, true>;
+      }
+    }
+  }
+#endif
+  // A half-width output cannot be passed to an ordinary GEMM.
+  if (fuse_gate_activation) return MarlinDefault;
   int num_bits = q_type.size_bits();
   auto kernel = MarlinDefault;
   if (false) {
@@ -507,7 +539,9 @@ exec_config_t determine_exec_config(
     bool has_zp,
     bool is_zp_float,
     int max_shared_mem,
-    int sms) {
+    int sms,
+    bool full_k_grid_stride,
+    bool fuse_gate_activation) {
 #if SGL_CUDA_ARCH == 900
   if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && !kIsEP && !kHasBias) {
     // H200 TP8 DeepSeek-V4.1 gate/up: six sparse expert rows need a narrower
@@ -575,7 +609,9 @@ exec_config_t determine_exec_config(
             has_zp,
             group_blocks,
             th_config.num_threads,
-            is_zp_float);
+            is_zp_float,
+            full_k_grid_stride,
+            fuse_gate_activation);
 
     if (kernel == MarlinDefault) continue;
 
@@ -648,9 +684,12 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool full_k_grid_stride,
+    bool fuse_gate_activation) {
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
+  full_k_grid_stride = full_k_grid_stride && !has_act_order && !use_atomic_add && use_fp32_reduce;
 
   if (has_zp) {
     host::RuntimeCheck(
@@ -770,7 +809,9 @@ void marlin_mm(
         has_zp,
         is_zp_float,
         max_shared_mem,
-        sms);
+        sms,
+        full_k_grid_stride,
+        fuse_gate_activation);
     thread_tfg = exec_cfg.tb_cfg;
   }
 
@@ -838,7 +879,9 @@ void marlin_mm(
           has_zp,
           group_blocks,
           num_threads,
-          is_zp_float);
+          is_zp_float,
+          full_k_grid_stride,
+          fuse_gate_activation);
 
   if (kernel == MarlinDefault) {
     host::Panic(
@@ -919,7 +962,9 @@ void moe_wna16_marlin_gemm(
     int64_t group_size,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool full_k_grid_stride,
+    bool fuse_gate_activation) {
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
@@ -929,6 +974,19 @@ void moe_wna16_marlin_gemm(
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
   int pack_factor = 32 / b_q_type.size_bits();
+
+  if (fuse_gate_activation) {
+#if SGL_CUDA_ARCH == 900
+    RuntimeCheck(
+        std::is_same_v<scalar_t, nv_bfloat16> && b_q_type == kFE2M1f && group_size == 16 &&
+            full_k_grid_stride && moe_block_size == 64 && size_n % 128 == 0 && size_k % 64 == 0 &&
+            kExpertIdsAreSorted && kHasInactivePrefixCount && !kIsEP && !kHasBias && !kZeroInactiveOutput &&
+            !use_atomic_add && use_fp32_reduce && !has_act_order && !has_zp && !is_zp_float && !mul_topk_weights,
+        "Unsupported Marlin gate activation fusion configuration.");
+#else
+    Panic("Marlin gate activation fusion requires Hopper.");
+#endif
+  }
 
   if (moe_block_size != 8) {
     RuntimeCheck(moe_block_size % 16 == 0, "unsupported moe_block_size=", moe_block_size);
@@ -991,7 +1049,11 @@ void moe_wna16_marlin_gemm(
   RuntimeCheck(c.is_contiguous(), "c is not contiguous");
   RuntimeCheck(
       c.size(0) == size_m * top_k, "Shape mismatch: c.size(0) = ", c.size(0), ", size_m * topk = ", size_m * top_k);
-  RuntimeCheck(c.size(1) == size_n, "Shape mismatch: c.size(1) = ", c.size(1), ", size_n = ", size_n);
+  const int64_t output_size_n = fuse_gate_activation ? size_n / 2 : size_n;
+  RuntimeCheck(c.size(1) == output_size_n, "Shape mismatch: c.size(1) = ", c.size(1), ", output size N = ", output_size_n);
+  if (fuse_gate_activation) {
+    TensorMatcher({size_m * top_k, output_size_n}).with_dtype<scalar_t>().with_device(device).ensure_alignment(16).verify(c);
+  }
 
   // Alloc c_tmp: SKIP, done in Python
 
@@ -1166,7 +1228,9 @@ void moe_wna16_marlin_gemm(
           sms,
           use_atomic_add,
           use_fp32_reduce,
-          is_zp_float);
+          is_zp_float,
+          full_k_grid_stride,
+          fuse_gate_activation);
 }
 
 }  // namespace sglang

@@ -17,6 +17,9 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.sparse_reject_sampling import (
+    sparse_chain_speculative_sampling,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -63,6 +66,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     apply_dflash_verify_logits_adjustments,
+    build_speculative_verify_target_probs,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dense_head_weight,
@@ -1527,10 +1531,57 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_info,
         draft_input,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        """Verify compact selector distributions, with dense fallback."""
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
+        top_k = draft_input.uniform_top_k_value
+        if (
+            is_cuda()
+            and self.selector is not None
+            and bs > 0
+            and gamma > 0
+            and next_token_logits.is_cuda
+            and next_token_logits.dtype == torch.float32
+            and q_rows.dtype == torch.float32
+            and self._block_verification
+            and sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+            and not sampling_info.need_min_p_sampling
+            and top_k is not None
+            and top_k == draft_input.max_top_k
+            and 0 < top_k <= 128
+            and top_k < vocab < 2**31
+            and 0 < candidate_ids.shape[-1] <= 128
+        ):
+            target_ids, target_probs = build_speculative_verify_target_probs(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                draft_token_num=block,
+                bs=bs,
+                max_top_k=top_k,
+                uniform_top_k_value=top_k,
+                return_sparse_topk=True,
+            )
+            # Keep the dense sampler's RNG draw order and shapes.
+            uniforms = torch.rand(
+                (bs, gamma), dtype=torch.float32, device=candidates.device
+            )
+            final_uniforms = torch.rand(
+                (bs,), dtype=torch.float32, device=candidates.device
+            )
+            return sparse_chain_speculative_sampling(
+                candidates=candidates,
+                target_ids=target_ids,
+                target_probs=target_probs,
+                draft_ids=candidate_ids,
+                draft_probs=q_rows,
+                uniform_samples=uniforms,
+                uniform_samples_for_final_sampling=final_uniforms,
+                vocab_size=vocab,
+                block_verification=self._block_verification,
+            )
+
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
@@ -1816,7 +1867,15 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
         """The plan's write ids as the draft pool indexes them: the target's
         physical ids for a fused draft, the virtual ids for a private one."""
-        return plan.write_ids(self.draft_model_runner.kv_index_translator)
+        translator = self.draft_model_runner.kv_index_translator
+        pool = self.draft_model_runner.token_to_kv_pool
+        if getattr(pool, "dflash_physical_swa", False):
+            # Direct materialization follows this lookup. Its SWA slots cannot
+            # be recycled behind the earlier target metadata-read event; the
+            # scheduler must fence the whole forward stream for this mode.
+            self.model_runner.shared_read_done_event = None
+            return plan.write_ids(translator, kind=translator.window_kv_kind)
+        return plan.write_ids(translator)
 
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
@@ -2341,9 +2400,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
+        self._wait_for_fused_hicache_load(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-            self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,

@@ -552,5 +552,12 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "speculative_dflash_selector_top_k",
+    "speculative_dflash_proposal_alpha",
+    "enable_muse_spark_prefill_projection_sharding",
+    "speculative_draft_physical_swa_cache",
+    "enable_fa3_dense_kv_prefill",
+    "enable_muse_spark_fa3_fused_verify_kv",
+    "enable_muse_spark_prefill_sequence_sharding",
 )
 # fmt: on
