@@ -302,6 +302,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.mem_cache.prefill_budget import admission_capacities_grew
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -4087,13 +4088,24 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        if self.enable_priority_preemption or self.is_hybrid_swa:
-            # Reset batch_is_full to try preemption with a prefill adder.
+        # Adapted from https://github.com/sgl-project/sglang/pull/50548, commit
+        # 11a6f70a42e3be07e9bd5a5108220f4988a06d1b (Apache-2.0).
+        if not running_batch.batch_is_full or running_batch.is_empty():
             running_batch.batch_is_full = False
-        if running_batch.is_empty():
-            # An empty batch has no request left to leave, and only a leaving
-            # request clears the flag elsewhere, so admission would stay shut.
+            running_batch.capacity_at_refusal = None
+        elif self.enable_priority_preemption or (
+            self.is_hybrid_swa
+            and admission_capacities_grew(
+                getattr(running_batch, "capacity_at_refusal", None),
+                self.token_to_kv_pool_allocator,
+                self.tree_cache,
+                num_mixed_decode_tokens=(
+                    len(running_batch.reqs) if self.is_mixed_chunk else 0
+                ),
+            )
+        ):
             running_batch.batch_is_full = False
+            running_batch.capacity_at_refusal = None
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -4281,6 +4293,12 @@ class Scheduler(
                     # Set batch_is_full after making sure there are requests that can be served
                     running_batch.batch_is_full = len(adder.can_run_list) > 0 or (
                         not running_batch.is_empty()
+                    )
+                    # SWA eviction can free KV slots before a request finishes.
+                    running_batch.capacity_at_refusal = (
+                        adder.memory_budget.admission_capacities()
+                        if running_batch.batch_is_full
+                        else None
                     )
                 # revert matched mamba idx to avoid memory leak, if req is not added.
                 # Only free if the slot was freshly allocated in this batch (not

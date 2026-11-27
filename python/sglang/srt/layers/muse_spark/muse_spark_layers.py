@@ -114,7 +114,16 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
-        return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            rms_norm_rows,
+        )
+
+        out = rms_norm_rows(x, weight, self.hidden_size, self.eps)
+        return (
+            F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+            if out is None
+            else out
+        )
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

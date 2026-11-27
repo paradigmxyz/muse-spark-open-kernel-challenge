@@ -455,7 +455,9 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        from sglang.kernels.ops.gemm.hopper_split_k_pdl4 import linear
+
+        return linear(x, weight, bias)
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +613,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        from sglang.kernels.ops.gemm.hopper_split_k_pdl4 import linear
+
+        return linear(x, layer.weight, bias)
 
     def apply_with_addend(
         self,

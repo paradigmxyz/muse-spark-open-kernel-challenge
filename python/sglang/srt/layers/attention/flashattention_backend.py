@@ -1500,6 +1500,21 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+        # The verify kernel writes the KV cache and returns no LSE.
+        if (
+            not torch.compiler.is_compiling()
+            and forward_batch.forward_mode.is_target_verify()
+            and save_kv_cache
+            and not (cp_active or return_lse)
+            and q_rope is k_rope is sinks is q_descale is k_descale is v_descale is None
+            and score_mod is aux_tensors is rel_bias is None
+        ):
+            from sglang.srt.layers.attention.verify_fp8_unified import try_full_verify
+
+            if (
+                verified := try_full_verify(self, layer, forward_batch, q, k, v)
+            ) is not None:
+                return verified
 
         if k is not None:
             assert v is not None
@@ -1786,25 +1801,84 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                result = None
+                # Gather single-token FP8 pages for TMA when there are at least
+                # 2,048 (query, prefix key) pairs per copied KV row.
+                if (
+                    result is None
+                    and q.shape[0] > 2048
+                    and window_size == (-1, -1)
+                    and self.page_size == 1
+                    and self.fa_impl_ver == 3
+                    and causal
+                    and not (use_local_attn or return_lse)
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and q.dtype
+                    == key_cache.dtype
+                    == value_cache.dtype
+                    == torch.float8_e4m3fn
+                    and set(kwargs) <= {"k_descale", "v_descale"}
+                    and cu_seqlens_k is not None
+                    and (rows := forward_batch.extend_seq_lens_cpu) is not None
+                    and (lens := forward_batch.seq_lens_cpu) is not None
+                    and (lens := [*map(int, lens)])
+                    and sum(rows) == q.shape[0]
+                    and len(rows)
+                    == len(lens)
+                    == page_table.shape[0]
+                    == cu_seqlens_k.shape[0] - 1
+                    and all(
+                        0 < r <= n <= page_table.shape[1] for r, n in zip(rows, lens)
+                    )
+                    and sum(r * (n - r) for r, n in zip(rows, lens)) >= 2048 * sum(lens)
+                    and key_cache.shape == value_cache.shape
+                    and key_cache.is_contiguous()
+                    and value_cache.is_contiguous()
+                    and not (
+                        torch.compiler.is_compiling()
+                        or torch.cuda.is_current_stream_capturing()
+                    )
+                ):
+                    slots = (
+                        page_table[0, : lens[0]]
+                        if len(lens) < 2
+                        else torch.cat([page_table[b, :n] for b, n in enumerate(lens)])
+                    )
+                    result = flash_attn_varlen_func(
+                        q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        key_cache[:, 0].index_select(0, slots),
+                        value_cache[:, 0].index_select(0, slots),
+                        cu_seqlens_q,
+                        cu_seqlens_k,
+                        max_seqlen_q,
+                        max(lens),
+                        softmax_scale=layer.scaling,
+                        causal=True,
+                        softcap=layer.logit_cap,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        **kwargs,
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

@@ -284,7 +284,11 @@ def try_get_optimal_moe_config(
         E, _, N = w2_shape
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
-        configs = get_moe_configs(
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_tuned_configs import (
+            get_tuned_or_stock_moe_configs,
+        )
+
+        configs = get_tuned_or_stock_moe_configs(
             E,
             N,
             dtype,
@@ -304,7 +308,11 @@ def try_get_optimal_moe_config(
                 M, E, N, w1_shape[2], top_k, dtype, is_marlin, block_shape
             )
         if return_down_config:
-            down_configs = get_moe_configs(
+            from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_tuned_configs import (
+                get_tuned_or_stock_moe_configs,
+            )
+
+            down_configs = get_tuned_or_stock_moe_configs(
                 E,
                 N,
                 dtype,

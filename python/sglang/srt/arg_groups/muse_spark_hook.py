@@ -51,8 +51,16 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         return
 
     applied = []
+    # Adapted from https://github.com/sgl-project/sglang/pull/50432, commit
+    # e7c121e88e54c6ff8697c6e4cf4f5e9980422de0 (Apache-2.0): leave
+    # SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS at its global True
+    # default so cached prompts do not fill the sliding-window KV pool.
+    # https://github.com/sgl-project/sglang/issues/50416
     for field, value in MUSE_SPARK_ENV_DEFAULTS:
-        if not field.is_set():
+        if (
+            field is not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+            and not field.is_set()
+        ):
             field.set(value)
             applied.append(f"{field.name}={value}")
     # The serialized NVFP4 checkpoint carries per-token activation scales.

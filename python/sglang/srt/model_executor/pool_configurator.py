@@ -1720,6 +1720,51 @@ def create_memory_pool_configurator(
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
             return SWARequestCapPoolConfigurator(kvc)
+        if cfg := _cached_swa_configurator(kvc):
+            return cfg
         return HybridSWAPoolConfigurator(kvc)
     # Future: MambaPoolConfigurator
     return DefaultPoolConfigurator(kvc)
+
+
+def _cached_swa_configurator(kvc):
+    m, s = get_memory(), get_schedule()
+    if (
+        not s._swa_full_tokens_ratio_explicitly_set
+        and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+        and not (
+            m.disable_radix_cache
+            or m.enable_unified_memory
+            or m.enable_session_radix_cache
+            or m.radix_cache_backend
+        )
+        and not (
+            kvc.mambaish_config
+            or kvc.is_draft_worker
+            or get_spec().speculative_adaptive
+        )
+        and (kvc.spec_algorithm.is_none() or kvc.spec_algorithm.is_dflash())
+        and get_disagg().disaggregation_mode == "null"
+        and (s.max_running_requests or 0) > 0 < (s.chunked_prefill_size or 0)
+        and (kvc.sliding_window_size or 0) > 0
+        and kvc.layer_info.full_attention_layer_ids
+    ):
+        cfg = CachedSWAPoolConfigurator(kvc)
+        # Out-of-window eviction bounds each cached prefix's SWA slots.
+        cfg._swa_cap += (
+            2
+            * max(1, s.max_running_requests // kvc.attn_dp_size)
+            * ceil_align(kvc.sliding_window_size, kvc.page_size)
+        )
+        return cfg
+
+
+class CachedSWAPoolConfigurator(SWARequestCapPoolConfigurator):
+    """Cap SWA slots for live windows, prefill chunks and radix locks."""
+
+    def calculate_pool_sizes(self, avail_bytes, page_size):
+        cfg = self._solve_pool_sizes(int(avail_bytes // self._cell_size), page_size)
+        if cfg.swa_max_total_num_tokens <= ceil_align(self._swa_cap, page_size):
+            self._swa_cap = cfg.swa_max_total_num_tokens
+            return cfg
+        return super().calculate_pool_sizes(avail_bytes, page_size)

@@ -108,6 +108,11 @@ class PrefillBudget:
     def remaining_swa(self):
         return 0
 
+    # Adapted from https://github.com/sgl-project/sglang/pull/50548, commit
+    # 11a6f70a42e3be07e9bd5a5108220f4988a06d1b (Apache-2.0).
+    def admission_capacities(self) -> Optional[tuple[int, ...]]:
+        return (self.remaining_current,)
+
     def has_capacity(self) -> bool:
         return self.remaining_total > 0 and self.remaining_current > 0
 
@@ -190,6 +195,11 @@ class SWAPrefillBudget(PrefillBudget):
     def remaining_swa(self):
         evictable = 0 if self.req_ring else self.tree_cache.swa_evictable_size()
         return self.allocator.swa_available_size() + evictable - self.swa_offset
+
+    def admission_capacities(self) -> Optional[tuple[int, ...]]:
+        if getattr(self.allocator, "mamba_allocator", None) is not None:
+            return None
+        return (self.remaining_current, self.remaining_swa)
 
     def swa_tokens(
         self,
@@ -462,3 +472,24 @@ class SharedSWAPrefillBudget(SWAPrefillBudget):
             extend_input_len + max_new_tokens + self.page_size,
             self.swa_tokens(extend_input_len, max_new_tokens, chunk_limit=chunk_limit),
         )
+
+    def admission_capacities(self) -> Optional[tuple[int, ...]]:
+        return None
+
+
+def admission_capacities_grew(
+    capacity_at_refusal: Optional[tuple[int, ...]],
+    allocator,
+    tree_cache,
+    *,
+    num_mixed_decode_tokens: int = 0,
+) -> bool:
+    """Retry on any pool capacity increase or a missing snapshot."""
+    if capacity_at_refusal is None:
+        return True
+    current = allocator.create_prefill_budget(
+        tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
+    ).admission_capacities()
+    return current is None or any(
+        now > then for now, then in zip(current, capacity_at_refusal)
+    )
