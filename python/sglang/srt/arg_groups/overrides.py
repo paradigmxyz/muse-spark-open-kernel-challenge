@@ -318,6 +318,21 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if is_attention_backend_not_set(cfg):
+        # The generic Hopper default (fa3) never engages this model's fused
+        # QK-norm/RoPE/KV-store path, which requires TRTLLMHAAttnBackend
+        # (decode and target-verify forwards). Select trtllm_mha; the
+        # page-size constraint pass then moves page_size from 1 to 64.
+        logger.info("Use trtllm_mha attention backend by default for Muse Spark")
+        overrides["attention_backend"] = "trtllm_mha"
+        if (
+            cfg.speculative_algorithm == "DFLASH"
+            and cfg.speculative_draft_attention_backend is None
+        ):
+            # Keep the DFlash draft on the backend it inherits today (the
+            # target backend, fa3 on Hopper) instead of inheriting
+            # trtllm_mha, which DFlash may reject for its draft layers.
+            overrides["speculative_draft_attention_backend"] = "fa3"
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
