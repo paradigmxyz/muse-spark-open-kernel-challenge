@@ -62,6 +62,16 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
+    # DFlash checks greedy drafts against target logits gathered across the TP
+    # group (whole rows, or each rank's row maxima), so every rank computes the
+    # same target tokens and rank 0's broadcast of them on each verify step is
+    # redundant. Broadcast only the decisions that draw from the RNG.
+    if (
+        str(cfg.speculative_algorithm).upper() == "DFLASH"
+        and not envs.SGLANG_SPEC_TP_SYNC.is_set()
+    ):
+        envs.SGLANG_SPEC_TP_SYNC.set("rng")
+        applied.append("SGLANG_SPEC_TP_SYNC=rng")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 

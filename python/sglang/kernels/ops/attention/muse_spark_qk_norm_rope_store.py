@@ -333,7 +333,11 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # V rows are only copied, so take BLOCK_M from the Q/K rows: the block size
+        # sets the fp32 summation order of the norm, and this keeps it the same
+        # with and without a KV store.
+        qk_rows = tokens * (self._num_q_heads + self._num_kv_heads)
+        block_m, num_warps = _triton_config(qk_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

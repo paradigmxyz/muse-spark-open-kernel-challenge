@@ -421,6 +421,9 @@ def transfer_hicache_all_layer_staged_lf_pf(
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
+    # One D2H copy per run of host-contiguous pages; only valid when dst_k and dst_v lie
+    # in one cudaHostRegister range, since CUDA rejects a copy that spans two.
+    merge_contiguous_pages: bool = False,
 ) -> None:
     element_dim = staging_k[0, 0].numel()
     element_size = element_size or (element_dim * staging_k.element_size())
@@ -452,6 +455,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
             k_ptr_src,
             v_ptr_src,
             page_size,
+            merge_contiguous_pages,
         )
 
 

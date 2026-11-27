@@ -128,6 +128,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set at load when the pf2 kernel owns this layer (srt/layers/moe/muse_pf2.py).
+        self.pf2_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -535,6 +537,17 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if getattr(self, "pf2_moe", None) is not None:
+            from sglang.srt.layers.moe import muse_pf2
+
+            return muse_pf2.forward(
+                self,
+                hidden_states=hidden_states,
+                topk_scores=topk_scores,
+                topk_ids=topk_ids,
+                post_expert_norm=post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)

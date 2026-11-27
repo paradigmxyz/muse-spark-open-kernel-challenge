@@ -17,8 +17,10 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+from sglang.srt.layers.layernorm_sp import shard_gemm_precision
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -668,6 +670,18 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _load_fc_shard(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+    """Load this TP rank's rows (output features) of the full `fc` weight, or
+    all of it when the draft keeps the full weight (the rows are a view of it)."""
+    full_weight = getattr(param, "full_weight", None)
+    if full_weight is not None:
+        full_weight.copy_(loaded_weight)
+        return
+    rows = int(param.shape[0])
+    start = int(get_parallel().tp_rank) * rows
+    param.data.copy_(loaded_weight.narrow(0, start, rows))
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +697,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Split the replicated context projection `fc` column-wise across TP ranks.
+    shards_context_fc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,6 +775,10 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self.fc_tp_size = 1
+        # Set by enable_token_shard_projection (Muse prefill SP).
+        self.projects_token_shard = False
+        self.fc_full_weight: Optional[torch.Tensor] = None
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -769,9 +789,14 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
+            self.fc_tp_size = self._context_fc_tp_size(hidden_size)
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * hidden_size,
+                hidden_size // self.fc_tp_size,
+                bias=False,
             )
+            if self.fc_tp_size > 1:
+                set_weight_attrs(self.fc.weight, {"weight_loader": _load_fc_shard})
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -803,6 +828,38 @@ class DFlashDraftModel(nn.Module):
                 ),
             )
 
+    def _context_fc_tp_size(self, hidden_size: int) -> int:
+        tp_size = int(get_parallel().tp_size)
+        if (
+            not self.shards_context_fc
+            or tp_size == 1
+            or hidden_size % tp_size
+            or not envs.SGLANG_ENABLE_DFLASH_FC_TP_SHARD.get()
+        ):
+            return 1
+        return tp_size
+
+    def enable_token_shard_projection(self) -> bool:
+        """Prepare ``project_target_hidden_shard`` for the target (prefill SP).
+
+        Returns whether the target may call it. A single tap is as wide as the
+        projection, so it is gathered as is. A column-sharded `fc` gathers its
+        full weight from the TP ranks once; this rank's rows become a view of
+        it, so the decode projection is unchanged and keeps no second copy.
+        """
+        if self.num_context_features < 2:
+            return False
+        if self.fc_tp_size > 1:
+            weight = self.fc.weight
+            rows = int(weight.shape[0])
+            full_weight = tensor_model_parallel_all_gather(weight.data, dim=0)
+            start = int(get_parallel().tp_rank) * rows
+            weight.data = full_weight.narrow(0, start, rows)
+            set_weight_attrs(weight, {"full_weight": full_weight})
+            self.fc_full_weight = full_weight
+        self.projects_token_shard = True
+        return True
+
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
 
@@ -827,8 +884,29 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def project_target_hidden_shard(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Apply `fc` to this rank's token shard of the concatenated taps.
+
+        Under prefill SP the target calls this before its exit gather, which
+        then moves hidden_size instead of K * hidden_size features per token;
+        ``project_target_hidden`` applies ``hidden_norm`` to the gathered rows.
+        """
+        # At T / tp rows the GEMM may pick split-K; keep its partial sums in fp32.
+        with shard_gemm_precision(True):
+            if self.fc_full_weight is not None:
+                return F.linear(target_hidden, self.fc_full_weight)
+            projected = self.fc(target_hidden)
+        return projected[0] if self.quantizable else projected
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.projects_token_shard
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == int(self.config.hidden_size)
+        ):
+            # Projected on the token shard by the target (prefill SP).
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,9 +917,13 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        # The narrower shard GEMM may pick split-K; keep its partial sums in fp32.
+        with shard_gemm_precision(self.fc_tp_size > 1):
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        elif self.fc_tp_size > 1:
+            projected = tensor_model_parallel_all_gather(projected, dim=-1)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +1043,10 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = (
+                            int(param.shape[0]) * self.fc_tp_size,
+                            int(param.shape[1]),
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1264,6 +1349,8 @@ class CandidateSelector(nn.Module):
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
+    shards_context_fc = True
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         draft_config = self.draft_config
@@ -1305,6 +1392,9 @@ class DFlash2DraftModel(DFlashDraftModel):
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):
     """Compatibility alias for existing MiniMax DFlash2 checkpoint configs."""
 
+    # The fc column shard was validated on DFlash2DraftModel only.
+    shards_context_fc = False
+
 
 class MuseGlimmerAssistantModel(DFlashDraftModel):
     """Alias for checkpoints declaring architectures=["MuseGlimmerAssistantModel"]."""
@@ -1312,6 +1402,9 @@ class MuseGlimmerAssistantModel(DFlashDraftModel):
 
 class DFlash2BeamDraftModel(DFlash2DraftModel):
     """Alias for checkpoints declaring architectures=["DFlash2BeamDraftModel"]."""
+
+    # The fc column shard was validated on DFlash2DraftModel only.
+    shards_context_fc = False
 
 
 EntryClass = [

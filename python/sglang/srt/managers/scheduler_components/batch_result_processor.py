@@ -996,6 +996,9 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
+        # Adapted from https://github.com/sgl-project/sglang/pull/50051.
+        # Releases of the requests finishing in this step, run after their send.
+        pending_releases: List[Tuple[Req, bool]] = []
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1052,7 +1055,9 @@ class SchedulerBatchResultProcessor:
                 self._handle_sampling_mask_abort(req)
                 continue
 
-            self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
+            self._handle_finish_state_updated_req(
+                req, batch, result, i, logits_output, pending_releases=pending_releases
+            )
 
             if req.return_logprob:
                 self._apply_decode_logprobs(
@@ -1090,6 +1095,8 @@ class SchedulerBatchResultProcessor:
                 req.grammar.finished = req.finished()
 
         if auxiliary_output is not None:
+            # A consumer may act on a finished request: release first, as before.
+            self._run_pending_releases(pending_releases)
             self.consume_auxiliary_output(
                 batch,
                 auxiliary_output,
@@ -1097,6 +1104,7 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+        self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1361,6 +1369,17 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
+    def _release_finished_req(self, req: Req, checkpoint: bool) -> None:
+        if get_memory().enable_hisparse:
+            self.hisparse_coordinator.request_finished(req)
+        self._prepare_kv_cache_release(req)
+        release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _run_pending_releases(self, pending_releases: List[Tuple[Req, bool]]) -> None:
+        for req, checkpoint in pending_releases:
+            self._release_finished_req(req, checkpoint)
+        pending_releases.clear()
+
     def _handle_sampling_mask_abort(self, req: Req) -> None:
         """Release a request whose sampled token must not be committed."""
         if req.multimodal_inputs is not None and req.session is None:
@@ -1381,7 +1400,11 @@ class SchedulerBatchResultProcessor:
         result: GenerationBatchResult,
         i: int,
         logits_output: LogitsProcessorOutput,
+        *,
+        pending_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
+        """A finished request's release goes to ``pending_releases``, which the
+        caller runs after sending the step's outputs; without it, it runs here."""
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
@@ -1455,15 +1478,16 @@ class SchedulerBatchResultProcessor:
                 if not self.decode_offload_manager.offload_kv_cache(req):
                     self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                if get_memory().enable_hisparse:
-                    self.hisparse_coordinator.request_finished(req)
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                # The send fills a None finished_len, which the release reads.
+                if pending_releases is not None and req.finished_len is not None:
+                    pending_releases.append((req, checkpoint))
+                else:
+                    self._release_finished_req(req, checkpoint)
 
             req.time_stats.set_completion_time()
 
