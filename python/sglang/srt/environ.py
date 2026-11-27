@@ -2023,6 +2023,15 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Estimated H200 crossover (1-GPU GEMMs + 8-GPU collective timings): ~753-1024 tokens; 0 disables.
+    SGLANG_MUSE_SHARD_POOLER_MIN_TOKENS = EnvInt(1024)
+    # Column-shard decode and verify projections through 64 tokens; 0 disables it.
+    SGLANG_MUSE_SHARD_DECODE_MAX_TOKENS = EnvInt(64)
+    # Shard unpooler token rows when the pooler gate holds.
+    SGLANG_MUSE_SHARD_UNPOOLER = EnvBool(True)
+    # W4A16 NVFP4 experts: -1 selects all, 0 disables, N selects the first N layers.
+    SGLANG_MUSE_W4A16_MOE_LAYERS = EnvInt(-1)
+
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)

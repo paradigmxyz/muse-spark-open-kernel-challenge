@@ -182,6 +182,37 @@ def _uses_gptq_int4_experts(
     )
 
 
+def _pad_rows(x: torch.Tensor, multiple: int) -> torch.Tensor:
+    """Zero-pad token rows to a multiple of the TP size; callers slice the padding off."""
+    pad = (-x.shape[0]) % multiple
+    return x if pad == 0 else F.pad(x, (0, 0, 0, pad))
+
+
+def _row_sharded_linear_gather(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """x is identical on every TP rank; each rank projects T/W rows, then the rows are all-gathered."""
+    group = get_parallel().tp_group
+    num_tokens = x.shape[0]
+    padded = _pad_rows(x, group.world_size)
+    rows = padded.shape[0] // group.world_size
+    start = group.rank_in_group * rows
+    local = bf16_gemm_dispatch(padded[start : start + rows], weight, None)
+    return group.all_gather(local, dim=0)[:num_tokens]
+
+
+def _column_sharded_linear_reduce(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Small-batch projection: each rank reads 1/W of the weight; one all-reduce assembles the columns."""
+    group = get_parallel().tp_group
+    columns = weight.shape[0] // group.world_size
+    start = group.rank_in_group * columns
+    output = x.new_zeros((x.shape[0], weight.shape[0]))
+    output[:, start : start + columns] = bf16_gemm_dispatch(
+        x, weight[start : start + columns], None
+    )
+    return tensor_model_parallel_all_reduce(output)
+
+
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
@@ -207,6 +238,62 @@ def _fused_norm_boundary(
             residual_add, MuseSpark1xNormPreservingResidualConnection
         ),
     )
+
+
+_SHARD_MIN_TOKENS: Optional[int] = None
+_SHARD_DECODE_MAX_TOKENS: Optional[int] = None
+_SHARD_UNPOOLER: Optional[bool] = None
+_W4A16_REQUESTED: Optional[bool] = None
+
+
+def _shard_min_tokens() -> int:
+    """Cache the threshold to avoid environment reads on every layer call."""
+    global _SHARD_MIN_TOKENS
+    if _SHARD_MIN_TOKENS is None:
+        _SHARD_MIN_TOKENS = envs.SGLANG_MUSE_SHARD_POOLER_MIN_TOKENS.get()
+    return _SHARD_MIN_TOKENS
+
+
+def _shard_decode_max_tokens() -> int:
+    global _SHARD_DECODE_MAX_TOKENS
+    if _SHARD_DECODE_MAX_TOKENS is None:
+        _SHARD_DECODE_MAX_TOKENS = envs.SGLANG_MUSE_SHARD_DECODE_MAX_TOKENS.get()
+    return _SHARD_DECODE_MAX_TOKENS
+
+
+def _w4a16_moe_requested() -> bool:
+    """W4A16 experts requested on a Hopper GPU, read once; identical on every rank."""
+    global _W4A16_REQUESTED
+    if _W4A16_REQUESTED is None:
+        _W4A16_REQUESTED = (
+            envs.SGLANG_MUSE_W4A16_MOE_LAYERS.get() != 0
+            and is_cuda()
+            and get_device_capability()[0] == 9
+        )
+    return _W4A16_REQUESTED
+
+
+def _shard_unpooler_env() -> bool:
+    """SGLANG_MUSE_SHARD_UNPOOLER, read once."""
+    global _SHARD_UNPOOLER
+    if _SHARD_UNPOOLER is None:
+        _SHARD_UNPOOLER = envs.SGLANG_MUSE_SHARD_UNPOOLER.get()
+    return _SHARD_UNPOOLER
+
+
+def _scatter_unpool_gather(output: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Shard token rows to remove replicated unpooler GEMM work on TP ranks.
+
+    Reduce-scatter sums expert partials before projection; all-gather restores
+    token order. Both use the same PyNCCL path stock uses in captured graphs.
+    """
+    group = get_parallel().tp_group
+    num_tokens = output.shape[0]
+    padded = _pad_rows(output, group.world_size)
+    local = group.reduce_scatter_along_dim(padded, dim=0)
+    return group.all_gather(
+        bf16_gemm_dispatch(local, weight, None), dim=0
+    )[:num_tokens]
 
 
 class MuseSpark1xRouter(nn.Module):
@@ -607,6 +694,13 @@ class MuseSpark1xMoE(nn.Module):
                 intermediate_size=self.intermediate_size,
                 top_k=self.top_k,
             )
+        if nvfp4_checkpoint:
+            object.__setattr__(self.experts, "_w4a16_layer_idx", layer_idx)
+            # Static norm metadata is available before quantized weight prep.
+            object.__setattr__(
+                self.experts, "_w4a16_norms",
+                (self.pre_expert_norm, post_expert_norm),
+            )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
@@ -665,13 +759,88 @@ class MuseSpark1xMoE(nn.Module):
             return self._forward_dp_attention(hidden_states, forward_batch)
         return self._forward_tp(hidden_states, router_input, forward_batch)
 
+    def _shard_proj_enabled(
+        self, num_tokens: int, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Amortize pooler sharding only on large SM90 prefill/extend batches."""
+        min_tokens = _shard_min_tokens()
+        if (
+            min_tokens <= 0
+            or _is_cpu
+            or forward_batch is None
+            or self.pre_expert_proj is None
+            or self.tp_size <= 1
+            or num_tokens < min_tokens
+            or getattr(get_forward(), "sp_active", False)
+        ):
+            return False
+        mode = forward_batch.forward_mode
+        # The extend predicate includes mixed batches, whose decode rows stay stock.
+        if mode.is_mixed() or not mode.is_extend_without_speculative():
+            return False
+        group = get_parallel().tp_group
+        if group.world_size != self.tp_size:
+            return False
+        weight = self.pre_expert_proj.weight
+        return (
+            torch.cuda.get_device_capability()[0] == 9
+            and weight.shape[0] % group.world_size == 0
+            and weight.dtype == torch.bfloat16
+        )
+
+    def _shard_unpool_enabled(
+        self, num_tokens: int, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Shard unpooler rows (padded to the TP size) under the pooler gate."""
+        return (
+            _shard_unpooler_env()
+            and self.post_expert_proj is not None
+            and self.moe_tp_size == 1
+            and self.post_expert_proj.weight.dtype == torch.bfloat16
+            and self._shard_proj_enabled(num_tokens, forward_batch)
+        )
+
+    def _shard_decode_enabled(
+        self, num_tokens: int, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Column-shard projections for small decode/verify batches, where they are weight-read bound."""
+        max_tokens = _shard_decode_max_tokens()
+        if (
+            max_tokens <= 0
+            or _is_cpu
+            or forward_batch is None
+            or self.tp_size <= 1
+            or not 0 < num_tokens <= max_tokens
+            or get_forward().sp_active
+        ):
+            return False
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return False
+        group = get_parallel().tp_group
+        if group.world_size != self.tp_size:
+            return False
+        if self.pre_expert_proj is None or self.post_expert_proj is None:
+            return False
+        pre_weight = self.pre_expert_proj.weight
+        post_weight = self.post_expert_proj.weight
+        return (
+            torch.cuda.get_device_capability()[0] == 9
+            and pre_weight.dtype == torch.bfloat16
+            and post_weight.dtype == torch.bfloat16
+            and pre_weight.shape[0] % group.world_size == 0
+            and post_weight.shape[0] % group.world_size == 0
+        )
+
     def _forward_tp(
         self,
         hidden_states: torch.Tensor,
         router_input: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
-        ar_workspace = self.finalize_ar_workspace
+        # W4A16 eligibility can differ per rank (unsupported scales keep Marlin locally), so the
+        # reduction owner is decided from the rank-identical setting, never from this rank's backend.
+        ar_workspace = None if _w4a16_moe_requested() else self.finalize_ar_workspace
         # All TP ranks must select the same reduction owner.
         if ar_workspace is not None and not (
             forward_batch is not None
@@ -705,16 +874,37 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        shard_proj = self._shard_proj_enabled(
+            hidden_states.shape[0], forward_batch
+        )
+        shard_decode = self._shard_decode_enabled(
+            hidden_states.shape[0], forward_batch
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            shard_proj=shard_proj,
+            shard_decode=shard_decode,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output,
+            already_reduced=ar_workspace is not None,
+            shard_unpool=ar_workspace is None
+            and self._shard_unpool_enabled(output.shape[0], forward_batch),
+            shard_decode=shard_decode,
+        )
 
     def _reduce_and_unpool(
-        self, output: torch.Tensor, *, already_reduced: bool = False
+        self,
+        output: torch.Tensor,
+        *,
+        already_reduced: bool = False,
+        shard_unpool: bool = False,
+        shard_decode: bool = False,
     ) -> torch.Tensor:
+        if shard_unpool:
+            return _scatter_unpool_gather(output, self.post_expert_proj.weight)
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
             self.tp_size > 1
@@ -735,6 +925,11 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            # The fused gemm_ag path above already shards the columns when it applies.
+            if shard_decode:
+                return _column_sharded_linear_reduce(
+                    output, self.post_expert_proj.weight
+                )
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -774,6 +969,8 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        shard_proj: bool = False,
+        shard_decode: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -806,6 +1003,12 @@ class MuseSpark1xMoE(nn.Module):
             expert_input = hidden_states
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
+        elif shard_proj:
+            expert_input = _row_sharded_linear_gather(hidden_states, self.pre_expert_proj.weight)
+        elif shard_decode:
+            expert_input = _column_sharded_linear_reduce(
+                hidden_states, self.pre_expert_proj.weight
+            )
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if (
@@ -1627,6 +1830,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+        from sglang.srt.layers.muse_spark.w4a16_moe.runtime import finalize_norms
+
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xMoE):
+                finalize_norms(module.experts)
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (
