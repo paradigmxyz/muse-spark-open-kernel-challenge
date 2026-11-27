@@ -17,6 +17,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -51,6 +53,25 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+@triton.jit
+def _map_marlin_expert_ids(
+    ids,
+    expert_map,
+    local_ids,
+    num_routes,
+    top_k: tl.constexpr,
+    stride_token: tl.constexpr,
+    stride_slot: tl.constexpr,
+    block_size: tl.constexpr,
+):
+    route = tl.program_id(0) * block_size + tl.arange(0, block_size)
+    active = route < num_routes
+    offset = (route // top_k) * stride_token + (route % top_k) * stride_slot
+    global_id = tl.load(ids + offset, mask=active, other=-1).to(tl.int32)
+    local_id = tl.load(expert_map + global_id, mask=active & (global_id >= 0), other=-1)
+    tl.store(local_ids + route, local_id, mask=active)
 
 
 def _resolve_moe_runner_backend():
@@ -389,9 +410,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -401,10 +419,22 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        if expert_map is None:
+            local_topk_ids = topk_ids.to(torch.int32).contiguous()
+        else:
+            local_topk_ids = topk_ids.new_empty(topk_ids.shape, dtype=torch.int32)
+            num_routes = local_topk_ids.numel()
+            if num_routes:
+                _map_marlin_expert_ids[(triton.cdiv(num_routes, 256),)](
+                    topk_ids,
+                    expert_map,
+                    local_topk_ids,
+                    num_routes,
+                    topk,
+                    topk_ids.stride(0),
+                    topk_ids.stride(1),
+                    block_size=256,
+                )
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -422,15 +452,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # Remapped IDs index the local bank. Keep the inactive bucket,
+            # but avoid allocating and scanning a histogram over global experts.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
