@@ -58,6 +58,63 @@ def set_kv_buffer_prefix_valid_tiled(
 
 
 @triton.jit
+def set_stacked_kv_buffer_prefix_valid_tiled(
+    src_k_ptr,
+    src_v_ptr,
+    dst_k_ptrs,
+    dst_v_ptrs,
+    loc_2d_ptr,
+    commit_len_ptr,
+    src_k_layer_stride,
+    src_v_layer_stride,
+    src_k_row_stride,
+    src_v_row_stride,
+    dst_k_row_stride,
+    dst_v_row_stride,
+    block_size,
+    ROW_BYTES: tl.constexpr,
+    TILES_PER_ROW: tl.constexpr,
+    BYTES_PER_TILE: tl.constexpr,
+):
+    bid = tl.program_id(0)
+    row = tl.program_id(1)
+    layer = (tl.program_id(2) // TILES_PER_ROW).to(tl.int64)
+    tile = tl.program_id(2) % TILES_PER_ROW
+    if row >= tl.load(commit_len_ptr + bid):
+        return
+
+    byte_off = tile * BYTES_PER_TILE + tl.arange(0, BYTES_PER_TILE)
+    tl.multiple_of(byte_off, 16)
+    mask = byte_off < ROW_BYTES
+    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    src_row = bid.to(tl.int64) * block_size + row
+    src_k = (
+        tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
+        + layer * src_k_layer_stride
+        + src_row * src_k_row_stride
+        + byte_off
+    )
+    src_v = (
+        tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
+        + layer * src_v_layer_stride
+        + src_row * src_v_row_stride
+        + byte_off
+    )
+    dst_k = (
+        tl.load(dst_k_ptrs + layer).to(tl.pointer_type(tl.uint8))
+        + loc * dst_k_row_stride
+        + byte_off
+    )
+    dst_v = (
+        tl.load(dst_v_ptrs + layer).to(tl.pointer_type(tl.uint8))
+        + loc * dst_v_row_stride
+        + byte_off
+    )
+    tl.store(dst_k, tl.load(src_k, mask=mask, other=0), mask=mask)
+    tl.store(dst_v, tl.load(src_v, mask=mask, other=0), mask=mask)
+
+
+@triton.jit
 def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     """Clamp into the FP8 range, leaving NaN untouched.
 

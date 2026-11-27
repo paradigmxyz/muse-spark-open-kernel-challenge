@@ -382,8 +382,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
+        """Project routes; finalization skips undefined inactive slots.
+
+        Certify local IDs only when their producer used this layer's expert map.
+        """
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -402,7 +407,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
@@ -524,6 +529,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +546,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            **({"topk_ids_are_local": True} if topk_ids_are_local else {}),
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +654,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +663,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                **({"topk_ids_are_local": True} if topk_ids_are_local else {}),
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

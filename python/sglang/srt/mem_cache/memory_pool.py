@@ -43,6 +43,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    set_stacked_kv_buffer_prefix_valid_tiled,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
@@ -2129,6 +2130,10 @@ class KVCache(abc.ABC):
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError()
 
+    def try_set_kv_buffer_with_query(self, layer, loc_info, q, k, v):
+        """Optionally store KV and return the converted query; None means fallback."""
+        return None
+
     @abc.abstractmethod
     def set_kv_buffer(
         self,
@@ -2888,6 +2893,57 @@ class MHATokenToKVPool(KVCache):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def try_set_kv_buffer_with_query(
+        self, layer, loc_info, q, k, v, *, layer_id_override=None
+    ):
+        # Exact plain-pool ownership preserves custom writers and quantization.
+        if not (
+            type(self) is MHATokenToKVPool
+            and get_platform().is_sm90
+            and torch.version.cuda is not None
+            and int(torch.version.cuda.split(".")[0]) >= 13
+            and type(self.quant_method) is UnquantizedKVCacheMethod
+            and self.dtype == torch.float8_e4m3fn
+            and self.store_dtype == torch.uint8
+            and self.kv_cache_layout == "nhd"
+            and not self.requires_physical_write_loc
+            and layer.k_scale is None and layer.v_scale is None
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.is_cuda and q.device == k.device == v.device
+            and q.ndim == 2 and k.ndim == v.ndim == 3
+            and k.shape == v.shape
+            and k.shape[1:] == (self.head_num, self.head_dim)
+            and self.head_dim == self.v_head_dim
+            and q.shape[0] == k.shape[0] and q.shape[0] > 0
+            and q.stride(-1) == 1
+            and k.stride()[1:] == v.stride()[1:] == (self.head_dim, 1)
+        ):
+            return None
+        loc, _, _ = unwrap_write_loc(loc_info)
+        if not (loc.ndim == 1 and loc.numel() == q.shape[0]
+                and loc.is_contiguous() and loc.device == q.device
+                and loc.dtype in (torch.int32, torch.int64)):
+            return None
+        # The stock indexed-assignment fallback has different slot-zero behavior.
+        if not can_use_store_cache(self.row_dim, self.v_row_dim):
+            return None
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
+        index = layer_id - self.start_layer
+        # Match set_kv_buffer's direct write buffers. Existing attention reads
+        # still call get_kv_buffer and wait for HiCache at their original point.
+        key_cache = self.k_buffer[index].view(self.dtype).view(-1, self.row_dim)
+        value_cache = self.v_buffer[index].view(self.dtype).view(-1, self.row_dim)
+        if any(x.untyped_storage().data_ptr() == y.untyped_storage().data_ptr()
+               for x in (q, k, v) for y in (key_cache, value_cache)):
+            return None
+        self._check_physical_write_loc(loc_info, "set_kv_buffer (MHA)")
+        maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MHA)")
+        from sglang.kernels.ops.kvcache.fp8_query_kv_store import cast_store
+
+        return cast_store(q, k.view(q.shape[0], -1), v.view(q.shape[0], -1),
+                          key_cache, value_cache, loc,
+                          capacity=self.size + self.page_size)
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,
@@ -3419,6 +3475,83 @@ class MHATokenToKVPool(KVCache):
             row_dim=self.row_dim,
             store_dtype=self.store_dtype,
         )
+
+    def try_set_kv_buffer_prefix_valid_stacked(
+        self,
+        layer_ids: tuple,
+        loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ) -> bool:
+        """Copy unquantized stacked draft KV; unsupported pools keep layer writes."""
+        if (
+            type(self) is not MHATokenToKVPool
+            or not _is_cuda
+            or self.is_quantized_kv_cache
+            or self.kv_cache_layout != "nhd"
+            or self.dtype != torch.bfloat16
+            or self.store_dtype != self.dtype
+            or self.row_dim != self.v_row_dim
+            or not self.layer_num
+            or layer_ids != self.model_layer_ids
+            or self.k_data_ptrs is None
+            or self.v_data_ptrs is None
+        ):
+            return False
+        if (
+            loc_2d.ndim != 2
+            or commit_lens.ndim != 1
+            or commit_lens.shape[0] != loc_2d.shape[0]
+            or loc_2d.dtype != torch.int64
+            or commit_lens.dtype != torch.int32
+            or not loc_2d.is_contiguous()
+            or not commit_lens.is_contiguous()
+        ):
+            return False
+        device = self.k_buffer[0].device
+        shape = (self.layer_num, loc_2d.numel(), self.head_num, self.head_dim)
+        for cache in (cache_k, cache_v):
+            # Workspace capacity may leave gaps between layers, but rows are dense.
+            if (
+                cache.shape != shape
+                or cache.dtype != self.dtype
+                or cache.device != device
+                or cache.stride(1) != self.row_dim
+                or cache.stride(2) != self.head_dim
+                or cache.stride(3) != 1
+            ):
+                return False
+        if loc_2d.device != device or commit_lens.device != device:
+            return False
+        if not loc_2d.numel():
+            return True
+
+        row_bytes = self.row_dim * self.store_dtype.itemsize
+        tiles_per_row = triton.cdiv(row_bytes, 128)
+        set_stacked_kv_buffer_prefix_valid_tiled[
+            (loc_2d.shape[0], loc_2d.shape[1], self.layer_num * tiles_per_row)
+        ](
+            cache_k,
+            cache_v,
+            self.k_data_ptrs,
+            self.v_data_ptrs,
+            loc_2d,
+            commit_lens,
+            cache_k.stride(0) * cache_k.element_size(),
+            cache_v.stride(0) * cache_v.element_size(),
+            cache_k.stride(1) * cache_k.element_size(),
+            cache_v.stride(1) * cache_v.element_size(),
+            self.k_buffer[0].stride(0) * self.store_dtype.itemsize,
+            self.v_buffer[0].stride(0) * self.store_dtype.itemsize,
+            loc_2d.shape[1],
+            ROW_BYTES=row_bytes,
+            TILES_PER_ROW=tiles_per_row,
+            BYTES_PER_TILE=128,
+            num_warps=4,
+            num_stages=2,
+        )
+        return True
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         # Zero-layer pool (e.g. all-SWA model's full sub-pool) has no buffers.

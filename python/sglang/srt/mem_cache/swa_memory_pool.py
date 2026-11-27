@@ -250,6 +250,22 @@ class SWAKVPool(BaseSWAKVPool):
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
         return self.full_to_swa_index_mapping[kv_indices]
 
+    def try_set_kv_buffer_with_query(self, layer, loc_info, q, k, v):
+        if type(self) is not SWAKVPool:
+            return None
+        loc, swa_loc, _ = unwrap_write_loc(loc_info)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        if type(pool) is not MHATokenToKVPool:
+            return None
+        if is_swa_layer:
+            if swa_loc is None:
+                return None
+            loc = swa_loc
+        return pool.try_set_kv_buffer_with_query(
+            layer, loc, q, k, v, layer_id_override=layer_id_pool
+        )
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,

@@ -269,6 +269,7 @@ class _SelectorDraftSampler:
         # baked into the captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
+        self._greedy_mask_all_true = True
         self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
         self.candidate_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
@@ -280,6 +281,18 @@ class _SelectorDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
         graph replay that consumes them."""
+        if (
+            sampling_info is not None
+            and self.sampling_enabled
+            and sampling_info.is_all_greedy
+        ):
+            if not self._greedy_mask_all_true:
+                # Restore every row so later batch growth needs no refresh.
+                self.greedy_mask.fill_(True)
+                self._greedy_mask_all_true = True
+            # The greedy selector walk does not use temperatures.
+            return
+        self._greedy_mask_all_true = False
         if sampling_info is None or not self.sampling_enabled:
             self.temperatures[:bs].fill_(1.0)
             self.greedy_mask[:bs].fill_(True)
@@ -2076,10 +2089,23 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        write_stacked_kv = None
+        if ctx_cache_loc_2d is not None and commit_lens is not None:
+            try_stacked_write = getattr(
+                token_to_kv_pool, "try_set_kv_buffer_prefix_valid_stacked", None
+            )
+            if try_stacked_write is not None:
+
+                def write_stacked_kv(layer_ids, cache_k, cache_v):
+                    return try_stacked_write(
+                        layer_ids, ctx_cache_loc_2d, commit_lens, cache_k, cache_v
+                    )
+
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            write_stacked_kv=write_stacked_kv,
         )
 
     def _update_target_mamba_state_after_verify(
