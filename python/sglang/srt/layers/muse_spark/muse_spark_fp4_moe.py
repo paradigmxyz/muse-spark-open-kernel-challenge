@@ -407,8 +407,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP every rank routes all tokens, so a local expert expects
+        # num_tokens * topk / global_num_experts routes, not / num_local_experts.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -436,7 +439,15 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Preserve the lock workspace across calls, as the other Marlin
+        # quantization paths do (layer.workspace): the kernel leaves its
+        # locks released, so only the first call allocates and zeroes it.
+        workspace = getattr(self, "_marlin_workspace", None)
+        if workspace is None or workspace.device != hidden_states.device:
+            workspace = marlin_make_workspace(
+                hidden_states.device, max_blocks_per_sm=4
+            )
+            object.__setattr__(self, "_marlin_workspace", workspace)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,

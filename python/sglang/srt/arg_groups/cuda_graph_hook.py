@@ -506,6 +506,12 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     # Handle disable_cuda_graph_padding as the first condition for both spec and non-spec
     if cfg.disable_cuda_graph_padding:
         capture_bs = list(range(1, max_bs + 1))
+    elif cfg.speculative_algorithm is not None and max_bs <= 64:
+        # Spec decoding with a small decode cap: capture every batch size.
+        # Replaying the next captured size pads the step with dummy request
+        # rows, and at these sizes one padded row is a large fraction of the
+        # step, while the extra captures stay bounded by the small cap.
+        capture_bs = list(range(1, max_bs + 1))
     elif cfg.speculative_algorithm is None:
         # Normal case:
         capture_bs = (

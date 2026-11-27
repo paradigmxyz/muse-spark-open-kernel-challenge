@@ -819,6 +819,19 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
                 )
+        # Marlin consumes BF16 activations, so its pre-expert norm has no
+        # quantisation to fuse with. Run it here, ahead of the router join,
+        # so it overlaps the router GEMM on the side stream instead of
+        # serialising behind it inside the Marlin forward.
+        marlin_norm_applied = False
+        if (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+            and self.pre_expert_norm is not None
+        ):
+            expert_input = self.pre_expert_norm(expert_input)
+            marlin_norm_applied = True
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -867,7 +880,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if marlin_norm_applied else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
