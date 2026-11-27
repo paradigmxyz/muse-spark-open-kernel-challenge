@@ -84,6 +84,20 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    def __init__(self, quant_config):
+        super().__init__(quant_config)
+        self._use_jit_w4a16 = False
+
+    @staticmethod
+    def _jit_packed_storage(num_experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_moe import packed_expert_bytes
+
+        w13_bytes, w2_bytes = packed_expert_bytes(num_experts)
+        return (
+            torch.empty(w13_bytes, dtype=torch.uint8),
+            torch.empty(w2_bytes, dtype=torch.uint8),
+        )
+
     def create_weights(
         self,
         layer,
@@ -112,6 +126,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                     torch.empty(shape, dtype=dtype), requires_grad=False
                 ),
             )
+        layer._jit_w13_storage, layer._jit_w2_storage = (
+            self._jit_packed_storage(n) if self._use_jit_w4a16 else (None, None)
+        )
 
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
     # underneath it, address the experts by their pre-rename names.
@@ -138,8 +155,40 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_jit_w4a16(self, layer):
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_moe import pack_experts
+
+        w13, w2 = pack_experts(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            w13_out=layer._jit_w13_storage,
+            w2_out=layer._jit_w2_storage,
+        )
+        layer._jit_w13_storage = layer._jit_w2_storage = None
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[name]
+        layer.register_parameter(
+            "w13_packed", torch.nn.Parameter(w13, requires_grad=False)
+        )
+        layer.register_parameter(
+            "w2_packed", torch.nn.Parameter(w2, requires_grad=False)
+        )
+        for name in ("gate_up_proj_weight_scale_2", "down_proj_weight_scale_2"):
+            copy_or_rebind_param(
+                layer, name, getattr(layer, name).data.to(torch.float32).contiguous()
+            )
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if self._use_jit_w4a16:
+            return self._process_weights_for_jit_w4a16(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

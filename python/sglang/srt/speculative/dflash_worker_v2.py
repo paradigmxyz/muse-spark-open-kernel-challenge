@@ -50,6 +50,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_track_grid,
 )
@@ -59,6 +60,11 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_tree_probe import (
+    TREE_PROBE_WARMUP,
+    DflashTreeProbe,
+)
+from sglang.srt.speculative.startup_kernel_profile import StartupKernelProfile
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -230,6 +236,9 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
     return target_model.get_input_embeddings()
 
 
+_TREE_PROBE_MAX_ROWS = 4800
+
+
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
 
@@ -257,7 +266,14 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self,
+        *,
+        draft_model,
+        block_size,
+        max_bs,
+        device,
+        sampling_enabled: bool,
+        keep_scores: bool = False,
     ):
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
@@ -275,6 +291,11 @@ class _SelectorDraftSampler:
         )
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
+        )
+        self.scores_out = (
+            torch.empty((max_bs, gamma, top_k, top_k), dtype=torch.float32, device=device)
+            if keep_scores
+            else None
         )
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
@@ -311,6 +332,8 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.scores_out is not None:
+            self.scores_out[:bs].copy_(scores)
 
 
 class _DominoDraftSampler:
@@ -489,6 +512,24 @@ class DFlashWorkerV2(BaseSpecWorker):
                 embed_proj=embed_proj,
             )
         self._block_verification = get_spec().speculative_use_block_verification
+        probe_warmup = self.selector is not None and TREE_PROBE_WARMUP in (
+            get_serving().warmups or ""
+        ).split(",")
+        self._tree_probe = (
+            DflashTreeProbe(max_rows=_TREE_PROBE_MAX_ROWS)
+            if probe_warmup and self._target_tp_rank == 0
+            else None
+        )
+        if probe_warmup:
+            self.forward_batch_generation = StartupKernelProfile(
+                full_report=self._target_tp_rank == 0,
+                probe_running=lambda: self._tree_probe is not None,
+            ).wrap(self.forward_batch_generation)
+        from sglang.srt.models.muse_spark import muse_eplb_controller
+
+        eplb = muse_eplb_controller(self.target_worker.model_runner.model)
+        if eplb is not None:
+            self.forward_batch_generation = eplb.wrap(self.forward_batch_generation)
         if (
             self._block_verification
             and (
@@ -921,6 +962,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                keep_scores=self._tree_probe is not None,
             )
         if self.lilicorr is not None:
             if not head_supported:
@@ -1516,6 +1558,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
             self._selector_sample = (candidate_ids, q_rows)
         return tokens.view(bs, num_pred)
+
+    def _observe_tree_probe(self, *, slots, draft_tokens, accept_len, out_tokens):
+        bs = draft_tokens.shape[0]
+        try:
+            self._tree_probe.observe(
+                slots=slots,
+                draft_tokens=draft_tokens,
+                candidate_ids=self._draft_sampler.candidate_out[:bs],
+                scores=self._draft_sampler.scores_out[:bs],
+                accept_len=accept_len,
+                out_tokens=out_tokens,
+            )
+        except Exception as e:
+            logger.warning(f"DFLASH tree probe stopped: {type(e).__name__}: {e}")
+            self._tree_probe.active = False
+        if not self._tree_probe.active:
+            self._tree_probe = None
 
     def _selector_sampling_accept(
         self,
@@ -2688,6 +2747,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
+        probe_draft_from_graph = False
         if (
             self._is_domino
             and self._draft_sampler is not None
@@ -2733,6 +2793,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_next = self._draft_sampler.out[
                 : bs * (int(self.block_size) - 1)
             ].view(bs, int(self.block_size) - 1)
+            probe_draft_from_graph = True
             if (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
@@ -2934,6 +2995,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if (
+            self._tree_probe is not None
+            and probe_draft_from_graph
+            and _is_all_greedy(sampling_info)
+        ):
+            self._observe_tree_probe(
+                slots=batch.req_pool_indices,
+                draft_tokens=candidates,
+                accept_len=accept_len,
+                out_tokens=out_tokens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

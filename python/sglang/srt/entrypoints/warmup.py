@@ -8,6 +8,7 @@ import tqdm
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.speculative.dflash_tree_probe import TREE_PROBE_WARMUP
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -159,3 +160,72 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+_TREE_PROBE_FILES = (
+    "srt/mem_cache/radix_cache.py",
+    "srt/managers/schedule_policy.py",
+    "srt/sampling/sampling_params.py",
+    "srt/layers/activation.py",
+    "srt/speculative/spec_info.py",
+    "srt/layers/rotary_embedding/base.py",
+    "srt/layers/layernorm.py",
+    "srt/managers/io_struct.py",
+)
+_TREE_PROBE_TASKS = (
+    "Add type hints to every function that lacks them and return the complete updated file.",
+    "Rename the private helpers to clearer names and return the complete updated file.",
+    "Write pytest unit tests for the public functions in this file.",
+    "Explain what this file does, function by function, and point out any bugs.",
+)
+_TREE_PROBE_FILE_CHARS = 24000
+
+
+def _tree_probe_prompts() -> List[str]:
+    import os
+
+    import sglang
+
+    root = os.path.dirname(sglang.__file__)
+    prompts = []
+    for rel in _TREE_PROBE_FILES:
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()[:_TREE_PROBE_FILE_CHARS]
+        for task in _TREE_PROBE_TASKS:
+            prompts.append(f"Here is `{rel}`:\n\n```python\n{text}\n```\n\n{task}")
+    return prompts
+
+
+@warmup(TREE_PROBE_WARMUP)
+async def dflash_tree_probe(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    import asyncio
+
+    if disaggregation_mode != "null":
+        logger.warning(f"{TREE_PROBE_WARMUP} warmup skipped under disaggregation")
+        return
+    tokenizer = tokenizer_manager.tokenizer
+    prompts = _tree_probe_prompts()
+
+    async def _generate(index: int, prompt: str) -> None:
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        req = GenerateReqInput(
+            rid=f"{TREE_PROBE_WARMUP}-{index}",
+            text=text,
+            sampling_params={"max_new_tokens": 1024, "temperature": 0, "ignore_eos": True},
+        )
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_generate(i, p) for i, p in enumerate(prompts))), timeout=300
+        )
+    except Exception as e:
+        logger.warning(f"{TREE_PROBE_WARMUP} warmup ended early: {type(e).__name__}: {e}")
