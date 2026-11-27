@@ -195,6 +195,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # Set at weight packing when this layer's experts run on the wgmma kernel.
+        self._wgmma: Optional[dict] = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -536,6 +538,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if self._wgmma is not None:
+            from sglang.srt.layers.muse_spark import muse_spark_wgmma_moe as wgmma_moe
+
+            if self._wgmma.get("norms") != (pre_expert_norm, post_expert_norm):
+                wgmma_moe.bind_norms(
+                    self._wgmma, self, pre_expert_norm, post_expert_norm
+                )
+            return wgmma_moe.run(self._wgmma, hidden_states, topk_scores, topk_ids)
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(

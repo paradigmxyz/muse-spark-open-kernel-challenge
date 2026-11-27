@@ -67,6 +67,20 @@ def run_server(server_args):
         launch_server(server_args)
 
 
+def _run_okc_probe() -> None:
+    """Time the wgmma NVFP4 expert kernel against Marlin in a child process before startup."""
+    import subprocess
+
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "sglang.srt.layers.muse_spark.okc_moe_probe"],
+            timeout=400,
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[okc-probe] parent: {exc!r}", flush=True)
+
+
 if __name__ == "__main__":
     warnings.warn(
         "'python -m sglang.launch_server' is still supported, but "
@@ -75,6 +89,8 @@ if __name__ == "__main__":
         UserWarning,
         stacklevel=1,
     )
+
+    _run_okc_probe()
 
     load_plugins()
 
