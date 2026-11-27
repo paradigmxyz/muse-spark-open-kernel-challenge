@@ -30,7 +30,7 @@ def _experts_per_cta(tokens: int) -> int:
 
 @cache
 def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
@@ -66,7 +66,10 @@ def router_gemv_cute(
 ) -> torch.Tensor:
     """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor."""
     if use_pdl is None:
-        use_pdl = is_arch_support_pdl()
+        use_pdl = (
+            is_arch_support_pdl()
+            and torch.cuda.get_device_capability(x.device)[0] >= 10
+        )
     out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
     _compile(x.shape[0], w.shape[1], bool(use_pdl))(x, w, out)
     return out

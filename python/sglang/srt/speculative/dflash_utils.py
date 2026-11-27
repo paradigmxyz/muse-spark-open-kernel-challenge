@@ -1048,10 +1048,10 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
-    expanded_temperature = torch.repeat_interleave(
-        sampling_info.temperatures, draft_token_num, dim=0
-    )
-    scaled_logits = next_token_logits / expanded_temperature
+    scaled_logits = (
+        next_token_logits.view(bs, draft_token_num, -1)
+        / sampling_info.temperatures.view(bs, 1, 1)
+    ).view(bs * draft_token_num, -1)
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:

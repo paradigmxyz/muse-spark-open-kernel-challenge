@@ -503,8 +503,8 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     This integrates the logic from cuda_graph_runner.py.
     """
     cfg = resolving_view(server_args)
-    # Handle disable_cuda_graph_padding as the first condition for both spec and non-spec
-    if cfg.disable_cuda_graph_padding:
+    # Handle disable_cuda_graph_padding or small max_bs as exact single-bucket sequence
+    if cfg.disable_cuda_graph_padding or max_bs <= 32:
         capture_bs = list(range(1, max_bs + 1))
     elif cfg.speculative_algorithm is None:
         # Normal case:

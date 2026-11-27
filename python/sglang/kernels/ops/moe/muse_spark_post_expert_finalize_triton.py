@@ -23,13 +23,30 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
+    # Early-exit tokens with zero active local routes in EP
+    if HAS_IDS:
+        k_offs = tl.arange(0, BLOCK_K)
+        k_mask = k_offs < TOPK
+        route_ids = tl.load(ids_ptr + tok * TOPK + k_offs, mask=k_mask, other=-1)
+        has_active = tl.max(route_ids) >= 0
+        if not has_active:
+            if H == BLOCK_H:
+                tl.store(out_ptr + tok * H + offs, tl.zeros([BLOCK_H], dtype=out_ptr.dtype.element_ty))
+            else:
+                tl.store(out_ptr + tok * H + offs, tl.zeros([BLOCK_H], dtype=out_ptr.dtype.element_ty), mask=mask)
+            return
+
     if HAS_WEIGHT:
-        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if H == BLOCK_H:
+            w = tl.load(w_ptr + offs).to(tl.float32)
+        else:
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
@@ -39,7 +56,10 @@ def _post_expert_norm_weighted_sum_kernel(
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
         if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            if H == BLOCK_H:
+                x = tl.load(x_ptr + base + offs).to(tl.float32)
+            else:
+                x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -61,7 +81,10 @@ def _post_expert_norm_weighted_sum_kernel(
                 product = product.to(x_ptr.dtype.element_ty).to(tl.float32)
             acc += product
 
-    tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    if H == BLOCK_H:
+        tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty))
+    else:
+        tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def fused_post_expert_norm_weighted_sum(
@@ -103,6 +126,7 @@ def fused_post_expert_norm_weighted_sum(
         return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
+    block_k = triton.next_power_of_2(topk)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
@@ -118,6 +142,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        BLOCK_K=block_k,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
     )
