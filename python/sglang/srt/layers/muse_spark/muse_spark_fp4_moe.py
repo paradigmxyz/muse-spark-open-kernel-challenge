@@ -29,7 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
-from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend, okc_nvfp4, okc_prefill
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
@@ -195,6 +195,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+            okc_nvfp4.prebuild(hidden_size, intermediate_size)
+            okc_prefill.prebuild()
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -382,6 +384,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        _stock_only: bool = False,
+        _block_size_m: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -410,6 +414,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        if _block_size_m is not None:
+            block_size_m = _block_size_m
+        elif not _stock_only:
+            block_size_m = okc_prefill.block_size_override(num_tokens) or block_size_m
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -538,6 +546,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self._post_expert_norm_weight is not None:
+            fast = okc_nvfp4.try_run(self, hidden_states, topk_scores, topk_ids)
+            if fast is not None:
+                return fast
+            pf_out = okc_prefill.forward(self, hidden_states, topk_scores, topk_ids)
+            if pf_out is not None:
+                return pf_out
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

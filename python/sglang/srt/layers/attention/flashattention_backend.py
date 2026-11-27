@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention import okc_attn
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -1569,6 +1570,19 @@ class FlashAttentionBackend(AttentionBackend):
             if is_swa_layer
             else (-1, -1)
         )
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and not self.use_mla
+            and not cp_active
+            and sinks is None
+            and metadata.image_token_ranges is None
+            and not self.fa_skip_kv_cache
+            and score_mod is None
+            and rel_bias is None
+        ):
+            okc_out = okc_attn.try_verify(self, q, layer, forward_batch, metadata)
+            if okc_out is not None:
+                return okc_out
         q, q_rope, k_rope, fa_k_descale, fa_v_descale = self.prepare_paged_mha_query(
             q,
             q_rope,

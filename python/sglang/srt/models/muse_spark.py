@@ -73,6 +73,12 @@ from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProce
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+from sglang.srt.layers import okc_status  # noqa: F401  (installs the startup log capture)
+from sglang.srt.layers.muse_spark import (
+    okc_ep_replica,
+    okc_sp_prefill,
+    okc_token_shard_proj,
+)
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNorm,
@@ -431,7 +437,10 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
-        output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
+        if okc_sp_prefill.STUB.on:
+            output = okc_sp_prefill.stub_attention(q)
+        else:
+            output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
         output, _ = self.o_proj(output)
         return output
@@ -610,6 +619,8 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
+        # Spare-expert replica state, set by the okc_ep_replica self-test.
+        self.okc_rep = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
@@ -715,6 +726,25 @@ class MuseSpark1xMoE(nn.Module):
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
     ) -> torch.Tensor:
+        if (
+            self.post_expert_proj is not None
+            and not _is_cpu
+            and self.tp_size > 1
+            and self.moe_tp_size == 1
+            and not already_reduced
+            and not getattr(get_forward(), "sp_active", False)
+            and output.is_contiguous()
+            and okc_token_shard_proj.eligible(
+                output.shape[0],
+                self.tp_size,
+                output.dtype,
+                self.post_expert_proj.weight,
+                output.shape[1],
+            )
+        ):
+            return okc_token_shard_proj.post_proj(
+                output, self.post_expert_proj.weight, get_parallel().tp_group
+            )
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
             self.tp_size > 1
@@ -809,6 +839,23 @@ class MuseSpark1xMoE(nn.Module):
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if (
+                self.tp_size > 1
+                and self.moe_tp_size == 1
+                and not sp_active
+                and okc_token_shard_proj.eligible(
+                    hidden_states.shape[0],
+                    self.tp_size,
+                    hidden_states.dtype,
+                    self.pre_expert_proj.weight,
+                    hidden_states.shape[1],
+                )
+            ):
+                expert_input = okc_token_shard_proj.pre_proj(
+                    hidden_states,
+                    self.pre_expert_proj.weight,
+                    get_parallel().tp_group,
+                )
+            elif (
                 self.tp_size in (4, 8)
                 and not sp_active
                 and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
@@ -904,6 +951,10 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
+            )
+        if self.sp_dispatcher is None and okc_sp_prefill.is_active():
+            return okc_sp_prefill.forward_moe(
+                self, expert_input, topk_scores, topk_ids
             )
         if self.sp_dispatcher is None:
             raise RuntimeError(
@@ -1197,6 +1248,8 @@ class MuseSpark1xModel(nn.Module):
         )
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
+        # Set by the okc_sp_prefill startup self-test on the target model only.
+        self.okc_sp = None
 
     def forward(
         self,
@@ -1210,6 +1263,11 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
+        okc_out = okc_sp_prefill.maybe_forward(
+            self, positions, hidden_states, forward_batch
+        )
+        if okc_out is not None:
+            return okc_out
         sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
         get_forward().set("sp_active", sp_active)
         if sp_active:
@@ -1294,6 +1352,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
     ):
+        okc_ep_replica.on_forward(
+            forward_batch,
+            input_ids.shape[0] if input_ids is not None else input_embeds.shape[0],
+        )
         hidden_states = self.model(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
@@ -1635,6 +1697,24 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        self._okc_init_token_shard_proj()
+
+    def _okc_init_token_shard_proj(self) -> None:
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xMoE) and module.pre_expert_proj is not None:
+                break
+        else:
+            return
+        try:
+            okc_token_shard_proj.initialize(
+                module.pre_expert_proj.weight.data, module.post_expert_proj.weight.data
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.info(
+                "OKC-COMPONENT token_shard_proj status=fallback reason=init_exception "
+                "selftest=fail err=%r",
+                e,
+            )
 
 
 __all__ = [
