@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -51,6 +52,36 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+
+def _marlin_block_size_m(num_routes: int, num_experts: int) -> int:
+    """fused_marlin_moe's M block rule for ``num_routes`` over ``num_experts``.
+
+    The first candidate that an expert's expected route count fills to less
+    than 0.9, else the largest candidate.
+    """
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if num_routes / num_experts / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
+def _marlin_ep_block_size_m(num_routes: int, num_experts: int) -> int:
+    """M block for Marlin under expert parallelism.
+
+    Every rank routes all tokens, so ``num_routes / num_experts`` is the mean
+    load of one expert. Real routing is skewed: the busiest local experts take
+    several times that, and every extra M block re-reads an expert's weights,
+    while a block much larger than the typical load pads MMA work. Growing the
+    block with the cube root of the mean load (the smallest candidate with
+    ``b**3 * num_experts > 512 * num_routes``) tracked the measured optimum to
+    within ~1% from 1 to 2048 tokens on skewed top-8-of-256 routing.
+    """
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if block_size_m**3 * num_experts > 512 * num_routes:
+            return block_size_m
+    return _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
 
 
 def _resolve_moe_runner_backend():
@@ -131,7 +162,24 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # Hopper: W4A16 MoE kernels on their own layout instead of Marlin (muse_spark_hopper_moe);
+        # the load-time repack can still turn this off (then Marlin is prepared as before).
+        from sglang.srt.layers.muse_spark import muse_spark_hopper_moe
+
+        self.use_hopper_moe = self.use_marlin and muse_spark_hopper_moe.wanted(self)
         self._sm_major = capability[0] if capability is not None else 0
+        # Marlin sizes its M blocks by the routes each local expert expects.
+        # Under EP, num_tokens * top_k also counts routes to other ranks'
+        # experts, so dividing by the local expert count over-estimates that
+        # load ep_size-fold: at EP8 a 16-32 request verify batch pads every
+        # active expert to a 48/64-row block, 3-4x the MMA work of a 16-row
+        # block for the same weight bytes. The kernel drops inactive (-1)
+        # blocks before it splits work, so smaller blocks leave no CTAs idle.
+        self._marlin_route_experts = (
+            num_experts
+            if envs.SGLANG_ENABLE_MUSE_SPARK_MARLIN_EP_BLOCK_SIZE.get()
+            else num_local_experts
+        )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -195,6 +243,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._dense_prefill_group = max(
+            1,
+            min(
+                envs.SGLANG_MUSE_SPARK_DENSE_PREFILL_EXPERT_GROUP.get(),
+                num_local_experts,
+            ),
+        )
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -407,9 +462,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        num_routes = num_tokens * topk
+        if self._marlin_route_experts != self.num_local_experts:
+            block_size_m = _marlin_ep_block_size_m(
+                num_routes, self._marlin_route_experts
+            )
+        else:
+            block_size_m = _marlin_block_size_m(
+                num_routes, self.num_local_experts
+            )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -517,6 +578,18 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return local_topk_ids.contiguous()
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +611,16 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.use_hopper_moe:
+            from sglang.srt.layers.muse_spark import muse_spark_hopper_moe
+
+            expert_outputs, local_topk_ids = muse_spark_hopper_moe.expert_outputs(
+                self, hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -551,6 +631,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                pdl=self.use_hopper_moe,  # its phase B lets this launch early
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,

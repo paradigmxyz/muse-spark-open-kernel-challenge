@@ -759,6 +759,7 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self.fc_tp_group = None
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -769,9 +770,24 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
+            self.fc_tp_group = self._context_projection_tp_group(hidden_size)
+            fc_tp_size = 1 if self.fc_tp_group is None else self.fc_tp_group.world_size
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * hidden_size,
+                hidden_size // fc_tp_size,
+                bias=False,
             )
+            if self.fc_tp_group is not None:
+                # Each rank keeps the rows of its slice of the output features.
+                set_weight_attrs(
+                    self.fc.weight,
+                    {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+                )
+                if get_parallel().tp_rank == 0:
+                    logger.info(
+                        "DFLASH draft context projection split over %d TP ranks.",
+                        fc_tp_size,
+                    )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -822,6 +838,40 @@ class DFlashDraftModel(nn.Module):
     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
         return self.embed_tokens
 
+    def _context_projection_tp_group(self, hidden_size: int):
+        """The TP group the dense fc is split over by output feature, or None.
+
+        A replicated fc costs every rank its whole (K * hidden_size, hidden_size)
+        weight read per decode step and its whole GEMM per prefill token. The
+        DFLASH worker projects the same rows on every rank of the draft's TP
+        group, so the ranks can split the output features and all-gather them.
+        DSpark also projects sequence-sharded rows inside the target forward, and
+        subclasses that override project_target_hidden read fc themselves, so
+        both keep the replicated fc.
+        """
+        from sglang.srt.environ import envs
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        tp_size = int(get_parallel().tp_size)
+        if (
+            not envs.SGLANG_DFLASH_SHARD_CONTEXT_PROJECTION.get()
+            or tp_size == 1
+            or hidden_size % tp_size != 0
+            or type(self).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+            or not SpeculativeAlgorithm.from_string(
+                get_spec().speculative_algorithm
+            ).is_dflash()
+        ):
+            return None
+        try:
+            tp_group = get_parallel().tp_group
+        except RuntimeError:  # no process group to gather over
+            return None
+        if tp_group is None or tp_group.world_size != tp_size:
+            return None
+        return tp_group
+
     def prepare_context_hidden_for_kv(
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
@@ -842,6 +892,9 @@ class DFlashDraftModel(nn.Module):
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        elif self.fc_tp_group is not None:
+            # The norm and the per-layer K/V projections read every feature.
+            projected = self.fc_tp_group.all_gather(projected, dim=-1)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +1014,12 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        # A TP-split fc loads its rows from the full checkpoint weight.
+                        expected_shape = (
+                            (int(self.config.hidden_size), int(self.fc.in_features))
+                            if self.fc_tp_group is not None
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:

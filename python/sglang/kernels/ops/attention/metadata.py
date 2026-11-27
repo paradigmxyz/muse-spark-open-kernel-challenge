@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+
 
 @triton.jit
 def get_num_kv_splits_triton(
@@ -191,6 +193,10 @@ def _resolve_metadata_page_ids(
     return page_ids
 
 
+# Column programs for one normal_decode_set_metadata launch, split over its rows.
+_DECODE_METADATA_PAGE_PROGRAMS = 4096
+
+
 @triton.jit
 def _fused_decode_metadata_kernel(
     seq_lens,
@@ -247,49 +253,54 @@ def _fused_decode_metadata_kernel(
     num_live_pages = tl.minimum(
         tl.cdiv(seq_len + SEQ_LEN_DELTA, PAGE_SIZE), max_seq_pages
     )
-    col_start = pid_c * BLOCK_COLS
-    if not ZERO_TAIL and col_start >= num_live_pages:
+    num_cols = max_seq_pages if ZERO_TAIL else num_live_pages
+    if pid_c * BLOCK_COLS >= num_cols:
         return
 
     row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0)
-    cols = col_start + tl.arange(0, BLOCK_COLS)
-    live_mask = cols < num_live_pages
-    token_ids = tl.load(
-        req_to_token
-        + row_idx * req_to_token_stride_0
-        + cols * PAGE_SIZE * req_to_token_stride_1,
-        mask=live_mask,
-        other=0,
-        cache_modifier=".cg",
-    )
-    store_mask = cols < max_seq_pages if ZERO_TAIL else live_mask
-    full_pages = _resolve_metadata_page_ids(
-        token_ids, live_mask, PAGE_SIZE, full_v2p, full_v2p_stride_0
-    )
-    tl.store(
-        page_table + pid_b * page_table_stride_0 + cols * page_table_stride_1,
-        full_pages,
-        mask=store_mask,
-        cache_modifier=".cg",
-    )
-    if swa_page_table is not None:
-        swa_pages = _resolve_metadata_page_ids(
-            token_ids,
-            live_mask,
-            PAGE_SIZE,
-            swa_v2p,
-            swa_v2p_stride_0,
-            full_to_swa_index_mapping,
-            full_to_swa_mapping_stride_0,
+    # The column programs stride over the row's column blocks: the grid is
+    # capped (see normal_decode_set_metadata), not sized to max_seq_pages.
+    for col_start in range(
+        pid_c * BLOCK_COLS, num_cols, tl.num_programs(1) * BLOCK_COLS
+    ):
+        cols = col_start + tl.arange(0, BLOCK_COLS)
+        live_mask = cols < num_live_pages
+        token_ids = tl.load(
+            req_to_token
+            + row_idx * req_to_token_stride_0
+            + cols * PAGE_SIZE * req_to_token_stride_1,
+            mask=live_mask,
+            other=0,
+            cache_modifier=".cg",
+        )
+        store_mask = cols < max_seq_pages if ZERO_TAIL else live_mask
+        full_pages = _resolve_metadata_page_ids(
+            token_ids, live_mask, PAGE_SIZE, full_v2p, full_v2p_stride_0
         )
         tl.store(
-            swa_page_table
-            + pid_b * swa_page_table_stride_0
-            + cols * swa_page_table_stride_1,
-            swa_pages,
+            page_table + pid_b * page_table_stride_0 + cols * page_table_stride_1,
+            full_pages,
             mask=store_mask,
             cache_modifier=".cg",
         )
+        if swa_page_table is not None:
+            swa_pages = _resolve_metadata_page_ids(
+                token_ids,
+                live_mask,
+                PAGE_SIZE,
+                swa_v2p,
+                swa_v2p_stride_0,
+                full_to_swa_index_mapping,
+                full_to_swa_mapping_stride_0,
+            )
+            tl.store(
+                swa_page_table
+                + pid_b * swa_page_table_stride_0
+                + cols * swa_page_table_stride_1,
+                swa_pages,
+                mask=store_mask,
+                cache_modifier=".cg",
+            )
 
 
 @triton.jit
@@ -549,10 +560,18 @@ def normal_decode_set_metadata(
         or (page_size == 1 and swa_page_table is None and full_v2p is None)
         else 128
     )
+    # max_seq_pages is the static context bound (a million pages for a 1M-token
+    # context at page size 1), while live rows are far shorter: cap the column
+    # programs per row and let each stride over its row's column blocks.
+    col_programs = triton.cdiv(max_seq_pages, block_cols)
+    if envs.SGLANG_OPT_CAPPED_DECODE_METADATA_GRID.get():
+        col_programs = min(
+            col_programs, max(1, _DECODE_METADATA_PAGE_PROGRAMS // max(batch_size, 1))
+        )
     grid = (
         (1, 1)
         if skip_page_table or max_seq_pages == 0
-        else (batch_size, triton.cdiv(max_seq_pages, block_cols))
+        else (batch_size, col_programs)
     )
     _fused_decode_metadata_kernel[grid](
         seq_lens,

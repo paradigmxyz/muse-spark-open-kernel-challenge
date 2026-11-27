@@ -575,6 +575,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # Muse Spark marks the projections that its load-time check routed.
+        if (
+            getattr(layer, "muse_skinny_proj", False)
+            and bias is None
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.gemm.muse_spark_skinny_proj import bf16_linear
+
+            output = bf16_linear(x, layer.weight)
+            if output is not None:
+                return output
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
