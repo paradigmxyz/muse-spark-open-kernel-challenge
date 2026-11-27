@@ -17,7 +17,12 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+    projection_gather_enabled,
+    split_gemm_all_gather,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -772,7 +777,9 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self._split_fc = self._resolve_split_fc(hidden_size)
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -827,6 +834,24 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _resolve_split_fc(self, hidden_size: int) -> bool:
+        """Check whether the context projection can use TP column slices.
+
+        The split requires identical projection inputs on all TP ranks.
+        """
+        parallel = get_parallel()
+        return (
+            not self.quantizable
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and envs.SGLANG_ENABLE_DFLASH_SPLIT_FC.get()
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            # Layernorm sequence parallelism leaves projection inputs sharded.
+            and not parallel.enable_layernorm_sp
+            and projection_gather_enabled(parallel.tp_size, hidden_size)
+        )
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -839,9 +864,18 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if (
+            self._split_fc
+            and target_hidden.dtype == torch.bfloat16
+            and self.fc.weight.dtype == torch.bfloat16
+        ):
+            projected = split_gemm_all_gather(
+                get_parallel().tp_group, target_hidden, self.fc.weight
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

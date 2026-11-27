@@ -20,6 +20,15 @@ from sglang.srt.arg_groups.choices import (
     QUANTIZATION_CHOICES,
 )
 
+_LOOKUP_DRAFT_HELP = (
+    "DFLASH only. Request-local suffix lookup before target verification. "
+    "0 disables it (default); otherwise >=4 and <=context length. "
+    "Falls back unless requests are greedy, unconstrained text with an 8-token verify block. "
+    "A non-greedy or grammar request returns the whole decode batch to DFlash drafts "
+    "until each request's next prefill. "
+    "With TP > 1 a runtime lookup error aborts the worker."
+)
+
 
 class Spec(msgspec.Struct):
     """Namespace ``spec``."""
@@ -71,6 +80,10 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_lookup_min_match: A[
+        int,
+        Arg(help=_LOOKUP_DRAFT_HELP),
+    ] = 0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

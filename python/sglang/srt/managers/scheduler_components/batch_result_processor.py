@@ -830,6 +830,8 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens = len(accept_tokens)
                 req.kv.kv_committed_len += num_accept_tokens
                 req.spec_verify_ct += 1
+                if result.speculative_proposals_per_req is not None:
+                    req.spec_num_proposed_drafts += result.speculative_proposals_per_req
 
                 num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
                 req.spec_num_correct_drafts += num_correct_drafts
@@ -989,6 +991,7 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,
+                proposals_per_req=result.speculative_proposals_per_req,
             )
         if get_observability().enable_metrics:
             self.metrics_collector.increment_decode_cuda_graph_pass(

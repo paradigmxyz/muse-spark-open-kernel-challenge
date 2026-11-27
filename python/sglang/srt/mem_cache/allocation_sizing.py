@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sglang.srt.runtime_context import (
+    dflash_width_gate_requested,
     get_parallel,
     get_schedule,
     get_spec,
@@ -109,7 +110,7 @@ def get_req_to_token_extra_context_len() -> int:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
-        if page_size > 1 or spec_algo.is_uno():
+        if page_size > 1 or spec_algo.is_uno() or dflash_width_gate_requested():
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)

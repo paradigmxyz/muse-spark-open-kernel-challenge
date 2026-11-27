@@ -1979,7 +1979,19 @@ def mamba_track_grid(tree_page: int) -> int:
     )
 
 
-def max_speculative_num_draft_tokens() -> int | None:
+def dflash_width_gate_requested() -> bool:
+    from sglang.srt.environ import envs
+    from sglang.srt.speculative.dflash_width import NARROW_WIDTH
+
+    spec = get_spec()
+    return (
+        spec.speculative_algorithm == "DFLASH"
+        and spec.speculative_num_draft_tokens == NARROW_WIDTH
+        and envs.SGLANG_ENABLE_DFLASH_WIDTH_GATE.get()
+    )
+
+
+def max_speculative_num_draft_tokens(*, include_width_gate: bool = True) -> int | None:
     """The largest draft-token count speculative decoding may use.
 
     Adaptive algorithms may switch to a longer state after the scheduler
@@ -1987,12 +1999,17 @@ def max_speculative_num_draft_tokens() -> int | None:
     when the resolved configuration was published.
     """
     spec = get_spec()
+    from sglang.srt.speculative.dflash_width import WIDE_WIDTH
+
     return max(
         (
             bound
             for bound in (
                 spec.speculative_num_draft_tokens,
                 spec.max_speculative_num_draft_tokens,
+                WIDE_WIDTH
+                if include_width_gate and dflash_width_gate_requested()
+                else None,
             )
             if bound is not None
         ),

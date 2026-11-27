@@ -2546,7 +2546,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 comp_xfers[comp.component_type] = transfers
         return StorageBackupSpec(
             host_value=node.component_data[BASE_COMPONENT_TYPE].host_value,
-            token_ids=node.key.token_ids,
+            token_ids=node.key.raw_token_ids(),
             hash_value=node.hash_value,
             prefix_keys=prefix_keys,
             comp_xfers=comp_xfers,
