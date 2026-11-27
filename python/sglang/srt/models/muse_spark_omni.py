@@ -171,6 +171,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         else:
             super().__init__(config.text_config, quant_config, prefix)
         self._normalized_embedding = None
+        # Text-only serving has no input_embeds replay buffer (see forward).
+        self._body_embeds_text = get_mm().mm_skip_unread_text_embeds and getattr(
+            config, "language_model_only", False
+        )
         if not self.encoder_only and self.model.language_model.embed_norm is not None:
             self._normalized_embedding = _NormalizedEmbedding(
                 self.model.language_model.embed_tokens,
@@ -262,7 +266,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
-        if input_embeds is None:
+        if input_embeds is None and not self._body_embeds_text:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
             # outer tail must therefore materialize text embeddings too; if it

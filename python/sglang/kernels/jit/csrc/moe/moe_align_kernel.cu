@@ -46,7 +46,9 @@ __device__ __forceinline__ int32_t sentinel_expert_bucket(scalar_t expert_id, in
   return shifted < static_cast<unsigned_t>(num_buckets) ? static_cast<int32_t>(shifted) : 0;
 }
 
-template <typename scalar_t>
+// Without kRankInactiveRoutes the routes of the inactive (-1) bucket keep their padding slots. Under expert
+// parallelism they are most of the routes, and ranking them is one contended counter.
+template <typename scalar_t, bool kRankInactiveRoutes>
 __global__ void count_and_sort_expert_tokens_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -57,6 +59,9 @@ __global__ void count_and_sort_expert_tokens_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id = topk_ids[i] + 1;
+    if constexpr (!kRankInactiveRoutes) {
+      if (expert_id == 0) continue;
+    }
     int32_t rank_post_pad = atomicAdd(&cumsum_buffer[expert_id], 1);
     sorted_token_ids[rank_post_pad] = i;
   }
@@ -541,7 +546,8 @@ template <
     typename scalar_t,
     bool kWriteInactivePrefixCount = false,
     bool kMapInvalidExpertsToSentinel = false,
-    bool kPadExpertIds = false>
+    bool kPadExpertIds = false,
+    bool kRankInactiveRoutes = true>
 struct MoeAlignBlockSizeKernel {
   static void
   run(tvm::ffi::TensorView topk_ids,
@@ -644,7 +650,7 @@ struct MoeAlignBlockSizeKernel {
               numel,
               static_cast<int32_t>(num_experts));
         } else {
-          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t>;
+          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t, kRankInactiveRoutes>;
           LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(
               sort_kernel, topk_ids_ptr, sorted_token_ids_ptr, cumsum_buffer_ptr, numel);
         }
@@ -702,7 +708,7 @@ struct MoeAlignBlockSizeKernel {
               numel,
               static_cast<int32_t>(num_experts));
         } else {
-          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t>;
+          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t, kRankInactiveRoutes>;
           LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(
               sort_kernel, topk_ids_ptr, sorted_token_ids_ptr, cumsum_buffer_ptr, numel);
         }

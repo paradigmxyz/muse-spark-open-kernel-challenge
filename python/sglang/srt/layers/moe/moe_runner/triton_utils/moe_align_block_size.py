@@ -37,6 +37,7 @@ def moe_align_block_size(
     *,
     return_inactive_prefix_count: bool = False,
     pad_expert_ids: bool = False,
+    rank_inactive_routes: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Aligns the token distribution across experts to be compatible with block
@@ -56,6 +57,10 @@ def moe_align_block_size(
         ensuring divisibility by block_size. Opting into ``return_inactive_prefix_count``
         returns int32 ``[padded_tokens, inactive_blocks]`` from a supporting local
         producer; the second word counts negative physical blocks, not tokens.
+        A caller that skips those blocks without reading their token ids may
+        pass ``rank_inactive_routes=False``: their slots may then hold padding.
+        Under expert parallelism most routes are inactive, and ranking them
+        costs more than ranking the rest.
 
     This function pads the number of tokens that each expert needs to process
     so that it is divisible by block_size.
@@ -82,6 +87,8 @@ def moe_align_block_size(
             "Padding expert IDs requires CUDA and the invalid-expert bucket"
         )
 
+    if not rank_inactive_routes and not return_inactive_prefix_count:
+        raise ValueError("Unranked inactive routes require the inactive-prefix count")
     if return_inactive_prefix_count:
         if not _is_cuda or ignore_invalid_expert or num_experts > 8191:
             raise ValueError(
@@ -185,6 +192,7 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            rank_inactive_routes=rank_inactive_routes,
         )
     # ===== END TO BE REFACTORED ====
     else:

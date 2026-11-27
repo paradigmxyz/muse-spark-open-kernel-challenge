@@ -1,10 +1,13 @@
-"""GEMM collectives for Blackwell prefill sequence parallelism.
+"""GEMM collectives for prefill sequence parallelism over NVLink.
 
 Torch symmetric memory is used only to allocate/register NVLink-accessible
 buffers. AG dispatches between a tile-gated CUTLASS GEMM and per-shard cuBLAS
-GEMMs; RS uses a fused CUTLASS kernel.
+GEMMs; RS uses a fused CUTLASS kernel. The CUTLASS kernels are Blackwell's;
+the per-shard cuBLAS all-gather (``backend="cublas"``) runs on any device
+with stream wait values whose peers' buffers are mapped (symmetric memory or
+cudaIpc: ``sglang.srt.layers.communication.sp_peer_buffer``).
 
-The symmetric-memory workspaces are owned by
+The workspaces are owned by
 ``sglang.srt.layers.communication.sp_collective_gemm_workspace``: each entry
 point takes its getter as ``workspace`` and calls it with the tile-padded shape
 ``(kind, group, rows, width, x, row_align, flag_tile_mn)``.
@@ -80,7 +83,7 @@ def _tensor(x):
     )
 
 
-def _check_inputs(x, weight, group):
+def _check_inputs(x, weight, group, *, blackwell: bool = True):
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -96,12 +99,38 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    if blackwell and torch.cuda.get_device_capability(x.device)[0] != 10:
         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
         raise ValueError("CUTLASS SP collectives require 2, 4, or 8 ranks")
     return world, dist.get_rank(group)
+
+
+def supports_all_gather_matmul(weight: torch.Tensor, world: int) -> bool:
+    """Static part of ``_check_inputs``: what ``all_gather_matmul`` can serve."""
+    return (
+        weight.is_cuda
+        and weight.ndim == 2
+        and weight.dtype in (torch.bfloat16, torch.float16)
+        and weight.is_contiguous()
+        and weight.shape[1] % 8 == 0
+        and weight.shape[0] % _TILE_N == 0
+        and world in (2, 4, 8)
+    )
+
+
+def warm_up_all_gather_matmul(
+    rows: int,
+    weight: torch.Tensor,
+    group,
+    *,
+    workspace: Callable[..., SPCollectiveGemmWorkspace],
+) -> None:
+    """Create the all-gather workspace for shards of up to ``rows`` rows."""
+    mma_m = _ag_tile(weight.shape[0])[0]
+    padded = (rows + mma_m - 1) // mma_m * mma_m
+    workspace("ag", group, padded, weight.shape[1], weight, mma_m)
 
 
 def _all_gather_matmul_cublas(
@@ -183,6 +212,26 @@ def all_gather_matmul(
 
     Backend overrides must agree across ranks and are fixed at graph capture.
     """
+    if backend not in ("auto", "cutlass", "cublas"):
+        raise ValueError(f"Unknown SP AG backend: {backend}")
+    world, rank = _check_inputs(x, weight, group, blackwell=backend != "cublas")
+    rows, k = x.shape
+    n = weight.shape[0]
+    if rows == 0:
+        return x.new_empty((0, n))
+    if backend == "auto":
+        backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
+    mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
+    if backend == "cublas":
+        ws = workspace("ag", group, rows, k, x, mma_m)
+        out = x.new_empty((rows * world, n))
+        _all_gather_matmul_cublas(x.contiguous(), weight, ws, rank, rows, out)
+        return out
+    local = _pad_shards(x.contiguous(), 1, mma_m)
+    padded = local.shape[0]
+    ws = workspace("ag", group, padded, k, x, mma_m)
+    gathered = ws.gathered[: padded * world]
+
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -191,25 +240,6 @@ def all_gather_matmul(
         PersistentDenseGemmKernel,
         ReleaseFlagSet,
     )
-
-    if backend not in ("auto", "cutlass", "cublas"):
-        raise ValueError(f"Unknown SP AG backend: {backend}")
-    world, rank = _check_inputs(x, weight, group)
-    rows, k = x.shape
-    n = weight.shape[0]
-    if rows == 0:
-        return x.new_empty((0, n))
-    if backend == "auto":
-        backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
-    mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
-    local = _pad_shards(x.contiguous(), 1, mma_m)
-    padded = local.shape[0]
-    ws = workspace("ag", group, padded, k, x, mma_m)
-    gathered = ws.gathered[: padded * world]
-    if backend == "cublas":
-        out = x.new_empty((rows * world, n))
-        _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
-        return out
 
     out = x.new_empty((padded * world, n))
     a, b, c = _tensor(gathered), _tensor(weight), _tensor(out)

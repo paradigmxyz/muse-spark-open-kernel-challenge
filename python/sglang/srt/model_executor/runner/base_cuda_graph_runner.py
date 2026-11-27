@@ -27,6 +27,7 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_spec,
 )
 from sglang.srt.utils import (
     ceil_align,
@@ -100,6 +101,12 @@ def get_batch_sizes_to_capture(
     capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
+    if not model_runner.is_draft_worker:
+        capture_bs += [
+            bs
+            for bs in _prompt_lookup_row_buckets(capture_bs[-1])
+            if bs * alignment_width % mul_base == 0
+        ]
 
     assert len(capture_bs) > 0 and capture_bs[0] > 0, f"{capture_bs=}"
     compile_bs = (
@@ -108,6 +115,28 @@ def get_batch_sizes_to_capture(
         else []
     )
     return capture_bs, compile_bs
+
+
+def _prompt_lookup_row_buckets(max_bs: int) -> List[int]:
+    """Target-verify buckets past the largest batch for --speculative-prompt-lookup,
+    where a request with a chain of several draft blocks is several rows of the
+    verify batch: up to twice the largest batch and one full chain beside it,
+    coarser as it grows.
+    """
+    from sglang.srt.mem_cache.allocation_sizing import get_prompt_lookup_verify_tokens
+
+    lookup_tokens = get_prompt_lookup_verify_tokens()
+    if not lookup_tokens:
+        return []
+    rows_per_chain = lookup_tokens // get_spec().speculative_num_draft_tokens
+    top = max(2 * max_bs, max_bs + rows_per_chain - 1)
+    buckets = []
+    bs = max_bs
+    for limit, step in ((max_bs * 5 // 4, 2), (max_bs * 3 // 2, 4), (top, 8)):
+        while bs + step <= limit:
+            bs += step
+            buckets.append(bs)
+    return buckets if bs == top else buckets + [top]
 
 
 class BaseCudaGraphRunner(BaseRunner):

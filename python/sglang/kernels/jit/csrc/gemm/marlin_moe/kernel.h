@@ -37,7 +37,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kFp4Placed                // FP4 words with placed code bits (dequant_fp4_placed)
     >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 

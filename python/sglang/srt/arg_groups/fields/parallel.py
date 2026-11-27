@@ -248,7 +248,97 @@ class Parallel(msgspec.Struct):
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "NVLink/NVSwitch, or the Marlin runner (SM80-SM90), which keeps the "
+        "all-reduces and all-gathers the shards over the TP group (more "
+        "communication volume, bit-equal sums).",
+    ] = False
+    enable_layernorm_sp_peer_copy: A[
+        bool,
+        "With --enable-layernorm-sp on the Marlin runner, replace the NCCL "
+        "all-gather of a layer's attention input by copies from the peers' "
+        "buffers on a second stream, so the QKV projection runs shard by shard "
+        "as rows arrive (prefills of 512 rows per rank and more). Copies only: "
+        "outputs are bit-identical. Needs cudaIpc peer access between the "
+        "ranks' GPUs (as the custom all-reduce); falls back to the NCCL "
+        "all-gather with a warning otherwise. About 0.3 GB of GPU memory per rank.",
+    ] = False
+    enable_layernorm_sp_exact_reduce_scatter: A[
+        bool,
+        "With --enable-layernorm-sp on the Marlin runner, reduce the ranks' "
+        "partial sums with a reduce-scatter that adds in the all-reduce's own "
+        "order: each rank receives only its rows (cudaIpc peer access) and sums "
+        "them locally. Half the bytes, the same bits. The order is asked of the "
+        "all-reduce and checked against it per shape; a shape whose all-reduce "
+        "is not reproduced keeps it. About 0.4 GB of GPU memory per rank.",
+    ] = False
+    enable_layernorm_sp_counter_barrier: A[
+        bool,
+        "With --enable-layernorm-sp, synchronize the ranks around the copies of "
+        "the peer-copy collectives (--enable-layernorm-sp-peer-copy) with one "
+        "small kernel that counts a rank's arrival into its peers' mapped memory "
+        "and waits for theirs, instead of a one-element NCCL all-reduce per "
+        "barrier (two per collective). Data path unchanged: outputs are "
+        "bit-identical.",
+    ] = False
+    enable_layernorm_sp_reduce_overlap: A[
+        bool,
+        "With --enable-layernorm-sp-exact-reduce-scatter, compute the attention "
+        "output projection one destination rank at a time and send each rank its "
+        "rows while the next ones are computed, instead of sending after the "
+        "whole GEMM. The same bits; shards shorter than 256 rows keep the single "
+        "GEMM.",
+    ] = False
+    enable_layernorm_sp_short_router: A[
+        bool,
+        "With --enable-layernorm-sp, run a rank's router GEMMs on the shortest "
+        "batch that returns the bits of a batch of the whole sequence's length "
+        "(found by trying, per prefill size) instead of always on that length. "
+        "The same bits.",
+    ] = False
+    enable_layernorm_sp_halves: A[
+        bool,
+        "With --enable-layernorm-sp-peer-copy, --enable-layernorm-sp-reduce-overlap "
+        "and --enable-layernorm-sp-counter-barrier, run a sequence-parallel prefill "
+        "layer's two reductions and its expert-input gather as a pipeline over two "
+        "halves of each rank's shard: one half's rows are on the wire while the "
+        "other half is summed, normed and projected; the router and the experts "
+        "still run once per layer. The same bits. Halves shorter than 384 rows "
+        "are not used.",
+    ] = False
+    enable_bf16_expert_local_routes: A[
+        bool,
+        "With expert parallelism, Muse Spark's bf16 experts on the Triton MoE "
+        "kernel work on the local routes only: no zeros are stored for the "
+        "routes of other ranks' experts or read back in the weighted sum over a "
+        "token's routes (batches of at least 32 tokens), and batches of at "
+        "least 6144 tokens launch the kernel with wider tiles. The same values.",
+    ] = False
+    enable_column_parallel_projection: A[
+        bool,
+        "Muse Spark, TP > 1, custom all-reduce with multicast: where every rank "
+        "computes the whole pooler / unpooler GEMM of up to 1024 tokens, each rank "
+        "multiplies by its row block of the weight and the ranks gather the "
+        "columns. Only where a way to compute the block returns the whole GEMM's "
+        "bits (tried at first use, per size). Reserves 252 MB per rank.",
+    ] = False
+    enable_verify_attention_tile_pairs: A[
+        bool,
+        "DFLASH target verify on Hopper with an FP8 KV cache: split a full-attention "
+        "layer's keys for two tiles of the verify kernel per SM (what an SM holds) "
+        "instead of FA3's one, where a tile keeps at least 8 key blocks: from 2 "
+        "requests at long contexts. Faster; NOT the flag-off bits there: another "
+        "split count is another realisation of FA3's FP8 softmax quantisation, as "
+        "FA3's own count for another batch size is.",
+    ] = False
+    enable_expert_balance: A[
+        bool,
+        "Balance expert work across expert-parallel ranks for large (prefill) "
+        "batches: a rank with spare time copies an overloaded rank's hottest "
+        "expert over NVLink, computes a share of its routes and returns the "
+        "outputs to the owner, so every rank's partial sum, and the model's "
+        "output, stay bit-identical. Muse Spark ModelOpt NVFP4 with the Marlin "
+        "runner on SM90, TP = EP ranks on one node with peer access; a no-op "
+        "elsewhere. About 0.25 GB of GPU memory per rank.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,

@@ -2524,6 +2524,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    # --speculative-dflash-verify-in-prefill. Prefill batch: runs the decode
+    # batch whose verify blocks ride its forward. That decode batch: the shared
+    # forward, in place of its target verify.
+    verify_ride: Any = None
+    verify_forward: Any = None
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).

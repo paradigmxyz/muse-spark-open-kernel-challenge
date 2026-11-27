@@ -34,6 +34,10 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark.muse_spark_fp4_hopper import (
+    HopperFp4ExpertsMixin,
+    HopperRoutes,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -77,7 +81,7 @@ class _DirectDispatcher:
         self.quant_config = quant_config
 
 
-class MuseSpark1xFp4Experts(nn.Module):
+class MuseSpark1xFp4Experts(HopperFp4ExpertsMixin, nn.Module):
     """Routed experts held as packed NVFP4 and executed by the TRT-LLM kernel.
 
     Weight *preparation* is delegated to the public ModelOpt method with Muse's
@@ -269,11 +273,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         """Run expert-owned SP rows and build the BF16 A2A combine payload."""
         if self.use_marlin:
             raise ValueError(
-                "Muse Spark sequence-parallel prefill dispatches the routed "
-                "experts through the TRT-LLM FP4 MoE runner, which needs a "
-                f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
-                "sequence-parallel prefill on SM80-SM90."
+                "Muse Spark sequence-parallel prefill dispatches A2A rows to the "
+                "TRT-LLM FP4 MoE runner, which needs a Blackwell (SM100+) device; "
+                f"this device reports SM{self._sm_major}x and resolved the Marlin "
+                "W4A16 backend, whose experts take the all-gathered sequence "
+                "instead (MuseSpark1xMoE._forward_sp_gathered_experts)."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
@@ -524,6 +528,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        prepared_routes: Optional[HopperRoutes] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,11 +541,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.uses_hopper_path:
+            if pre_expert_norm is not None:
+                hidden_states = self.normalize_input(hidden_states, pre_expert_norm)
+            expert_outputs, local_topk_ids = self._hopper_expert_outputs(
+                hidden_states, topk_scores, topk_ids, prepared_routes
+            )
+        else:
+            if pre_expert_norm is not None:
+                hidden_states = pre_expert_norm(hidden_states)
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -644,6 +656,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        prepared_routes: Optional[HopperRoutes] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +665,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                prepared_routes=prepared_routes,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

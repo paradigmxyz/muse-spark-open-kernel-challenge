@@ -25,6 +25,14 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
+def get_prompt_lookup_verify_tokens() -> int:
+    """Widest verify window of a DFLASH prompt-lookup chain (0: off): what a
+    request may commit, and so must have allocated, in one decode step."""
+    from sglang.srt.speculative.prompt_lookup import lookup_max_tokens
+
+    return lookup_max_tokens()
+
+
 def get_alloc_len_per_decode() -> int:
     """KV length one request may allocate in a single decode step.
 
@@ -39,6 +47,8 @@ def get_alloc_len_per_decode() -> int:
     spec_steps = spec.speculative_num_steps or 1
     spec_topk = spec.speculative_eagle_topk or 1
     spec_tokens = max_speculative_num_draft_tokens()
+    if get_prompt_lookup_verify_tokens():
+        spec_tokens = max(spec_tokens, get_prompt_lookup_verify_tokens())
     page_size = get_alloc_page_size()
 
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -109,7 +119,7 @@ def get_req_to_token_extra_context_len() -> int:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
-        if page_size > 1 or spec_algo.is_uno():
+        if page_size > 1 or spec_algo.is_uno() or get_prompt_lookup_verify_tokens():
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)

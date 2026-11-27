@@ -91,7 +91,7 @@ class AttentionBackend(ABC):
     kv_index_translator = None
 
     def get_fused_kv_write_buffers(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self, layer: RadixAttention, forward_batch: ForwardBatch, *, fp8: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
@@ -161,6 +161,10 @@ class AttentionBackend(ABC):
 
     # Opt out only when this backend never reads seq_lens_cpu / seq_lens_sum.
     needs_cpu_seq_lens: bool = True
+
+    # Whether an extend batch may end with the rows of a target-verify batch
+    # (ForwardBatch.verify_ride) that attend as that batch's own forward would.
+    supports_verify_ride: bool = False
 
     # True for backends that preallocate per-seq extend metadata at req-pool
     # size (e.g. triton's kv_indptr): dummy extend batches must then keep

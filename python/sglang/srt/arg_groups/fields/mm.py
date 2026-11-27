@@ -57,6 +57,13 @@ class Mm(msgspec.Struct):
     enable_prefix_mm_cache: A[
         bool, "Enable prefix multimodal cache. Currently only supports mm-only."
     ] = False
+    mm_skip_unread_text_embeds: A[
+        bool,
+        "A language-model-only multimodal checkpoint (Muse Spark) leaves a text "
+        "prefill's token embedding to the model body instead of also computing "
+        "it in the multimodal wrapper, where no input_embeds buffer reads it. "
+        "The same bits.",
+    ] = False
     mm_enable_dp_encoder: A[
         Optional[bool],
         Arg(

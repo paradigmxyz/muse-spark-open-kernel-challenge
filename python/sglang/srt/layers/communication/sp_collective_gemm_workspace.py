@@ -11,6 +11,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.communication.sp_collective_gemm import _TILE_M, _TILE_N
+from sglang.srt.layers.communication.sp_peer_buffer import (
+    allocate_peer_buffer,
+    peer_buffer_transport,
+)
 
 _workspaces = {}
 
@@ -27,24 +31,28 @@ class SPCollectiveGemmWorkspace:
         row_align=_TILE_M,
         flag_tile_mn=(_TILE_M, _TILE_N),
     ):
-        import cutlass.torch as cutlass_torch
-        import torch.distributed._symmetric_memory as symm_mem
-
         # Power of two >= row_align, so capacity stays a whole number of M tiles.
         self.capacity = max(row_align, 1 << (rows - 1).bit_length())
         self.world = dist.get_world_size(group)
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self.storage = symm_mem.empty(
-            (self.capacity, width), dtype=dtype, device=device
-        )
-        self.handle = symm_mem.rendezvous(self.storage, group)
         if kind == "ag":
+            self.handle = allocate_peer_buffer(
+                (self.capacity, width), dtype, device, group
+            )
+            self.storage = self.handle.storage
             self.gathered = torch.empty(
                 (self.capacity * self.world, width), dtype=dtype, device=device
             )
             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
             self.copy_stream = torch.cuda.Stream(device=device)
         else:
+            import cutlass.torch as cutlass_torch
+            import torch.distributed._symmetric_memory as symm_mem
+
+            self.storage = symm_mem.empty(
+                (self.capacity, width), dtype=dtype, device=device
+            )
+            self.handle = symm_mem.rendezvous(self.storage, group)
             if not self.handle.multicast_ptr:
                 raise RuntimeError(
                     "CUTLASS GEMM-RS requires NVSwitch multicast mapping"
@@ -77,7 +85,11 @@ def sp_collective_gemm_workspace(
 ):
     key = (kind, group, width, x.dtype, x.device)
     ws = _workspaces.get(key)
-    if ws is None or rows > ws.capacity:
+    if (
+        ws is None
+        or rows > ws.capacity
+        or (kind == "ag" and ws.handle.transport != peer_buffer_transport())
+    ):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up CUTLASS SP workspace before CUDA graph capture")
         if ws is not None:

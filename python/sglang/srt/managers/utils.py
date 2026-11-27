@@ -107,6 +107,9 @@ class GenerationBatchResult:
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
+    # (batch, result) of the decode batch whose verify rode this prefill forward.
+    verify_ride_result: Optional[tuple] = None
+
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
