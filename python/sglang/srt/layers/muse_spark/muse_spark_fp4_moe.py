@@ -34,6 +34,10 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark.muse_spark_pf_experts import (
+    PfExperts,
+    log_pf_status_once,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -51,6 +55,30 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+def _marlin_block_size_m(num_tokens: int, topk: int, global_num_experts: int) -> int:
+    """Rows of a Marlin block: the smallest candidate that holds the routes one
+    expert expects.
+
+    A block is one pass over one expert's weights and is computed whole, padding
+    included. Only the routes to this rank's experts are computed, so an expert
+    expects num_tokens * topk / global_num_experts of them. Dividing by the local
+    expert count instead overstates that by the EP size and pads every block with
+    rows that are never used: at 256 tokens under EP8, 64-row blocks for 8 routes.
+
+    Routing is skewed, and a popular expert that overflows its block costs another
+    pass over its weights, while a 16-row block costs no more than an 8-row one
+    once several experts are streamed at a time. So a block has at least 16 rows,
+    except up to 8 tokens, where no expert can get more routes than 8 rows hold.
+    """
+    routes_per_expert = num_tokens * topk / global_num_experts
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if routes_per_expert / block_size_m < 0.9:
+            break
+    if num_tokens > 8:
+        block_size_m = max(block_size_m, 16)
+    return block_size_m
 
 
 def _resolve_moe_runner_backend():
@@ -96,6 +124,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        pre_expert_norm_eps: Optional[float] = None,
     ) -> None:
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
@@ -128,6 +157,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # The parent block owns the pre-expert norm; None means unknown.
+        self.pre_expert_norm_eps = pre_expert_norm_eps
+        # Assigned by the parent block right after construction.
+        self.post_expert_norm: Optional[nn.Module] = None
+        # Set at weight processing when pf runs this layer's experts on Hopper.
+        self.pf_experts: Optional[PfExperts] = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -407,9 +442,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(
+            num_tokens, topk, self.global_num_experts
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -646,6 +681,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            log_pf_status_once(num_tokens=hidden_states.shape[0])
+            if self.pf_experts is not None:
+                return self.pf_experts.forward(
+                    hidden_states,
+                    topk_scores=topk_scores,
+                    topk_ids=topk_ids,
+                    pre_expert_norm=pre_expert_norm,
+                    post_expert_norm=post_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

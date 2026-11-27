@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.muse_spark.muse_spark_pf_experts import pack_layer
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -125,18 +126,30 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        pf_experts = pack_layer(layer)
+        if pf_experts is not None:
+            layer.pf_experts = pf_experts
+            self._drop_native_params(layer)
+            # Hand the pack's temporaries back. The native tensors stay referenced
+            # by the loader until this hook returns; the next layer's pack releases
+            # them before it allocates (their sizes are not pf's).
+            torch.cuda.empty_cache()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
+        self._drop_native_params(layer)
+        return result
+
+    def _drop_native_params(self, layer) -> None:
         for _, native in self._MARLIN_PARAM_ALIASES:
             if native in layer._parameters:
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
-        return result
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

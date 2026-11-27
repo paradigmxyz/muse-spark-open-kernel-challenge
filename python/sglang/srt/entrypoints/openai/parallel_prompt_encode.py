@@ -25,22 +25,29 @@ added tokens, pre-tokenizers that treat the first piece of a sequence
 differently (Metaspace), split_special_tokens, and truncation or padding left
 enabled on the backend.
 
+The ids of the pieces are cached per tokenizer, so text that recurs across
+requests, like the system prompt, the tool list and earlier turns, is encoded
+once. A rendered prompt is cut at a fixed piece size for this: every cut then
+depends only on the text before it, and a prompt that extends an earlier one
+(the next turn of a conversation) reuses all of its pieces but the last.
+
 ``encode_prompt_segments`` serves renderers that hand over the prompt as
 segments with their special tokens on their own. Those are the cut points, so
-the prompt is not scanned and no length threshold applies, and the ids of the
-text between them are cached per tokenizer: text that recurs across requests,
-like the system prompt, the tool list and earlier turns, is encoded once.
+the prompt is not scanned and no length threshold applies.
+
+``encode_prompt_text`` serves a prompt that reaches the tokenizer manager as
+text, where the tokenizer's own special tokens are wanted: they are a fixed
+prefix and suffix around the ids of the text, which come from the same cache.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
 import json
 import logging
-import os
 import re
 import threading
-import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -52,10 +59,18 @@ logger = logging.getLogger(__name__)
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
+# Piece size of a rendered prompt in the cache. Fixed, unlike the split for one
+# encode_batch, so that prompts sharing a prefix share its pieces.
+_CACHE_PIECE_CHARS = 4096
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# Ids are kept as 4-byte arrays: 2^23 of them take the 32 MB that tuples of 2^20
+# ids did, and hold tens of long conversations, rendered and decoded.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
+_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 64
+# The cached texts are the keys: bound them too, for text that is long for its
+# tokens (runs of whitespace) and would hold far more memory than its ids.
+_SEGMENT_CACHE_MAX_CHARS = 8 * _SEGMENT_CACHE_MAX_TOKENS
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -87,10 +102,6 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
-# None: not yet checked; False: encode_batch consumed only one CPU (rayon
-# disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
-_parallel_pid = os.getpid()
-_parallel_ok = None
 
 
 def _pre_tokenizer_safe(cfg):
@@ -234,11 +245,15 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
-def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
-    """Split text into at most ~max_chunks pieces at added-token ends and, if
-    intra is given, at its matches strictly inside the gaps between them."""
+def split_prompt(
+    text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS, piece_chars=None
+):
+    """Split text at added-token ends and, if intra is given, at its matches
+    strictly inside the gaps between them: into at most ~max_chunks pieces, or
+    into pieces of about piece_chars when that is given. With piece_chars every
+    cut depends only on the text before it and the character after it."""
     n = len(text)
-    target = max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
+    target = piece_chars or max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
     chunks, start, pos = [], 0, 0
     for s, e in _added_spans(text, pattern, npattern) + [(n, n)]:
         # Gap [pos, s): both characters around an intra cut must lie in it.
@@ -258,52 +273,42 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
 
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
-    pid = os.getpid()
-    if pid != _parallel_pid:
-        _parallel_pid = pid
-        _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
     ):
         return tokenizer.encode(text, **encode_kwargs)
-    plan = _plan_for(tokenizer)
-    if plan is None:
+    encoder = _segment_encoder_for(tokenizer)
+    if encoder is None or not encoder.usable(encode_kwargs):
         return tokenizer.encode(text, **encode_kwargs)
-    backend, specials_added, pattern, npattern, intra = plan
-    if encode_kwargs.get("add_special_tokens", True) and specials_added:
-        return tokenizer.encode(text, **encode_kwargs)
-    if (
-        backend.truncation is not None
-        or backend.padding is not None
-        or backend.encode_special_tokens
-    ):
-        return tokenizer.encode(text, **encode_kwargs)
-    chunks = split_prompt(text, pattern, npattern, intra)
-    if len(chunks) < 2:
-        return tokenizer.encode(text, **encode_kwargs)
+    # Worth it even where encode_batch runs serially (TOKENIZERS_PARALLELISM off,
+    # or a fork after the pool was used): only the uncached pieces are encoded.
+    return encoder.encode_text(text)
 
-    check = _parallel_ok is None
-    if check:
-        w0, c0 = time.perf_counter(), time.process_time()
-    encodings = backend.encode_batch(chunks, add_special_tokens=False)
-    if check:
-        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-        # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
-        # 1.5 leaves headroom for scheduler and measurement noise.
-        _parallel_ok = not (wall > 0.005 and cpu < 1.5 * wall)
-        if not _parallel_ok:
-            logger.warning(
-                "parallel_prompt_encode: tokenizers encode_batch runs serially in "
-                "this process (TOKENIZERS_PARALLELISM off or process forked after "
-                "tokenizers used its pool); using the original encode."
-            )
-    return list(chain.from_iterable(e.ids for e in encodings))
+
+def _special_wrap(backend, specials_added):
+    """The ids the post-processor puts before and after a sequence, as
+    ``(prefix, suffix)``, or None if two probes do not agree on them. A plan only
+    admits post-processors that keep the sequence's own ids, so the specials are
+    the same for every text."""
+    if not specials_added:
+        return (), ()
+    wraps = None
+    for probe in ("a", "b c\n"):
+        bare = backend.encode(probe, add_special_tokens=False).ids
+        full = backend.encode(probe, add_special_tokens=True).ids
+        if len(full) != len(bare) + specials_added:
+            return None
+        found = {
+            (tuple(full[:i]), tuple(full[i + len(bare) :]))
+            for i in range(specials_added + 1)
+            if full[i : i + len(bare)] == bare
+        }
+        wraps = found if wraps is None else wraps & found
+    return next(iter(wraps)) if len(wraps) == 1 else None
 
 
 def _cuts_at(token, added_tokens):
@@ -336,6 +341,17 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.cached_chars = 0
+        self.special_wrap = _special_wrap(self.backend, self.specials_added)
+
+    def usable(self, encode_kwargs):
+        """Whether piecewise encoding equals ``tokenizer.encode`` right now."""
+        return not (
+            (encode_kwargs.get("add_special_tokens", True) and self.specials_added)
+            or self.backend.truncation is not None
+            or self.backend.padding is not None
+            or self.backend.encode_special_tokens
+        )
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -361,7 +377,18 @@ class _SegmentEncoder:
                 run.append(segment)
         if run:
             layout.append("".join(run))
+        return self._ids(layout)
 
+    def encode_text(self, text):
+        """Ids of a rendered prompt, piece by piece through the cache."""
+        pieces = split_prompt(
+            text, self.pattern, self.npattern, self.intra, piece_chars=_CACHE_PIECE_CHARS
+        )
+        return self._ids(pieces, split=False)
+
+    def _ids(self, layout, split=True):
+        """Ids of a layout of texts (through the cache) and single token ids.
+        Long uncached texts are split for encode_batch unless they are pieces already."""
         texts = [item for item in layout if isinstance(item, str)]
         known = {}
         with self.lock:
@@ -372,7 +399,7 @@ class _SegmentEncoder:
                     known[text] = ids
         missing = list(dict.fromkeys(text for text in texts if text not in known))
         if missing:
-            known.update(self._encode(missing))
+            known.update(self._encode(missing, split))
 
         ids = []
         for item in layout:
@@ -382,13 +409,13 @@ class _SegmentEncoder:
                 ids.append(item)
         return ids
 
-    def _encode(self, texts):
+    def _encode(self, texts, split):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         chunks, counts = [], []
         for text in texts:
             pieces = (
                 split_prompt(text, self.pattern, self.npattern, self.intra)
-                if len(text) >= min_chars
+                if split and len(text) >= min_chars
                 else [text]
             )
             chunks.extend(pieces)
@@ -396,8 +423,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -409,8 +437,14 @@ class _SegmentEncoder:
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                    self.cached_chars += len(text)
+            while (
+                self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS
+                or self.cached_chars > _SEGMENT_CACHE_MAX_CHARS
+            ):
+                evicted_text, evicted_ids = self.cache.popitem(last=False)
+                self.cached_tokens -= len(evicted_ids)
+                self.cached_chars -= len(evicted_text)
         return encoded
 
 
@@ -436,12 +470,36 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         set(encode_kwargs) - {"add_special_tokens"}
     ):
         encoder = _segment_encoder_for(tokenizer)
-    if (
-        encoder is None
-        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
-        or encoder.backend.truncation is not None
-        or encoder.backend.padding is not None
-        or encoder.backend.encode_special_tokens
-    ):
+    if encoder is None or not encoder.usable(encode_kwargs):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_prompt_text(tokenizer, text):
+    """The ids of ``tokenizer(text)`` for a long prompt, special tokens included,
+    or None where the piece cache does not apply and the caller should encode as
+    it did before."""
+    if (
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        or not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return None
+    encoder = _segment_encoder_for(tokenizer)
+    if (
+        encoder is None
+        or encoder.special_wrap is None
+        or not encoder.usable({"add_special_tokens": False})
+        # A plan vouches for encode(); the caller replaces __call__.
+        or "__call__" in vars(tokenizer)
+        or type(tokenizer).__call__ is not _base_tokenizer_call()
+    ):
+        return None
+    prefix, suffix = encoder.special_wrap
+    return [*prefix, *encoder.encode_text(text), *suffix]
+
+
+def _base_tokenizer_call():
+    from transformers import PreTrainedTokenizerBase
+
+    return PreTrainedTokenizerBase.__call__
