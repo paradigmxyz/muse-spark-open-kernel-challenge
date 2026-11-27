@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark_sm90 import sm90_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -1786,11 +1787,8 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                fa_args = dict(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
@@ -1805,6 +1803,34 @@ class FlashAttentionBackend(AttentionBackend):
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+                result = None
+                if (
+                    sm90_active()
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not (
+                        is_swa_layer or use_local_attn or use_cascade_attn or return_lse
+                    )
+                    and self.page_size == 1
+                    and not layer.is_cross_attention
+                ):
+                    from sglang.srt.layers.muse_spark_sm90.attention import full_prefill
+
+                    result = full_prefill(
+                        flash_attn_with_kvcache,
+                        layer,
+                        metadata,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        fa_args,
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        **fa_args,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sglang.srt.arg_groups import model_override_base
@@ -315,6 +316,9 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.enable_tf32_matmul is None:
         overrides["enable_tf32_matmul"] = True
         logger.info("Enable TF32 matmul by default for Muse Spark")
+    # The SM90 path repacks the experts at load; expandable segments return the freed originals.
+    if get_platform().is_sm90:
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"

@@ -26,6 +26,7 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import xpu_moe_ld_padding_elems
+from sglang.srt.layers.muse_spark_sm90 import sm90_active
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -534,6 +535,12 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if sm90_active():
+            from sglang.srt.layers.muse_spark_sm90.moe import strip_maybe_apply
+
+            out = strip_maybe_apply(layer, x, bias)
+            if out is not None:
+                return out
         return F.linear(x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
@@ -575,6 +582,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if sm90_active():
+            from sglang.srt.layers.muse_spark_sm90.moe import strip_maybe_apply
+
+            out = strip_maybe_apply(layer, x, bias)
+            if out is not None:
+                return out
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

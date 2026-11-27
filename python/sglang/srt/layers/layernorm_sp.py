@@ -214,6 +214,12 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    if getattr(linear, "_sp_sm90", False) and bias is None:
+        from sglang.srt.layers.muse_spark_sm90.moe import sp_all_gather_matmul
+
+        out = sp_all_gather_matmul(linear, input_parallel)
+        if out is not None:
+            return out[:num_tokens]
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -256,6 +262,12 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    if getattr(linear, "_sp_sm90", False) and bias is None:
+        from sglang.srt.layers.muse_spark_sm90.moe import sp_matmul_reduce_scatter
+
+        out = sp_matmul_reduce_scatter(linear, x)
+        if out is not None:
+            return out
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (

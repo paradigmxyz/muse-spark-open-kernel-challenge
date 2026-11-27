@@ -112,6 +112,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
+    ForwardMode,
     PPProxyTensors,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -1892,6 +1893,15 @@ class ModelRunner:
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
                 no_copy_to_cpu=no_copy_to_cpu,
             )
+
+        if not self.is_draft_worker and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            from sglang.srt.layers.muse_spark_sm90 import placement
+
+            if placement.ACTIVE is not None:
+                placement.ACTIVE.after_extend(forward_batch.extend_num_tokens or 0)
 
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
