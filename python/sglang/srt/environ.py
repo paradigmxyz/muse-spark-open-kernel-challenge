@@ -2026,6 +2026,15 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On Hopper with the Marlin MoE backend, run decode / verify-sized batches through
+    # the small-batch NVFP4 kernel (kernels/ops/moe/nvfp4_marlin_moe_small_batch.py).
+    SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_MOE = EnvBool(True)
+    # With the Marlin MoE backend, let prefill-sized batches run BF16-dequantized experts
+    # where a load-time measurement finds them faster than Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_BF16_PREFILL_MOE = EnvBool(True)
+    # With the Marlin MoE backend, let humming's NVFP4 kernels serve the experts where a
+    # load-time check finds them matching Marlin and faster (needs the humming package).
+    SGLANG_ENABLE_MUSE_SPARK_HUMMING_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
