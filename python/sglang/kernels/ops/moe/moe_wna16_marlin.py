@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    nvfp4_prescatter: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -32,9 +33,12 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    # The pre-scatter build differs only in how it decodes bf16 NVFP4 words, and is used only for those.
+    marker = ("nvfp4_prescatter",) if nvfp4_prescatter else ()
     return load_jit(
         "moe_wna16_marlin",
         *args,
+        *marker,
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
         cuda_wrappers=[
             (
@@ -42,6 +46,22 @@ def _jit_moe_wna16_marlin_module(
                 f"moe_wna16_marlin_gemm<{args}>",
             )
         ],
+        extra_cuda_cflags=["-DSGLANG_MARLIN_NVFP4_PRESCATTER"] if nvfp4_prescatter else None,
+    )
+
+
+def _nvfp4_prescattered(a: torch.Tensor, b_q_type: ScalarType, group_size: int) -> bool:
+    """Whether these weights went through the NVFP4 MoE bit pre-scatter (marlin_utils_fp4.py), which applies to
+    bf16 NVFP4 (E2M1 values, group 16, E4M3 scales) whenever SGLANG_ENABLE_MARLIN_NVFP4_MOE_PRESCATTER is on."""
+    from sgl_kernel.scalar_type import scalar_types
+
+    from sglang.srt.environ import envs
+
+    return (
+        a.dtype == torch.bfloat16
+        and b_q_type.id == scalar_types.float4_e2m1f.id
+        and group_size == 16
+        and envs.SGLANG_ENABLE_MARLIN_NVFP4_MOE_PRESCATTER.get()
     )
 
 
@@ -171,6 +191,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        _nvfp4_prescattered(a, b_q_type, group_size),
     )
     module.moe_wna16_marlin_gemm(
         a,

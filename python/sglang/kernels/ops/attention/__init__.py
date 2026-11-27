@@ -558,3 +558,15 @@ register_kernel(
         ),
     )
 )
+
+# Muse Spark's whole TARGET_VERIFY attention block on H200 (q/k norm and RoPE, the FP8 K/V cache write, paged
+# attention over the FP8 cache, the output norm and gate) in one cooperative kernel; MuseSpark1xAttention selects it
+# for FA3 verify steps with 8 draft tokens.
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:muse_spark_verify_attention",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}),
+    )
+)

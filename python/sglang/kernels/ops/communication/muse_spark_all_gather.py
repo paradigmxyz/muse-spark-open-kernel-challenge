@@ -47,6 +47,18 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def projection_sharding_arch(device) -> bool:
+    """Devices where a replicated projection is sharded beyond SMALL_PROJECTION_MAX_TOKENS tokens: SM10.3, and SM90
+    (H200: the replicated pooler/unpooler read 67 MB per layer per rank, a TP8 slice 8.4 MB) unless
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_PROJECTION_SHARDING is off."""
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return True
+    from sglang.srt.environ import envs
+
+    return capability == (9, 0) and envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_PROJECTION_SHARDING.get()
+
+
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
@@ -72,7 +84,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_sharding_arch(x.device)
             )
         )
         and weight.shape[1] == k

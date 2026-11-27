@@ -350,3 +350,15 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+# Muse Spark's NVFP4 routed experts at decode / speculative-verify sizes (up to 256 tokens) on H200: both expert
+# GEMMs, SiLU, the post-expert norm and the routing-weighted sum in one cooperative kernel, reading the layer's
+# Marlin weights (MuseSpark1xFp4Experts._forward_marlin selects it).
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_moe_small",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_moe_small:muse_spark_nvfp4_moe_small",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}),
+    )
+)

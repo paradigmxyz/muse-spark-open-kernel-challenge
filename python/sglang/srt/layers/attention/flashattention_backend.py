@@ -35,7 +35,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
@@ -1404,6 +1404,98 @@ class FlashAttentionBackend(AttentionBackend):
                 layer.v_head_dim,
             )
         return key_cache, value_cache
+
+    def _fused_verify_supported(self) -> bool:
+        """The backend-level conditions of get_fused_verify_kv_inputs, fixed for the backend's lifetime."""
+        ok = getattr(self, "_fused_verify_ok", None)
+        if ok is None:
+            pool = self.token_to_kv_pool
+            if self.use_sliding_window_kv_pool:
+                pools = (pool.full_kv_pool, pool.swa_kv_pool) if type(pool) is SWAKVPool else ()
+            else:
+                pools = (pool,)
+            ok = (
+                self.fa_impl_ver == 3
+                and not self.use_mla
+                and not self.is_encoder_decoder
+                and self.topk <= 1
+                and self.page_size == 1
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+                and not self.kv_cache_is_mxfp8
+                and not self.fa_skip_kv_cache
+                and self.local_attn_builder is None
+                and not self.kv_index_translator.is_translating
+                and self._kv_shard_pool is None
+                and not self.is_prefill_aware_swa
+                and len(pools) > 0
+                # plain row-major (NHD) FP8 rows, written as store_cache writes them
+                and all(
+                    type(p) is MHATokenToKVPool
+                    and p.dtype == torch.float8_e4m3fn
+                    and not p.is_quantized_kv_cache
+                    and not getattr(p, "use_hnd", False)
+                    and getattr(p, "kv_cache_layout", "nhd") == "nhd"
+                    for p in pools
+                )
+            )
+            self._fused_verify_ok = ok
+        return ok
+
+    def get_fused_verify_kv_inputs(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[tuple]:
+        """For a model that runs a layer's whole TARGET_VERIFY attention block (including the K/V cache write) in one
+        kernel (Muse Spark): (k_cache, v_cache, page_table, cache_seqlens, write_loc) exactly as forward_extend would
+        write and read them, or None whenever forward_extend would take a path such a kernel does not reproduce (the
+        caller then runs the stock path, which this leaves untouched).
+
+        k_cache / v_cache: the layer's FP8 [slots, heads, head_dim] buffers (the SWA sub-pool on sliding layers),
+        through get_key_buffer / get_value_buffer, which keep HiCache's per-layer wait. page_table / cache_seqlens:
+        forward_metadata's (swa_page_table on sliding layers with the SWA pool); under a CUDA graph these are the
+        static buffers refilled before every replay. Only entries in [first window key, cache_seqlens - draft tokens)
+        are valid. write_loc: out_cache_loc, or swa_out_cache_loc on sliding layers with the SWA pool, as
+        set_kv_buffer resolves KVWriteLoc.
+        """
+        md = self.forward_metadata
+        if (
+            not self._fused_verify_supported()
+            or md is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or md.swa_spec_metadata is not None
+            or md.local_attn_metadata is not None
+            or md.max_seq_len_q != self.speculative_num_draft_tokens
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.logit_cap
+            or layer.is_cross_attention
+            or layer.attn_type != AttentionType.DECODER
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or getattr(forward_batch, "_attn_output", None) is not None
+        ):
+            return None
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        if self.use_sliding_window_kv_pool:
+            if self.token_to_kv_pool.layers_mapping[layer.layer_id][1] != is_swa_layer:
+                return None
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            if md.swa_page_table is None or md.swa_out_cache_loc is None:
+                return None
+            page_table, write_loc = md.swa_page_table, md.swa_out_cache_loc
+        else:
+            page_table, write_loc = md.page_table, forward_batch.out_cache_loc
+        pool = self.token_to_kv_pool
+        return (
+            pool.get_key_buffer(layer.layer_id),
+            pool.get_value_buffer(layer.layer_id),
+            page_table,
+            md.cache_seqlens_int32,
+            write_loc,
+        )
 
     def prepare_paged_mha_query(
         self,
