@@ -27,6 +27,10 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
+from sglang.srt.layers.muse_spark.muse_spark_fusions import (
+    enable_fused_expert_ids,
+    map_local_expert_ids,
+)
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
 
 logger = logging.getLogger(__name__)
@@ -126,6 +130,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        # Global -> local expert ids, set by enable_fused_expert_ids.
+        self._local_expert_map: Optional[torch.Tensor] = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -503,6 +509,34 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(hidden_states.dtype)
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Local expert per route, -1 for the routes of other ranks' experts."""
+        if self._local_expert_map is not None:
+            return map_local_expert_ids(topk_ids, self._local_expert_map)
+        offset = self.local_expert_offset
+        local_topk_ids = torch.where(
+            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+            topk_ids - offset,
+            -1,
+        )
+        return local_topk_ids.to(torch.int32).contiguous()
+
+    def enable_fused_expert_ids(self) -> None:
+        """Map routes with one gather if it matches the Triton path's mapping."""
+        self._local_expert_map = None
+        if not self.use_triton:
+            return
+        device = self.gate_up_proj.device
+        offset, count = self.local_expert_offset, self.num_local_experts
+        expert_map = torch.full(
+            (self.num_experts,), -1, dtype=torch.int32, device=device
+        )
+        expert_map[offset : offset + count] = torch.arange(
+            count, dtype=torch.int32, device=device
+        )
+        if enable_fused_expert_ids("BF16", self, expert_map, self._local_topk_ids):
+            self._local_expert_map = expert_map
+
     def _forward_triton(
         self,
         hidden_states: torch.Tensor,
@@ -513,14 +547,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
-
+        local_topk_ids = self._local_topk_ids(topk_ids)
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,

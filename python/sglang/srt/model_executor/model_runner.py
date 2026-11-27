@@ -1081,6 +1081,12 @@ class ModelRunner:
                 self.memory_pool_config.max_running_requests = (
                     resize.capped_max_running_requests
                 )
+        summary = getattr(self.model, "log_post_capture_summary", None)
+        if summary is not None:
+            try:
+                summary()
+            except Exception:
+                logger.warning("Post-capture model summary failed.", exc_info=True)
 
     def post_capture_elastic_ep_recover(self):
         join_process_groups()

@@ -683,6 +683,10 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Split the unquantized `fc` over its output features across TP (see
+    # _build_context_fc); `_fc_tp_sharded` records whether it was split.
+    shard_context_fc = False
+    _fc_tp_sharded = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -769,8 +773,8 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+            self.fc = self._build_context_fc(
+                self.num_context_features * hidden_size, hidden_size
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -803,6 +807,41 @@ class DFlashDraftModel(nn.Module):
                 ),
             )
 
+    def _build_context_fc(self, in_features: int, out_features: int) -> nn.Module:
+        """Build the unquantized context projection.
+
+        Every TP rank projects the same target rows, so with `shard_context_fc`
+        each rank keeps only its slice of the output features: it computes those
+        columns with the same unquantized GEMM as the replicated layer, and
+        project_target_hidden all-gathers the slices. No value is reduced across
+        ranks. Attention DP and context parallelism give the draft its own row
+        layout, so they keep the replicated layer, as does any setup in which the
+        TP group cannot be resolved here.
+        """
+        try:
+            parallel = get_parallel()
+            tp_size = int(parallel.tp_size)
+            shard = (
+                self.shard_context_fc
+                and tp_size > 1
+                and out_features % tp_size == 0
+                and not parallel.attn_dp_enabled
+                and int(parallel.attn_cp_size) == 1
+            )
+        except (AttributeError, RuntimeError, ValueError):
+            shard = False
+        if shard:
+            fc = ColumnParallelLinear(
+                in_features, out_features, bias=False, quant_config=None, prefix="fc"
+            )
+            group = fc.tp_group
+            if hasattr(group, "all_gather") and group.world_size == tp_size:
+                self._fc_tp_sharded = True
+                if group.rank_in_group == 0:
+                    logger.info("DFLASH context fc column-parallel over tp=%d", tp_size)
+                return fc
+        return nn.Linear(in_features, out_features, bias=False)
+
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
 
@@ -829,7 +868,8 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        fc = self.fc
+        expected = int(fc.in_features if isinstance(fc, nn.Linear) else fc.input_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,9 +879,18 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._fc_tp_sharded:
+            # This rank's output columns (plain F.linear under the default BF16
+            # GEMM backend), then a concatenating all-gather over the group the
+            # weight was split on. Calling the quant method skips the layer's
+            # sequence-parallel input gather: the rows here are already whole.
+            projected = fc.tp_group.all_gather(
+                fc.quant_method.apply(fc, target_hidden, None), dim=-1
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +1010,12 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        # A column-parallel fc loads its rows from the full weight.
+                        expected_shape = (
+                            (int(self.fc.output_size), int(self.fc.input_size))
+                            if self._fc_tp_sharded and param is self.fc.weight
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1263,6 +1317,8 @@ class CandidateSelector(nn.Module):
 
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+
+    shard_context_fc = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
