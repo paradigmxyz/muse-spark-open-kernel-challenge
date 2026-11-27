@@ -125,6 +125,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # okc: our kernel's single weight layout replaces Marlin's when every check passes (layers/okc_moe.py)
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_OKC_MOE.get():
+            from sglang.srt.layers import okc_moe
+
+            if okc_moe.prepare_layer(layer):
+                return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

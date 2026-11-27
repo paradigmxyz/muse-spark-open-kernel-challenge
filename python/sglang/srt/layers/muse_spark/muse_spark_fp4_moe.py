@@ -538,6 +538,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if getattr(self, "_okc_moe", None) is not None:   # okc: our kernel, set up at load (layers/okc_moe.py)
+            from sglang.srt.layers import okc_moe
+
+            return okc_moe.forward(self, hidden_states, topk_scores, topk_ids, post_expert_norm)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

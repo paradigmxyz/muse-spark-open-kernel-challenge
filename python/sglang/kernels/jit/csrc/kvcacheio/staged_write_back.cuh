@@ -2,8 +2,12 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#ifndef USE_ROCM
+#include <cuda.h>  // CUpointer_attribute for host_registration_range (CUDA builds only)
+#endif
 #include <dlfcn.h>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace sglang {
@@ -61,6 +65,39 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// okc (team prasincs): the host range [start, end) of the pinned registration that holds ptr, from the driver's
+// pointer-range attributes (reached through the runtime, so nothing new to link); {0, 0} when unknown. The host pools
+// register in chunks (pool_host/common.py _cuda_host_register), so one copy must not run past a chunk's end.
+inline std::pair<uintptr_t, uintptr_t> host_registration_range(const void* ptr) {
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12050
+  using GetAttrsFn = CUresult (*)(unsigned int, CUpointer_attribute*, void**, CUdeviceptr);
+  static const GetAttrsFn get_attrs = []() -> GetAttrsFn {
+    void* fn = nullptr;
+    cudaDriverEntryPointQueryResult status;
+    if (cudaGetDriverEntryPointByVersion("cuPointerGetAttributes", &fn, 12000, cudaEnableDefault, &status) !=
+            cudaSuccess ||
+        status != cudaDriverEntryPointSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
+    }
+    return reinterpret_cast<GetAttrsFn>(fn);
+  }();
+  if (get_attrs == nullptr) return {0, 0};
+  CUdeviceptr start = 0;
+  size_t size = 0;
+  CUpointer_attribute attrs[] = {CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, CU_POINTER_ATTRIBUTE_RANGE_SIZE};
+  void* values[] = {&start, &size};
+  const auto addr = reinterpret_cast<CUdeviceptr>(ptr);
+  if (get_attrs(2, attrs, values, addr) != CUDA_SUCCESS || size == 0 || addr < start || addr - start >= size) {
+    return {0, 0};
+  }
+  return {static_cast<uintptr_t>(start), static_cast<uintptr_t>(start + size)};
+#else
+  (void)ptr;
+  return {0, 0};
+#endif
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,12 +118,33 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // okc (team prasincs): one copy per run of pages whose destination slots follow each other. The staging source is
+    // contiguous in page order, so a run is one span on both sides; with one-token pages (Muse Spark) this replaces
+    // thousands of per-page calls per chunk. Same bytes, same stream order; a run stops at a gap, a repeated or
+    // descending slot, and the end of the destination's pinned registration. Idea credit: AutoclickerI,
+    // muse-spark-open-kernels (Apache-2.0).
+    uintptr_t reg_start = 0, reg_end = 0;
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      const auto dst_addr = reinterpret_cast<uintptr_t>(dst_ptr);
+      if (dst_addr < reg_start || dst_addr + dst_page_bytes > reg_end) {
+        const auto range = host_registration_range(dst_ptr);
+        const bool known = range.first <= dst_addr && dst_addr < range.second;
+        reg_start = known ? range.first : 0;
+        reg_end = known ? range.second : 0;
+      }
+      int64_t page_end = page_offset + 1;
+      while (page_end < num_pages &&
+             dst_indices_ptr[page_end * page_size] == dst_indices_ptr[(page_end - 1) * page_size] + page_size &&
+             dst_addr + static_cast<uintptr_t>(page_end - page_offset + 1) * dst_page_bytes <= reg_end) {
+        ++page_end;
+      }
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, static_cast<size_t>(page_end - page_offset) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      page_offset = page_end;
     }
   }
 }

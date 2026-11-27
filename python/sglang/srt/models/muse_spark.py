@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import re
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -47,7 +48,8 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, okc_ep_swaps
+from sglang.srt.layers.attention import okc_att7
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -366,6 +368,10 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # okc: build the fused verify attention and its workspaces now, before any CUDA-graph capture.
+        self._okc_att = is_cuda() and envs.SGLANG_OKC_ATT.get()
+        if self._okc_att:
+            okc_att7.prepare()
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +416,22 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output = None
+        if self._okc_att:
+            output = okc_att7.try_gated_attention(self, positions, qkv, forward_batch)
+        if output is None:
+            output = self.gated_attention(positions, qkv, forward_batch)
+        output, _ = self.o_proj(output)
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -432,9 +454,7 @@ class MuseSpark1xAttention(nn.Module):
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -610,6 +630,7 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
+        self.sp_okc = False   # okc: Hopper SP experts over NCCL (_forward_sp_okc)
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
@@ -895,6 +916,8 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
+        if self.sp_okc:
+            return self._forward_sp_okc(expert_input, topk_scores, topk_ids)
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
@@ -916,6 +939,29 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+    def _forward_sp_okc(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """okc (team prasincs): SP experts on Hopper. Gather the normed token shards and their routing, run this
+        rank's experts on every token as the replicated path does, then reduce-scatter (sum) the partial outputs
+        back to this rank's shard: the replicated path's all-reduce, split around the pooler and unpooler."""
+        tp_group = get_parallel().tp_group
+        shard = expert_input.shape[0]
+        gathered = []
+        for t in (expert_input, topk_scores, topk_ids):
+            t = t.contiguous()
+            out = t.new_empty((shard * self.tp_size, *t.shape[1:]))
+            tp_group.all_gather_into_tensor(out, t)
+            gathered.append(out)
+        x, scores, ids = gathered
+        partial = self.experts(x, scores, ids, self.experts.post_expert_norm).contiguous()
+        output = partial.new_empty((shard, partial.shape[1]))
+        tp_group.reduce_scatter_tensor(output, partial)
+        return output
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1159,6 +1205,9 @@ class MuseSpark1xModel(nn.Module):
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
         if layernorm_sp.layernorm_sp_enabled():
+            # okc: on Hopper with our experts the participants keep NCCL collectives (CUTLASS's are SM100) and the
+            # MoE gathers its tokens around our experts instead of FlashInfer's A2A.
+            okc_sp = is_cuda() and get_device_capability() == (9, 0) and envs.SGLANG_OKC_MOE.get()
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
@@ -1166,9 +1215,15 @@ class MuseSpark1xModel(nn.Module):
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
+                    if okc_sp:
+                        linear._sp_nccl = True
+                    else:
+                        linear._sp_use_cutlass = True
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
+            if okc_sp:
+                for moe_layer in moe_layers:
+                    moe_layer.sp_okc = True
+            elif moe_layers and not getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False
             ):
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -1373,14 +1428,41 @@ class MuseSparkTextForCausalLM(nn.Module):
         parallel = get_parallel()
         if loaded_weight.shape[0] == self.config.num_local_experts:
             local = loaded_weight.shape[0] // parallel.moe_ep_size
-            start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+            ids = self._okc_placed_experts(name, loaded_weight.shape[0])
+            if ids is not None:
+                loaded_weight = loaded_weight.index_select(0, ids.to(loaded_weight.device))
+            else:
+                start = parallel.moe_ep_rank * local
+                loaded_weight = loaded_weight.narrow(0, start, local)
         if param.shape != loaded_weight.shape:
             raise RuntimeError(
                 f"Expert weight shape mismatch for {name}: "
                 f"parameter={tuple(param.shape)}, checkpoint={tuple(loaded_weight.shape)}"
             )
         param.data.copy_(loaded_weight)
+
+    def _okc_placed_experts(self, name: str, num: int) -> Optional[torch.Tensor]:
+        """This rank's experts of the layer `name` belongs to under okc_ep_swaps, with the layer's global -> local
+        map rewritten to match; None keeps stock's contiguous block (non-NVFP4 layers, no swaps, switch off)."""
+        m = re.search(r"layers\.(\d+)\.mlp\.experts\.", name)
+        if m is None:
+            return None
+        layer_idx = int(m.group(1))
+        mlp = self.model.language_model.layers[layer_idx].mlp
+        experts = getattr(mlp, "experts", None)
+        if not getattr(mlp, "nvfp4_checkpoint", False) or getattr(experts, "_expert_map", None) is None:
+            return None
+        parallel = get_parallel()
+        ids = okc_ep_swaps.local_experts(
+            layer_idx, parallel.moe_ep_rank, parallel.moe_ep_size, num
+        )
+        if ids is not None:
+            emap = experts._expert_map
+            emap.fill_(-1)
+            emap[ids.to(emap.device)] = torch.arange(
+                ids.numel(), dtype=emap.dtype, device=emap.device
+            )
+        return ids
 
     @staticmethod
     def _load_int4_expert_tensor(
