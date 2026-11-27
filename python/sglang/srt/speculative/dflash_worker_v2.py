@@ -17,6 +17,12 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.fused_kv_direct_store import (
+    DirectKVStoreError,
+    _unit_or_absent_scale,
+    get_ready_direct_kv_store,
+    prepare_direct_kv_store_plan,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -596,6 +602,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        self._direct_kv_plan = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -681,6 +688,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+            # The helper predates the pool. Build stable destination metadata
+            # only after allocation, within the draft's own TP scope.
+            self._direct_kv_plan = None
+            helper = self._fused_kv_helper
+            layers = self.draft_model.layers
+            if is_cuda() and helper is not None and all(
+                _unit_or_absent_scale(getattr(layer.self_attn, "v_scale", None))
+                for layer in layers
+            ):
+                self._direct_kv_plan = prepare_direct_kv_store_plan(
+                    self.draft_model_runner.token_to_kv_pool,
+                    tuple(layer.self_attn.attn for layer in layers),
+                    num_kv_heads=helper.num_kv_heads,
+                    head_dim=helper.head_dim,
+                )
 
     def init_attention_backends(self):
         with (
@@ -750,6 +772,23 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+        if self._target_tp_rank == 0 and not getattr(
+            self, "_direct_kv_status_logged", False
+        ):
+            qk_mode = (
+                "block 4 only"
+                if getattr(self.model_runner.attn_backend, "fa_impl_ver", None) == 3
+                else "off"
+            )
+            logger.info(
+                "Serving fast paths after graph initialization: "
+                "DFLASH direct context KV store=%s (eligible updates: 1..256 rows); "
+                "FA3 QK=%s (metadata-gated).",
+                "available" if self._direct_kv_plan is not None else "stock fallback",
+                qk_mode,
+            )
+            self._direct_kv_status_logged = True
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1954,6 +1993,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                             commit_lens=commit_lens,
                         )
                         return
+                    except DirectKVStoreError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "DFLASH fused prefix-direct KV append failed; falling back to the per-layer prefix-direct path: %s",
@@ -1992,6 +2033,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ctx_cache_loc=cache_loc,
                     )
                     return
+                except DirectKVStoreError:
+                    raise
                 except Exception as e:
                     logger.warning(
                         "DFLASH fused KV append-by-loc failed; falling back to sequential path: %s",
@@ -2050,6 +2093,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
+        helper = self._fused_kv_helper
+        layers = self.draft_model.layers
+        prefix_mode = ctx_cache_loc_2d is not None and commit_lens is not None
+        direct_store = None
+        if self._direct_kv_plan is not None and all(
+            _unit_or_absent_scale(getattr(layer.self_attn, "v_scale", None))
+            for layer in layers
+        ):
+            direct_store = get_ready_direct_kv_store(
+                self._direct_kv_plan,
+                token_to_kv_pool,
+                tuple(layer.self_attn.attn for layer in layers),
+                ctx_cache_loc_2d if prefix_mode else ctx_cache_loc,
+                commit_lens if prefix_mode else None,
+                k_norm_weights=helper.k_norm_weights,
+                eps_values=helper.eps_values,
+                rotary_dim=helper.rotary_dim,
+            )
+
         def _write_layer_kv(
             layer_idx: int,
             cache_k: torch.Tensor,
@@ -2080,6 +2142,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            direct_store=direct_store,
         )
 
     def _update_target_mamba_state_after_verify(

@@ -20,6 +20,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
+from sglang.kernels.ops.attention.muse_spark_fused_fa3_qk_norm import (
+    try_fused_fa3_qk_norm,
+)
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
 )
@@ -416,6 +419,13 @@ class MuseSpark1xAttention(nn.Module):
         else:
             q, k, v = qkv.split(split_sizes, dim=-1)
             o_gate = None
+        prepared = try_fused_fa3_qk_norm(self, positions, qkv, forward_batch)
+        if prepared is not None:
+            q, k = prepared
+            output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+            output = self._fused_o_norm_gate(output, o_gate)
+            output, _ = self.o_proj(output)
+            return output
         fuse_rope = self._fused_qk_norm is not None and self.rotary_emb is not None
         kv_store = (
             self._fused_kv_store(forward_batch)
