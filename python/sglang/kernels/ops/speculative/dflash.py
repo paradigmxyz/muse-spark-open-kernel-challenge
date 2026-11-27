@@ -35,17 +35,11 @@ def _dflash_accept_bonus_contig_kernel(
     target_row_ptr = target_top1_ptr + row * target_row_stride
     candidate_tail = tl.load(candidate_row_ptr + cols + 1, mask=draft_mask, other=0)
 
-    accept_len = tl.full((), 0, tl.int32)
-    prefix_live = tl.full((), 1, tl.int32)
-    for col in range(BLOCK_SIZE - 1):
-        in_range = col < (block_size - 1)
-        candidate_id = tl.load(candidate_row_ptr + (col + 1), mask=in_range, other=0)
-        target_id = tl.load(target_row_ptr + col, mask=in_range, other=0)
-        match_i32 = (candidate_id == target_id).to(tl.int32)
-        keep = in_range & (prefix_live != 0) & (match_i32 != 0)
-        accept_len += keep.to(tl.int32)
-        prefix_live = tl.where(in_range, prefix_live & match_i32, prefix_live)
-
+    target = tl.load(target_row_ptr + cols, mask=row_mask, other=0)
+    # The first differing suffix position is the accepted prefix length. If
+    # all suffix tokens match, take the target's final (bonus) position.
+    mismatch = draft_mask & (candidate_tail != target)
+    accept_len = tl.min(tl.where(mismatch, cols, block_size - 1), axis=0)
     commit_len = accept_len + 1
     bonus_id = tl.load(target_row_ptr + accept_len.to(tl.int64))
     new_seq_len = tl.load(prefix_lens_ptr + row * prefix_lens_stride) + commit_len
@@ -151,6 +145,7 @@ def _prepare_dflash_draft_block_contig_kernel(
     block_ids_out_ptr,
     positions_out_ptr,
     cache_loc_out_ptr,
+    verify_tokens_out_ptr,
     bonus_tokens_stride,
     prefix_lens_stride,
     req_pool_indices_stride,
@@ -158,10 +153,12 @@ def _prepare_dflash_draft_block_contig_kernel(
     block_ids_row_stride,
     positions_row_stride,
     cache_loc_row_stride,
+    verify_tokens_row_stride,
     req_to_token_width,
     block_size,
     mask_token_id,
     BLOCK_SIZE: tl.constexpr,
+    WRITE_VERIFY_ANCHOR: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -170,6 +167,8 @@ def _prepare_dflash_draft_block_contig_kernel(
     prefix_len = tl.load(prefix_lens_ptr + row * prefix_lens_stride)
     req_idx = tl.load(req_pool_indices_ptr + row * req_pool_indices_stride)
     bonus_token = tl.load(bonus_tokens_ptr + row * bonus_tokens_stride)
+    if WRITE_VERIFY_ANCHOR:
+        tl.store(verify_tokens_out_ptr + row * verify_tokens_row_stride, bonus_token)
 
     logical_pos = prefix_len.to(tl.int64) + cols
     valid = row_mask & (logical_pos < req_to_token_width)
@@ -202,6 +201,7 @@ def _prepare_dflash_draft_block_unchecked(
     positions_out: torch.Tensor,
     cache_loc_out: torch.Tensor,
     mask_token_id: int,
+    verify_tokens_out: torch.Tensor | None = None,
 ) -> None:
     batch_size = int(bonus_tokens.numel())
     if batch_size == 0:
@@ -221,6 +221,11 @@ def _prepare_dflash_draft_block_unchecked(
         raise ValueError(
             "DFLASH Triton prepare_block requires contiguous cache_loc_out."
         )
+    if verify_tokens_out is not None and (
+        verify_tokens_out.shape != block_ids_out.shape
+        or not _is_row_major_contiguous_2d(verify_tokens_out)
+    ):
+        raise ValueError("DFLASH Triton prepare_block requires matching verify tokens.")
 
     block_size = int(block_ids_out.shape[1])
     block = triton.next_power_of_2(block_size)
@@ -233,6 +238,7 @@ def _prepare_dflash_draft_block_unchecked(
         block_ids_out,
         positions_out,
         cache_loc_out,
+        verify_tokens_out,
         bonus_tokens.stride(0),
         prefix_lens.stride(0),
         req_pool_indices.stride(0),
@@ -240,10 +246,12 @@ def _prepare_dflash_draft_block_unchecked(
         block_ids_out.stride(0),
         positions_out.stride(0),
         cache_loc_out.stride(0),
+        verify_tokens_out.stride(0) if verify_tokens_out is not None else 0,
         int(req_to_token.shape[1]),
         block_size,
         int(mask_token_id),
         BLOCK_SIZE=block,
+        WRITE_VERIFY_ANCHOR=verify_tokens_out is not None,
         num_warps=num_warps,
     )
 

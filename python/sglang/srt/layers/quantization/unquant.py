@@ -307,12 +307,19 @@ def initialize_bf16_gemm_config() -> None:
     global _enable_bf16_splitk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
-    if backend_str == "auto" and get_platform().is_sm100:
-        backend_str = (
-            "torch"
-            if get_exec().deterministic.enable_deterministic_inference
-            else "cutedsl"
-        )
+    if backend_str == "auto":
+        if get_platform().is_sm100:
+            backend_str = (
+                "torch"
+                if get_exec().deterministic.enable_deterministic_inference
+                else "cutedsl"
+            )
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+            backend_str = (
+                "torch"
+                if get_exec().deterministic.enable_deterministic_inference
+                else "gemv"
+            )
 
     backend = Bf16GemmBackend(backend_str)
 

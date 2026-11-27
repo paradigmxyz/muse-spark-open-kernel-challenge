@@ -345,6 +345,7 @@ class FutureMap:
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
+        self._seq_lens_copy_done = None
         # Debug consume-once state: armed by a recording publish, consumed by
         # resolve; arm/consume strictly alternate across all batch interleavings.
         self._publish_fresh = False
@@ -548,6 +549,9 @@ class FutureMap:
         n = int(idx.shape[0])
         if n == 0:
             return
+        copy_done = None
+        if self.fwd_prepare_d2h_stream is not None and self.publish_ready is not None:
+            copy_done = self._seq_lens_cpu_copy_event()
         if self.publish_ready is not None:
             if _is_hip:
                 self.publish_ready.synchronize()
@@ -563,17 +567,10 @@ class FutureMap:
         )
         batch.out_cache_loc = out_cache_loc
 
-        if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
+        if copy_done is None:
             fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
         else:
-            self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-            with torch.get_device_module(self.device).stream(
-                self.fwd_prepare_d2h_stream
-            ):
-                self.new_seq_lens_cpu_pinned.copy_(
-                    self.new_seq_lens_buf, non_blocking=True
-                )
-            self.fwd_prepare_d2h_stream.synchronize()
+            copy_done.synchronize()
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
@@ -633,10 +630,7 @@ class FutureMap:
 
         # Mechanism: don't sync the schedule stream; gate a private stream on the
         # publish event and copy into the static pinned buffer.
-        self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-        with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
-            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
-        self.fwd_prepare_d2h_stream.synchronize()
+        self._seq_lens_cpu_copy_event().synchronize()
 
         # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
         batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]
@@ -645,6 +639,18 @@ class FutureMap:
             # After the D2H copy completed (synchronize above), so the pinned
             # mirror is not poisoned.
             _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+
+    def _enqueue_seq_lens_cpu_copy(self):
+        stream = self.fwd_prepare_d2h_stream
+        stream.wait_event(self.publish_ready)
+        with torch.get_device_module(self.device).stream(stream):
+            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
+            return stream.record_event()
+
+    def _seq_lens_cpu_copy_event(self):
+        if self._seq_lens_copy_done is not None:
+            return self._seq_lens_copy_done
+        return self._enqueue_seq_lens_cpu_copy()
 
     def publish(
         self,
@@ -655,6 +661,11 @@ class FutureMap:
         indices = future_indices
         if indices.shape[0] == 0:
             return  # DP idle
+        if self._seq_lens_copy_done is not None:
+            # A prefill or idle transition can skip consuming the snapshot.
+            # Keep this scatter behind the previous read of the relay buffer.
+            self._seq_lens_copy_done.wait()
+            self._seq_lens_copy_done = None
         relay = self._relay
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None
@@ -671,6 +682,13 @@ class FutureMap:
                 self.publish_ready = torch.get_device_module(self.device).Event()
             self.publish_ready.record()
             self._publish_fresh = True
+            if (
+                self.spec_algo.is_dflash()
+                and self.needs_cpu_seq_lens
+                and self.fwd_prepare_d2h_stream is not None
+                and relay is None
+            ):
+                self._seq_lens_copy_done = self._enqueue_seq_lens_cpu_copy()
         if publish_confidence:
             self.confidence_relay.issue_ring_copy(
                 stream=self.fwd_prepare_d2h_stream,

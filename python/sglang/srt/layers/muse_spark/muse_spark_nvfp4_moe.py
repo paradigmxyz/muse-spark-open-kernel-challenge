@@ -125,6 +125,50 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if (
+            layer._sm_major == 9
+            and layer.params_dtype == torch.bfloat16
+            and layer.num_local_experts == 32
+            and layer.top_k == 8
+            and layer.hidden_size == layer.intermediate_size_per_partition == 4096
+            and self.quant_config.group_size == 16
+            and not getattr(layer, "inference_moe_w13_interleaved", False)
+        ):
+            from sglang.kernels.ops.muse_spark_hopper_decode import (
+                repack_nvfp4_for_hopper,
+            )
+
+            for native, gated in (("gate_up_proj", True), ("down_proj", False)):
+                weight, scale = repack_nvfp4_for_hopper(
+                    getattr(layer, native),
+                    getattr(layer, native + "_weight_scale"),
+                    is_gated=gated,
+                )
+                setattr(layer, native, torch.nn.Parameter(weight, requires_grad=False))
+                setattr(
+                    layer,
+                    native + "_weight_scale",
+                    torch.nn.Parameter(scale, requires_grad=False),
+                )
+                gs = getattr(layer, native + "_weight_scale_2")
+                if gated and gs.ndim == 2:
+                    gs = gs[:, 0]  # Same shared gate/up scale as the Marlin backend.
+                setattr(
+                    layer,
+                    native + "_weight_scale_2",
+                    torch.nn.Parameter(gs * 256.0, requires_grad=False),
+                )
+            layer.register_buffer(
+                "_hopper_expert_start",
+                torch.tensor(
+                    [layer.local_expert_offset], dtype=torch.int32, device=weight.device
+                ),
+                persistent=False,
+            )
+            layer._hopper_sms = torch.cuda.get_device_properties(
+                weight.device
+            ).multi_processor_count
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
