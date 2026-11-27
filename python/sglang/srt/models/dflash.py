@@ -12,12 +12,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import all_gather, gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag, gemm_local
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -104,6 +107,25 @@ def _project_candidate_logits(
     return logits
 
 
+_candidate_gathers: dict = {}
+
+
+def _gather_candidates(vals: torch.Tensor, ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Every rank's [N, K] fp32 values and int64 ids, ranks side by side along K (as two"""
+    from sglang.srt.distributed.parallel_state import get_tp_group
+    from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+
+    group = get_tp_group()
+    gather = _candidate_gathers.get(id(group))
+    if gather is None:
+        gather = make_vocab_gather(group, local_width=4, symm_rows=0)
+        _candidate_gathers[id(group)] = gather
+    n, k = vals.shape
+    pairs = torch.stack((vals, ids.to(torch.float32)), dim=-1).view(n * k // 2, 4)
+    g = gather.gather_stacked(pairs).view(-1, n, k, 2).permute(1, 0, 2, 3).reshape(n, -1, 2)
+    return g[..., 0].contiguous(), g[..., 1].long()
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -144,8 +166,11 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if lse is None and ids.numel() % 2 == 0 and int(lm_head.org_vocab_size) < (1 << 24):
+        gathered_vals, gathered_ids = _gather_candidates(vals.float(), global_ids)
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -376,6 +401,7 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         if _is_npu:
@@ -418,7 +444,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, skip_all_reduce=skip_all_reduce)
         return output
 
     def apply_attention_output(
@@ -509,10 +535,10 @@ class DFlashMLP(nn.Module):
                 "Supported activations are silu and swigluoai."
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, skip_all_reduce: bool = False) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, skip_all_reduce=skip_all_reduce)
         return x
 
 
@@ -561,6 +587,7 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = nn.Linear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
+        self._skinny_projection = False
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -578,8 +605,20 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
+    def _project(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._skinny_projection:
+            from sglang.kernels.ops.gemm.muse_skinny_bf16_gemm import (
+                skinny_gemm,
+                skinny_gemm_supported,
+            )
+
+            x = hidden_states.reshape(-1, hidden_states.shape[-1])
+            if skinny_gemm_supported(x, self.kernel_projection.weight):
+                return skinny_gemm(x, self.kernel_projection.weight)
+        return self.kernel_projection(hidden_states)
+
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self._project(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -589,6 +628,29 @@ class DFlashGroupedConv(nn.Module):
 
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
         return self._convolve(hidden_states, coefficients, side=1)
+
+
+def _fuses_all_reduce_norm(enabled: bool, hidden_states: torch.Tensor) -> bool:
+    """Whether this forward's o_proj / down_proj all-reduces run inside the next norm (same on every"""
+    if not enabled or hidden_states.dtype != torch.bfloat16:
+        return False
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import can_fuse_all_reduce
+
+    return can_fuse_all_reduce(hidden_states.shape[0], hidden_states.shape[-1])
+
+
+def _all_reduce_add_norm(partial: torch.Tensor, residual: torch.Tensor, norm) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``norm(all_reduce(partial), residual)`` as one push-plane kernel: (normalized, new residual)."""
+    from sglang.kernels.ops.communication.all_reduce_fusion import all_reduce_residual_norm
+
+    return all_reduce_residual_norm(
+        partial.contiguous(),
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+        world_size=get_parallel().tp_size,
+        residual_out=torch.empty_like(residual),
+    )
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -624,6 +686,8 @@ class DFlashDecoderLayer(nn.Module):
 
         self.attention_conv = attention_conv
         self.mlp_conv = mlp_conv
+        # Set by DFlashDraftModel.enable_fused_all_reduce_norm; the convolutions are linear,
+        self.fused_all_reduce_norm = False
 
     def forward(
         self,
@@ -638,10 +702,13 @@ class DFlashDecoderLayer(nn.Module):
                 residual = hidden_states
             return hidden_states, residual
 
-        # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
+        # Pre-norm attention with fused residual+norm when possible (Qwen3-style). With `fuse`, the
+        fuse = _fuses_all_reduce_norm(self.fused_all_reduce_norm, hidden_states)
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif fuse:
+            hidden_states, residual = _all_reduce_add_norm(hidden_states, residual, self.input_layernorm)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
@@ -653,16 +720,20 @@ class DFlashDecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            skip_all_reduce=fuse,
         )
         if attention_kernel is not None:
             attn_out = self.attention_conv.finish(attn_out, attention_kernel)
 
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        if fuse:
+            hidden_states, residual = _all_reduce_add_norm(attn_out, residual, self.post_attention_layernorm)
+        else:
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
 
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, skip_all_reduce=fuse)
         if mlp_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
@@ -705,6 +776,10 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        # Set by the spec worker from the target topology; see enable_split_fc.
+        self.split_fc = False
+        # Set by the spec worker when the target projects SP prefill taps per shard.
+        self.sp_projected_context = False
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -772,6 +847,8 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            # Inference-only weight; CuTe-DSL GEMMs on the split path cannot export grad tensors.
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -830,6 +907,12 @@ class DFlashDraftModel(nn.Module):
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        if (
+            self.sp_projected_context
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == int(self.config.hidden_size) != expected
+        ):
+            return target_hidden
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +922,138 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.split_fc:
+            projected = self._fc_split_gather(target_hidden)
+        else:
+            return self.project_target_hidden_shard(target_hidden)
+        return self.hidden_norm(projected)
+
+    def project_target_hidden_shard(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden`` without collectives, for any subset of rows."""
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _fc_split_gather(self, x: torch.Tensor) -> torch.Tensor:
+        """``self.fc(x)`` as per-rank column slices + one multicast all-gather; plain fc when unsupported."""
+        comm = get_parallel().tp_group.ca_comm
+        if not gemm_ag_supported(comm, x, self.fc.weight):
+            return self.fc(x)
+        return gemm_ag(comm, x, self.fc.weight)
+
+    def project_target_hidden_local(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """The split fc's column slice of ``x`` (no collective; any stream), or None when"""
+        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        comm = get_parallel().tp_group.ca_comm
+        if (
+            not self.split_fc
+            or x.ndim != 2
+            or int(x.shape[-1]) != expected
+            or not gemm_ag_supported(comm, x, self.fc.weight)
+        ):
+            return None
+        return gemm_local(comm, x, self.fc.weight)
+
+    def finish_target_hidden(self, local: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden`` from ``project_target_hidden_local``'s slice: the gather"""
+        comm = get_parallel().tp_group.ca_comm
+        w = self.fc.weight
+        out = torch.empty(local.shape[0], w.shape[0], dtype=local.dtype, device=local.device)
+        return self.hidden_norm(all_gather(comm, local, out))
+
+    def enable_fused_all_reduce_norm(self) -> None:
+        """Run each layer's o_proj / down_proj all-reduce inside the following residual add and RMSNorm"""
+
+        norms = [self.norm] + [n for l in self.layers for n in (l.input_layernorm, l.post_attention_layernorm)]
+        if (
+            not torch.cuda.is_available()
+            or torch.cuda.get_device_capability()[0] not in (9, 10)
+            or get_parallel().tp_size == 1
+            or get_parallel().attn_dp_size != 1
+            or not all(type(n) is RMSNorm and n.has_weight and n.weight.dtype == torch.bfloat16 for n in norms)
+            or not all(
+                type(l).forward is DFlashDecoderLayer.forward
+                and isinstance(l.self_attn, DFlashAttention)
+                and type(l.mlp) is DFlashMLP
+                for l in self.layers
+            )
+        ):
+            return
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            register_fused_all_reduce_comm,
+        )
+
+        register_fused_all_reduce_comm()
+        group, ok = get_parallel().tp_group, 0
+        try:
+            w = self.norm.weight
+            x = torch.zeros(8, w.shape[0], dtype=torch.bfloat16, device=w.device)
+            if _fuses_all_reduce_norm(True, x):
+                _all_reduce_add_norm(x, torch.zeros_like(x), self.norm)
+                torch.cuda.synchronize()
+                ok = 1
+        except Exception:
+            logger.exception("DFLASH draft: fused all-reduce + norm unavailable")
+        flag = torch.tensor([ok], dtype=torch.int32)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+        if int(flag.item()) != 1:
+            return
+        for layer in self.layers:
+            layer.fused_all_reduce_norm = True
+
+    def enable_split_fc(self) -> None:
+        """Turn on the split fc if the flag is set and the target topology allows it. Call outside"""
+        self.split_fc = (
+            not self.quantizable
+            and envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            and get_parallel().attn_dp_size == 1
+            and get_parallel().attn_cp_size == 1
+        )
+
+    @torch.no_grad()
+    def enable_skinny_gemm(self) -> None:
+        """Draft bf16 linears at <= 32 tokens on the skinny GEMM (Hopper, before capture)."""
+
+        from sglang.kernels.ops.gemm.muse_skinny_bf16_gemm import (
+            prepare_skinny_gemm,
+            skinny_gemm_supported,
+        )
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.models.muse_spark import _SkinnyBf16LinearMethod
+        from sglang.srt.utils.common import get_device_capability, is_cuda
+
+        if (
+            self.quantizable
+            or not is_cuda()
+            or get_device_capability() != (9, 0)
+        ):
+            return
+        done = 0
+        try:
+            for module in self.layers.modules():
+                if isinstance(module, DFlashGroupedConv):
+                    w = module.kernel_projection.weight
+                    if w.dtype == torch.bfloat16 and skinny_gemm_supported(w[:1], w):
+                        prepare_skinny_gemm(w)
+                        module._skinny_projection = True
+                        done += 1
+                elif isinstance(module, LinearBase) and not isinstance(
+                    module.quant_method, _SkinnyBf16LinearMethod
+                ):
+                    w = getattr(module, "weight", None)
+                    if (
+                        isinstance(w, torch.Tensor)
+                        and w.dtype == torch.bfloat16
+                        and type(module.quant_method).__name__ == "UnquantizedLinearMethod"
+                        and skinny_gemm_supported(w[:1], w)
+                    ):
+                        prepare_skinny_gemm(w)
+                        module.quant_method = _SkinnyBf16LinearMethod(module.quant_method)
+                        done += 1
+        except Exception:
+            logger.exception("DFLASH skinny GEMM unavailable for some draft linears")
+        self.skinny_linears = done
 
     @torch.no_grad()
     def forward(
@@ -875,6 +1086,8 @@ class DFlashDraftModel(nn.Module):
         if hidden_states.numel() != 0:
             if residual is None:
                 hidden_states = self.norm(hidden_states)
+            elif _fuses_all_reduce_norm(self.layers[-1].fused_all_reduce_norm, hidden_states):
+                hidden_states, _ = _all_reduce_add_norm(hidden_states, residual, self.norm)
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
 
@@ -1207,10 +1420,13 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        tokens_out: Optional[torch.Tensor] = None,
+        q_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
-        serves greedy and sampling batches alike."""
+        serves greedy and sampling batches alike. On CUDA the walk writes into
+        tokens_out / q_out when given."""
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -1218,6 +1434,8 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                tokens_out=tokens_out,
+                q_out=q_out,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)

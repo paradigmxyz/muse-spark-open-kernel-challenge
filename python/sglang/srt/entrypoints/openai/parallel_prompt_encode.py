@@ -54,7 +54,7 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -284,6 +284,15 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    encoder = _segment_encoder_for(tokenizer) if pattern is not None else None
+    if encoder is not None:
+        # Rendered chat prompts repeat every earlier turn: hand the text between the backend's own
+        segments, pos = [], 0
+        for m in pattern.finditer(text):
+            segments += [text[pos : m.start()], m.group()]
+            pos = m.end()
+        segments.append(text[pos:])
+        return encoder.encode(segments)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)

@@ -281,3 +281,11 @@ class Spec(msgspec.Struct):
         int,
         "Fail startup if the tokenized external ngram corpus exceeds this many tokens. Tune this based on your CPU memory budget.",
     ] = 10000000
+    speculative_overlap_ctx_projection: A[
+        bool,
+        Arg(
+            help="DFLASH only. Project the verify hidden states on a side stream, concurrent "
+            "with accept and sampling. Same result; one extra stream.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True

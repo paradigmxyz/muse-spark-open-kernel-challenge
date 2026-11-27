@@ -54,6 +54,10 @@ _SWIGLU = 3
 _ROUTING_METHOD_UNUSED = 1
 
 
+# Token rows per Triton fused_experts call; each token is independent, so slicing is exact.
+_TRITON_SLICE = 4096
+
+
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
@@ -512,6 +516,17 @@ class MuseSpark1xBf16Experts(nn.Module):
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        rows = hidden_states.shape[0]
+        if rows > _TRITON_SLICE:
+            # fused_experts holds about 2 * topk * (2I + I + H) bytes per token; slices bound it.
+            out = torch.empty_like(hidden_states)
+            for s in range(0, rows, _TRITON_SLICE):
+                e = min(s + _TRITON_SLICE, rows)
+                out[s:e] = self._forward_triton(
+                    hidden_states[s:e], topk_scores[s:e], topk_ids[s:e], post_expert_norm
+                )
+            return out
 
         offset = self.local_expert_offset
         local_topk_ids = torch.where(

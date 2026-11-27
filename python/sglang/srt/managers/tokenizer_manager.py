@@ -32,7 +32,7 @@ from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, partial
 from http import HTTPStatus
 from typing import (
     Any,
@@ -1065,7 +1065,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:
-                encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
+                # Fast tokenizers release the GIL; a long prompt would otherwise stall
+                encoded = await asyncio.get_running_loop().run_in_executor(
+                    None, partial(self.tokenizer, tokenizer_input, **tokenizer_kwargs)
+                )
                 input_ids = encoded["input_ids"]
                 token_type_ids = (
                     encoded.get("token_type_ids") if is_cross_encoder else None

@@ -125,10 +125,19 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
-        for alias, native in self._MARLIN_PARAM_ALIASES:
-            setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
-        # Marlin repacks into freshly allocated parameters. Drop the native
+        from sglang.kernels.ops.moe.muse_spark_wgmma_moe import build_wgmma_moe
+
+        result = None
+        layer.wgmma_moe = build_wgmma_moe(layer)
+        if layer.wgmma_moe is not None:
+            layer._derived_weight_cache_error = (
+                "the fused Marlin MoE keeps only its repacked expert weights"
+            )
+        else:
+            for alias, native in self._MARLIN_PARAM_ALIASES:
+                setattr(layer, alias, getattr(layer, native))
+            result = super().process_weights_after_loading(layer)
+        # Both paths repack into freshly allocated tensors. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
         for _, native in self._MARLIN_PARAM_ALIASES:
@@ -136,6 +145,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if layer.wgmma_moe is not None:
+            # The repack's temporaries (int64 code planes, the layer's concatenation)
+            torch.cuda.empty_cache()
         return result
 
     def process_weights_after_loading(self, layer):

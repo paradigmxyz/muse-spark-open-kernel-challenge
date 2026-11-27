@@ -167,6 +167,12 @@ class NVLinkVocabGather(VocabGather):
         )
 
 
+def gather_argmax_pairs(gather: VocabGather, local: torch.Tensor) -> torch.Tensor:
+    """Fold this rank's fp32 ``[rows, 2]`` (max, id) pairs, ``rows`` even, into"""
+    rows = local.shape[0]
+    return gather.gather_stacked(local.view(rows // 2, 4)).view(-1, rows, 2)
+
+
 def _nvlink_ca_comm(group, *, local_width: int, dtype: torch.dtype):
     ca_comm = getattr(group, "ca_comm", None)
     if ca_comm is None or getattr(ca_comm, "disabled", True):

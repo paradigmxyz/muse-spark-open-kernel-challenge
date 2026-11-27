@@ -28,7 +28,8 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    # Clusters, DSMEM and multimem stores are sm_90 features; the kernels build for
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -56,7 +57,10 @@ def _jit_module(
         "muse_spark_all_gather_norm_residual",
         *args,
         cuda_files=["muse_spark/all_gather_norm_residual.cuh"],
-        cuda_wrappers=[("run", f"MuseSparkAllGatherNormResidual<{args}>::run")],
+        cuda_wrappers=[
+            ("run", f"MuseSparkAllGatherNormResidual<{args}>::run"),
+            ("run_sum", f"MuseSparkAllGatherNormResidual<{args}>::run_sum"),
+        ],
         extra_cuda_cflags=["-O3"],
     )
 
@@ -134,3 +138,74 @@ def all_gather_norm_residual(
         pre_eps,
     )
     return output, new_stream
+
+
+def all_reduce_norm_residual_supported(
+    comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
+) -> bool:
+    """Where the all-reduce + boundary kernel can stand in for the custom all-reduce."""
+    nbytes = num_tokens * hidden_size * 2
+    if not all_gather_norm_residual_supported(comm, num_tokens, hidden_size):
+        return False
+    if comm.uses_one_shot_push(nbytes):
+        return True
+    return (
+        nbytes <= _SM90_TP8_FUSED_AR_MAX_BYTES
+        and comm.world_size == 8
+        and comm.override_algo is None
+        and torch.cuda.get_device_capability(comm.device) == (9, 0)
+    )
+
+
+_SM90_TP8_FUSED_AR_MAX_BYTES = 512 * 1024
+
+
+def all_reduce_norm_residual(
+    comm: CustomAllReduceV2,
+    partial: torch.Tensor,
+    stream: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+    *,
+    want_router: bool = False,
+    post_norm_is_input_scale: bool = False,
+    post_weight: Optional[torch.Tensor] = None,
+    pre_weight: Optional[torch.Tensor] = None,
+    alpha: Optional[torch.Tensor] = None,
+    beta: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """The boundary on ``all_reduce(partial)``: (BF16 output, FP32 stream, FP32 router input)."""
+    num_tokens, hidden_size = stream.shape
+    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    output = torch.empty(
+        num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
+    )
+    new_stream = torch.empty_like(stream)
+    router = torch.empty_like(stream) if want_router else None
+    # Past the communicator's one-shot size (9-32 rows of 8192 at TP8): two-shot, a reduce-scatter
+    two_shot = not comm.uses_one_shot_push(num_tokens * hidden_size * 2)
+    module = _jit_module(
+        hidden_size,
+        comm.world_size,
+        config,
+        post_norm_is_input_scale,
+        post_weight is not None,
+        alpha is not None,
+    )
+    module.run_sum(
+        comm.obj,
+        partial.contiguous(),
+        stream,
+        output,
+        new_stream,
+        router,
+        post_weight,
+        pre_weight,
+        alpha,
+        beta,
+        post_eps,
+        pre_eps,
+        two_shot,
+    )
+    return output, new_stream, router
+

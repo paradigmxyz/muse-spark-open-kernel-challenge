@@ -177,6 +177,7 @@ class Schedule(msgspec.Struct):
                 "DSpark (only draft layers are paged there); 0 when the radix "
                 "cache is disabled."
             ),
+            resolvable=True,
         ),
     ] = None
     disable_hybrid_swa_memory: A[

@@ -1551,6 +1551,8 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # DFLASH's decode prep on its own plan stream; SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 also enables it.
+    SGLANG_DFLASH_OVERLAP_PLAN_STREAM = EnvBool(True)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
@@ -1567,6 +1569,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the DFLASH draft fc GEMM over TP ranks and multicast all-gather the slices.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(True)
+    # DFLASH prompt lookup: minimum tail match (tokens) to splice a copy into the draft block; 0 off.
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1580,6 +1586,8 @@ class Envs:
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # DFLASH: build the committed block in one kernel (with the dflash-selector sync, also rank 0's broadcast).
+    SGLANG_OPT_DFLASH_EAGER_COMMIT = EnvBool(True)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2034,8 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Smallest forward that runs sequence-parallel prefill on the Marlin runner; 0 turns the path off.
+    SGLANG_MUSE_SPARK_MARLIN_SP_MIN_TOKENS = EnvInt(2048)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

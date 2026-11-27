@@ -32,6 +32,15 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Measured on H200 TP8: the inline 8192-wide gather outgrows the GEMM saving past 64 rows.
+_SM90_MAX_TOKENS = {4096: 256, 8192: 64}
+# When the FFN boundary absorbs the gather, only the slice GEMM runs here; 256 rows reserve a 4 MB push slot.
+_SM90_DEFERRED_MAX_TOKENS = 256
+# (n / world, k) slices whose GEMM runs on the skinny kernel at <= 32 rows (set after loading).
+_SKINNY_SLICES: set[tuple[int, int]] = set()
+SKINNY_SLICE_MAX_TOKENS = 32
+
+
 _VEC = 8
 
 
@@ -42,13 +51,35 @@ def _jit_module(n: int, world_size: int) -> Module:
         "muse_spark_all_gather",
         *args,
         cuda_files=["muse_spark/all_gather.cuh"],
-        cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
+        cuda_wrappers=[
+            ("run", f"MuseSparkAllGather<{args}>::run"),
+            ("run_norm", f"MuseSparkAllGather<{args}>::run_norm"),
+        ],
         extra_cuda_cflags=["-O3"],
     )
 
 
+def projection_max_tokens(
+    world_size: int, n: int, device: torch.device, deferred_gather: bool = False
+) -> int:
+    """Largest M that runs as slice GEMM + all-gather instead of a replicated GEMM;"""
+    if world_size in (4, 8) and n in (4096, 8192):
+        capability = torch.cuda.get_device_capability(device)
+        if capability == (10, 3):
+            return MAX_TOKENS
+        if capability == (9, 0):
+            cap = _SM90_MAX_TOKENS[n]
+            if deferred_gather:
+                cap = min(max(cap, _SM90_DEFERRED_MAX_TOKENS), MAX_TOKENS)
+            return cap
+    return SMALL_PROJECTION_MAX_TOKENS
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    deferred_gather: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -66,15 +97,7 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= projection_max_tokens(comm.world_size, n, x.device, deferred_gather)
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size
@@ -93,5 +116,15 @@ def all_gather(
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
         comm.obj, local.contiguous(), b, c, out
+    )
+    return out
+
+
+def all_gather_norm(
+    comm: CustomAllReduceV2, local: torch.Tensor, out: torch.Tensor, norm_w: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """``all_gather`` then ``F.rms_norm(out, (N,), norm_w, eps)`` in the receiving kernel."""
+    _jit_module(out.shape[1], comm.world_size).run_norm(
+        comm.obj, local.contiguous(), norm_w, eps, out
     )
     return out

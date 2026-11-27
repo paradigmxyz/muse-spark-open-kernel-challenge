@@ -552,5 +552,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "speculative_overlap_ctx_projection",
+    "layernorm_sp_min_tokens",
 )
 # fmt: on
