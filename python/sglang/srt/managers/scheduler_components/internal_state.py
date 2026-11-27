@@ -55,12 +55,27 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_muse_spark_fused,
+            self._add_muse_spark_token_shard,
+            self._add_muse_spark_proj_gather,
+            self._add_muse_spark_sp_gather,
+            self._add_muse_spark_draft_proj,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_muse_spark_fused(self, state: Dict[str, Any]) -> None:
+        # Load-time outcome of the Muse Spark Marlin-layout kernel (status, self-tests, timing); absent when unused.
+        try:
+            from sglang.kernels.ops.muse_spark_fused.weights import summary
+
+            if summary():
+                state["muse_spark_fused"] = summary()
+        except Exception:
+            pass
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
@@ -72,6 +87,49 @@ class SchedulerInternalStateController:
         state["startup_time"] = scheduler.startup_time
         state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
+
+    def _add_muse_spark_draft_proj(self, state: Dict[str, Any]) -> None:
+        # Load-time outcome of the drafter's context projection on token shards; absent when off by option.
+        try:
+            from sglang.srt.layers.muse_spark.muse_spark_token_shard import dp_status_text, dp_summary
+
+            if dp_summary().get("check_tokens"):
+                state["muse_spark_draft_proj"] = dp_status_text()
+        except Exception:
+            pass
+
+    def _add_muse_spark_sp_gather(self, state: Dict[str, Any]) -> None:
+        # Load-time outcome of LayerNorm SP without A2A, one value; absent when SP is off by option.
+        try:
+            from sglang.srt.layers.muse_spark.muse_spark_token_shard import sp_status_text, sp_summary
+
+            if sp_summary().get("check_tokens"):
+                state["muse_spark_sp_gather"] = sp_status_text()
+        except Exception:
+            pass
+
+    def _add_muse_spark_proj_gather(self, state: Dict[str, Any]) -> None:
+        # Load-time outcome of the Muse Spark projection gather options; absent at their defaults.
+        try:
+            from sglang.srt.layers.muse_spark.muse_spark_proj_gather import summary
+
+            if summary().get("status") != "stock":
+                state["muse_spark_proj_gather"] = summary()
+        except Exception:
+            pass
+
+    def _add_muse_spark_token_shard(self, state: Dict[str, Any]) -> None:
+        # Load-time outcome of the Muse Spark token-sharded projections; absent when the option is off.
+        try:
+            from sglang.srt.layers.muse_spark.muse_spark_token_shard import summary
+
+            s = summary()
+            if s.get("min_tokens"):
+                # One value of at most 100 characters: status, token threshold, the check's error, the reason.
+                text = f"{s['status']} min={s['min_tokens']} err={s.get('err')} {s['reason']}"
+                state["muse_spark_token_shard"] = text[:100]
+        except Exception:
+            pass
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

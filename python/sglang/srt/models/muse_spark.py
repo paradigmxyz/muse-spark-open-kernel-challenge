@@ -20,7 +20,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
+from sglang.kernels.ops.muse_spark_fused import attn_verify as msf_attn
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    SMALL_PROJECTION_MAX_TOKENS,
     gemm_ag_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
@@ -71,8 +73,23 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+from sglang.srt.layers.muse_spark import muse_spark_proj_gather as proj_gather
+from sglang.srt.layers.muse_spark.muse_spark_token_shard import (
+    selfcheck as token_shard_selfcheck,
+)
+from sglang.srt.layers.muse_spark.muse_spark_token_shard import (
+    dp_active,
+    dp_project_sp_exit,
+    sp_gather_experts,
+    sp_gather_selfcheck,
+)
+from sglang.srt.layers.muse_spark.muse_spark_token_shard import (
+    shards_projections,
+    token_sharded_proj,
+)
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNorm,
@@ -410,6 +427,14 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if forward_batch.forward_mode.is_target_verify():
+            from sglang.kernels.ops.muse_spark_fused import weights as msf_weights
+
+            if msf_weights.attn_verify_on(self):
+                # --muse-spark-kernel-attn-verify: norm, RoPE, KV store, attention, o-norm * gate in one kernel
+                out = msf_attn.run(self, qkv, forward_batch)
+                if out is not None:
+                    return self.o_proj(out)[0]
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -493,6 +518,9 @@ class MuseSpark1xMoE(nn.Module):
         self.ep_size = parallel.moe_ep_size
         self.ep_rank = parallel.moe_ep_rank
         self.moe_tp_size = parallel.moe_tp_size
+        self.proj_shard_min_tokens = parallel.moe_proj_shard_min_tokens
+        self.enable_pre_proj_gather = parallel.enable_moe_pre_proj_gather
+        self.proj_gather_max_tokens = parallel.moe_proj_gather_max_tokens
         # Reading the rank resolves the MoE-TP process group, which need not
         # exist when expert TP is off.
         self.moe_tp_rank = parallel.moe_tp_rank if self.moe_tp_size != 1 else 0
@@ -547,7 +575,11 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and (
+                torch.cuda.get_device_capability() == (10, 3)
+                or self.enable_pre_proj_gather
+                or self.proj_gather_max_tokens > SMALL_PROJECTION_MAX_TOKENS
+            )
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -712,9 +744,21 @@ class MuseSpark1xMoE(nn.Module):
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
+    def _shards_projections(self, num_tokens: int) -> bool:
+        return shards_projections(
+            self.proj_shard_min_tokens, self.tp_size, self.moe_tp_size, num_tokens
+        )
+
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
     ) -> torch.Tensor:
+        if (
+            self.post_expert_proj is not None
+            and not _is_cpu
+            and not already_reduced
+            and self._shards_projections(output.shape[0])
+        ):
+            return token_sharded_proj(output, self.post_expert_proj.weight, partial=True)
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
             self.tp_size > 1
@@ -729,7 +773,10 @@ class MuseSpark1xMoE(nn.Module):
                 return output
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if not getattr(get_forward(), "sp_active", False) and gemm_ag_supported(
-                comm, output, self.post_expert_proj.weight
+                comm,
+                output,
+                self.post_expert_proj.weight,
+                small_max_tokens=proj_gather.max_tokens(),
             ):
                 # Returns this rank's [M, H / world] slice; the FFN boundary gathers it.
                 if self._defers_unpool_gather(comm, output.shape[0]):
@@ -811,10 +858,22 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                and (
+                    torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                    or proj_gather.pre_proj_gather()
+                )
+                and gemm_ag_supported(
+                    comm,
+                    hidden_states,
+                    self.pre_expert_proj.weight,
+                    small_max_tokens=proj_gather.max_tokens(),
+                )
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif self._shards_projections(hidden_states.shape[0]):
+                expert_input = token_sharded_proj(
+                    hidden_states, self.pre_expert_proj.weight, partial=False
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -893,6 +952,9 @@ class MuseSpark1xMoE(nn.Module):
         router_logits: torch.Tensor,
     ) -> torch.Tensor:
         """Return combined source-token shards, before the nonlinear FFN tail."""
+        if self.sp_dispatcher is None and not self.use_megamoe:
+            # No A2A (Marlin): gather the shards, run this rank's experts over every token, reduce-scatter.
+            return sp_gather_experts(self, expert_input, topk_scores, topk_ids)
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
         if self.use_megamoe:
@@ -1158,7 +1220,21 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
-        if layernorm_sp.layernorm_sp_enabled():
+        sp_gather = (
+            layernorm_sp.layernorm_sp_enabled()
+            and get_moe_a2a_backend().is_none()
+            and not getattr(get_parallel(), "enable_megamoe_for_layernorm_sp", False)
+        )
+        if sp_gather:
+            # SP without A2A (Marlin experts): the generic gather + GEMM and GEMM + reduce-scatter linears (no
+            # fused collective GEMMs) and no dispatcher: the experts gather the sequence (muse_spark_token_shard).
+            for layer in self.layers:
+                linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
+                if not layer.is_moe_layer:
+                    linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
+                for linear in linears:
+                    linear._sp_no_fused = True
+        elif layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
@@ -1313,9 +1389,14 @@ class MuseSparkTextForCausalLM(nn.Module):
             # duplicate the full replicated draft context with torch.cat.
             # Release the tap list before allocating the gathered output.
             aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
-            aux_hidden_states = layernorm_sp.sp_exit_gather(
-                aux_hidden_states, num_tokens=num_tokens
-            )
+            if dp_active(num_tokens):
+                # The drafter's context projection on the shards: the gather moves [T, hidden]
+                # rows instead of the packed taps.
+                aux_hidden_states = dp_project_sp_exit(aux_hidden_states, num_tokens)
+            else:
+                aux_hidden_states = layernorm_sp.sp_exit_gather(
+                    aux_hidden_states, num_tokens=num_tokens
+                )
         # Omni prefill calls the language model with materialized embeddings and
         # ``input_ids=None``. The generic logits processor cannot infer the full
         # token count in that form, so close the SP region here using the
@@ -1615,6 +1696,15 @@ class MuseSparkTextForCausalLM(nn.Module):
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if is_cuda():
+            # muse_spark_fused: the Marlin-layout decode kernel reads Marlin's tensors, which exist only from here.
+            from sglang.kernels.ops.muse_spark_fused import weights as msf_weights
+
+            msf_weights.setup_marlin_layout(self)
+            msf_weights.setup_large(self)  # the large-batch kernel for calls of >= min rows (its own flag)
+            msf_weights.setup_attn_verify(self)  # verify attention per layer type (its own flag)
+
     @torch.no_grad()
     def post_load_weights(self) -> None:
         for layer in self.model.language_model.layers:
@@ -1635,6 +1725,25 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        # Token-sharded projections (--moe-proj-shard-min-tokens): checked once against the replicated path,
+        # before CUDA-graph capture; a failure on any rank keeps the replicated path everywhere.
+        moe_layers = [m for m in self.modules() if isinstance(m, MuseSpark1xMoE)]
+        if moe_layers:
+            token_shard_selfcheck(moe_layers, moe_layers[0].proj_shard_min_tokens)
+            # Column-parallel gather of the projections at small token counts (--enable-moe-pre-proj-gather,
+            # --moe-proj-gather-max-tokens): checked the same way; a failure on any rank keeps stock.
+            proj_gather.selfcheck(
+                moe_layers,
+                moe_layers[0].enable_pre_proj_gather,
+                moe_layers[0].proj_gather_max_tokens,
+                moe_layers[0].proj_shard_min_tokens,
+            )
+            # LayerNorm SP without A2A: the gather / reduce-scatter step checked on the TP group; a failure
+            # on any rank turns SP off everywhere (before CUDA-graph capture).
+            if get_moe_a2a_backend().is_none():
+                sp_gather_selfcheck(
+                    moe_layers[0].expert_hidden_size, torch.cuda.current_device()
+                )
 
 
 __all__ = [

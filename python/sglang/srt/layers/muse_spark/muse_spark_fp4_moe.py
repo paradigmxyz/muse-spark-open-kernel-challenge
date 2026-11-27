@@ -645,6 +645,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if "_msf_mms" in self.__dict__ or "_msf_large" in self.__dict__:
+            # The Marlin-layout kernels (muse_spark_fused.weights): decode table and large batches, by row count.
+            from sglang.kernels.ops.muse_spark_fused import weights as msf_weights
+
+            out = msf_weights.mms_forward(self, hidden_states, topk_scores, topk_ids, pre_expert_norm)
+            if out is not None:
+                return out
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

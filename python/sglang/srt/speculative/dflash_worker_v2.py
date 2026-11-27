@@ -54,6 +54,12 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.layers.muse_spark.muse_spark_token_shard import (
+    dp_active,
+    dp_is_projected,
+    dp_project,
+    dp_setup,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -565,6 +571,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._noise_embed_scale,
             )
 
+        # The drafter's context projection on token shards (checked here, on every rank, before any capture).
+        dp_setup(
+            self.draft_model,
+            int(getattr(get_parallel(), "draft_proj_shard_min_tokens", 0) or 0),
+            self.device,
+        )
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.block_size, device=self.device
         )
@@ -1926,7 +1938,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if dp_is_projected(target_hidden):  # projected on token shards at the model's SP exit
+                ctx_hidden = self.draft_model.hidden_norm(target_hidden)
+            elif dp_active(int(target_hidden.shape[0])):
+                ctx_hidden = self.draft_model.hidden_norm(dp_project(target_hidden))
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,

@@ -153,7 +153,16 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        # Marlin experts (expert parallelism, no A2A): the experts gather the sequence and reduce-scatter their
+        # partial sums (muse_spark_token_shard), so neither FlashInfer A2A nor the TRT-LLM runner is needed.
+        marlin_experts = (
+            moe_runner_backend == "marlin"
+            and moe_a2a_backend == "none"
+            and not enable_megamoe_for_layernorm_sp
+        )
+        if marlin_experts:
+            pass
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -164,7 +173,7 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
