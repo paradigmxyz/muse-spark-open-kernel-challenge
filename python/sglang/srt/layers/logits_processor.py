@@ -454,6 +454,11 @@ class LogitsMetadata:
         )
 
 
+# Rows from which a FULL capture of several layers goes to the reused buffer
+# (see LogitsProcessor.reuse_full_capture_buffer).
+_FULL_CAPTURE_BUFFER_MIN_ROWS = 4096
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -503,6 +508,11 @@ class LogitsProcessor(nn.Module):
         self.enable_mis = get_exec().features.enable_mis
         features = get_exec().features
         self.keep_last_hidden_states = features.aux_hidden_state_capture is not None
+        # A consumer that is done with a FULL capture before the next forward
+        # (the DFLASH worker) sets this: the tapped layers of a large batch are
+        # then concatenated into one reused buffer, not a fresh block per forward.
+        self.reuse_full_capture_buffer = False
+        self._full_capture_buffer: Optional[torch.Tensor] = None
         # Capture-only mode: how many layers the model must capture, when
         # --return-aux-hidden-state-layer-ids names them.
         layer_ids = features.return_aux_hidden_state_layer_ids
@@ -610,7 +620,9 @@ class LogitsProcessor(nn.Module):
         ) = self._get_pruned_states(
             hidden_states,
             hidden_states_before_norm,
-            aux_hidden_states,
+            # Taps that hold only this rank's rows of a row-sharded batch (a FULL
+            # capture whose consumer projects them) are not indexed by token.
+            None if self._aux_rows_are_local(aux_hidden_states, hidden_states) else aux_hidden_states,
             logits_metadata,
         )
 
@@ -866,7 +878,7 @@ class LogitsProcessor(nn.Module):
         if logits_metadata.capture_hidden_mode.need_capture():
             if logits_metadata.capture_hidden_mode.is_full():
                 if aux_hidden_states is not None:
-                    hidden_states_to_store = pack_aux_hidden_states(aux_hidden_states)
+                    hidden_states_to_store = self._pack_full_capture(aux_hidden_states)
                 else:
                     hidden_states_to_store = hidden_states
                 hidden_states_to_store_before_norm = hidden_states_before_norm
@@ -902,6 +914,56 @@ class LogitsProcessor(nn.Module):
             hidden_states_to_store = hidden_states_to_store_before_norm
 
         return hidden_states_to_store
+
+    def _pack_full_capture(self, aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
+        """``pack_aux_hidden_states``; under ``reuse_full_capture_buffer`` a batch of
+        at least ``_FULL_CAPTURE_BUFFER_MIN_ROWS`` rows is written into (a view of)
+        the processor's buffer, valid until the next such forward; smaller ones
+        (decode and verify steps, short extends) keep their own tensor."""
+        if (
+            not self.reuse_full_capture_buffer
+            or isinstance(aux_hidden_states, torch.Tensor)
+            or len(aux_hidden_states) < 2
+            or aux_hidden_states[0].dim() != 2
+            or aux_hidden_states[0].shape[0] < _FULL_CAPTURE_BUFFER_MIN_ROWS
+        ):
+            return pack_aux_hidden_states(aux_hidden_states)
+        first = aux_hidden_states[0]
+        rows = first.shape[0]
+        width = sum(hidden.shape[-1] for hidden in aux_hidden_states)
+        buffer = self._full_capture_buffer
+        if (
+            buffer is None
+            or buffer.shape[0] < rows
+            or buffer.shape[1] != width
+            or buffer.dtype != first.dtype
+            or buffer.device != first.device
+        ):
+            self._full_capture_buffer = None  # release the smaller one first
+            buffer = torch.empty((rows, width), dtype=first.dtype, device=first.device)
+            self._full_capture_buffer = buffer
+        out = buffer[:rows]
+        torch.cat(aux_hidden_states, dim=-1, out=out)
+        return out
+
+    def reserve_full_capture_buffer(self, rows: int, width: int, dtype, device) -> None:
+        """Opt in to the reused FULL-capture buffer and, when the consumer knows
+        its largest batch, allocate it now: at start-up it is then counted before
+        the KV pool is sized instead of adding to the first prefill's transient."""
+        self.reuse_full_capture_buffer = True
+        if rows >= _FULL_CAPTURE_BUFFER_MIN_ROWS and width > 0:
+            self._full_capture_buffer = torch.empty(
+                (rows, width), dtype=dtype, device=device
+            )
+
+    @staticmethod
+    def _aux_rows_are_local(aux_hidden_states, hidden_states: torch.Tensor) -> bool:
+        return (
+            aux_hidden_states is not None
+            and not isinstance(aux_hidden_states, torch.Tensor)
+            and len(aux_hidden_states) > 0
+            and aux_hidden_states[0].shape[0] != hidden_states.shape[0]
+        )
 
     def _get_last_hidden_states_to_store(
         self,

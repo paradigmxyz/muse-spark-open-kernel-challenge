@@ -2050,6 +2050,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             slots=out_cache_loc,
         )
         # The n-gram hasher runs outside the graph and reads this at replay.
+        static_forward_batch.mixed_verify_rows = forward_batch.mixed_verify_rows
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.

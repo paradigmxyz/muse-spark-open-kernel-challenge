@@ -386,6 +386,19 @@ class BaseSpecWorker(ABC):
         """
         pass
 
+    def mixed_decode_plan(self, batch, token_budget: int) -> tuple:
+        """How the running requests of ``batch`` ride a mixed-chunk forward
+        whose chunk holds ``token_budget`` tokens: the tokens each one adds and
+        the most tokens such a forward may hold.
+
+        Default ``(1, token_budget)``: the pending token, in any chunk. A worker
+        that verifies a whole block in the mixed forward returns the block size
+        with the largest forward that may carry the blocks (the scheduler marks
+        such a batch with ``mixed_verify_rows``), or ``(0, 0)`` to keep its
+        running requests out of mixed chunks.
+        """
+        return 1, token_budget
+
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.
 

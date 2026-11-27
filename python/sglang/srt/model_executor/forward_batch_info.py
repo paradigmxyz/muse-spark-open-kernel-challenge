@@ -663,6 +663,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For extend
     extend_num_tokens: Optional[int] = None
+    # Trailing requests of a mixed chunk that carry a speculative verify block.
+    mixed_verify_rows: int = 0
     extend_seq_lens: Optional[torch.Tensor] = None
     extend_prefix_lens: Optional[torch.Tensor] = None
     extend_start_loc: Optional[torch.Tensor] = None
@@ -1245,6 +1247,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_seq_lens = extend_seq_lens
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
+            ret.mixed_verify_rows = int(getattr(batch, "mixed_verify_rows", 0) or 0)
             if extend_position_info is None:
                 positions, ret.extend_start_loc = compute_position(
                     model_runner.prefill_attention_backend_str,

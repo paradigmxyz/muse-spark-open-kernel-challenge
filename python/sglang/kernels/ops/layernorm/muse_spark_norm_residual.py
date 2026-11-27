@@ -432,29 +432,50 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        out: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Fused JIT CUDA implementation for the BF16/FP32 path."""
+        """Fused JIT CUDA implementation for the BF16/FP32 path.
+
+        ``out``: ``(output, new_stream, router_input)`` tensors with the shapes
+        and dtypes of the returned ones (contiguous; ``router_input`` is unused
+        without ``router_dtype``), which the kernel writes instead of allocating
+        its outputs. Only this backend takes it: pass it together with
+        ``backend=KernelBackend.JIT``, where ``jit_selected()`` holds.
+        """
         if branch.numel() == 0 or not self._triton_supported(
             stream, branch, branch_dtype, router_dtype, pre_norm_dtype
         ):
-            return self.forward_native(
+            result = self.forward_native(
                 stream,
                 branch,
                 branch_dtype,
                 router_dtype,
                 pre_norm_dtype=pre_norm_dtype,
             )
+            if out is None:
+                return result
+            # Operands the kernel does not take: ``out`` still holds the result.
+            return tuple(
+                None if value is None else dst.copy_(value)
+                for dst, value in zip(out, result)
+            )
 
         from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
             fused_norm_residual as _jit_fused_norm_residual,
         )
 
+        output, new_stream_out, router_out = (
+            out if out is not None else (None, None, None)
+        )
         return _jit_fused_norm_residual(
             branch,
             stream,
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            output=output,
+            new_stream_out=new_stream_out,
+            router_out=router_out,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

@@ -93,6 +93,11 @@ class BaseTpWorker(ABC):
         """No-op mirror of BaseSpecWorker's hook: PP+spec non-last stages
         process relayed spec results through a plain worker."""
 
+    def mixed_decode_plan(self, batch, token_budget: int) -> tuple:
+        """Mirror of BaseSpecWorker's hook: a running request rides a
+        mixed-chunk forward of any size with its one pending token."""
+        return 1, token_budget
+
     @property
     def last_shared_read_runner(self):
         # The runner that runs the step's LAST shared-buffer-reading phase --

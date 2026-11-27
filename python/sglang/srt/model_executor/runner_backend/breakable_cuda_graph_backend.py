@@ -165,7 +165,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 out_rows = self._output_rows(out, size)
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
-        stored = self._slice_output(buffer, out_rows)
+        stored = self._slice_output(buffer, out_rows, warmup_out)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
@@ -186,7 +186,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             rows = [t.shape[0] for t in output.tensors.values()]
             return min([cap, *rows])
         if isinstance(output, (list, tuple)) and output:
-            return min(self._output_rows(o, cap) for o in output if o is not None)
+            # the largest leaf's rows: a leaf sharded by rows keeps its own (below)
+            return max(self._output_rows(o, cap) for o in output if o is not None)
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -208,17 +209,18 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: int) -> Any:
+    def _slice_output(self, output: Any, num_tokens: int, like: Any = None) -> Any:
+        # ``like``: the body's own output; a leaf it returned with fewer rows keeps those
         if output is None:
             return None
         if torch.is_tensor(output):
-            return output[:num_tokens]
+            return output[: min(num_tokens, like.shape[0]) if torch.is_tensor(like) else num_tokens]
         if isinstance(output, PPProxyTensors):
             return output[:num_tokens]
         if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
+            return tuple(self._slice_output(o, num_tokens, l) for o, l in zip(output, like or output))
         if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
+            return [self._slice_output(o, num_tokens, l) for o, l in zip(output, like or output)]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
@@ -232,6 +234,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 f"{type(output)} vs {type(output_buffer)}"
             )
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
+            num_tokens = min(num_tokens, output.shape[0])  # a row-sharded leaf
             output_buffer[:num_tokens].copy_(output[:num_tokens])
             return
         if isinstance(output, PPProxyTensors) and isinstance(

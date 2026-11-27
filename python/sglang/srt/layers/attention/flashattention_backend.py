@@ -21,6 +21,11 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.fp8_verify_attention_sm90 import (
+    VERIFY_BLOCK_TOKENS,
+    verify_attention,
+    verify_attention_supported,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -71,6 +76,26 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+# FlashAttention 3 reads contiguous K/V by TMA but a page-size-1 cache row by row:
+# copying the rows out first pays above ~250 QK scores per copied byte (H200).
+_GATHERED_KV_MIN_SCORES_PER_BYTE = 384
+_GATHERED_KV_MAX_BYTES = 128 << 20  # transient K/V copy of one layer
+
+
+def flash_attn_gathered_kv(
+    q, key_cache, value_cache, kv_rows, cu_seqlens_q, cu_seqlens_k, *lens, **fa_kwargs
+):
+    """Causal FA3 over rows ``kv_rows`` of a page-size-1 K/V cache (each request's
+    keys in order, requests back to back as ``cu_seqlens_k`` says), copied into
+    contiguous tensors: the paged call's arithmetic on the same rows.
+    ``lens``: max_seqlen_q, max_seqlen_k."""
+    k = key_cache[:, 0].index_select(0, kv_rows)
+    v = value_cache[:, 0].index_select(0, kv_rows)
+    return flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, *lens, causal=True, **fa_kwargs
+    )
+
+
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -93,6 +118,9 @@ class FlashAttentionMetadata:
     # CUDA graph (built once per forward, reused across layers). See forward_extend.
     fa_skip_cu_seqlens_q: torch.Tensor = None
     fa_skip_max_seqlen_q: int = None
+    # Gathered-K/V prefill plan of this forward: (requests, cache rows or None,
+    # cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k).
+    gathered_kv_plan: Optional[tuple] = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
     # Window size (typically used by Gemma)
@@ -1473,6 +1501,172 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def layer_write_loc(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """KV write rows of ``layer`` in its own pool's index space (the SWA
+        sub-pool's translated rows on sliding layers), as ``forward_extend``
+        and ``forward_decode`` pass them to ``set_kv_buffer``."""
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = self.token_to_kv_pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                swa_loc = self.forward_metadata.swa_out_cache_loc
+                n = forward_batch.out_cache_loc.shape[0]
+                assert swa_loc is not None and swa_loc.shape[0] >= n
+                return swa_loc[:n]
+        return forward_batch.out_cache_loc
+
+    def _use_fp8_verify_attention(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_q,
+        window_size,
+        causal: bool,
+        other_path: bool,
+        kwargs: dict,
+    ) -> bool:
+        # SM90 split-KV kernel for speculative verify blocks (FP8 cache, page size 1);
+        # FlashAttention covers every other case.
+        return (
+            forward_batch.forward_mode.is_target_verify()
+            and causal
+            and not other_path
+            and not kwargs
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and not self.kv_cache_is_mxfp8
+            and layer.tp_q_head_num == 16
+            and layer.tp_k_head_num == 2
+            and layer.head_dim == 64
+            and layer.v_head_dim == 64
+            and window_size[1] <= 0  # (left, 0) sliding or (-1, -1) full causal
+            and verify_attention_supported(
+                q,
+                key_cache,
+                value_cache,
+                self.page_size,
+                cache_seqlens.shape[0],
+                max_seqlen_q,
+                window_size[0],
+            )
+        )
+
+    def _use_fp8_mixed_verify_attention(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        cache_seqlens: torch.Tensor,
+        window_size,
+        causal: bool,
+        other_path: bool,
+        kwargs: dict,
+    ) -> bool:
+        # A mixed chunk's trailing verify blocks (one block of query tokens per
+        # request over its whole context) take the SM90 split-KV verify kernel
+        # under the conditions of _use_fp8_verify_attention; the prefill rows
+        # before them stay on FlashAttention.
+        num_tails = forward_batch.mixed_verify_rows
+        num_tail_tokens = num_tails * VERIFY_BLOCK_TOKENS
+        return (
+            num_tails > 0
+            and forward_batch.forward_mode.is_extend()
+            and num_tails < cache_seqlens.shape[0]
+            and num_tail_tokens < q.shape[0]
+            and causal
+            and not other_path
+            and not kwargs
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and not self.kv_cache_is_mxfp8
+            and layer.tp_q_head_num == 16
+            and layer.tp_k_head_num == 2
+            and layer.head_dim == 64
+            and layer.v_head_dim == 64
+            and window_size[1] <= 0
+            and verify_attention_supported(
+                q[q.shape[0] - num_tail_tokens :],
+                key_cache,
+                value_cache,
+                self.page_size,
+                num_tails,
+                VERIFY_BLOCK_TOKENS,
+                window_size[0],
+            )
+        )
+
+    def _use_gathered_kv_attention(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        num_reqs: int,
+    ) -> bool:
+        # Plain full-attention FA3 prefill of the batch's first num_reqs requests,
+        # run eagerly (the copy's row count follows the batch: never captured in
+        # a graph), with enough work per copied byte. Plans once per forward.
+        metadata = self.forward_metadata
+        mode = forward_batch.forward_mode
+        k_lens = forward_batch.seq_lens_cpu
+        q_lens = forward_batch.extend_seq_lens_cpu
+        if (
+            self.fa_impl_ver != 3
+            or self.page_size != 1
+            or not (mode == ForwardMode.EXTEND or mode.is_mixed())
+            or metadata is self.full_cg_prefill_metadata
+            or layer.is_cross_attention
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or q.dtype != key_cache.dtype
+            or not q.is_cuda
+            or torch.cuda.is_current_stream_capturing()
+            or k_lens is None
+            or q_lens is None
+            or not len(k_lens) == len(q_lens) == len(metadata.page_table) >= num_reqs
+        ):
+            return False
+        plan = metadata.gathered_kv_plan
+        if plan is None or plan[0] != num_reqs:
+            k_lens = [int(n) for n in k_lens[:num_reqs]]
+            q_lens = [int(n) for n in q_lens[:num_reqs]]
+            kv_bytes = (layer.head_dim + layer.v_head_dim) * layer.tp_k_head_num
+            kv_bytes *= sum(k_lens) * q.element_size()
+            # Causal query-key pairs per query head: the QK scores computed.
+            scores = sum(t * (2 * n - t + 1) // 2 for t, n in zip(q_lens, k_lens))
+            scores *= layer.tp_q_head_num
+            kv_rows = None
+            if (
+                torch.cuda.get_device_capability(q.device)[0] == 9
+                and sum(q_lens) == q.shape[0]
+                and all(0 < t <= n for t, n in zip(q_lens, k_lens))
+                and scores >= _GATHERED_KV_MIN_SCORES_PER_BYTE * kv_bytes
+                and kv_bytes <= _GATHERED_KV_MAX_BYTES
+            ):
+                kv_rows = torch.cat(
+                    [metadata.page_table[i, :n] for i, n in enumerate(k_lens)]
+                )
+            plan = metadata.gathered_kv_plan = (
+                num_reqs,
+                kv_rows,
+                metadata.cu_seqlens_q[: num_reqs + 1],
+                metadata.cu_seqlens_k[: num_reqs + 1],
+                metadata.max_seq_len_q,
+                max(k_lens, default=0),
+            )
+        return plan[1] is not None
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1784,6 +1978,117 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif self._use_fp8_verify_attention(
+                q,
+                key_cache,
+                value_cache,
+                layer,
+                forward_batch,
+                cache_seqlens,
+                max_seqlen_q,
+                window_size,
+                causal,
+                use_local_attn or use_cascade_attn or return_lse,
+                kwargs,
+            ):
+                result = verify_attention(
+                    q,
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    layer.scaling,
+                    window_left=window_size[0],
+                    out=_fa_out,
+                )
+            elif self._use_fp8_mixed_verify_attention(
+                q,
+                key_cache,
+                value_cache,
+                layer,
+                forward_batch,
+                cache_seqlens,
+                window_size,
+                causal,
+                use_local_attn or use_cascade_attn or return_lse,
+                kwargs,
+            ):
+                # Mixed chunk whose trailing requests carry a speculative verify
+                # block: FlashAttention for the prefill rows, the split-KV verify
+                # kernel for the blocks (a few query tokens over a long context).
+                num_tails = forward_batch.mixed_verify_rows
+                num_heads = cache_seqlens.shape[0] - num_tails
+                q_rows = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                num_head_tokens = q_rows.shape[0] - num_tails * VERIFY_BLOCK_TOKENS
+                result = (
+                    _fa_out
+                    if _fa_out is not None
+                    else q_rows.new_empty(
+                        q_rows.shape[0],
+                        layer.tp_q_head_num,
+                        layer.v_head_dim,
+                        dtype=torch.bfloat16,
+                    )
+                )
+                head_fa = dict(
+                    softmax_scale=layer.scaling,
+                    softcap=layer.logit_cap,
+                    num_splits=self.num_splits,
+                    out=result[:num_head_tokens],
+                )
+                if window_size == (-1, -1) and self._use_gathered_kv_attention(
+                    q_rows[:num_head_tokens], key_cache, layer, forward_batch, num_heads
+                ):
+                    flash_attn_gathered_kv(
+                        q_rows[:num_head_tokens],
+                        key_cache,
+                        value_cache,
+                        *metadata.gathered_kv_plan[1:],
+                        **head_fa,
+                    )
+                else:
+                    flash_attn_with_kvcache(
+                        q=q_rows[:num_head_tokens],
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table[:num_heads],
+                        cache_seqlens=cache_seqlens[:num_heads],
+                        cu_seqlens_q=cu_seqlens_q[: num_heads + 1],
+                        cu_seqlens_k_new=cu_seqlens_k[: num_heads + 1],
+                        max_seqlen_q=max_seqlen_q,
+                        causal=causal,
+                        window_size=window_size,
+                        ver=self.fa_impl_ver,
+                        **head_fa,
+                    )
+                verify_attention(
+                    q_rows[num_head_tokens:],
+                    key_cache,
+                    value_cache,
+                    page_table[num_heads:],
+                    cache_seqlens[num_heads:],
+                    layer.scaling,
+                    window_left=window_size[0],
+                    out=result[num_head_tokens:],
+                )
+            elif (
+                causal
+                and window_size == (-1, -1)
+                and not (use_local_attn or use_cascade_attn or return_lse or kwargs)
+                and self._use_gathered_kv_attention(
+                    q, key_cache, layer, forward_batch, len(cache_seqlens)
+                )
+            ):
+                result = flash_attn_gathered_kv(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    *metadata.gathered_kv_plan[1:],
+                    softmax_scale=layer.scaling,
+                    softcap=layer.logit_cap,
+                    num_splits=self.num_splits,
+                    out=_fa_out,
                 )
             else:
                 result = flash_attn_with_kvcache(

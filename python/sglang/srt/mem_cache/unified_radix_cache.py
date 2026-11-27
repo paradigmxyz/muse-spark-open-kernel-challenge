@@ -22,6 +22,9 @@ import msgspec
 import torch
 
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.device_communicators.shm_small_all_reduce import (
+    ShmSmallAllReduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.mem_cache.allocator.page_interleave import (
@@ -305,6 +308,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        self._small_all_reduce: dict = {}
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -352,14 +356,34 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
+    def _sync_groups(self) -> list:
+        groups = [
+            group
+            for group in (self.attn_cp_group, self.attn_tp_group)
+            if group is not None and torch.distributed.get_world_size(group=group) > 1
+        ]
+        if not groups and self.tp_world_size > 1:
+            groups = [self.tp_group]
+        return groups
+
+    def _init_small_all_reduce(self) -> None:
+        """Shared-memory transport for the per-step counter syncs (collective)."""
+        self._small_all_reduce = {}
+        for group in self._sync_groups():
+            reducer = ShmSmallAllReduce.create(group)
+            if reducer is not None:
+                self._small_all_reduce[group] = reducer
+
+    def _all_reduce_group(self, tensor: torch.Tensor, op, group) -> None:
+        reducer = self._small_all_reduce.get(group)
+        if reducer is not None and reducer.supports(tensor, op):
+            reducer.all_reduce(tensor, op)
+        else:
+            torch.distributed.all_reduce(tensor, op=op, group=group)
+
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
-        reduced = False
-        for group in (self.attn_cp_group, self.attn_tp_group):
-            if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
-                reduced = True
-        if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        for group in self._sync_groups():
+            self._all_reduce_group(tensor, op, group)
 
     def _drain_async_work(self):
         """
@@ -575,6 +599,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+
+        # Per-step counter syncs (ready acks) through shared memory when the
+        # ranks share a host; gloo otherwise.
+        self._init_small_all_reduce()
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)

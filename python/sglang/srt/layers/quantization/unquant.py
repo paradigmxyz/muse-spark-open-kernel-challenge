@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, List, Optional
@@ -136,6 +137,29 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+# SM90: the warp split-K GEMM (cp.async + mma.sync, FP32 partials) for decode and
+# verify rows on the listed (N, K) weights; cuBLAS everywhere else.
+_sm90_warp_splitk_tactic = None
+_sm90_run_warp_splitk_dense = None
+_SM90_WARP_SPLITK_MAX_M = 32
+# MuseSpark TP8 per-rank projections: qkv+gate, o_proj, the column-sliced
+# pooler/unpooler of the decode gather, and the replicated pooler/unpooler.
+# Measured faster than cuBLAS on H200 at M = 8..32 with cold weights.
+_SM90_WARP_SPLITK_SHAPES = frozenset(
+    {(2304, 8192), (8192, 1024), (512, 8192), (1024, 4096), (4096, 8192), (8192, 4096)}
+)
+# H200 tactics (output_tile, token_tile, k_tile, stages, b_loader_warps) measured
+# faster than default_tactic under CUDA graph replay with PDL and cold weights:
+# one request's 8 verify rows, and a 32-row token tile from 17 rows up. Unlisted
+# (M, N, K) keep default_tactic.
+_SM90_WARP_SPLITK_TUNED_TACTICS = {
+    (8, 2304, 8192): (16, 8, 256, 9, 1),
+    (8, 8192, 1024): (32, 8, 128, 8, 1),
+    (8, 1024, 4096): (16, 8, 256, 10, 2),
+    **{(m, 2304, 8192): (32, 32, 256, 4, 2) for m in range(17, 33)},
+    **{(m, 8192, 1024): (32, 32, 128, 5, 2) for m in range(17, 33)},
+    **{(m, 1024, 4096): (32, 16, 256, 8, 2) for m in range(17, 33)},
+}
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -372,6 +396,34 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    global _sm90_warp_splitk_tactic, _sm90_run_warp_splitk_dense
+    _sm90_warp_splitk_tactic = _sm90_run_warp_splitk_dense = None
+    if (
+        backend_str == "auto"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+            WarpSplitKTactic,
+            default_tactic,
+            run_warp_splitk_dense,
+            validate_tactic,
+        )
+
+        @functools.lru_cache(maxsize=None)
+        def _sm90_tactic(m: int, n: int, k: int) -> WarpSplitKTactic:
+            tuned = _SM90_WARP_SPLITK_TUNED_TACTICS.get((m, n, k))
+            if tuned is None:
+                return default_tactic(m, n, k)
+            tactic = WarpSplitKTactic(*tuned)
+            validate_tactic(tactic, m, n, k)
+            return tactic
+
+        _sm90_warp_splitk_tactic = _sm90_tactic
+        _sm90_run_warp_splitk_dense = run_warp_splitk_dense
+
     _BF16_GEMM_BACKEND = backend
 
 
@@ -418,6 +470,67 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _sm90_warp_splitk_eligible(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    m: int,
+) -> bool:
+    return (
+        _sm90_run_warp_splitk_dense is not None
+        and bias is None
+        and 1 <= m <= _SM90_WARP_SPLITK_MAX_M
+        and weight.dim() == 2
+        and (weight.shape[0], weight.shape[1]) in _SM90_WARP_SPLITK_SHAPES
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+        and not torch.compiler.is_compiling()
+    )
+
+
+def sm90_warp_splitk_enabled() -> bool:
+    return _sm90_run_warp_splitk_dense is not None
+
+
+def bf16_gemm_fp32_out_sm90(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` as FP32 (BF16 operands, FP32 accumulation and output) on the
+    SM90 warp split-K kernel for decode/verify row counts.
+
+    ``weight`` is ``[N, K]`` row-major. Returns None when the kernel does not
+    apply; the caller then keeps its cuBLAS route.
+    """
+    if (
+        _sm90_run_warp_splitk_dense is None
+        or x.dim() != 2
+        or weight.dim() != 2
+        or not 1 <= x.shape[0] <= _SM90_WARP_SPLITK_MAX_M
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 32 != 0
+        or weight.data_ptr() % 32 != 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    m = x.shape[0]
+    try:
+        tactic = _sm90_warp_splitk_tactic(m, weight.shape[0], weight.shape[1])
+    except ValueError:
+        return None
+    out = torch.empty((m, weight.shape[0]), dtype=torch.float32, device=x.device)
+    _sm90_run_warp_splitk_dense(x, weight.T, out, True, tactic)
+    return out
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -429,6 +542,16 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
+    elif _sm90_warp_splitk_eligible(x, weight, bias, m):
+        out = torch.empty((m, weight.shape[0]), dtype=x.dtype, device=x.device)
+        _sm90_run_warp_splitk_dense(
+            x.view(-1, x.shape[-1]),
+            weight.T,
+            out,
+            True,
+            _sm90_warp_splitk_tactic(m, weight.shape[0], weight.shape[1]),
+        )
+        output = out.view(*x.shape[:-1], weight.shape[0])
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -611,6 +734,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        elif not layer.weight.requires_grad and _sm90_warp_splitk_eligible(
+            x, layer.weight, bias, x.numel() // x.shape[-1]
+        ):
+            return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
@@ -656,6 +784,26 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
         ):
             return _bf16_splitk_gemm_out(x, layer.weight, None, output)
+        if (
+            x.ndim == 2
+            and output.dtype == x.dtype
+            and output.is_contiguous()
+            and output.data_ptr() % 32 == 0
+            and output.shape == (x.shape[0], layer.weight.shape[0])
+            and not layer.weight.requires_grad
+            and _sm90_warp_splitk_eligible(x, layer.weight, bias, x.shape[0])
+        ):
+            # The route ``apply`` takes for these rows, into ``output``.
+            _sm90_run_warp_splitk_dense(
+                x,
+                layer.weight.T,
+                output,
+                True,
+                _sm90_warp_splitk_tactic(
+                    x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+                ),
+            )
+            return output
         if (
             get_bf16_gemm_backend().is_cutedsl()
             and x.is_cuda

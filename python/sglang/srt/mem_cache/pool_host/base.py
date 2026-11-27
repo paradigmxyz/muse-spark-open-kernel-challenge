@@ -28,6 +28,17 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# A staged write-back launch covers at least this many tokens: with small pages a 64-page chunk costs one
+# kernel launch and one host copy call per few tokens, which adds up to a long host-side loop per prefill chunk.
+_WRITE_BACK_STAGING_MIN_TOKENS = 4096
+
+
+def write_back_staging_page_chunk(page_size: int) -> int:
+    """Pages per staged write-back launch for a pool with ``page_size`` tokens per page."""
+    return max(
+        _WRITE_BACK_STAGING_PAGE_CHUNK,
+        _WRITE_BACK_STAGING_MIN_TOKENS // max(int(page_size), 1),
+    )
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

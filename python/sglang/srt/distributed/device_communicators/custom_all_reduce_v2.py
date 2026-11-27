@@ -262,6 +262,51 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_pull_capacity(self, nbytes: int) -> None:
+        """Grow the pull plane so that all-reduces of up to ``nbytes`` can stay on it.
+
+        The default workspace cap clips the tuned crossovers; a model whose
+        forwards reduce larger tensors on this path raises it here, and the
+        pull thresholds follow up to the tuned sizes (never past them). Same
+        calling contract as ``reserve_push_capacity``: every rank, in the same
+        order, during model construction and before any capture.
+        """
+        if self.disabled or not self.pull_enabled or nbytes <= self.max_pull_size:
+            return
+        if _FORCE_PULL_SIZE_KB is not None:
+            return
+        if (
+            self._capture_started
+            or self._graph_mode_allowed
+            or self._graph_counter
+            or self._graph_inputs
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("Reserve pull capacity before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = _ceil_align(nbytes, _ALIGN_BYTES)
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        tuned = get_all_reduce_config(self.world_size).clip(
+            max_push_bytes=self.max_push_size,
+            max_pull_bytes=self.max_pull_size,
+            world_size=self.world_size,
+        )
+
+        def lift(current, wider):
+            # Only the pull crossovers move; push dispatch stays as built.
+            return current._replace(
+                one_shot_pull_threshold=wider.one_shot_pull_threshold,
+                two_shot_pull_threshold=wider.two_shot_pull_threshold,
+                mc=wider.mc,
+            )
+
+        self.config = self.config._replace(
+            graph=lift(self.config.graph, tuned.graph),
+            eager=lift(self.config.eager, tuned.eager),
+        )
+        self._init_workspace()
+
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
@@ -320,6 +365,12 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        # This rank's pull workspace, for `pull_staging`.
+        self._pull_local = (
+            slabs[self.rank][pull_offset : pull_offset + pull_bytes]
+            if self.pull_enabled
+            else None
+        )
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -414,6 +465,18 @@ class CustomAllReduceV2:
             return self._eager_plan(inp_size, inp.dtype) is not None
         return self._pick_config(inp_size, self._can_use_graph()) is not None
 
+    def max_all_reduce_nbytes(self) -> int:
+        """Largest all-reduce input, in bytes, that runs here eagerly and under
+        CUDA graph capture alike; a larger one falls back to NCCL."""
+        if self.disabled:
+            return 0
+        if self.override_algo is not None:
+            return self.max_size
+        return min(
+            heuristic.two_shot_pull_threshold
+            for heuristic in (self.config.graph, self.config.eager)
+        )
+
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""
         if self._eager_plans_config is not self.config:
@@ -452,6 +515,40 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_staging(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """This rank's pull workspace viewed as ``shape`` of ``dtype``, when an
+        all-reduce of that size is an eager multicast 2shot pull here (now: inside
+        a capture or outside one), else None.
+
+        That algorithm copies its input into the workspace, reduces it there in
+        place and copies the sum out. A caller that produces its partial in this
+        view and reads the sum from the tensor ``all_reduce`` returns (the same
+        view) needs neither copy; it must be done with the sum before the group's
+        next all-reduce or staging request.
+        """
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if (
+            self.disabled
+            or self._pull_local is None
+            or self.override_algo is not None
+            or _KERNEL_API_LOG_LEVEL
+            or nbytes <= 0
+            or nbytes % 16
+            or nbytes > self.max_pull_size
+            or self._pull_local.data_ptr() % 32
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if (
+            config is None
+            or config.algo != AllReduceAlgo.TWO_SHOT_PULL
+            or not config.use_multicast
+        ):
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(*shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

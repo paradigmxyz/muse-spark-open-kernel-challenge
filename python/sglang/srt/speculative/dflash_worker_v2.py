@@ -1,7 +1,9 @@
+import dataclasses
+import inspect
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -21,6 +23,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
     LogitsProcessor,
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
@@ -207,6 +210,17 @@ class _DflashDraftSampler:
         selected = self.selected_ids[:, :n]
         torch.gather(gathered_ids.view(self.tp_size, n), 0, best_rank, out=selected)
         self.out[:n].copy_(selected.view(-1))
+
+
+class _DraftBlock(NamedTuple):
+    """One drafted block per request and the KV window it is verified in."""
+
+    draft_tokens: torch.Tensor  # [bs, block_size]: bonus token, then the drafts
+    positions: torch.Tensor  # [bs * block_size]
+    verify_out_cache_loc: torch.Tensor  # [bs * block_size]
+    verify_out_cache_loc_2d: torch.Tensor  # [bs, block_size]
+    kv_loc_plan: KVLocPlan
+    grammar_tree: Optional[GrammarTree]
 
 
 def _commit_accept(candidates, accept_len, bonus_tokens):
@@ -410,6 +424,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
         self._logged_first_verify = False
+        self._logged_mixed_verify = False
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -614,6 +629,44 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._take_local_aux_rows()
+        if self._target_logits_processor is not None:
+            # Every prefill's captured layers are projected into the draft KV
+            # before forward_batch_generation returns (hidden_states is cleared),
+            # so their concatenation can live in one buffer: a prefill chunk's
+            # rows by the draft context width, allocated before the KV pools.
+            chunk = get_schedule().chunked_prefill_size
+            fc = getattr(self.draft_model, "fc", None)
+            self._target_logits_processor.reserve_full_capture_buffer(
+                int(chunk) if chunk and chunk > 0 else 0,
+                int(getattr(fc, "input_size", 0) or getattr(fc, "in_features", 0)),
+                self.model_runner.dtype,
+                self.device,
+            )
+
+    def _take_local_aux_rows(self) -> None:
+        """Ask a target that row-shards its prefill forwards for this rank's rows
+        of the tapped layers (``aux_rows_local``): ``_project_local_rows`` turns
+        them into the projected context of every rank's rows."""
+        for module in self.target_worker.model_runner.model.modules():
+            if hasattr(module, "aux_rows_local") and hasattr(module, "layers_to_capture"):
+                module.aux_rows_local = True
+
+    def _project_local_rows(self, hidden: torch.Tensor, num_tokens: int):
+        """``(hidden, projected)`` for the draft KV append: the captured target
+        states as they are, or, where a row-sharded forward returned only this
+        rank's rows (fewer than the ``num_tokens`` it ran), their draft
+        projection over every rank's rows (``projected``)."""
+        if int(hidden.shape[0]) >= num_tokens:
+            return hidden, False
+        tp_group = get_parallel().tp_group
+        local = hidden.to(self.model_runner.device)
+        if "rows_local" in inspect.signature(self.draft_model.project_target_hidden).parameters:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                return self.draft_model.project_target_hidden(local, rows_local=True), True
+        gathered = local.new_empty((local.shape[0] * tp_group.world_size, local.shape[1]))
+        tp_group.all_gather_into_tensor(gathered, local.contiguous())
+        return gathered, False
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -627,11 +680,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         return processors[0]
 
     def _can_skip_verify_logits(self, batch: ScheduleBatch, sampling_info) -> bool:
-        if (
-            self._selector_sample is not None
-            or batch.has_grammar
-            or batch.return_logprob
-        ):
+        return self._selector_sample is None and self._verifies_by_argmax(
+            batch, sampling_info
+        )
+
+    @staticmethod
+    def _verifies_by_argmax(batch: ScheduleBatch, sampling_info) -> bool:
+        """Whether accepting a block needs only the target's greedy tokens."""
+        if batch.has_grammar or batch.return_logprob:
             return False
         if sampling_info is None:
             return True
@@ -645,6 +701,80 @@ class DFlashWorkerV2(BaseSpecWorker):
             and getattr(sampling_info, "logit_bias", None) is None
             and sampling_info.sampling_mask_batch_indices is None
         )
+
+    def mixed_decode_plan(self, batch: ScheduleBatch, token_budget: int) -> tuple:
+        """A whole verify block per running request of ``batch`` when a
+        mixed-chunk forward can run a full DFLASH step for them
+        (``_forward_mixed_verify``), with the most tokens such a forward may
+        hold; ``(0, 0)`` when they sit mixed chunks out and take their own
+        verify step. A lone pending token is never mixed in: that step would
+        commit a token without a draft forward.
+
+        Decided from configuration and request state only, so every TP rank
+        agrees: plain greedy requests (accept needs the target's argmax alone),
+        a plain or selector draft over the shared ``req_to_token`` rows, and a
+        target that returns its final hidden states next to the aux capture.
+        """
+        block_size = int(self.block_size)
+        parallel = get_parallel()
+        target_model = self.target_worker.model_runner.model
+        if (
+            not envs.SGLANG_DFLASH_MIXED_VERIFY.get()
+            or batch.is_empty()
+            or block_size < 2
+            or block_size != get_spec().speculative_num_draft_tokens
+            or parallel.attn_dp_enabled
+            or parallel.attn_cp_size > 1
+            or parallel.pp_size > 1
+            or self._target_logits_processor is None
+            or getattr(target_model, "lm_head", None) is None
+            or not getattr(target_model, "capture_aux_hidden_states", False)
+            or self._is_domino
+            or self.lilicorr is not None
+            or self.use_compact_draft_cache
+            or self._need_mamba_verify_commit
+            or batch.return_hidden_states
+            or not self._verifies_by_argmax(batch, batch.sampling_info)
+        ):
+            return 0, 0
+        token_limit = min(token_budget, self._mixed_verify_token_limit(token_budget))
+        if block_size * batch.batch_size() >= token_limit:
+            return 0, 0
+        return block_size, token_limit
+
+    def _mixed_verify_token_limit(self, token_budget: int) -> int:
+        """Most tokens a forward may hold while its rows are reduced across the
+        TP ranks the way a verify step's are: by the custom all-reduce, which
+        accumulates in FP32. A larger forward sums in the tensor's dtype (NCCL),
+        so a verify block must not ride it."""
+        parallel = get_parallel()
+        if parallel.tp_size <= 1:
+            return token_budget
+        comm = getattr(parallel.tp_group, "ca_comm", None)
+        max_all_reduce_nbytes = getattr(comm, "max_all_reduce_nbytes", None)
+        if max_all_reduce_nbytes is None:
+            return 0
+        # Every reduce of a forward is at most one full-width row per token.
+        model_runner = self.target_worker.model_runner
+        row_bytes = int(model_runner.model_config.hidden_size) * (
+            torch.finfo(model_runner.dtype).bits // 8
+        )
+        return int(max_all_reduce_nbytes()) // row_bytes
+
+    def mixed_verify_row_shard_min(self, token_budget: int) -> int:
+        """Fewest tokens of a forward above ``_mixed_verify_token_limit`` that a
+        verify block may ride as well: one the target runs row-sharded with its
+        cross-rank sums accumulated in FP32 (0: none within ``token_budget``)."""
+        language_model = getattr(
+            getattr(self.target_worker.model_runner.model, "model", None),
+            "language_model",
+            None,
+        )
+        min_tokens = getattr(language_model, "fp32_row_shard_min_tokens", None)
+        if min_tokens is None:
+            return 0
+        tokens = int(min_tokens())
+        return tokens if 0 < tokens <= token_budget else 0
 
     @property
     def draft_worker(self):
@@ -1827,8 +1957,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+        ``projected``: ``target_hidden`` is already the draft projection
+        (``_project_local_rows``).
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1926,7 +2059,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                target_hidden
+                if projected
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2333,6 +2470,189 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _forward_mixed_verify(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors
+    ) -> GenerationBatchResult:
+        """Mixed-chunk forward whose decode tails take a full DFLASH step.
+
+        Stock mixing extends each running request by its pending bonus token
+        only. Here the drafter runs for these requests first and their rows are
+        widened to the drafted block, so the forward that prefills the chunk
+        also verifies the block: the tails' final hidden states take the verify
+        LM-head path, then accept, publish and the draft KV append follow the
+        decode branch. The scheduler restores ``batch`` after the forward
+        (``_forward_isolation``), so its fields are rebound, never mutated.
+        """
+        num_tails = int(batch.mixed_verify_rows)
+        num_prefill = len(batch.reqs) - num_tails
+        block_size = int(self.block_size)
+        num_tail_tokens = num_tails * block_size
+        target_lp = self._target_logits_processor
+        if not self._logged_mixed_verify and get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH mixed verify: running requests take a %d-token verify "
+                "block inside prefill forwards (first: %d request(s)).",
+                block_size,
+                num_tails,
+            )
+            self._logged_mixed_verify = True
+
+        # --- 1) Draft a block for the tails. Each sits at its committed base
+        # with the bonus token as its single input (mix_with_running).
+        base = batch.seq_lens[num_prefill:] - 1
+        tails = dataclasses.replace(
+            batch,
+            reqs=batch.reqs[num_prefill:],
+            req_pool_indices=batch.req_pool_indices[num_prefill:],
+            seq_lens=base,
+            seq_lens_cpu=(
+                None
+                if batch.seq_lens_cpu is None
+                else batch.seq_lens_cpu[num_prefill:] - 1
+            ),
+            sampling_info=None,
+            has_grammar=False,
+            mixed_verify_rows=0,
+        )
+        draft_input = make_draft_input_v2(
+            bonus_tokens=batch.input_ids[-num_tails:], new_seq_lens=base
+        )
+        draft = self._draft_block(tails, draft_input, num_tails)
+
+        # --- 2) Widen the tails to the block, over the slots the decode
+        # preparation reserved, and run the target forward.
+        batch.input_ids = torch.cat(
+            [
+                batch.input_ids[:-num_tails],
+                draft.draft_tokens.reshape(-1).to(batch.input_ids.dtype),
+            ]
+        )
+        batch.out_cache_loc = torch.cat(
+            [
+                batch.out_cache_loc[:-num_tails],
+                draft.verify_out_cache_loc.to(batch.out_cache_loc.dtype),
+            ]
+        )
+        batch.seq_lens = torch.cat([batch.seq_lens[:num_prefill], base + block_size])
+        if batch.seq_lens_cpu is not None:
+            batch.seq_lens_cpu = torch.cat(
+                [batch.seq_lens_cpu[:num_prefill], tails.seq_lens_cpu + block_size]
+            )
+        if batch.seq_lens_sum is not None:
+            batch.seq_lens_sum += (block_size - 1) * num_tails
+        batch.extend_lens = batch.extend_lens[:num_prefill] + [block_size] * num_tails
+        batch.extend_num_tokens += (block_size - 1) * num_tails
+
+        # An extend forward keeps the final hidden state of each row's last
+        # token only; verify needs the one of every block token.
+        keep_last_hidden_states = target_lp.keep_last_hidden_states
+        target_lp.keep_last_hidden_states = True
+        try:
+            batch_output = self.target_worker.forward_batch_generation(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                return_kv_loc_plan=True,
+            )
+        finally:
+            target_lp.keep_last_hidden_states = keep_last_hidden_states
+        kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
+        logits_output = batch_output.logits_output
+        next_token_ids = self._tp_sync.sync(
+            SpecTpSyncSite.DFLASH_TARGET, batch_output.next_token_ids
+        )
+        if (
+            logits_output.hidden_states is None
+            or logits_output.last_hidden_states is None
+        ):
+            raise RuntimeError(
+                "DFLASH mixed verify requires the target's aux and final hidden "
+                "states of every token, but got None."
+            )
+
+        # --- 3) Verify. The tails' block rows follow the prefill rows' tokens.
+        num_ctx = int(sum(batch.extend_lens[:num_prefill]))
+        tail_logits = target_lp._get_logits(
+            logits_output.last_hidden_states[num_ctx : num_ctx + num_tail_tokens],
+            self.target_worker.model_runner.model.lm_head,
+            LogitsMetadata(forward_mode=ForwardMode.TARGET_VERIFY),
+            use_logits_buffer=False,
+        )
+        logits_output.last_hidden_states = None
+        target_predict = (
+            target_lp.deferred_argmax(tail_logits)
+            if target_lp.is_deferred_shard(tail_logits)
+            else torch.argmax(tail_logits, dim=-1)
+        )
+        _, commit_lens, bonus, out_tokens, tail_seq_lens = self._accept_block(
+            candidates=draft.draft_tokens,
+            next_token_logits=None,
+            sampling_info=None,
+            draft_input=draft_input,
+            prefix_lens=base,
+            bs=num_tails,
+            target_predict=target_predict,
+        )
+        if tail_seq_lens is None:
+            tail_seq_lens = base + commit_lens.to(base.dtype)
+
+        # --- 4) Publish: prefill rows as an extend, tails as a decode step.
+        new_seq_lens = torch.cat([batch.seq_lens[:num_prefill], tail_seq_lens])
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+
+        # --- 5) Draft KV: every prefill token (required before the scheduler
+        # may update radix), and the tokens the tails committed.
+        device = next_token_ids.device
+        hidden, projected = self._project_local_rows(
+            logits_output.hidden_states, num_ctx + num_tail_tokens
+        )
+        write_ids = self._draft_write_ids(kv_loc_plan)
+        ctx_lens = async_h2d(
+            batch.extend_lens[:num_prefill], dtype=torch.int32, device=device
+        )
+        ctx_positions, _ = compute_position(
+            self.model_runner.prefill_attention_backend_str,
+            async_h2d(
+                batch.prefix_lens[:num_prefill], dtype=torch.int32, device=device
+            ),
+            ctx_lens,
+            num_ctx,
+        )
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[:num_ctx],
+            cache_loc=write_ids[:num_ctx],
+            positions=ctx_positions,
+            extend_lens=ctx_lens,
+            projected=projected,
+        )
+        tail_write_ids = write_ids[num_ctx : num_ctx + num_tail_tokens]
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[num_ctx : num_ctx + num_tail_tokens],
+            cache_loc=tail_write_ids,
+            cache_loc_2d=tail_write_ids.view(num_tails, block_size),
+            positions=draft.positions,
+            commit_lens=commit_lens,
+            projected=projected,
+        )
+        # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+        logits_output.hidden_states = None
+
+        # Prefill rows keep their sampled token; each tail returns its padded
+        # accept run, settled by the scheduler like a decode result.
+        batch_output.next_token_ids = torch.cat(
+            [next_token_ids[:num_prefill], out_tokens.reshape(-1)]
+        )
+        batch_output.accept_lens = commit_lens
+        batch_output.speculative_num_draft_tokens = block_size
+        batch_output.mixed_verify_rows = num_tails
+        batch_output.new_seq_lens = new_seq_lens
+        batch_output.next_draft_input = self._make_next_draft_input_decode(
+            bonus_tokens=torch.cat([next_token_ids[:num_prefill], bonus]),
+            new_seq_lens=new_seq_lens,
+        )
+        return batch_output
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2344,6 +2664,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if batch.forward_mode.is_mixed() and batch.mixed_verify_rows > 0:
+                return self._forward_mixed_verify(batch, on_publish, pp_proxy_tensors)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -2405,11 +2727,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
+            target_hidden, projected = self._project_local_rows(
+                logits_output.hidden_states, int(sum(batch.extend_lens))
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=projected,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -2483,6 +2809,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         bs = len(batch.seq_lens)
+        draft = self._draft_block(batch, draft_input, bs)
+        return self._verify_block(
+            batch, draft_input, bs, draft, on_publish, grammar_barrier
+        )
+
+    def _draft_block(
+        self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2, bs: int
+    ) -> _DraftBlock:
+        """Draft one block per request of ``batch``, whose ``seq_lens`` are the
+        committed lengths and whose pending bonus tokens ``draft_input`` holds,
+        and plan the KV window the block is verified in."""
         device = self.device
 
         # --- 1) Draft a fixed block with the draft model.
@@ -2815,6 +3152,36 @@ class DFlashWorkerV2(BaseSpecWorker):
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
         )
+        return _DraftBlock(
+            draft_tokens=draft_tokens,
+            positions=positions,
+            verify_out_cache_loc=verify_out_cache_loc,
+            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+            kv_loc_plan=kv_loc_plan,
+            grammar_tree=grammar_tree,
+        )
+
+    def _verify_block(
+        self,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        bs: int,
+        draft: _DraftBlock,
+        on_publish,
+        grammar_barrier,
+    ) -> GenerationBatchResult:
+        """Target-verify a drafted block, accept, publish the new lengths and
+        materialize the committed tokens into the draft KV cache."""
+        (
+            draft_tokens,
+            positions,
+            verify_out_cache_loc,
+            verify_out_cache_loc_2d,
+            kv_loc_plan,
+            grammar_tree,
+        ) = draft
+        prefix_lens = batch.seq_lens
+        block_size = int(self.block_size)
 
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.

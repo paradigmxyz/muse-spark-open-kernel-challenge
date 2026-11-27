@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    wide_projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
     """Reserve shared push storage during model construction, before capture.
 
-    Keep the all-reduce thresholds and counter/launch geometry unchanged.
-    The gather strides over its output using the existing counter capacity.
+    Keep the push thresholds and counter/launch geometry unchanged; the
+    gather strides over its output using the existing counter capacity.
     """
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -42,7 +42,11 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        nbytes = wide_projection_max_tokens(comm.device) * n * 2
+        comm.reserve_push_capacity(nbytes)
+        # The forwards this path covers all-reduce as many rows of this width:
+        # keep those reduces on the plane, where its tuned crossovers allow.
+        comm.reserve_pull_capacity(nbytes)
 
 
 def gemm_local(

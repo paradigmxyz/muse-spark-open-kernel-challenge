@@ -299,6 +299,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -402,6 +403,10 @@ TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
 STEP_MAX_US = 2_000_000
+# Longest admission hold of the min-free-slots delayer, in scheduler passes (one
+# decode step of the running batch each): what a prompt waits at most when the
+# queue does not fill a row-sharded batch.
+ADMISSION_HOLD_MAX_PASSES = 48
 # Pause windows kept for prefill busy accounting.
 PAUSE_WINDOWS_MAX = 1024
 
@@ -4049,6 +4054,52 @@ class Scheduler(
 
         return res
 
+    def _prefill_group_tokens(self) -> int:
+        """Fewest prompt tokens of a prefill batch that the target row-shards with
+        the running requests' verify blocks riding it (0: no such batch)."""
+        row_shard_min = getattr(self.model_worker, "mixed_verify_row_shard_min", None)
+        if not self.is_mixed_chunk or row_shard_min is None:
+            return 0
+        return int(row_shard_min(min(self.chunked_prefill_size, self.max_prefill_tokens)))
+
+    def _held_prompts_fill(self, num_tokens: int) -> bool:
+        """``_prompts_fill`` during a hold, where the queue is not ranked: a
+        prompt that arrived since the last pass gets its prefix match first."""
+        for req in self.waiting_queue:
+            if not getattr(req, "admission_hold_matched", False):
+                match_kv_cache(req, self.tree_cache)
+                req.admission_hold_matched = True
+        return self._prompts_fill(num_tokens)
+
+    def _prompts_fill(self, num_tokens: int) -> bool:
+        """Whether the chunk in flight and the waiting prompts hold at least
+        ``num_tokens`` tokens to prefill (by the policy's prefix matches)."""
+        pending = 0
+        reqs = self.waiting_queue
+        if self.chunked_req is not None:
+            reqs = [self.chunked_req, *reqs]
+        for req in reqs:
+            pending += max(
+                0,
+                len(req.origin_input_ids)
+                + len(req.output_ids)
+                - max(
+                    int(getattr(req, "num_matched_prefix_tokens", 0) or 0),
+                    int(getattr(req, "prefix_len", 0) or 0),
+                ),
+            )
+            if pending >= num_tokens:
+                return True
+        return False
+
+    @staticmethod
+    def _rides_row_shard(num_tokens: int, row_shard_min: int, budget: int) -> bool:
+        """A forward of ``num_tokens`` the target row-shards over the TP ranks."""
+        return (
+            0 < row_shard_min <= num_tokens <= budget
+            and num_tokens % get_parallel().tp_size == 0
+        )
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -4095,6 +4146,8 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        if len(self.waiting_queue) == 0 and self.chunked_req is None:
+            self._admission_release = False
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -4102,9 +4155,59 @@ class Scheduler(
 
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
+        # Skipped as well for waiting prompts that already fill a batch the target
+        # row-shards (the running requests' verify blocks ride it): holding such a
+        # group longer buys nothing, and a long prompt never waits for slots.
+        # Skipped too for prompts the previous mixed forward left waiting behind
+        # the verify blocks: they were released once already.
+        deferred_prompts = getattr(self, "_mixed_deferred_prompts", False)
+        self._mixed_deferred_prompts = False
+        # A hold, once started, lasts until the running batch has emptied or the
+        # prompts that waited fill a batch the target row-shards (the running
+        # requests' verify blocks ride it); they are then released together
+        # instead of trickling in, one mixed forward each, beside the batch.
+        # It is cut after ADMISSION_HOLD_MAX_PASSES scheduler passes (one decode
+        # step of the running batch each): one long reply never keeps every
+        # other request's next prompt waiting.
+        holding = getattr(self, "_admission_hold", False)
+        releasing = getattr(self, "_admission_release", False)
+        hold_passes = getattr(self, "_admission_hold_passes", 0) + 1 if holding else 0
+        if holding and (running_bs == 0 or hold_passes > ADMISSION_HOLD_MAX_PASSES):
+            holding, releasing, hold_passes = False, True, 0
+        self._admission_hold_passes = hold_passes
+        self._admission_hold = False
+        self._admission_release = releasing
+        priority_ready = False
+        fills_row_shard = False
         if (
             self.min_free_slots_delayer is not None
             and self.chunked_req is None
+            and running_bs > 0
+        ):
+            group_tokens = self._prefill_group_tokens()
+            if group_tokens > 0:
+                if holding and not self._held_prompts_fill(group_tokens):
+                    # Nothing is admitted during a hold: the queue is ranked
+                    # (a prefix match per waiting prompt) when it ends.
+                    self._admission_hold = True
+                    return None, running_batch
+                if holding:
+                    self._admission_release = releasing = True
+                    self._admission_hold_passes = 0
+                # The prefix matches say how much of each waiting prompt is new.
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                )
+                priority_ready = True
+                fills_row_shard = self._prompts_fill(group_tokens)
+        if (
+            self.min_free_slots_delayer is not None
+            and self.chunked_req is None
+            and not fills_row_shard
+            and not deferred_prompts
+            and not releasing
             and self.min_free_slots_delayer.should_delay(
                 running_bs=running_bs,
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
@@ -4112,6 +4215,8 @@ class Scheduler(
                 ),
             )
         ):
+            # In the cohort mode a delay starts a hold.
+            self._admission_hold = self._prefill_group_tokens() > 0
             return None, running_batch
 
         # A chunked request skips this check: it keeps its req_to_token row across
@@ -4126,11 +4231,12 @@ class Scheduler(
             return None, running_batch
 
         # Get priority queue
-        self.policy.calc_priority(
-            self.waiting_queue,
-            running_batch,
-            processed_tokens=self.processed_tokens_counter,
-        )
+        if not priority_ready:
+            self.policy.calc_priority(
+                self.waiting_queue,
+                running_batch,
+                processed_tokens=self.processed_tokens_counter,
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4154,6 +4260,44 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        # Running requests in a mixed chunk: the tokens each adds (its pending
+        # token, a whole verify block when the speculative worker verifies in
+        # the chunk, or 0 when it keeps them out) and the most tokens such a
+        # chunk may hold.
+        mixed_tokens_per_req, mixed_token_limit = (
+            self.model_worker.mixed_decode_plan(
+                running_batch, min(chunked_prefill_size, self.max_prefill_tokens)
+            )
+            if self.is_mixed_chunk
+            else (0, 0)
+        )
+        # Verify blocks ride a batch of prompts when all of it fits
+        # ``mixed_token_limit`` with them, or when the waiting prompts make a
+        # batch that the target row-shards (``mixed_row_shard_min`` tokens or
+        # more): there the blocks' room is reserved in the batch.
+        mixed_block_tokens = (
+            running_bs * mixed_tokens_per_req if mixed_tokens_per_req > 1 else 0
+        )
+        mixed_chunk_budget = min(chunked_prefill_size, self.max_prefill_tokens)
+        mixed_row_shard_min = (
+            self.model_worker.mixed_verify_row_shard_min(mixed_chunk_budget)
+            if mixed_block_tokens > 0
+            and hasattr(self.model_worker, "mixed_verify_row_shard_min")
+            else 0
+        )
+        blocks_ride_chunk = (
+            0 < mixed_row_shard_min <= mixed_chunk_budget
+            and mixed_block_tokens < mixed_chunk_budget
+            and self._prompts_fill(
+                min(mixed_row_shard_min, mixed_chunk_budget - mixed_block_tokens)
+            )
+        )
+        mixed_verify_room = (
+            mixed_token_limit - mixed_block_tokens
+            if mixed_tokens_per_req > 1
+            else 0
+        )
+
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4306,11 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            (
+                running_bs
+                if mixed_tokens_per_req == 1
+                else (mixed_block_tokens if blocks_ride_chunk else 0)
+            ),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4267,11 +4415,31 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            crowds_out_verify_blocks = False
+            if (
+                mixed_verify_room > 0
+                and adder.can_run_list
+                and not blocks_ride_chunk
+                and not releasing
+            ):
+                admitted_tokens = sum(r.extend_len for r in adder.can_run_list)
+                crowds_out_verify_blocks = (
+                    admitted_tokens
+                    <= mixed_verify_room
+                    < admitted_tokens + len(req.full_untruncated_fill_ids) - req.prefix_len
+                )
+            if crowds_out_verify_blocks:
+                # The prompts admitted so far can carry the running requests'
+                # verify blocks, and this one would crowd the blocks out: it
+                # waits for the next step instead (not held again by the delayer).
+                res = AddReqResult.OTHER
+                self._mixed_deferred_prompts = True
+            else:
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -4374,7 +4542,7 @@ class Scheduler(
 
         # Mixed-style chunked prefill
         if (
-            self.is_mixed_chunk
+            mixed_tokens_per_req > 0
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -4390,10 +4558,28 @@ class Scheduler(
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
+            num_tails = running_batch.batch_size()
+            if (
+                num_tails > 0
+                and running_batch.check_decode_mem()
+                # Verify blocks ride only a forward within the worker's limit;
+                # otherwise the running requests take their own verify step.
+                and (
+                    mixed_tokens_per_req == 1
+                    or new_batch.extend_num_tokens + mixed_tokens_per_req * num_tails
+                    <= mixed_token_limit
+                    or self._rides_row_shard(
+                        new_batch.extend_num_tokens + mixed_tokens_per_req * num_tails,
+                        mixed_row_shard_min,
+                        mixed_chunk_budget,
+                    )
+                )
+            ):
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
+                if mixed_tokens_per_req > 1:
+                    new_batch.mixed_verify_rows = num_tails
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
@@ -5095,6 +5281,10 @@ class Scheduler(
                 self.process_batch_result_dllm(batch, result)
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
+            elif getattr(result, "mixed_verify_rows", 0) > 0:
+                self.batch_result_processor.process_batch_result_mixed_verify(
+                    batch, result
+                )
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():

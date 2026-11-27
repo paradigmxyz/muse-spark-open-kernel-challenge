@@ -204,7 +204,12 @@ class DedupedCudaGraph:
 
 class DedupedCudaGraphRegistry:
     def __init__(self):
-        self.groups: dict[tuple, GraphExecGroup] = {}
+        # Executables per graph signature. One serves every capture of a
+        # signature unless the driver refuses an update between two of them
+        # (the signature does not see every limit of cudaGraphExecUpdate, e.g.
+        # copies whose operands moved to other allocations); a refused capture
+        # joins another executable of its signature or gets its own.
+        self.groups: dict[tuple, list[GraphExecGroup]] = {}
         self.sealed = False
 
     def instantiate(self, raw_graph: int) -> int:
@@ -224,15 +229,17 @@ class DedupedCudaGraphRegistry:
         signature = graph_signature(raw_graph)
         graph = DedupedCudaGraph(raw_graph, captured_graph, self)
 
-        group = self.groups.get(signature)
-        if group is not None:
-            # An incompatible cudaGraphExecUpdate does not modify the executable.
-            ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
+        groups = self.groups.setdefault(signature, [])
+        for group in groups:
+            ok, _ = dedup_update(group.graph_exec, graph.raw_graph)
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            # A refused update should leave the executable as it was; have its
+            # next replay apply that capture's parameters again all the same.
+            group.current_raw_graph = 0
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),
@@ -240,16 +247,15 @@ class DedupedCudaGraphRegistry:
             graphs=[graph],
         )
         graph.group = group
-        self.groups[signature] = group
+        groups.append(group)
         return graph
 
     def seal(self) -> None:
         self.sealed = True
 
     def stats(self) -> tuple[int, int]:
-        return sum(len(group.graphs) for group in self.groups.values()), len(
-            self.groups
-        )
+        groups = [group for groups in self.groups.values() for group in groups]
+        return sum(len(group.graphs) for group in groups), len(groups)
 
     def replay(self, graph: DedupedCudaGraph, stream: int) -> None:
         assert cuda_rt is not None
@@ -273,14 +279,15 @@ class DedupedCudaGraphRegistry:
     def close(self) -> None:
         self.sealed = True
 
-        for group in self.groups.values():
-            self.destroy_exec(group.graph_exec)
-            for graph in group.graphs:
-                if graph.original_graph is not None:
-                    graph.original_graph.reset()
-                graph.original_graph = None
-                graph.group = None
-            group.graphs.clear()
+        for groups in self.groups.values():
+            for group in groups:
+                self.destroy_exec(group.graph_exec)
+                for graph in group.graphs:
+                    if graph.original_graph is not None:
+                        graph.original_graph.reset()
+                    graph.original_graph = None
+                    graph.group = None
+                group.graphs.clear()
 
         self.groups.clear()
 
