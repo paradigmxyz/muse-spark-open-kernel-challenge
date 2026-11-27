@@ -174,6 +174,7 @@ class FlashAttentionBackend(AttentionBackend):
             and model_runner.model_config.is_encoder_decoder
         ), "Sliding window and cross attention are not supported together"
 
+        self._muse_comm = getattr(model_runner.model_config.hf_config, "model_type", "") in ("muse_spark", "muse_spark_text")
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
         self.forward_metadata: FlashAttentionMetadata = None
         # extra metadata for handling speculative decoding topk > 1, extended draft decode and verify
@@ -236,6 +237,8 @@ class FlashAttentionBackend(AttentionBackend):
                 is_draft_worker=True,
                 num_draft_tokens=int(self.speculative_num_draft_tokens),
             )
+        if model_runner.is_draft_worker and getattr(model_runner.model, "acc_tree", False):
+            self.speculative_num_draft_tokens = 8
         self.speculative_step_id = speculative_step_id
 
         self.local_attn_builder = self._maybe_init_local_attn_builder(model_runner)
@@ -567,6 +570,11 @@ class FlashAttentionBackend(AttentionBackend):
     ):
         """Dispatch full-CG metadata: plain EXTEND (prefill) vs decode modes."""
         forward_mode = forward_batch.forward_mode
+        if forward_mode.is_target_verify() and getattr(forward_batch.spec_info, "topk", 1) == 2 and forward_batch.spec_info.spec_input_type.name == "DFLASH_VERIFY":
+            from sglang.srt.speculative.dflash_acc import metadata
+
+            metadata(self, forward_batch, in_capture)
+            return
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
@@ -889,6 +897,13 @@ class FlashAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        if forward_batch.forward_mode.is_target_verify() and getattr(forward_batch.spec_info, "topk", 1) == 2 and forward_batch.spec_info.spec_input_type.name == "DFLASH_VERIFY":
+            from sglang.srt.speculative.dflash_acc import metadata
+
+            metadata(self, forward_batch)
+            return
+        if self.topk <= 1:
+            self.forward_metadata_spec_decode_expand = None
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -1034,6 +1049,7 @@ class FlashAttentionBackend(AttentionBackend):
             # TODO: we need to test this part for llama 4 eagle case
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
+            verify_width = getattr(forward_batch.spec_info, "draft_token_num", self.speculative_num_draft_tokens)
             if self.topk <= 1:
                 ragged_layout = getattr(
                     forward_batch.spec_info, "ragged_verify_layout", None
@@ -1048,7 +1064,7 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.max_seq_len_q = (
                         geometry.max_seq_len_q
                         if geometry.max_seq_len_q is not None
-                        else self.speculative_num_draft_tokens
+                        else verify_width
                     )
                     metadata.max_seq_len_k = int(
                         metadata.cache_seqlens_int32.max().item()
@@ -1057,16 +1073,16 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.cu_seqlens_k = geometry.cu_seqlens_k
                 else:
                     metadata.cache_seqlens_int32 = (
-                        forward_batch.seq_lens + self.speculative_num_draft_tokens
+                        forward_batch.seq_lens + verify_width
                     ).to(torch.int32)
-                    metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                    metadata.max_seq_len_q = verify_width
                     metadata.max_seq_len_k = (
-                        eager_max_k + self.speculative_num_draft_tokens
+                        eager_max_k + verify_width
                     )
                     metadata.cu_seqlens_q = torch.arange(
                         0,
-                        batch_size * self.speculative_num_draft_tokens + 1,
-                        self.speculative_num_draft_tokens,
+                        batch_size * verify_width + 1,
+                        verify_width,
                         dtype=torch.int32,
                         device=device,
                     )
@@ -1369,6 +1385,10 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+        self.comm_metadata = None
+        if getattr(self, "_muse_comm", False):
+            from sglang.srt.layers.muse_spark.muse_spark_prefill_comm import init_metadata
+            init_metadata(self, forward_batch, metadata, getattr(self, "_comm_capacity", None) or len(forward_batch.positions))
 
     def get_paged_mha_kv_cache(
         self,
@@ -1589,7 +1609,7 @@ class FlashAttentionBackend(AttentionBackend):
         # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
         use_cascade_attn = (
             forward_batch.forward_mode.is_target_verify()
-            and self.topk > 1
+            and self.forward_metadata_spec_decode_expand is not None
             and not is_swa_layer
         )
 
@@ -1630,6 +1650,10 @@ class FlashAttentionBackend(AttentionBackend):
         if fa_k_descale is not None:
             kwargs["k_descale"] = fa_k_descale
             kwargs["v_descale"] = fa_v_descale
+        if is_swa_layer and metadata.swa_spec_metadata is not None and forward_batch.spec_algorithm.is_dflash():
+            for key in ("k_descale", "v_descale"):
+                if key in kwargs:
+                    kwargs[key] = kwargs[key][:1].expand(forward_batch.batch_size * 16, -1)
         if rel_bias is not None:
             if self.fa_impl_ver != 4:
                 raise RuntimeError(
@@ -1837,6 +1861,10 @@ class FlashAttentionBackend(AttentionBackend):
                     softmax_scale=layer.scaling,
                 )
             elif use_cascade_attn:
+                if forward_batch.spec_algorithm.is_dflash():
+                    for key in ("k_descale", "v_descale"):
+                        if key in kwargs:
+                            kwargs[key] = kwargs[key][:1].expand(forward_batch.batch_size * 16, -1)
                 o_expand, softmax_lse_expand, *rest_expand = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     # The suffix table stores physical token slots, so expose

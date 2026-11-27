@@ -50,6 +50,8 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    pool_k, pool_v, locations, committed,
+    DIRECT: tl.constexpr = False, WIDTH: tl.constexpr = 1, ROW_DIM: tl.constexpr = 1,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -75,6 +77,13 @@ def _fused_norm_rope_kernel_stacked(
         + ctx_id * v_out_stride_ctx
         + head_id * v_out_stride_head
     )
+
+    valid = True
+    if DIRECT:
+        loc = tl.load(locations + ctx_id)
+        valid = ctx_id % WIDTH < tl.load(committed + ctx_id // WIDTH)
+        k_write = tl.load(pool_k + layer_id).to(tl.pointer_type(kv_ptr.dtype.element_ty)) + loc * ROW_DIM + head_id * head_dim
+        v_write = tl.load(pool_v + layer_id).to(tl.pointer_type(kv_ptr.dtype.element_ty)) + loc * ROW_DIM + head_id * head_dim
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
@@ -114,13 +123,13 @@ def _fused_norm_rope_kernel_stacked(
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
 
-    tl.store(v_write + offs, v_raw, mask=mask_hd)
-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+    tl.store(v_write + offs, v_raw, mask=mask_hd & valid)
+    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half & valid)
     tl.store(
-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
+        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half & valid
     )
     mask_pass = (offs >= rotary_dim) & (offs < head_dim)
-    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
+    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass & valid)
 
 
 def _fused_norm_rope_stacked(
@@ -134,6 +143,7 @@ def _fused_norm_rope_stacked(
     rotary_dim: int,
     k_out: Optional[torch.Tensor] = None,
     v_out: Optional[torch.Tensor] = None,
+    direct=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused RMSNorm + RoPE materialization for all layers."""
     if kv.ndim != 3:
@@ -235,6 +245,10 @@ def _fused_norm_rope_stacked(
         rotary_dim,
         half_rotary_dim,
         BLOCK_HD,
+        *(direct[:4] if direct is not None else (kv, kv, positions, positions)),
+        DIRECT=direct is not None,
+        WIDTH=direct[4] if direct is not None else 1,
+        ROW_DIM=direct[5] if direct is not None else 1,
     )
     return k_out, v_out
 
@@ -391,6 +405,7 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        direct=None,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -452,6 +467,9 @@ class FusedKVMaterializeHelper:
             self.rotary_dim,
             k_out=tmp_k,
             v_out=tmp_v,
+            direct=direct,
         )
+        if direct is not None:
+            return
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])

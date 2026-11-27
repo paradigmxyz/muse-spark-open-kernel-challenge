@@ -399,3 +399,49 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+@triton.jit
+def _acc_tree_kernel(C, T, P, A, L, B, O, N, R, H):
+    b = tl.program_id(0)
+    c = tl.arange(0, 16)
+    match = tl.load(C + b * 16 + c + 1, c < 7, other=0) == tl.load(T + b * 16 + c, c < 7, other=0)
+    j = tl.min(tl.where((c < 7) & ~match, c + 1, 8), 0)
+    alt = tl.load(C + b * 16 + j + 7)
+    hit = alt == tl.load(T + b * 16 + j - 1)
+    n = j - 1 + hit.to(tl.int32)
+    bonus = tl.load(T + b * 16 + tl.where(hit, j + 7, j - 1))
+    out = tl.load(C + b * 16 + c + 1, c < 7, other=0)
+    out = tl.where(hit & (c == j - 1), alt, out)
+    out = tl.where(c == n, bonus, out)
+    rows = tl.where(hit & (c == j), j + 7, tl.where(hit & (c == j + 7), j, c))
+    tl.store(A + b, n)
+    tl.store(L + b, n + 1)
+    tl.store(B + b, bonus)
+    tl.store(O + b * 16 + c, out)
+    tl.store(N + b, tl.load(P + b) + n + 1)
+    tl.store(R + b * 16 + c, rows)
+    tl.store(H + b, hit.to(tl.int32))
+
+
+def accept_tree(candidates, target, prefix):
+    candidates, target, prefix = candidates.contiguous(), target.contiguous(), prefix.contiguous()
+    bs = candidates.shape[0]
+    accept = torch.empty(bs, dtype=torch.int32, device=candidates.device)
+    commit, hit = torch.empty_like(accept), torch.empty_like(accept)
+    bonus, new = torch.empty_like(prefix), torch.empty_like(prefix)
+    out, rows = torch.empty_like(candidates), torch.empty_like(candidates)
+    if candidates.is_cuda:
+        _acc_tree_kernel[(bs,)](candidates, target, prefix, accept, commit, bonus, out, new, rows, hit, num_warps=1)
+    else:
+        for b in range(bs):
+            j = next((j for j in range(1, 8) if candidates[b, j] != target[b, j - 1]), 8)
+            h = bool(candidates[b, j + 7] == target[b, j - 1])
+            n = j - 1 + int(h)
+            accept[b], commit[b], hit[b] = n, n + 1, int(h)
+            bonus[b] = target[b, j + 7 if h else j - 1]
+            out[b].zero_(); out[b, :7] = candidates[b, 1:8]
+            if h: out[b, j - 1] = candidates[b, j + 7]
+            out[b, n] = bonus[b]; new[b] = prefix[b] + n + 1
+            rows[b] = torch.arange(16)
+            if h: rows[b, j], rows[b, j + 7] = j + 7, j
+    return (accept, commit, bonus, out, new), rows, hit

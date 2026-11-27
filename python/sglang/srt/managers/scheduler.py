@@ -4372,6 +4372,18 @@ class Scheduler(
             ),
         )
 
+        from sglang.srt.speculative.dflash_mixed import can_mix
+
+        if can_mix(self, new_batch, running_batch):
+            finishing = self._reqs_finishing_inflight(running_batch)
+            running_batch.filter_batch(reqs_to_exclude=finishing)
+            if finishing:
+                running_batch.batch_is_full = False
+            if not running_batch.is_empty() and running_batch.check_decode_mem():
+                running_batch.prepare_for_decode()
+                new_batch.mixed_peer = running_batch
+                return new_batch, running_batch
+
         # Mixed-style chunked prefill
         if (
             self.is_mixed_chunk
@@ -4617,6 +4629,10 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if batch.mixed_peer is not None and batch.forward_mode.is_extend():
+            from sglang.srt.speculative.dflash_mixed import run_mixed
+
+            return run_mixed(self, batch)
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
@@ -5088,6 +5104,14 @@ class Scheduler(
             snapshot=snapshot,
         )
 
+        phase_result = result
+        if getattr(result, "decode_result", None) is not None:
+            decode_batch, decode_result = result.decode_result
+            phase_result = decode_result
+            result.decode_result = None
+            self.batch_result_processor.process_batch_result_decode(
+                decode_batch, decode_result
+            )
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
@@ -5105,7 +5129,7 @@ class Scheduler(
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
-        self._record_step_counters(batch, result)
+        self._record_step_counters(batch, phase_result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
 
@@ -5126,6 +5150,35 @@ class Scheduler(
             return
         if all(is_health_check_generate_req(req) for req in batch.reqs):
             return
+        now = time.monotonic()
+        phase = getattr(self, "muse_phase", None)
+        if phase is None:
+            phase = self.muse_phase = dict(seconds=[0.0] * 4, later_ms={}, accepted={}, start=batch.launch_ts, end=batch.launch_ts)
+        start = max(phase["end"], batch.launch_ts)
+        reqs = batch.reqs[:len(batch.reqs) - len(batch.decoding_reqs or ())] if is_prefill else ()
+        warm = [req for req in reqs if req.cached_tokens * 2 > len(req.origin_input_ids)]
+        kind = warm == reqs if is_prefill else 2
+        phase["seconds"][3] += start - phase["end"]
+        phase["seconds"][kind] += now - start
+        for req in warm:
+            ts = req.time_stats
+            if ts.prefill_finished_time:
+                bucket = max(0, int(1000 * (ts.prefill_finished_time - ts.wait_queue_entry_time))).bit_length()
+                hist = phase["later_ms"]
+                hist[bucket] = hist.get(bucket, 0) + 1
+        for length in getattr(result, "num_correct_drafts_per_req_cpu", None) or ():
+            hist = phase["accepted"]
+            hist[length] = hist.get(length, 0) + 1
+        hits = getattr(result, "acc_alt_hits", None)
+        if hits is not None:
+            from sglang.srt.speculative.dflash_acc import _STATS, status_text
+
+            _STATS[0] += int(hits.sum())
+            _STATS[1] += hits.numel()
+            phase["acc"] = status_text()
+            if _STATS[1] & (_STATS[1] - 1) == 0:
+                logger.info("MUSE_KERNELS[acc] %s", phase["acc"])
+        phase["end"] = now
         if is_prefill and mode.is_split_prefill():
             start_iter, start_ts = batch.split_prefill_start
         else:
@@ -5547,7 +5600,17 @@ class Scheduler(
         return success
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
-        return self.internal_state.get_internal_state(recv_req)
+        result = self.internal_state.get_internal_state(recv_req)
+        phase = getattr(self, "muse_phase", None)
+        if phase and self.is_fully_idle():
+            now = time.monotonic()
+            phase["seconds"][3] += now - phase["end"]
+            phase["end"] = now
+        result.internal_state["muse_phase"] = phase
+        result.internal_state["muse_ltm"] = getattr(getattr(self, "model_worker", None), "_ltm_stats", None)
+        result.internal_state["muse_pstep"] = getattr(getattr(self, "model_worker", None), "_pstep_stats", None)
+        logger.info("MUSE_PHASE %s", phase)
+        return result
 
     def _hicache_l3_layout(self) -> dict:
         from sglang.srt.mem_cache.hicache_storage import disabled_l3_layout
@@ -6359,7 +6422,11 @@ def run_scheduler_process(
     # Create a scheduler and run the event loop
     scheduler = None
     try:
+        from sglang.srt.utils.startup_markers import StartupMarkers
+
+        markers = StartupMarkers()
         scheduler = Scheduler(server_args, port_args)
+        markers.finish(scheduler.world_group)
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

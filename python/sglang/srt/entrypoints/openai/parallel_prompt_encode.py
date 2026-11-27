@@ -31,6 +31,10 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``cached_prompt_encode`` gives a rendered prompt the same cache: it cuts the
+text at the backend's raw added-token matches, which are the cut points above,
+so a conversation that grows turn by turn only encodes its new text.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -41,6 +45,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,8 +59,11 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+_SEGMENT_CACHE_MAX_CHARS = 1 << 24
+_SEGMENT_CACHE_MAX_ENTRIES = 4096
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -87,6 +95,7 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_rendered_segment_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -336,6 +345,7 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.cached_chars = 0
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -396,8 +406,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "I",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -406,11 +417,19 @@ class _SegmentEncoder:
                 if (
                     text not in self.cache
                     and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and len(text) <= _SEGMENT_CACHE_MAX_CHARS // 8
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                    self.cached_chars += len(text)
+            while (
+                self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS
+                or self.cached_chars > _SEGMENT_CACHE_MAX_CHARS
+                or len(self.cache) > _SEGMENT_CACHE_MAX_ENTRIES
+            ):
+                text, ids = self.cache.popitem(last=False)
+                self.cached_tokens -= len(ids)
+                self.cached_chars -= len(text)
         return encoded
 
 
@@ -444,4 +463,96 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.encode_special_tokens
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
+    return encoder.encode(segments)
+
+
+def _rendered_encoder_for(tokenizer):
+    """Conservative deterministic pipeline for caching arbitrary rendered text.
+
+    Only raw special tokens may be extracted. Position-sensitive ByteLevel
+    prefixing, normalization, stochastic BPE, and unknown pipelines fall back.
+    The stock segment encoder additionally refuses ambiguous added-token cuts.
+    No intra-BPE or intra-pre-token cuts are made on this path.
+    Tokenizer configuration, as with the existing plan cache, is immutable.
+    """
+    try:
+        return _rendered_segment_encoders[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    plan = _plan_for(tokenizer)
+    encoder = None
+    if plan is not None:
+        backend, specials_added, pattern, npattern, _ = plan
+        cfg = json.loads(backend.to_str())
+        pre = cfg.get("pre_tokenizer") or {}
+        parts = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
+        model = cfg.get("model") or {}
+        added = backend.get_added_tokens_decoder().values()
+        if (
+            pattern is not None
+            and backend.normalizer is None
+            and model.get("type") == "BPE"
+            and model.get("dropout") is None
+            and all(
+                part.get("type") == "Split"
+                or (
+                    part.get("type") == "ByteLevel"
+                    and not part.get("add_prefix_space")
+                )
+                for part in parts
+            )
+            and all(t.special and not t.normalized for t in added)
+        ):
+            encoder = _SegmentEncoder((backend, specials_added, pattern, None, None))
+    _rendered_segment_encoders[tokenizer] = encoder
+    return encoder
+
+
+def init_prompt_segment_cache(tokenizer):
+    """Report path selection when the HTTP chat service starts."""
+    encoder = (
+        _rendered_encoder_for(tokenizer)
+        if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        else None
+    )
+    logger.info(
+        "PROMPT_SEGMENT_CACHE ready=%s raw_special_boundaries=true "
+        "token_budget=%d char_budget=%d",
+        encoder is not None,
+        _SEGMENT_CACHE_MAX_TOKENS,
+        _SEGMENT_CACHE_MAX_CHARS,
+    )
+
+
+def cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that keeps the ids of the text between raw added tokens across requests."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        and not (set(encode_kwargs) - {"add_special_tokens"})
+    ):
+        encoder = _rendered_encoder_for(tokenizer)
+    if (
+        encoder is None
+        or encoder.pattern is None
+        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
+        or encoder.backend.truncation is not None
+        or encoder.backend.padding is not None
+        or encoder.backend.encode_special_tokens
+    ):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+
+
+    segments, pos = [], 0
+    for match in encoder.pattern.finditer(text):
+        segments.append(text[pos : match.start()])
+        segments.append(match.group())
+        pos = match.end()
+    segments.append(text[pos:])
     return encoder.encode(segments)

@@ -52,6 +52,16 @@ def calculate_gain_center(
     raise ValueError(f"Unknown gain_center_type: {gain_center_type}")
 
 
+def _decode_rms_supported(x, weight, hidden_size):
+    return (
+        x.is_cuda and x.is_contiguous() and not torch.is_grad_enabled()
+        and x.dtype in (torch.bfloat16, torch.float32)
+        and x.shape[-1] == hidden_size and 0 < x.numel() // hidden_size <= 512
+        and (weight is None or (weight.dtype == x.dtype and weight.is_contiguous()))
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+    )
+
+
 class MuseSpark1xRMSNorm(nn.Module):
     def __init__(
         self,
@@ -123,6 +133,10 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if _decode_rms_supported(x, weight, self.hidden_size):
+            from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
+
+            return rmsnorm_fp32(x, weight, self.eps, weight_first=True)
         if weight is not None:
             x = weight * x
         if _is_cpu and x.dtype in (torch.bfloat16, torch.float16):

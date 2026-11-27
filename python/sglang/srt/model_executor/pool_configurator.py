@@ -8,6 +8,7 @@ from available GPU memory using a unified coeff+bias model:
 
 from __future__ import annotations
 
+import os
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -893,6 +894,11 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._make_pool_config(full_tokens, swa_tokens)
 
     def _make_pool_config(self, full_tokens: int, swa_tokens: int) -> MemoryPoolConfig:
+        if getattr(self, "_swa_draft_cell", 0):
+            logger.info("kvr=on(window=%d,draft_kv_gb=%.3f>%.3f),target_token_capacity=%d",
+                        self._sliding_window_size + 1,
+                        full_tokens * self._swa_draft_cell / 2**30,
+                        swa_tokens * self._swa_draft_cell / 2**30, full_tokens)
         return MemoryPoolConfig(
             max_total_num_tokens=full_tokens,
             full_max_total_num_tokens=full_tokens,
@@ -977,9 +983,12 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         super().__init__(kvc)
         assert self._full_layers_num > 0
 
+        if getattr(kvc, "dflash_swa_window", False):
+            self._swa_draft_cell, self._draft_cell_size = self._draft_cell_size, 0
+            self._draft_swa_layers_num += ceil_div(self._swa_draft_cell, self._swa_per_token)
         self._swa_cap = compute_swa_request_cap(
             page_size=kvc.page_size,
-            window=kvc.sliding_window_size,
+            window=2 * kvc.sliding_window_size if getattr(kvc, "dflash_swa_window", False) else kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
         )
 
@@ -989,7 +998,23 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         explicit max requests."""
         if get_schedule().max_running_requests is None:
             return False
-        if not get_memory().disable_radix_cache:
+        cfg = getattr(kvc.spec_aux_config.draft_model_config, "hf_text_config", None)
+        window = getattr(cfg, "sliding_window", 0) or 0
+        kvc.dflash_swa_window = (
+            os.getenv("SGLANG_MUSE_KVR", "0") == "1" and kvc.spec_algorithm.is_dflash() and get_memory().enable_hierarchical_cache
+            and not get_memory().enable_unified_memory and kvc.page_size == 1
+            and get_spec().speculative_draft_attention_backend == "fa4"
+            and get_parallel().attn_cp_size == get_parallel().attn_dcp_size == 1
+            and kvc.draft_attn_tp_size == get_parallel().attn_tp_size
+            and 1 < window <= (kvc.sliding_window_size or 0) + 1
+            and getattr(cfg, "layer_types", None) == ["sliding_attention"] * cfg.num_hidden_layers
+            and bool(kvc.dflash_draft_cell_size_per_token)
+            and bool(kvc.layer_info.full_attention_layer_ids)
+            and (get_schedule().chunked_prefill_size or 0) > 0
+            and kvc.model_config.context_len + 2 * get_schedule().chunked_prefill_size <= compute_swa_request_cap(
+                page_size=kvc.page_size, window=2 * kvc.sliding_window_size, attn_dp_size=kvc.attn_dp_size)
+        )
+        if not get_memory().disable_radix_cache and not kvc.dflash_swa_window:
             return False
         # The cap holds at most one prefill chunk per batch in flight; an
         # unchunked prefill writes the whole prompt into the SWA pool.
