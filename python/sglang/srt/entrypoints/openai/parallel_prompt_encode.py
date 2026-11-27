@@ -178,6 +178,9 @@ def _build_plan(tokenizer):
         return None
     if getattr(tokenizer, "split_special_tokens", False):
         return None
+    pp = backend.post_processor
+    if pp is not None and not hasattr(pp, "num_special_tokens_to_add"):
+        return None  # e.g. fastokens' post-processor: the original encode
     try:
         cfg = json.loads(backend.to_str())
     except Exception:

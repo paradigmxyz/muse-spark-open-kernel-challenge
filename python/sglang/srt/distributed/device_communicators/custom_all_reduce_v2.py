@@ -39,7 +39,6 @@ from sglang.kernels.ops.communication.all_reduce import (
     IPCManager,
     PullPlane,
     PushPlane,
-    custom_all_reduce,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
@@ -107,6 +106,8 @@ class AllReduceConfig(NamedTuple):
 
 
 class CustomAllReduceV2:
+    algo_suffix = ""
+
     def __init__(
         self,
         group: ProcessGroup,
@@ -282,6 +283,7 @@ class CustomAllReduceV2:
         self._symm_tensor, symm_mem = _allocate_symmetric_memory(
             total_bytes, device=self.device, group=self.group
         )
+        self.pull_workspace = self._symm_tensor[pull_offset:sem_offset]
         slabs = [
             symm_mem.get_buffer(i, [total_bytes], torch.uint8)
             for i in range(self.world_size)
@@ -416,9 +418,9 @@ class CustomAllReduceV2:
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""
-        if self._eager_plans_config is not self.config:
-            self._eager_plans, self._eager_plans_config = {}, self.config
-        key = (nbytes, dtype)
+        if self._eager_plans_config is not self.config.eager:
+            self._eager_plans, self._eager_plans_config = {}, self.config.eager
+        key = (nbytes, dtype, self.algo_suffix, self.config.num_mc_blocks)
         if key not in self._eager_plans:
             config = self._pick_config(nbytes, False)
             self._eager_plans[key] = (
@@ -426,7 +428,7 @@ class CustomAllReduceV2:
                 if config is None
                 else (
                     get_all_reduce_module(dtype, self.world_size),
-                    config.algo.algo_name,
+                    self._algo_name(config.algo),
                     config.use_multicast,
                 )
             )
@@ -475,13 +477,22 @@ class CustomAllReduceV2:
             assert config is not None, f"No config for {nbytes = }"
             algo, use_graph, use_multicast = config
         graph_params = self._allocate_graph_row(input, nbytes) if use_graph else None
-        return custom_all_reduce(
-            self.obj,
-            input,
-            algo=algo,
-            graph_params=graph_params,
-            use_multicast=use_multicast,
+        out = get_all_reduce_module(input.dtype, self.world_size).all_reduce(
+            self.obj, input, self._algo_name(algo), graph_params, use_multicast
         )
+        return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
+
+    def _algo_name(self, algo: AllReduceAlgo) -> str:
+        return algo.algo_name + (self.algo_suffix if algo.is_push() else "")
+
+    @contextmanager
+    def ar_policy(self, config, suffix: str = ""):
+        prev = self.config, self.algo_suffix
+        self.config, self.algo_suffix = config, suffix
+        try:
+            yield
+        finally:
+            self.config, self.algo_suffix = prev
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._graph_counter + len(self._graph_inputs)
@@ -510,6 +521,12 @@ class CustomAllReduceV2:
         self._register_graph_inputs()
 
     def _register_graph_inputs(self) -> None:
+        counts: List[Optional[int]] = [None] * self.world_size
+        dist.all_gather_object(counts, len(self._graph_inputs), group=self.group)
+        if any(count != len(self._graph_inputs) for count in counts):
+            raise RuntimeError(
+                "CUDA graph all-reduce capture has unequal input counts across TP ranks"
+            )
         if not self._graph_inputs:
             return
         first_ptr = self._graph_inputs[0][0]

@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -52,6 +54,32 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+
+
+@triton.jit
+def _route_rows(
+    src, dst, idx, end, H: tl.constexpr, BH: tl.constexpr, K, OUT: tl.constexpr
+):
+    """The expert-sorted routes' rows below their count (*end), grid-strided."""
+    c = tl.arange(0, BH)
+    for r in range(tl.program_id(0), tl.load(end), tl.num_programs(0)):
+        r = r.to(tl.int64)
+        i = tl.load(idx + r)
+        s, d = (r, i) if OUT else (i // K, r)
+        tl.store(dst + d * H + c, tl.load(src + s * H + c, c < H), c < H)
+
+
+@triton.jit
+def _silu_rows(src, dst, end, D: tl.constexpr, BD: tl.constexpr):
+    """Gated SiLU over the active [0, *end) expert-sorted rows."""
+    c = tl.arange(0, BD)
+    m = c < D
+    for r in range(tl.program_id(0), tl.load(end), tl.num_programs(0)):
+        p = src + r.to(tl.int64) * (2 * D) + c
+        g = tl.load(p, m).to(tl.float32)
+        u = tl.load(p + D, m).to(tl.float32)
+        y = g * tl.sigmoid(g) * u
+        tl.store(dst + r.to(tl.int64) * D + c, y.to(dst.dtype.element_ty), m)
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -100,12 +128,15 @@ class MuseSpark1xBf16Experts(nn.Module):
         expert_hidden_size: int,
         intermediate_size: int,
         top_k: int,
+        replica_plan: Optional[dict] = None,
+        defer_replica_allocation: bool = False,
     ):
         super().__init__()
+        self._mc_out = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.local_expert_offset = local_expert_offset
-        self.expert_hidden_size = expert_hidden_size
+        self.expert_hidden_size = self.hidden_size = expert_hidden_size
         self.intermediate_size = intermediate_size
         self.top_k = top_k
         self.moe_runner_config = MoeRunnerConfig(
@@ -144,9 +175,45 @@ class MuseSpark1xBf16Experts(nn.Module):
             ),
             requires_grad=False,
         )
+        self._rep = p = None
+        if replica_plan:
+            from sglang.srt.layers.muse_spark.hopper import pg_moe
+
+            n = num_local_experts + len(replica_plan["local"])
+            if top_k == pg_moe.TOP_K and n <= pg_moe.LOCAL_SLOTS:
+                p = replica_plan
+        self.replica_plan = p
+        if p:
+            off, nh = local_expert_offset, num_local_experts
+            self.local_expert_ids = ids = [*range(off, off + nh), *p["local"]]
+            self._slots = []
+            self.global_num_experts, self.num_home_experts = num_experts, nh
+            self._hopper_rep_table = pg_moe.rep_table(p, ids).to(
+                self.gate_up_proj.device
+            )
+            self._rep = self._hopper_rep_table, p["me"]
+            if not defer_replica_allocation:
+                self.allocate_replica_storage(True)
 
         for param in (self.gate_up_proj, self.down_proj):
             set_weight_attrs(param, {"weight_loader": self.weight_loader})
+
+    def allocate_replica_storage(self, keep: bool) -> None:
+        if self.replica_plan is None:
+            return
+        if not keep:
+            self.replica_plan = self._rep = self._hopper_rep_table = None
+            self.local_expert_ids = None
+            return
+        for w in (self.gate_up_proj, self.down_proj):
+            self._slots.append(
+                w.data.new_zeros(len(self.local_expert_ids), *w.shape[1:])
+            )
+            w.data = self._slots[-1][: self.num_home_experts]
+        torch.cuda.empty_cache()
+
+    def load_replica_weight(self, name, param, loaded_weight):
+        self._slots[name == "down_proj"].copy_(loaded_weight)
 
     def weight_loader(
         self,
@@ -192,6 +259,11 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+            if self._rep:
+                from sglang.srt.layers.muse_spark.hopper.moe import pg_available
+
+                if not (self.use_triton and pg_available()):
+                    self.replica_plan = self._rep = self._hopper_rep_table = None
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,38 +582,133 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
+        from sglang.srt.layers.moe.moe_runner import triton_utils as tu
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.layers.muse_spark.hopper import pg_moe
+        from sglang.srt.utils.common import is_sm90_supported
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        T, w1, w2, cfg = hidden_states.shape[0], self.gate_up_proj, self.down_proj, None
+        if rep := self._rep:
+            cfg = tu.try_get_optimal_moe_config(
+                w1.shape, w2.shape, self.top_k, None, max(T, 64)
+            )
+            # The SM90 TopK-8 sweep favors N=64 for this small-token tile.
+            if T <= 8 and cfg:
+                cfg = {**cfg, "BLOCK_SIZE_N": 64}
+            w1, w2 = self._slots
+            local_topk_ids = pg_moe.route_front(topk_ids, None, rep, len(w1))[0]
+        else:
+            offset = self.local_expert_offset
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            )
+            local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
-        )
-
+        # On one H200 with skewed routes, the grouped path won on 3/8 expert shards at
+        # 4096 rows and all eight at 8192 (0.45-0.92 ms saved per call).
+        sm90 = is_sm90_supported()
+        big = T >= 8192 and sm90
+        run = self._local_routes if big else fused_experts
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
-        return fused_post_expert_norm_weighted_sum(
-            expert_output,
-            topk_scores,
-            norm_weight=weight,
-            eps=eps,
-            weight_first=weight_first,
-            apply_norm=post_expert_norm is not None,
-        ).to(hidden_states.dtype)
+        tiles = tu.override_config(cfg)
+        tiles.__enter__()
+        try:
+            expert_output = run(
+                hidden_states=hidden_states.contiguous(),
+                w1=w1,
+                w2=w2,
+                topk_output=StandardTopKOutput(
+                    topk_weights=topk_scores.to(torch.float32).contiguous(),
+                    topk_ids=local_topk_ids,
+                    router_logits=None,
+                ),
+                moe_runner_config=self._triton_runner_config,
+            )
+        finally:
+            tiles.__exit__(None, None, None)
+
+        mc_out = self._mc_out
+
+        def fin(e, s, out=mc_out, ids=local_topk_ids):
+            return fused_post_expert_norm_weighted_sum(
+                e,
+                s,
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=ids if sm90 else None,
+                out=out,
+            )
+
+        if expert_output is None:
+            hs, n = hidden_states.contiguous(), triton.cdiv(T, 2048)
+            out = mc_out if mc_out is not None else hs.new_empty(hs.shape)
+            for i in range(n):
+                s = slice(T * i // n, T * (i + 1) // n)
+                ids = StandardTopKOutput(None, local_topk_ids[s], None)
+                e = self._local_routes(hs[s], w1, w2, ids, last=True)
+                fin(e, topk_scores[s], out[s], local_topk_ids[s])
+            return out
+        return fin(expert_output, topk_scores).to(hidden_states.dtype)
+
+    def _local_routes(self, hidden_states, w1, w2, topk_output, last=False, **_):
+        from sglang.srt.layers.muse_spark.hopper import pg_moe
+
+        ids, n, h, d = (
+            topk_output.topk_ids,
+            len(w1),
+            hidden_states.shape[1],
+            w2.shape[2],
+        )
+        key = torch.where(ids >= 0, ids, n).flatten()
+        rows = torch.argsort(key, stable=True)
+        offs = torch.searchsorted(
+            key[rows],
+            torch.arange(1, n + 1, device=key.device, dtype=key.dtype),
+            out_int32=True,
+        )
+        numel, grid, bh, bd, w = (
+            key.numel(),
+            (min(rows.numel(), 4096),),
+            triton.next_power_of_2(h),
+            triton.next_power_of_2(d),
+            max(h, d),
+        )
+        m = r = numel
+        fit = pg_moe.fitted()
+        if fit and m:
+            r = min(m, max(1, numel // 16, (pg_moe.room() // (2 * w) - numel) // 3))
+
+        def experts(r=r):
+            # Rows of slots with no local expert (id -1) are never written; the finalize
+            # skips them by slot_expert_ids, so they need no zero fill.
+            out = hidden_states.new_empty(numel, h) if fit or not m else None
+            for lo in range(0, m, max(1, r)):
+                k = min(r, m - lo)
+                o = offs if r == m else (offs - lo).clamp_(0, k)
+                x = hidden_states.new_empty(k, h)
+                _route_rows[grid](
+                    hidden_states, x, rows[lo:], o[-1:], h, bh, ids.shape[1], False
+                )
+                g = F.grouped_mm(x, w1.transpose(1, 2), offs=o)
+                if d != h:
+                    x = g.new_empty(k, d)
+                _silu_rows[grid](g, x, o[-1:], d, bd)
+                g = None
+                x = F.grouped_mm(x, w2.transpose(1, 2), offs=o)
+                if out is None:
+                    out = x.new_empty(numel, h)
+                _route_rows[grid](x, out, rows[lo:], o[-1:], h, bh, 1, True)
+                x = None
+            return out.view(*ids.shape, -1)
+
+        if last:
+            return experts(min(r, 4096))
+        return pg_moe.workspace(experts, 2 * (numel * h + 3 * r * w), lambda: None)
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

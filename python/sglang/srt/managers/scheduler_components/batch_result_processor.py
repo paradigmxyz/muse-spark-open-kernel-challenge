@@ -260,7 +260,7 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
-        skip_stream_req = None
+        skip_stream_reqs = []
         self.token_to_kv_pool_allocator.free_group_begin()
 
         if self.is_generation:
@@ -426,10 +426,9 @@ class SchedulerBatchResultProcessor:
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
-                    # There is only at most one request being currently chunked.
                     # Because this request does not finish prefill,
                     # we don't want to stream the request currently being chunked.
-                    skip_stream_req = req
+                    skip_stream_reqs.append(req)
 
                     # Incrementally update input logprobs.
                     if batch.return_logprob:
@@ -499,9 +498,13 @@ class SchedulerBatchResultProcessor:
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
         self.token_to_kv_pool_allocator.free_group_end()
-        self.output_streamer.stream_output(
-            batch.reqs, batch.return_logprob, skip_stream_req
+        reqs = (
+            batch.reqs
+            if len(skip_stream_reqs) <= 1
+            else [r for r in batch.reqs if r not in skip_stream_reqs[1:]]
         )
+        skip = skip_stream_reqs[0] if skip_stream_reqs else None
+        self.output_streamer.stream_output(reqs, batch.return_logprob, skip)
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
@@ -1158,7 +1161,11 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         # accepted_ids is already a per-req list; non-spec logprobs are flat, so
         # the scalar logprob still needs wrapping.
-        if not batch.spec_algorithm.is_none():
+        row_offsets = getattr(logits_output, "logprob_rows", None)
+        if row_offsets is not None:
+            i, max_accept, accepted_ids = row_offsets[i], 1, next_token_id
+            accepted_logprobs = next_token_logprobs[i:]
+        elif not batch.spec_algorithm.is_none():
             accepted_logprobs = next_token_logprobs[i]
             accepted_ids = next_token_id
             max_accept = len(accepted_logprobs)

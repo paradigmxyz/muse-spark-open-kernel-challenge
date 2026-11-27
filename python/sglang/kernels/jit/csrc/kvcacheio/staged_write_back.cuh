@@ -61,16 +61,35 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+struct PageRun {
+  int64_t first, n;
+};
+
+inline const std::vector<PageRun>& collect_page_runs(const int64_t* idx, int64_t num_pages, int64_t ps) {
+  thread_local std::vector<PageRun> runs;
+  runs.clear();
+  for (int64_t p = 0; p < num_pages; ++p) {
+    if (!runs.empty() && idx[p * ps] == idx[(runs.back().first + runs.back().n - 1) * ps] + ps) {
+      ++runs.back().n;
+    } else {
+      runs.push_back({p, 1});
+    }
+  }
+  return runs;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool coalesce = false) {
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+  const auto* runs = coalesce ? &collect_page_runs(dst_indices_ptr, num_pages, page_size) : nullptr;
   for (const auto tensor_id : irange(src_ptrs.size())) {
     RuntimeCheck(
         src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
@@ -81,15 +100,23 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    const auto count = runs ? runs->size() : static_cast<size_t>(num_pages);
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t page_offset = runs ? (*runs)[i].first : static_cast<int64_t>(i);
+      const int64_t pages = runs ? (*runs)[i].n : 1;
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes * pages, cudaMemcpyDeviceToHost, stream));
     }
   }
 }
+
+// Parts for whole-chunk staging, beside the stock nine-argument ABI.
+constexpr int64_t kPartPack = 1;
+constexpr int64_t kPartCopy = 2;
+constexpr int64_t kPartCoalesce = 4;
 
 inline bool try_copy_page_first_pages_batch(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
@@ -98,7 +125,8 @@ inline bool try_copy_page_first_pages_batch(
     int64_t num_pages,
     int64_t page_size,
     int device_id,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool coalesce = false) {
 #if defined(USE_ROCM) || !defined(CUDA_VERSION) || (CUDA_VERSION < 12080)
   return false;
 #else
@@ -119,7 +147,8 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  const size_t num_copies = static_cast<size_t>(src_ptrs.size()) * static_cast<size_t>(num_pages);
+  const auto* runs = coalesce ? &collect_page_runs(dst_indices_ptr, num_pages, page_size) : nullptr;
+  const size_t num_copies = src_ptrs.size() * (runs ? runs->size() : static_cast<size_t>(num_pages));
   batch_srcs.clear();
   batch_dsts.clear();
   batch_sizes.clear();
@@ -128,6 +157,7 @@ inline bool try_copy_page_first_pages_batch(
   batch_sizes.reserve(num_copies);
 
   size_t first_page_bytes = 0;
+  size_t total_bytes = 0;
   for (const auto tensor_id : host::irange(src_ptrs.size())) {
     host::RuntimeCheck(
         src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
@@ -138,20 +168,25 @@ inline bool try_copy_page_first_pages_batch(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     host::RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    if (tensor_id == 0) {
-      first_page_bytes = src_page_bytes;
-    }
-    for (const auto page_offset : host::irange(num_pages)) {
+    if (tensor_id == 0) first_page_bytes = src_page_bytes;
+    const auto count = runs ? runs->size() : static_cast<size_t>(num_pages);
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t page_offset = runs ? (*runs)[i].first : static_cast<int64_t>(i);
+      const int64_t pages = runs ? (*runs)[i].n : 1;
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+      const size_t run_bytes = src_page_bytes * pages;
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
+      batch_sizes.push_back(run_bytes);
+      total_bytes += run_bytes;
     }
   }
-  if (first_page_bytes < kLargeCopyThresholdBytes) {
+  if (coalesce) {
+    if (num_copies == 0 || total_bytes / num_copies < kLargeCopyThresholdBytes) return false;
+  } else if (first_page_bytes < kLargeCopyThresholdBytes) {
     return false;
   }
 
@@ -196,7 +231,8 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t parts = 3) {
     using namespace host;
 
     auto T = SymbolicSize{"num_tokens"};
@@ -265,15 +301,21 @@ struct HiCacheStagedWriteBackKernel {
         .page_size = static_cast<uint32_t>(page_size),
     };
     const auto device = device_.unwrap();
+    const bool coalesce = (parts & kPartCoalesce) != 0;
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
-    launch_hicache_relayout_kernel<kElementSize, kIsMLA>(params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
+    if (parts & kPartPack) {
+      launch_hicache_relayout_kernel<kElementSize, kIsMLA>(
+          params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
+    }
+    if (!(parts & kPartCopy)) return;
 
     auto stream = LaunchKernel::resolve_device(device);
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
-              {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
-        copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+              {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream, coalesce)) {
+        copy_page_first_pages_fallback(
+            {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream, coalesce);
       }
     } else {
       if (!try_copy_page_first_pages_batch(
@@ -283,9 +325,16 @@ struct HiCacheStagedWriteBackKernel {
               P.unwrap(),
               page_size,
               device.device_id,
-              stream)) {
+              stream,
+              coalesce)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            stream,
+            coalesce);
       }
     }
   }
@@ -310,7 +359,32 @@ struct HiCacheStagedWriteBackKernel {
         page_indices_src,
         k_ptr_src,
         v_ptr_src,
-        page_size);
+        page_size,
+        kPartPack | kPartCopy);
+  }
+
+  static void run_all_lf_pf_staged_parts(
+      const tvm::ffi::TensorView k_cache_dst,
+      const tvm::ffi::TensorView v_cache_dst,
+      const tvm::ffi::TensorView dst_indices_cpu,
+      const tvm::ffi::TensorView staging_k,
+      const tvm::ffi::TensorView staging_v,
+      const tvm::ffi::TensorView page_indices_src,
+      const tvm::ffi::TensorView k_ptr_src,
+      const tvm::ffi::TensorView v_ptr_src,
+      const int64_t page_size,
+      const int64_t parts) {
+    run_staged_impl<false>(
+        k_cache_dst,
+        v_cache_dst,
+        dst_indices_cpu,
+        staging_k,
+        staging_v,
+        page_indices_src,
+        k_ptr_src,
+        v_ptr_src,
+        page_size,
+        parts);
   }
 
   static void run_all_mla_lf_pf_staged(

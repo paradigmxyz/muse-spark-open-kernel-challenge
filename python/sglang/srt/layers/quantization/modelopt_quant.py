@@ -2761,6 +2761,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "w13_weight_scale_2",
                 w13_weight_scale_2.contiguous(),
             )
+            capture_packs = getattr(layer, "capture_nvfp4_packs", None)
+            if capture_packs is not None and capture_packs():
+                return
             prepare_moe_nvfp4_layer_for_marlin(layer)
             return
 

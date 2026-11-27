@@ -35,6 +35,9 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import fast_topk
 from sglang.srt.utils.custom_op import register_custom_op
 
+# isort: split
+from sglang.kernels.fused_op import get_fused_op_backend
+
 
 @triton.jit
 def _compute_normalized_scores(
@@ -804,6 +807,18 @@ class FusedMuseSparkRouting(BaseFusedOp):
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids
+
+    def forward_split2(self, hs, g, topk, renorm, want_packed=False):
+        a = (hs, g, topk, renorm, want_packed)
+        if (
+            get_fused_op_backend() in (None, KernelBackend.JIT)
+            and not self.is_torch_compile
+            and self.backend_eligible(KernelBackend.JIT, *a)
+            and g.shape[1] % 8 == 0
+        ):
+            return self.forward_jit(*a)
+        n = g.shape[1] // 2
+        return self(hs, g[:, :n] + g[:, n:], topk, renorm, want_packed=want_packed)
 
     def forward_native(
         self,

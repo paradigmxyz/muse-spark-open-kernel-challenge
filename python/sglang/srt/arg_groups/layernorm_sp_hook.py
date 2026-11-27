@@ -7,7 +7,33 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+
+
+def hopper_sp_unsupported(cfg) -> Optional[str]:
+    tp_ep = (cfg.tp_size, cfg.ep_size) in ((4, 4), (8, 8)) and cfg.moe_dp_size == 1
+    mr = cfg.moe_runner_backend in (None, "auto", "marlin", "experimental_sgl_marlin")
+    mm = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    for bad, msg in (
+        (cfg.tp_size <= 1, "tp_size > 1"),
+        (cfg.pp_size > 1, "no pipeline parallelism"),
+        (
+            cfg.prefill_chunks_per_pass not in (None, 1, 2),
+            "--prefill-chunks-per-pass 1 or 2",
+        ),
+        (attn_dp_enabled_of(cfg), "no attention DP"),
+        (cfg.attn_cp_size > 1 or cfg.dcp_size > 1, "no CP/DCP"),
+        (not tp_ep, "TP4/EP4 or TP8/EP8 without MoE DP"),
+        ((cfg.moe_a2a_backend or "none") != "none", "no --moe-a2a-backend"),
+        (cfg.quantization != "modelopt_fp4", "--quantization modelopt_fp4"),
+        (not mr, "marlin/auto MoE runner"),
+        (mm, "no --enable-megamoe-for-layernorm-sp"),
+        ((cfg.speculative_algorithm or "DFLASH").upper() != "DFLASH", "DFLASH/none"),
+    ):
+        if bad:
+            return msg
+    return None
+
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +53,16 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
         return
     architectures = model_config_of(server_args).hf_config.architectures
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    if (
+        architectures
+        and is_muse_spark_architecture(architectures[0])
+        and get_platform().is_sm90
+    ):
+        if bad := hopper_sp_unsupported(cfg):
+            raise ValueError(f"Hopper Muse Spark --enable-layernorm-sp requires {bad}.")
+        return
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
         tp_size=cfg.tp_size,

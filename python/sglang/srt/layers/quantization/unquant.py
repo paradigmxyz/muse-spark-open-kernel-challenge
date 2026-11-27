@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import functools
+import json
 import logging
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -270,9 +273,39 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+# FlashInfer warp split-K tactics (output_tile, token_tile, k_tile, stages, b_loader_warps)
+# for this GPU, from kernels/ops/gemm/configs/device_name=..,dtype=bf16_warp_splitk.json:
+# {"N,K": {M: tactic}}, the per-M best over cuBLAS (H200: MuseSpark TP8 shapes). A GPU with no
+# file keeps cuBLAS. SM90 uses these in place of the tables above. The unpooler slice (1024, 4096)
+# runs to 128 rows: it beats cuBLAS + its reduce, and at the same k_tile a row's output equals its
+# own at <= 32 rows.
+@functools.cache
+def _device_warp_splitk_tactics(device: int) -> dict:
+    device_name = torch.cuda.get_device_name(device).replace(" ", "_")
+    config_dir = Path(__file__).parents[3] / "kernels/ops/gemm/configs"
+    path = config_dir / f"device_name={device_name},dtype=bf16_warp_splitk.json"
+    if not path.exists():
+        return {}
+    return {
+        (int(m), *map(int, nk.split(","))): tuple(tactic)
+        for nk, tactics_by_m in json.loads(path.read_text()).items()
+        for m, tactic in tactics_by_m.items()
+    }
+
+
+def _splitk_tables() -> tuple:
+    if get_platform().is_sm90:
+        return {}, _device_warp_splitk_tactics(torch.cuda.current_device())
+    return _BF16_SPLITK_TUNED_TACTICS, _BF16_WARP_SPLITK_TUNED_TACTICS
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
+    return any(key in table for table in _splitk_tables())
+
+
+def bf16_splitk_gemm_enabled() -> bool:
+    return _enable_bf16_splitk_gemm and any(_splitk_tables())
 
 
 def precompile_splitk_tactics() -> bool:
@@ -281,7 +314,8 @@ def precompile_splitk_tactics() -> bool:
     if not _enable_bf16_splitk_gemm:
         return False
     device = torch.cuda.current_device()
-    for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS}:
+    splitk, warp = _splitk_tables()
+    for m, n, k in {**splitk, **warp}:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
@@ -292,7 +326,10 @@ def precompile_splitk_tactics() -> bool:
 
 def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     """Return whether the optional Split-K path should be initialized."""
-    return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+    sm90 = backend.is_auto() and get_platform().is_sm90
+    sm90 = sm90 and envs.SGLANG_ENABLE_SM90_BF16_SPLITK_GEMM.get()
+    sm90 = sm90 and not get_exec().deterministic.enable_deterministic_inference
+    return (backend.is_cutedsl() or sm90) and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
 
 
 def initialize_bf16_gemm_config() -> None:
@@ -388,8 +425,13 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _BF16_WARP_SPLITK_TUNED_TACTICS.get((m, n, k))
-    if warp_tactic is not None:
+    warp_tactic = _splitk_tables()[1].get((m, n, k))
+    if warp_tactic is not None and m > 32:  # past FlashInfer's own M cap
+        from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk as wsk
+
+        tactic = wsk.WarpSplitKTactic(*warp_tactic)
+        wsk.run_warp_splitk_dense(x_2d, weight.T, out, True, tactic, bias)
+    elif warp_tactic is not None:
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
         )
@@ -418,6 +460,38 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _splitk_fits(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> bool:
+    """Whether SM90's warp split-K kernel takes these operands as passed: BF16
+    on x_2d's CUDA device, 32-byte aligned, x_2d [M, K], weight [N, K] and out
+    [M, N] packed row-major, bias a packed [N] vector. Other layouts (strided,
+    transposed or offset views) keep the default route; other GPUs keep their
+    split-K kernels' own checks."""
+    if not get_platform().is_sm90:
+        return True
+    n, k = weight.shape[0], weight.shape[-1]
+    layouts = ((x_2d, (k, 1)), (weight, (k, 1)), (bias, (1,)), (out, (n, 1)))
+    return (
+        x_2d.is_cuda
+        and not torch.compiler.is_compiling()
+        and (bias is None or bias.shape == (n,))
+        and all(
+            t is None
+            or (
+                t.dtype == torch.bfloat16
+                and t.device == x_2d.device
+                and t.stride() == stride
+                and t.data_ptr() % 32 == 0
+            )
+            for t, stride in layouts
+        )
+    )
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -425,8 +499,10 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
+    if (
+        _enable_bf16_splitk_gemm
+        and use_bf16_splitk_gemm(m, weight.shape[0], weight.shape[1])
+        and _splitk_fits(x.view(m, -1) if x.is_contiguous() else x, weight, bias)
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
     elif (
@@ -595,7 +671,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _enable_bf16_splitk_gemm
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
@@ -654,6 +734,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and use_bf16_splitk_gemm(
                 x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
             )
+            and _splitk_fits(x, layer.weight, out=output)
         ):
             return _bf16_splitk_gemm_out(x, layer.weight, None, output)
         if (

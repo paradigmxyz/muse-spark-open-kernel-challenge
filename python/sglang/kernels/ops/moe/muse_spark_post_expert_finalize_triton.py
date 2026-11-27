@@ -1,8 +1,22 @@
+import functools
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import cuda as tlc
+
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
+
+@functools.cache
+def _launch_pdl(dev: Optional[int]) -> bool:
+    return (
+        dev is not None
+        and is_arch_support_pdl()
+        and torch.cuda.get_device_capability(dev) == (9, 0)
+    )
+
 
 _MIN_TOKENS_FOR_FUSED = 32
 
@@ -23,13 +37,25 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    PDL: tl.constexpr = False,
+    PRELOAD: tl.constexpr = False,
 ):
+    if PDL:
+        tlc.gdc_wait()
+        tlc.gdc_launch_dependents()
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    xs = ()
+    for k in tl.static_range(TOPK if PRELOAD else 0):
+        live = tl.load(ids_ptr + tok * TOPK + k) >= 0 if HAS_IDS else True
+        xs += (
+            tl.load(x_ptr + (tok * TOPK + k) * H + offs, mask=mask & live, other=0.0),
+        )
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
@@ -39,7 +65,10 @@ def _post_expert_norm_weighted_sum_kernel(
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
         if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            if PRELOAD:
+                x = xs[k].to(tl.float32)
+            else:
+                x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -73,6 +102,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,10 +111,13 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    pdl = _launch_pdl(x.device.index)
+    min_tok = 0 if pdl or out is not None else _MIN_TOKENS_FOR_FUSED
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
+    if tokens < min_tok and slot_expert_ids is None and not round_product:
         y = x
         if apply_norm:
             f = y.float()
@@ -118,8 +151,12 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        PDL=pdl,
+        # SM90 PDL preload wins through the measured 256-row crossover.
+        PRELOAD=pdl and tokens <= 256,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        launch_pdl=pdl,
     )
     return out
 

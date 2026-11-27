@@ -366,6 +366,12 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         is_minimax_sparse,
         uses_minimax_m3_nvfp4_native_stack,
     )
+    from sglang.srt.configs.muse_spark import MuseSparkTextConfig
+
+    if isinstance(runner.model_config.hf_text_config, MuseSparkTextConfig):
+        from sglang.srt.layers.attention.muse_spark_backend import wrap
+
+        return wrap(runner, full_attn_backend)
 
     if isinstance(runner.model_config.hf_text_config, Dots3Config):
         return runner.model_config.hf_text_config.wrap_attention_backend(

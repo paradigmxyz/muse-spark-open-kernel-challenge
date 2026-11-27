@@ -118,6 +118,7 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
+  PDLTriggerSecondary<kUsePDL && SGL_CUDA_ARCH == 900>();
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
@@ -458,6 +459,7 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
+  PDLTriggerSecondary<kUsePDL && SGL_CUDA_ARCH == 900>();
   PDLWaitPrimary<kUsePDL>();
 
   float branch_sum = 0.0f;
@@ -693,19 +695,22 @@ struct MuseSparkNormResidual {
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
-      if constexpr (kClusterSize == 1) {
+      const auto single_cta = [&]<bool kPrefetch>() {
         LaunchKernel(num_rows, kNumThreads, device)
             .config({.use_pdl = kUsePDL})(
                 muse_spark_norm_residual_kernel<
                     kHidden,
                     kNumThreads,
                     kUsePDL,
-                    kPrefetchWeights,
+                    kPrefetch,
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
                     kHasGate>,
                 params);
+      };
+      if constexpr (kClusterSize == 1) {
+        single_cta.template operator()<kPrefetchWeights>();
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<
             kHidden,
@@ -717,23 +722,19 @@ struct MuseSparkNormResidual {
             kHasRouter,
             kHasPostWeight,
             kHasGate>;
-        [[maybe_unused]] static const bool cluster_configured = [kernel] {
+        const bool cluster_configured = [&] {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
           }
           cudaLaunchConfig_t occupancy_config{};
           occupancy_config.gridDim = dim3(kClusterSize);
           occupancy_config.blockDim = dim3(kNumThreads);
+          occupancy_config.stream = LaunchKernel::resolve_device(device);
           int max_cluster_size = 0;
           RuntimeDeviceCheck(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kernel, &occupancy_config));
-          RuntimeCheck(
-              max_cluster_size >= kClusterSize,
-              "Requested cluster size ",
-              kClusterSize,
-              " exceeds this kernel/device limit ",
-              max_cluster_size);
-          return true;
+          return max_cluster_size >= kClusterSize;
         }();
+        if (!cluster_configured) return single_cta.template operator()<false>();
         LaunchKernel(num_rows * kClusterSize, kNumThreads, device)
             .config({
                 .use_pdl = kUsePDL,

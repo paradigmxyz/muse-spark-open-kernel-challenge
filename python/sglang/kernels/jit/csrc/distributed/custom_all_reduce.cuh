@@ -53,6 +53,7 @@ struct AllReducePushParams {
   uint32_t num_vecs;
   uint32_t rank;
   PushWorkSpace<kWorldSize> ws;
+  bool early_pdl;
 };
 
 template <uint32_t kWorldSize>
@@ -155,6 +156,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto lane_id = threadIdx.x % kWarpThreads;
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
+  if (params.early_pdl) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
@@ -242,6 +244,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto group_stride = group_warps * kWarpThreads;
   const auto peer_len = get_chunk_len(peer);
 
+  if (params.early_pdl) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
@@ -349,7 +352,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_relaxed(/*n=*/1);
 }
 
-template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL, bool kEarly = false>
 ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -360,6 +363,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto num_vecs = avg_vecs + (params.rank < rem_vecs ? 1 : 0);
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
+  if constexpr (kEarly) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
@@ -377,7 +381,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
     impl.store_multi(vec, vid);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kEarly) PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_rel_acq(/*n=*/1);
 }
@@ -421,11 +425,13 @@ struct AllReduceKernel {
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
-      const std::string algo,
+      std::string algo,
       const tvm::ffi::Optional<TensorView> graph_params_opt,
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
+    const bool early_pdl = algo.size() > 10 && algo.compare(algo.size() - 10, 10, "_early_pdl") == 0;
+    if (early_pdl) algo.erase(algo.size() - 10);
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
@@ -450,6 +456,7 @@ struct AllReduceKernel {
           .num_vecs = num_vecs,
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
+          .early_pdl = early_pdl,
       };
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
@@ -466,8 +473,8 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const bool staged = early_pdl && algo == "2shot_pull";
+    const auto is_inplace = staged || (use_graph && algo == "2shot_pull");
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -500,6 +507,7 @@ struct AllReduceKernel {
     };
     const uint32_t num_blocks = comm.get_pull_blocks();
     const auto local_workspace = ws.workspaces[pull.rank];
+    CHECK_HOST(!staged || (use_multicast && !use_graph && in.data_ptr() == local_workspace)) << "unstaged input";
 
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
@@ -516,12 +524,13 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !staged) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
         CHECK_HOST(!use_graph);
-        const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
+        const auto kernel = staged ? all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, true>
+                                   : all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
         // NOTE: too much traffic will degrade performance in multicast impl
         constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();
@@ -535,7 +544,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !staged) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

@@ -24,7 +24,7 @@ import time
 from array import array
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import partial
+from functools import cached_property, partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
@@ -228,11 +228,17 @@ from sglang.srt.managers.schedule_policy import (
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.chunked_prefill import (
+    ChunkedPrefillAdder,
+    ChunkedPrefillCoordinator,
+    chunked_reqs,
+)
 from sglang.srt.managers.scheduler_components.dp_attn import SchedulerDPAttnAdapter
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
+from sglang.srt.managers.scheduler_components.followup_merge import FollowupMerge
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
@@ -281,6 +287,7 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
+from sglang.srt.managers.scheduler_components.riding_verify import RidingVerify
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
@@ -461,6 +468,34 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    followup_merge: Optional[FollowupMerge] = None
+
+    @cached_property
+    def _chunked(self) -> ChunkedPrefillCoordinator:
+        return ChunkedPrefillCoordinator()
+
+    @cached_property
+    def riding_verify(self) -> RidingVerify:
+        return RidingVerify()
+
+    @property
+    def chunked_req(self) -> Optional[Req]:
+        return next(iter(self._chunked.active), None)
+
+    @chunked_req.setter
+    def chunked_req(self, req: Optional[Req]) -> None:  # None ends the first slot
+        self._chunked.active[:1] = [] if req is None else [req]
+
+    @property
+    def _pending_chunked_abort_req(self) -> Optional[Req]:
+        return next(iter(self._chunked.aborts), None)
+
+    @_pending_chunked_abort_req.setter
+    def _pending_chunked_abort_req(self, req: Optional[Req]) -> None:
+        if req is None:
+            del self._chunked.aborts[:1]
+        else:
+            self._chunked.mark_abort(req)
 
     def __init__(
         self,
@@ -1133,8 +1168,15 @@ class Scheduler(
         self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
+        u = getattr(self.draft_worker, "unit_block_size", None)
+        w = getattr(self.draft_worker, "speculative_num_draft_tokens", 0)
         tic = time.perf_counter()
-        self.init_memory_pools()
+        with (
+            get_spec().override(max_speculative_num_draft_tokens=2 * w)
+            if u
+            else nullcontext()
+        ):
+            self.init_memory_pools()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1142,6 +1184,11 @@ class Scheduler(
             # before graph capture and KV sizing account for its memory.
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
+        n = dict(speculative_num_draft_tokens=u, max_speculative_num_draft_tokens=u)
+        with get_spec().override(**n) if u else nullcontext():
+            self._init_worker_graphs()
+
+    def _init_worker_graphs(self):
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 
@@ -1371,11 +1418,14 @@ class Scheduler(
             self.chunked_prefill_size = None
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
-        self.chunked_req = None
-        self._pending_chunked_abort_req = None
+        limits = self._chunked.configure(self)
+        if limits is not None:
+            self.chunked_prefill_size, self.max_prefill_tokens = limits
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.followup_merge = FollowupMerge.maybe_create(self)
+        self.riding_verify.configure(self)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2460,7 +2510,7 @@ class Scheduler(
         )
 
     def get_prefill_adder_class(self) -> type[PrefillAdder]:
-        return PrefillAdder
+        return ChunkedPrefillAdder
 
     def get_rust_server_class(self) -> type[RustServer]:
         return RustServer
@@ -3894,7 +3944,7 @@ class Scheduler(
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
-        self.process_pending_chunked_abort()
+        self._chunked.drain_aborts(self)
         self._process_hicache_events()
 
         if self.dllm_config is not None:
@@ -3917,6 +3967,7 @@ class Scheduler(
             # extend_end at prefix_len: it computed no new KV, so nothing to stash.
             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
                 self.stash_chunked_request(self.chunked_req)
+            self._chunked.stash_extra(reqs_to_exclude, self.stash_chunked_request)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -3967,14 +4018,19 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
+        self._chunked.begin_step(self, last_batch)
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
-        elif self._should_defer_prefill(running_batch):
+        elif self._should_defer_prefill(running_batch) or FollowupMerge.defer(
+            self, running_batch
+        ):
             new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+            if new_batch is not None:
+                self.riding_verify.plan(self, new_batch, running_batch)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4153,6 +4209,9 @@ class Scheduler(
             prefill_tile_block_m = attn_backend.extend_attention_block_m
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
+        chunked_prefill_size = FollowupMerge.reserve_room(
+            self, running_batch, chunked_prefill_size, prefill_tile_block_m
+        )
 
         adder = self.get_prefill_adder_class()(
             self.page_size,
@@ -4172,16 +4231,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
         )
-
-        if self.chunked_req is not None:
-            self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                self.chunked_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-            )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        self._chunked.prepare_pass(self, adder, running_batch, chunked_prefill_size)
 
         if self.enable_lora:
             running_loras = {
@@ -4321,13 +4371,7 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
 
-        if adder.new_chunked_req is not None:
-            # Update chunked prefill
-            assert self.chunked_req is None
-            self.chunked_req = adder.new_chunked_req
-
-        if self.chunked_req is not None:
-            self.chunked_req.inflight_middle_chunks += 1
+        self._chunked.commit_pass(adder, can_run_set)
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -4448,6 +4492,7 @@ class Scheduler(
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
         queued_reqs = set(self.result_queue[0][0].reqs)
+        self.riding_verify.add_queued_reqs(queued_reqs, self.result_queue[0][1])
         return [
             req
             for req in batch.reqs
@@ -4664,6 +4709,7 @@ class Scheduler(
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
                 if not gpu_only_lens:
+                    self.riding_verify.stage_lookup(self, batch)
                     self.future_map.resolve_seq_lens_cpu(batch)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
@@ -4701,8 +4747,8 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
+                        batch_result = self.riding_verify.forward(
+                            self, batch, **fwd_kwargs
                         )
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
@@ -4929,6 +4975,7 @@ class Scheduler(
                 # Result processing finishes the others; a chunked one is
                 # released like a client abort so its next chunk never runs.
                 self._pending_chunked_abort_req = self.chunked_req
+            self._chunked.abort_failed(failed)
 
         self._maybe_report_active_ranks()
 
@@ -5116,6 +5163,8 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+
+        self.riding_verify.process_result(self, result)
 
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
@@ -5643,7 +5692,7 @@ class Scheduler(
         live_reqs = {
             *self.collect_inflight_reqs(),
             *self.waiting_queue,
-            *([self.chunked_req] if self.chunked_req is not None else []),
+            *chunked_reqs(self),
         }
         if self.hisparse_coordinator is not None:
             live_reqs.update(
@@ -5673,9 +5722,7 @@ class Scheduler(
         return inflight_batches
 
     def abort_request(self, recv_req: AbortReq):
-        if (chunked_req := self.chunked_req) is not None:
-            if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
-                self._pending_chunked_abort_req = chunked_req
+        self._chunked.abort_matching(recv_req)
 
         # todo hisparse, release resources for abort requests in hisparse coordinator
         # Abort requests still waiting for encoder embeddings (EPD language-only)
@@ -5867,6 +5914,8 @@ class Scheduler(
             and self.disaggregation_mode != DisaggregationMode.PREFILL
         ):
             retract_reqs.append(self.chunked_req)
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            self._chunked.extend_retract(retract_reqs)
 
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             # Transferred requests wait for a slot holding their row and KV;
@@ -6360,6 +6409,10 @@ def run_scheduler_process(
     scheduler = None
     try:
         scheduler = Scheduler(server_args, port_args)
+        if warm := getattr(
+            scheduler.tp_worker.model_runner.model, "warm_up_after_init", None
+        ):
+            warm(scheduler)
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

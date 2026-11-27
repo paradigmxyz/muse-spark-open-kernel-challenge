@@ -44,7 +44,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
+from sglang.srt.mem_cache.pool_host.base import (
+    bound_staging_pages,
+    set_stage_whole_chunks,
+    write_back_staging_pages,
+)
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -91,9 +95,10 @@ def prepare_hicache_staging(
         elif isinstance(pool, MHATokenToKVPool):
             # Ratio-based host pools can only shrink with post-capture KV sizing.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+            page_capacity = write_back_staging_pages()
             if memory.hicache_size <= 0 and not sidecar:
                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
+            page_capacity = bound_staging_pages(page_capacity, pool.size, page_size)
             staging = prepare_mha_write_back_staging(
                 pool.get_device_pool_infos()[0].buffer_info,
                 layer_num=pool.layer_num + len(packed_drafts),
@@ -478,6 +483,7 @@ def build_kv_cache(
 
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
+    set_stage_whole_chunks(False)  # pools are built: later ones stage 64 pages
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
