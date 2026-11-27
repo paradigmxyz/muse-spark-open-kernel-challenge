@@ -213,7 +213,10 @@ def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("all_reduce", f"AllReduceKernel<{args}>::run"),
+            ("all_reduce_ws", f"AllReduceKernel<{args}>::run_ws"),
+        ],
     )
 
 

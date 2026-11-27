@@ -1785,6 +1785,38 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                self.fa_impl_ver == 3 and self.page_size == 1 and window_size == (-1, -1)
+                and not (use_cascade_attn or return_lse or use_local_attn or layer.is_cross_attention)
+                and not torch.cuda.is_current_stream_capturing()
+                and q.dtype is torch.float8_e4m3fn
+                and key_cache.dtype is torch.float8_e4m3fn and value_cache.dtype is torch.float8_e4m3fn
+                and page_table.shape[0] == 1 and max_seqlen_q >= 8192 and q.shape[0] == max_seqlen_q
+                and cu_seqlens_k is not None and 0 < metadata.max_seq_len_k <= page_table.shape[1]
+                and key_cache.is_contiguous() and value_cache.is_contiguous()
+                and layer.tp_k_head_num == layer.tp_v_head_num and layer.head_dim == layer.v_head_dim
+                and (layer.tp_k_head_num * layer.head_dim) % 8 == 0
+            ):
+                nk = metadata.max_seq_len_k
+                ri = (layer.tp_k_head_num * layer.head_dim) // 8
+                idx = getattr(metadata, "_fa3_gather_idx", None)
+                if idx is None or idx.shape[0] != nk or metadata._fa3_kv_buf[0].shape[1] != ri:
+                    idx = metadata._fa3_gather_idx = page_table[0, :nk].to(torch.int64).clamp(0, key_cache.shape[0] - 1)
+                    metadata._fa3_kv_buf = (
+                        torch.empty((nk, ri), dtype=torch.int64, device=q.device),
+                        torch.empty((nk, ri), dtype=torch.int64, device=q.device),
+                    )
+                kb, vb = metadata._fa3_kv_buf
+                ks = (nk, layer.tp_k_head_num, layer.head_dim)
+                torch.index_select(key_cache.view(torch.int64).view(-1, ri), 0, idx, out=kb)
+                torch.index_select(value_cache.view(torch.int64).view(-1, ri), 0, idx, out=vb)
+                result = self.flash_attn_varlen_func(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k=kb.view(torch.float8_e4m3fn).view(ks), v=vb.view(torch.float8_e4m3fn).view(ks),
+                    cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k, max_seqlen_q=max_seqlen_q, max_seqlen_k=nk,
+                    softmax_scale=layer.scaling, causal=causal, window_size=window_size, softcap=layer.logit_cap,
+                    num_splits=self.num_splits, out=_fa_out, **kwargs,
+                )
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),

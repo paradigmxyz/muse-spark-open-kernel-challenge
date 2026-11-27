@@ -14,6 +14,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/cta.cuh>
+#include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/mbarrier.cuh>
 #include <sgl_kernel/runtime.cuh>
@@ -45,6 +46,14 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+};
+
+template <uint32_t kWorldSize>
+struct NormResidualARParams {
+  NormResidualParams norm;
+  device::distributed::PushWorkSpace<kWorldSize> push_ws;
+  uint32_t num_counters;
+  uint32_t rank;
 };
 
 namespace device::norm_residual {
@@ -411,12 +420,15 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    int kAllReduceMode = 0,
+    uint32_t kWorldSize = 0>
 __global__ void __launch_bounds__(kNumThreads)
-    muse_spark_norm_residual_cluster(const __grid_constant__ NormResidualParams params) {
+    muse_spark_norm_residual_cluster(const __grid_constant__ NormResidualARParams<kWorldSize> ar_params) {
   using namespace device;
   using namespace device::norm_residual;
   using namespace device::norm_residual_cluster;
+  const auto& params = ar_params.norm;
 
   constexpr int kTotalThreads = kNumThreads * kClusterSize;
   constexpr int kPacks = kHidden / (kTotalThreads * kVec);
@@ -460,6 +472,30 @@ __global__ void __launch_bounds__(kNumThreads)
 
   PDLWaitPrimary<kUsePDL>();
 
+  using Lamport = distributed::LamportTrait<bf16_t, kVec, 4>;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * (kHidden / kVec);
+  uint32_t ar_next_epoch = 0;
+  constexpr uint32_t kSafeWorld = kWorldSize > 0 ? kWorldSize : 1;
+  void* push_poll[kSafeWorld];
+  if constexpr (kAllReduceMode == 1) {
+    const auto epoch = distributed::PushEpoch<kWorldSize>{ar_params.push_ws};
+    if (blockIdx.x == 0) epoch.unsafe_flip_range(gridDim.x, ar_params.num_counters);
+    void* push_mc = static_cast<uint8_t*>(ar_params.push_ws.mc_workspace) + epoch.slot_offset(ar_params.rank);
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+      const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
+      BF16Vec vec;
+      vec.load(branch, index);
+      Lamport::clear_pos_zero(vec.data());
+      ptx::st_multimem_16B(vec, push_mc, row_vec_base + index);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      push_poll[i] = epoch.slot_ptr(ar_params.rank, i);
+    }
+    ar_next_epoch = ar_params.push_ws.counter[blockIdx.x].get() ^ 1u;
+  }
+
   float branch_sum = 0.0f;
   float residual_sum = 0.0f;
   float cross_sum = 0.0f;
@@ -480,7 +516,6 @@ __global__ void __launch_bounds__(kNumThreads)
     F32Vec stream_values[kFParts];
     F32Vec alpha_values[kFParts];
     F32Vec beta_vector[kFParts];
-    branch_values.load(branch, index);
     if constexpr (kPostWeight) post_weights.load(post_weight, index);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[pack].load(pre_weight, index);
@@ -495,6 +530,32 @@ __global__ void __launch_bounds__(kNumThreads)
           beta_vector[part].load(beta_ptr, float_index);
         }
       }
+    }
+    if constexpr (kAllReduceMode == 0) {
+      branch_values.load(branch, index);
+    } else {
+      BF16Vec peer_vecs[kSafeWorld];
+      const int64_t vid = row_vec_base + index;
+      constexpr uint32_t kMaxArSpin = 1u << 26;
+      for (uint32_t spin = 0; spin < kMaxArSpin; ++spin) {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          ptx::ld_relaxed_16B(peer_vecs[i], push_poll[i], vid);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          has_zero |= Lamport::has_pos_zero(peer_vecs[i].data());
+        }
+        if (!has_zero) break;
+      }
+      BF16Vec pos_zero_vec;
+      Lamport::fill_pos_zero(pos_zero_vec.data());
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        ptx::st_global_16B(pos_zero_vec, push_poll[i], vid);
+      }
+      branch_values = device::reduce_vec(peer_vecs);
     }
 
 #pragma unroll
@@ -548,7 +609,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
   // ---- PDL: Trigger next kernel here to increase overlap
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (kAllReduceMode == 0) PDLTriggerSecondary<kUsePDL>();
 
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();
@@ -607,6 +668,12 @@ __global__ void __launch_bounds__(kNumThreads)
       if constexpr (kHasRouter) router_values[part].store(router, float_index);
     }
   }
+  if constexpr (kAllReduceMode != 0) {
+    __syncthreads();
+    if (threadIdx.x == 0) ar_params.push_ws.counter[blockIdx.x].set(ar_next_epoch);
+    __syncthreads();
+    PDLTriggerSecondary<kUsePDL>();
+  }
 }
 
 template <
@@ -615,10 +682,14 @@ template <
     bool kUsePDL,
     bool kPrefetchWeights,
     int kClusterSize,
+    int kAllReduceMode,
+    uint32_t kWorldSize,
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(kAllReduceMode == 0 || kAllReduceMode == 1);
+  static_assert(kAllReduceMode == 0 || (kClusterSize > 1 && kWorldSize > 0));
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -632,7 +703,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      const tvm::ffi::Optional<host::distributed::CommunicatorRef> comm_opt) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -692,6 +764,20 @@ struct MuseSparkNormResidual {
 
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
+    NormResidualARParams<kWorldSize> ar_params{.norm = params};
+    if constexpr (kAllReduceMode != 0) {
+      RuntimeCheck(comm_opt.has_value(), "Fused AR requires communicator");
+      const auto& comm = *comm_opt.value().get();
+      RuntimeCheck(comm.get_world_size() == kWorldSize, "AR world_size mismatch");
+      const int64_t nbytes = static_cast<int64_t>(num_rows) * kHidden * sizeof(bf16_t);
+      const auto& push = comm.get_push_obj();
+      RuntimeCheck(num_rows * kClusterSize <= static_cast<int>(push.num_blocks), "AR push grid overflow");
+      ar_params.push_ws = push.get_workspace<kWorldSize>(nbytes);
+      RuntimeCheck(ar_params.push_ws.mc_workspace != nullptr, "AR push requires multicast");
+      ar_params.num_counters = push.num_blocks;
+      ar_params.rank = push.rank;
+    }
+
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
       if constexpr (kClusterSize == 1) {
         LaunchKernel(num_rows, kNumThreads, device)
@@ -716,7 +802,9 @@ struct MuseSparkNormResidual {
             kPostNormIsInputScale,
             kHasRouter,
             kHasPostWeight,
-            kHasGate>;
+            kHasGate,
+            kAllReduceMode,
+            kWorldSize>;
         [[maybe_unused]] static const bool cluster_configured = [kernel] {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -738,7 +826,7 @@ struct MuseSparkNormResidual {
             .config({
                 .use_pdl = kUsePDL,
                 .cluster_dim = dim3(kClusterSize, 1, 1),
-            })(kernel, params);
+            })(kernel, ar_params);
       }
     };
 

@@ -200,6 +200,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        ar_comm: object | None = None,
     ) -> bool:
         if not super().backend_eligible(
             backend,
@@ -231,6 +232,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        ar_comm: object | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Reference implementation: call each module in sequence.
 
@@ -252,6 +254,8 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             router_input: *output* cast to *router_dtype*, or ``None`` when
                 *router_dtype* is not set.
         """
+        if ar_comm is not None:
+            branch = ar_comm.all_reduce(branch)
         normed_branch = self._post_norm(branch)
         new_stream = self._residual_add(stream, normed_branch)
         norm_input = (
@@ -344,8 +348,11 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        ar_comm: object | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Fused Triton implementation for the BF16/FP32 path."""
+        if ar_comm is not None:
+            branch = ar_comm.all_reduce(branch)
         if branch.numel() == 0:
             return self.forward_native(
                 stream,
@@ -432,6 +439,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         branch_dtype: torch.dtype = torch.bfloat16,
         router_dtype: torch.dtype | None = None,
         pre_norm_dtype: torch.dtype | None = None,
+        ar_comm: object | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Fused JIT CUDA implementation for the BF16/FP32 path."""
         if branch.numel() == 0 or not self._triton_supported(
@@ -443,6 +451,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 branch_dtype,
                 router_dtype,
                 pre_norm_dtype=pre_norm_dtype,
+                ar_comm=ar_comm,
             )
 
         from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
@@ -455,6 +464,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            ar_comm=ar_comm,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

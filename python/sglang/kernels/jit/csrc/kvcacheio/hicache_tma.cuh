@@ -25,6 +25,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/tensor_map.h>
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/mbarrier.cuh>
@@ -392,18 +393,6 @@ struct HiCacheTmaKernel {
     return ((uint64_t{1} << 32) + upr - 1) / upr;
   }
 
-  static auto encode_tiled_fn() -> PFN_cuTensorMapEncodeTiled_v12000 {
-    static const auto fn = [] {
-      void* sym = nullptr;
-      cudaDriverEntryPointQueryResult status;
-      host::RuntimeDeviceCheck(
-          cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
-      host::RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
-      return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(sym);
-    }();
-    return fn;
-  }
-
   // 2D view of a strided row buffer: [rows][row_bytes / 8] uint64 elements with
   // pitch `stride_bytes`; one box covers rows_per_chunk consecutive rows.
   static void encode_src_map(CUtensorMap* map, const void* base, int64_t num_rows, uint32_t row_bytes, int64_t stride) {
@@ -411,7 +400,7 @@ struct HiCacheTmaKernel {
     const cuuint64_t gstride[1] = {static_cast<cuuint64_t>(stride)};
     const cuuint32_t box[2] = {row_bytes / 8, rows_per_chunk(row_bytes)};
     const cuuint32_t estride[2] = {1, 1};
-    const CUresult res = encode_tiled_fn()(
+    const CUresult res = host::tensor_map_encode_tiled()(
         map,
         CU_TENSOR_MAP_DATA_TYPE_UINT64,
         2,

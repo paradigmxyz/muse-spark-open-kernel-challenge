@@ -320,11 +320,13 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspaces = None
         if self.pull_enabled:
+            self._pull_workspaces = slice_all([pull_bytes], pull_offset)
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=self._pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +454,49 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        if (
+            self.disabled or not self.pull_enabled or self._pull_workspaces is None
+            or self.override_algo is not None or torch.compiler.is_compiling()
+            or is_in_tc_piecewise_cuda_graph()
+        ):
+            return None
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        nbytes = numel * dtype.itemsize
+        if nbytes <= 0 or nbytes % 16 != 0 or nbytes > self.max_pull_size:
+            return None
+        if self._pick_config(nbytes, self._can_use_graph()) != AllReduceConfig(
+            AllReduceAlgo.TWO_SHOT_PULL, use_graph=False, use_multicast=True
+        ):
+            return None
+        with torch.inference_mode(False):
+            return self._pull_workspaces[self.rank][:nbytes].view(dtype).view(shape)
+
+    def all_reduce_pull_inplace(self, input: torch.Tensor) -> Optional[torch.Tensor]:
+        nbytes = input.numel() * input.element_size()
+        if (
+            self.disabled
+            or not self.pull_enabled
+            or self._pull_workspaces is None
+            or self.override_algo is not None
+            or not input.is_contiguous()
+            or input.data_ptr() != self._pull_workspaces[self.rank].data_ptr()
+        ):
+            return None
+        cfg = self._pick_config(nbytes, self._can_use_graph())
+        if cfg != AllReduceConfig(
+            AllReduceAlgo.TWO_SHOT_PULL, use_graph=False, use_multicast=True
+        ):
+            return None
+        get_all_reduce_module(input.dtype, self.world_size).all_reduce_ws(
+            self.obj, input, cfg.use_multicast
+        )
+        return input
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -73,7 +73,10 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+SP_MIN_TOKENS = 1536
+
+
+def runs_sp(forward_mode, num_tokens: int) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,7 +85,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and num_tokens >= SP_MIN_TOKENS
+    )
 
 
 class _SPForwardState:
@@ -156,7 +163,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -241,6 +248,9 @@ def column_parallel_g_matmul(
     return linear.quant_method.apply(linear, gathered, bias)
 
 
+_SYMM_MEM_RS_MIN_TOKENS = 4096
+
+
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
     """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
 
@@ -271,15 +281,21 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
-        )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+        if padded > _SYMM_MEM_RS_MIN_TOKENS:
+            group_name = get_parallel().tp_group.device_group.group_name
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x,
+                linear.weight.t(),
+                "sum",
+                scatter_dim=0,
+                group_name=group_name,
+            )
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum the padded ``[M_pad, h]`` partials over the TP group, keep this rank's ``[M_pad/tp, h]`` shard."""
+    tp_group = get_parallel().tp_group
+    output = full.new_empty((full.shape[0] // tp_group.world_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full)
     return output

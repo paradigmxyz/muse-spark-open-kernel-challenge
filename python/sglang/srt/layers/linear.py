@@ -14,6 +14,7 @@ from torch import nn
 from torch.nn.parameter import Parameter, UninitializedParameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
+from sglang.kernels.ops.gemm.muse_spark_small_gemm import small_gemm_eligible
 from sglang.srt.distributed import (
     divide,
     split_tensor_along_last_dim,
@@ -1741,6 +1742,38 @@ class RowParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_row_parallel_weight(loaded_weight)
 
+    def should_all_reduce(self) -> bool:
+        _, tp_size = get_group_rank_size(self.tp_group)
+        return (
+            (self.reduce_results and tp_size > 1) or self.use_decode_attn_tp
+        ) and not should_skip_mlp_all_reduce()
+
+    def pull_output_buffer(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        if not (
+            self.should_all_reduce()
+            and not get_forward().sp_active
+            and (
+                self.parallel_group in (None, "tp")
+                or (self.use_dp_attention_reduce and self.parallel_group == "attn_tp")
+            )
+            and self.bias is None and not self.skip_bias_add
+            and getattr(self.quant_method, "apply_into", None) is not None
+            and x.is_cuda and x.ndim == 2 and x.dtype == torch.bfloat16
+            and hasattr(self, "weight") and self.weight.dtype == torch.bfloat16
+            and not self.weight.requires_grad
+            and self.weight.shape[0] == self.output_size
+            and not small_gemm_eligible(x, self.weight, None)
+        ):
+            return None
+        ar_group = get_parallel().attn_tp_group if self.use_dp_attention_reduce else get_parallel().tp_group
+        return (
+            None
+            if ar_group is None
+            else ar_group.pull_all_reduce_input_buffer(
+                (x.shape[0], self.output_size), x.dtype
+            )
+        )
+
     def forward(
         self,
         input_,
@@ -1775,6 +1808,9 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
+        if output_tensor is None and not skip_all_reduce:
+            output_tensor = self.pull_output_buffer(input_parallel)
+
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:
@@ -1800,11 +1836,7 @@ class RowParallelLinear(LinearBase):
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
         # should not thread it into modules.
-        if (
-            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
-            and not skip_all_reduce
-            and not should_skip_mlp_all_reduce()
-        ):
+        if not skip_all_reduce and self.should_all_reduce():
             if self.use_dp_attention_reduce:
                 output = get_parallel().attn_tp_group.all_reduce(output_parallel)
             else:

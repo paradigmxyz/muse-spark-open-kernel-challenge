@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.arch import cuda_major
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -72,7 +73,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and cuda_major(x.device) >= 9
             )
         )
         and weight.shape[1] == k

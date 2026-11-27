@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import PromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -522,6 +523,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
+        self._prompt_lookup_match = get_spec().speculative_dflash_prompt_lookup_min_match
+        self._prompt_lookup: Optional[PromptLookup] = None
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
@@ -2414,6 +2417,18 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._prompt_lookup_match > 0:
+                if self._prompt_lookup is None:
+                    rows, cap = self.model_runner.req_to_token_pool.req_to_token.shape
+                    self._prompt_lookup = PromptLookup(
+                        rows=rows,
+                        cap=cap,
+                        match=self._prompt_lookup_match,
+                        block_size=self.block_size,
+                        device=self.device,
+                    )
+                dec = set(batch.decoding_reqs) if batch.decoding_reqs else None
+                self._prompt_lookup.load([r for r in batch.reqs if r not in dec] if dec else batch.reqs)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2825,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if (
+            self._prompt_lookup is not None
+            and not batch.has_grammar
+            and (
+                self._selector_sample is None
+                or self._selector_sample[0].shape[1] == draft_tokens.shape[1] - 1
+            )
+        ):
+            hits = self._prompt_lookup.draft(
+                batch.req_pool_indices,
+                draft_tokens,
+                agree=_is_all_greedy(batch.sampling_info),
+            )
+            if self._selector_sample is not None:
+                self._selector_sample = PromptLookup.point_mass(
+                    hits, draft_tokens, *self._selector_sample
+                )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2966,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(batch.req_pool_indices, candidates, accept_len)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

@@ -6,6 +6,13 @@ from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe.muse_spark_moe_fused import (
+    pack_w2,
+    pack_w13,
+    scale_base,
+    scale_span,
+    scales_supported,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -124,7 +131,42 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _fused_moe_scale_span(layer) -> tuple[int, int] | None:
+        if not layer.supports_fused_moe() or getattr(
+            layer, "inference_moe_w13_interleaved", False
+        ):
+            return None
+        span = scale_span(layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale)
+        return span if scales_supported(span) else None
+
+    def _process_weights_for_fused_moe(self, layer, base: int | None):
+        torch.cuda.empty_cache()
+        w13 = pack_w13(layer.gate_up_proj, layer.gate_up_proj_weight_scale, base)
+        torch.cuda.empty_cache()
+        w2 = pack_w2(layer.down_proj, layer.down_proj_weight_scale, base)
+        packed = (
+            ("w13_weight", w13),
+            ("w2_weight", w2),
+            (
+                "w13_weight_scale_2",
+                layer.gate_up_proj_weight_scale_2[:, 0].contiguous(),
+            ),
+            ("w2_weight_scale_2", layer.down_proj_weight_scale_2.contiguous()),
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        for name, value in packed:
+            layer.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
+        layer.fused_moe_scale_base = base
+        layer.use_fused_moe = True
+
     def _process_weights_for_marlin(self, layer):
+        span = self._fused_moe_scale_span(layer)
+        if span is not None:
+            return self._process_weights_for_fused_moe(layer, scale_base(span))
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+ALL_GATHER_MIN_TOKENS = 2048
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -54,6 +57,31 @@ def gemm_local(
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+
+
+def gemm_all_gather_supported(
+    group: Optional[GroupCoordinator], x: torch.Tensor
+) -> bool:
+    """Whether the token-sharded GEMM plus all-gather beats the replicated GEMM."""
+    return (
+        group is not None
+        and group.world_size > 1
+        and group.pynccl_comm is not None
+        and x.dim() == 2
+        and x.shape[0] >= ALL_GATHER_MIN_TOKENS
+    )
+
+
+def gemm_all_gather(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T``: each rank multiplies its block of tokens, then all-gathers."""
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    blocks = x.tensor_split(group.world_size)
+    local = bf16_gemm_dispatch(blocks[group.rank_in_group], weight, None)
+    (out,) = group.all_gatherv(local, sizes=[len(block) for block in blocks])
+    return out
 
 
 def gemm_ag(
