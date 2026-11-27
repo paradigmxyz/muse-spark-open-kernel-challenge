@@ -17,6 +17,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -51,6 +53,72 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+@triton.jit
+def _map_local_experts_kernel(
+    ids, expert_map, output, count, BLOCK: tl.constexpr
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    global_ids = tl.load(ids + offsets, mask=offsets < count, other=-1)
+    local_ids = tl.load(
+        expert_map + tl.maximum(global_ids, 0),
+        mask=(offsets < count) & (global_ids >= 0),
+        other=-1,
+    )
+    tl.store(output + offsets, local_ids, mask=offsets < count)
+
+
+def _map_local_experts(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor
+) -> torch.Tensor:
+    topk_ids = topk_ids.contiguous()
+    output = torch.empty_like(topk_ids)
+    if topk_ids.numel():
+        _map_local_experts_kernel[(triton.cdiv(topk_ids.numel(), 256),)](
+            topk_ids, expert_map, output, topk_ids.numel(), BLOCK=256
+        )
+    return output
+
+
+@triton.jit
+def _map_split_routes_kernel(
+    IDS, MAP, LOCAL, SMALL, LARGE, COUNT: tl.constexpr,
+    B: tl.constexpr, BINS: tl.constexpr,
+):
+    i = tl.arange(0, B)
+    gid = tl.load(IDS + i, i < COUNT, -1)
+    local = tl.load(MAP + tl.maximum(gid, 0), (i < COUNT) & (gid >= 0), -1)
+    counts = tl.histogram(local + 1, BINS)
+    loads = tl.gather(counts, local + 1, 0)
+    small = (local >= 0) & (loads <= 16)
+    tl.store(LOCAL + i, local, i < COUNT)
+    tl.store(SMALL + i, tl.where(small, local, -1), i < COUNT)
+    tl.store(LARGE + i, tl.where((local >= 0) & ~small, local, -1), i < COUNT)
+
+
+def _map_and_split_routes(ids, expert_map, num_local_experts):
+    ids = ids.contiguous()
+    local, small, large = (torch.empty_like(ids) for _ in range(3))
+    _map_split_routes_kernel[(1,)](
+        ids, expert_map, local, small, large, ids.numel(),
+        triton.next_power_of_2(ids.numel()),
+        triton.next_power_of_2(num_local_experts + 1), num_warps=4,
+    )
+    return local, small, large
+
+
+def _split_routes_by_expert_load(local_ids, num_local_experts, small_rows=16):
+    flat = local_ids.reshape(-1)
+    counts = torch.zeros(num_local_experts + 1, dtype=torch.int32, device=flat.device)
+    counts.scatter_add_(0, (flat + 1).long(), torch.ones_like(flat))
+    loads = counts[(local_ids + 1).long()]
+    live = local_ids >= 0
+    inactive = torch.full_like(local_ids, -1)
+    return (
+        torch.where(live & (loads <= small_rows), local_ids, inactive),
+        torch.where(live & (loads > small_rows), local_ids, inactive),
+    )
 
 
 def _resolve_moe_runner_backend():
@@ -401,15 +469,22 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
-
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        adaptive = (
+            expert_map is not None and block_size_m > 32
+            and num_tokens * topk <= 16 * self.global_num_experts
+        )
+        local_topk_ids = topk_ids.to(torch.int32)
+        if adaptive:
+            local_topk_ids, small_ids, large_ids = _map_and_split_routes(
+                local_topk_ids, expert_map, self.num_local_experts
+            )
+        elif expert_map is not None:
+            local_topk_ids = _map_local_experts(local_topk_ids, expert_map)
+        local_topk_ids = local_topk_ids.contiguous()
+        topk_weights = topk_scores.to(torch.float32).contiguous()
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -421,18 +496,26 @@ class MuseSpark1xFp4Experts(nn.Module):
                     local_topk_ids, block_size_m, return_inactive_prefix_count=True
                 )
             )
+            tables = [((sorted_token_ids, expert_ids, num_tokens_post_padded), block_size_m)]
         else:
             align_num_experts = (
                 self.global_num_experts
                 if expert_map is not None
                 else self.num_local_experts
             )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
+            passes = [(local_topk_ids, block_size_m)]
+            if adaptive:
+                passes = [(small_ids, 32), (large_ids, block_size_m)]
+            tables = [
+                (
+                    moe_align_block_size(
+                        ids, block, align_num_experts,
+                        return_inactive_prefix_count=expert_map is None,
+                    ),
+                    block,
+                )
+                for ids, block in passes
+            ]
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
@@ -450,72 +533,75 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        )
+        for (sorted_token_ids, expert_ids, num_tokens_post_padded), block in tables:
+            cache1 = moe_wna16_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk_weights,
+                moe_block_size=block,
+                top_k=topk,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens,
+                size_n=gemm1_n,
+                size_k=size_k,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+            )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        for (sorted_token_ids, expert_ids, num_tokens_post_padded), block in tables:
+            cache3 = moe_wna16_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk_weights,
+                moe_block_size=block,
+                top_k=1,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens * topk,
+                size_n=size_k,
+                size_k=size_n,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+            )
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
         self,
