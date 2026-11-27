@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.decode_layer import moe_runtime
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -128,6 +129,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self._decode_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -538,9 +540,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if moe_runtime.uses_decode_kernel(self, hidden_states.shape[0]):
+            return moe_runtime.run_decode_kernel(
+                self, hidden_states, topk_scores, topk_ids
+            )
+        with moe_runtime.marlin_weights(self):
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:

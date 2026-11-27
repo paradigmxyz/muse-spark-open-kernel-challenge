@@ -844,6 +844,32 @@ class DFlashDraftModel(nn.Module):
             projected = projected[0]
         return self.hidden_norm(projected)
 
+    def supports_shard_context_projection(self) -> bool:
+        """Whether project_target_hidden is the plain fc + hidden_norm that
+        project_target_hidden_shard reproduces on a token shard."""
+        return (
+            type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+            and not self.quantizable
+            and self.num_context_features > 1
+        )
+
+    def is_projected_context(self, hidden: torch.Tensor) -> bool:
+        """True for target context already through fc + hidden_norm. The packed
+        taps are num_context_features > 1 times wider, so the width is unambiguous."""
+        return int(hidden.shape[-1]) == int(self.fc.out_features)
+
+    def project_target_hidden_shard(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """fc + hidden_norm for the rows of one sequence-parallel shard.
+
+        The GEMM writes FP32 from BF16 operands and rounds to BF16 once, so each
+        row is FP32-accumulated whatever the shard's row count; the default
+        BF16-output GEMM may pick a BF16-reducing split-K for small shards.
+        """
+        projected = torch.mm(
+            target_hidden, self.fc.weight.t(), out_dtype=torch.float32
+        ).to(target_hidden.dtype)
+        return self.hidden_norm(projected)
+
     @torch.no_grad()
     def forward(
         self,

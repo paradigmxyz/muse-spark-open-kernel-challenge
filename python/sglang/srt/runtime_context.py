@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Prefills with fewer rows than this stay on the replicated path (set by the model; 0 = every prefill).
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

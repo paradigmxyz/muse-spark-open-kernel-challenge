@@ -1567,6 +1567,8 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Under sequence-parallel prefill, run the DFLASH context fc + hidden_norm on each rank's token shard before the gather.
+    SGLANG_DFLASH_SP_CONTEXT_PROJECTION = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2028,31 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Prefills (rows entering the decoder stack) shorter than this skip LayerNorm sequence parallelism. 0 = every prefill.
+    SGLANG_SP_MIN_TOKENS = EnvInt(2048)
+    # Muse SP prefill on sm90: torch symmetric-memory async-TP for qkv/o (kill switch), used from this many rows (padded tokens) up.
+    SGLANG_MUSE_SP_ASYNC_TP = EnvBool(True)
+    SGLANG_MUSE_SP_ASYNC_TP_MIN_ROWS = EnvInt(8192)
+    # Run decode and verify batches through the W4A16 decode-layer MoE kernel (sm90, NVFP4 Marlin layout replaced).
+    SGLANG_MUSE_DECODE_LAYER_MOE = EnvBool(True)
+    # Run decode and verify attention through the fused decode-layer kernel (sm90, FA3 backend, FP8 KV).
+    SGLANG_MUSE_DECODE_LAYER_ATTN = EnvBool(True)
+    # Store block scales in 6 bits when every scale byte allows it.
+    SGLANG_MUSE_DECODE_LAYER_SC6 = EnvBool(True)
+    # Largest batch (tokens) the kernel serves; bigger batches rebuild stock Marlin weights per layer call (~20 ms/layer).
+    # The large-batch build serves every size, so the default is unlimited; lower it only to compare against stock Marlin.
+    SGLANG_MUSE_DECODE_LAYER_MAX_TOKENS = EnvInt(1 << 30)
+    # Relative L2 tolerance of the load-time check against stock Marlin.
+    SGLANG_MUSE_DECODE_LAYER_CHECK_TOL = EnvFloat(1e-2)
+    # Dense projections (qkv_gate, o, pooler, unpooler, router) on register-fed GEMV kernels (sm90): 0 off, 1 on, 2 prepare only (no hooks).
+    SGLANG_BF16_PROJ = EnvInt(1)
+    # Comma list of qkv_gate,o,pooler,unpooler,router (empty = all) and the m values served (empty = 1..32: decode and the 8-token verify block of up to 4 requests).
+    SGLANG_BF16_PROJ_LAYERS = EnvStr("")
+    SGLANG_BF16_PROJ_MS = EnvStr("")
+    # Column-check stride after the first layer (1 = every column on every layer).
+    SGLANG_BF16_PROJ_CHECK_STRIDE = EnvInt(97)
+    # The router stays on the stock FP32 path below this many tokens.
+    SGLANG_BF16_PROJ_ROUTER_MIN_M = EnvInt(9)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

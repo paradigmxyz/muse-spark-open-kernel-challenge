@@ -42,6 +42,21 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
 
+        if (
+            cfg.moe_runner_backend == "marlin"
+            and cfg.moe_a2a_backend == "none"
+            and not use_megamoe
+        ):
+            cuda_graph_config = cfg.cuda_graph_config
+            validate_muse_gather_sp_prefill_graph(
+                prefill_backend=(
+                    cuda_graph_config.prefill.backend
+                    if cuda_graph_config is not None
+                    else cfg.cuda_graph_backend_prefill
+                ),
+                min_tokens=envs.SGLANG_SP_MIN_TOKENS.get(),
+            )
+
         if use_megamoe:
             if cfg.enable_mixed_chunk:
                 raise ValueError(
@@ -98,7 +113,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -138,6 +153,14 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if is_muse_spark_architecture(architecture):
+        # Marlin experts (SM80-SM90) have no all-to-all dispatcher: the sharded
+        # expert inputs are all-gathered, every rank runs its local experts on
+        # all tokens, and the combined output is reduce-scattered.
+        gather_experts = (
+            moe_runner_backend == "marlin"
+            and moe_a2a_backend == "none"
+            and not enable_megamoe_for_layernorm_sp
+        )
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
@@ -159,15 +182,17 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif not gather_experts and moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer (or --moe-runner-backend marlin "
+                "with --moe-a2a-backend none)."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not gather_experts and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm (or marlin with "
+                "--moe-a2a-backend none)."
             )
     if attn_dp_enabled:
         raise ValueError(
@@ -188,6 +213,30 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp is not compatible with pipeline parallelism: "
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
+        )
+
+
+def validate_muse_gather_sp_prefill_graph(
+    *, prefill_backend: Optional[str], min_tokens: int
+) -> None:
+    """Reject the one known-unsupported mix for gather-experts (marlin) SP.
+
+    With ``SGLANG_SP_MIN_TOKENS > 0`` the SP decision depends on a row count.
+    The full prefill graph freezes the decoder body at its bucket row count but
+    evaluates the eager logits tail on the raw token count, so the body and the
+    tail can pick different sides of the threshold and the tail would receive
+    a sequence shard. Breakable and eager prefill count the same rows in both
+    places; with a threshold of 0 every prefill is SP and nothing can differ.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    if prefill_backend == Backend.FULL and min_tokens > 0:
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+            f"and SGLANG_SP_MIN_TOKENS={min_tokens} does not support "
+            "--cuda-graph-backend-prefill full: the graph body and the logits "
+            "tail would disagree on whether a prefill runs SP. Use the default "
+            "breakable (or disabled) prefill graph, or set SGLANG_SP_MIN_TOKENS=0."
         )
 
 
