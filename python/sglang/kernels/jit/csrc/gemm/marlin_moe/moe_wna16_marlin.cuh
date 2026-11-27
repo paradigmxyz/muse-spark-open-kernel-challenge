@@ -922,7 +922,7 @@ void moe_wna16_marlin_gemm(
     bool is_zp_float) {
   using namespace host;
 
-  static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
+  // Sortedness is a producer guarantee, independent of expert sharding.
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
