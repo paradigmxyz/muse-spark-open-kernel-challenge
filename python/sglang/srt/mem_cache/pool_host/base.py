@@ -27,7 +27,9 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back call: long write-backs take 16x fewer kernel calls than at 64 pages (the
+# same bytes to host), for ~16 MB more device staging per rank, allocated before KV sizing.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

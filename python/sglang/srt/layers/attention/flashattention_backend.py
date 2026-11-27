@@ -32,6 +32,9 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark.muse_spark_hopper_prefill_attn import (
+    hopper_prefill_attention,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -1547,6 +1550,21 @@ class FlashAttentionBackend(AttentionBackend):
                         k_scale,
                         v_scale,
                     )
+
+        # full-attention prefill / extend chunks on the Hopper FP8 kernel (muse_spark_hopper_prefill_attn.py)
+        if forward_batch.forward_mode == ForwardMode.EXTEND and getattr(
+            layer, "hopper_prefill_attn", False
+        ):
+            hopper_o = hopper_prefill_attention(
+                self,
+                q,
+                layer,
+                forward_batch,
+                return_lse,
+                extras=any(x is not None for x in (sinks, q_rope, k_rope, rel_bias)),
+            )
+            if hopper_o is not None:
+                return hopper_o
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata

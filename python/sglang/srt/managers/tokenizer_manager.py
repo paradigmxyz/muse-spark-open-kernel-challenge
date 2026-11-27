@@ -177,6 +177,7 @@ from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
 )
+from sglang.srt.tokenizer.prefix_cache import get_prefix_caching_encoder
 from sglang.srt.utils import (
     configure_gc_warning,
     freeze_gc,
@@ -1061,7 +1062,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            prefix_encoder = (
+                get_prefix_caching_encoder(self.tokenizer)
+                if input_format == InputFormat.SINGLE_STRING and not is_cross_encoder
+                else None
+            )
+            if prefix_encoder is not None:
+                input_ids = [prefix_encoder.encode(tokenizer_input[0])]
+                token_type_ids = None
+            elif not is_cross_encoder and (
+                not getattr(self.tokenizer, "is_fast", False)
+            ):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:

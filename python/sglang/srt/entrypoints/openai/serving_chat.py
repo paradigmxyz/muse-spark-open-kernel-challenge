@@ -139,6 +139,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
 )
+from sglang.srt.tokenizer.prefix_cache import get_prefix_caching_encoder
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 
 if TYPE_CHECKING:
@@ -2294,6 +2295,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
+        tokenizer = self.tokenizer_manager.tokenizer
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -2328,14 +2330,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
+                # A multi-turn prompt repeats the previous turn's: tokenize only the new tail.
+                prefix_encoder = get_prefix_caching_encoder(tokenizer)
+                if prefix_encoder is not None and encode_kwargs.keys() <= {
+                    "add_special_tokens"
+                }:
+                    tokenizer = prefix_encoder
+                    prompt_ids = tokenizer.encode(rendered_prompt, **encode_kwargs)
+                else:
+                    prompt_ids = parallel_prompt_encode(
+                        tokenizer, rendered_prompt, encode_kwargs
+                    )
+        decoded_prompt = tokenizer.decode(prompt_ids) if cache_key is not None else None
 
         if cache_key is not None:
             self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)

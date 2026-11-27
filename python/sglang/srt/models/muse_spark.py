@@ -71,8 +71,31 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.muse_spark import muse_spark_hopper_sp
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+from sglang.srt.layers.muse_spark.muse_spark_hopper import (
+    hopper_ag_capable,
+    hopper_ag_check,
+    hopper_ag_reserve,
+    hopper_report,
+)
+from sglang.srt.layers.muse_spark.muse_spark_hopper_bf16_moe import (
+    hopper_bf16_moe_forward,
+    hopper_bf16_moe_setup,
+)
+from sglang.srt.layers.muse_spark.muse_spark_hopper_moe import hopper_moe_gate
+from sglang.srt.layers.muse_spark.muse_spark_hopper_prefill_attn import (
+    hopper_prefill_attn_mark,
+)
+from sglang.srt.layers.muse_spark.muse_spark_hopper_proj import (
+    hopper_proj_router,
+    hopper_proj_setup,
+)
+from sglang.srt.layers.muse_spark.muse_spark_hopper_verify_attn import (
+    hopper_verify_attention,
+    hopper_verify_gate,
+)
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNorm,
@@ -238,6 +261,9 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hopper_logits = hopper_proj_router(hidden_states, self.weight)
+        if hopper_logits is not None:
+            return hopper_logits
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -245,6 +271,9 @@ class MuseSpark1xRouter(nn.Module):
         return acc
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hopper_logits = hopper_proj_router(hidden_states, self.weight)
+        if hopper_logits is not None:
+            return hopper_logits
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
@@ -344,6 +373,8 @@ class MuseSpark1xAttention(nn.Module):
             use_irope=self.use_rope,
             sliding_window_size=sliding_window or -1,
         )
+        # full-attention layers: prefill attention in muse_spark_hopper_prefill_attn
+        self.attn.hopper_prefill_attn = hopper_prefill_attn_mark(self.attn)
         self.norm_eps = config.rms_norm_eps
         # The output norm and the sigmoid gate are one fused kernel. The norm is
         # weightless here, so this module carries no parameters -- it exists to
@@ -410,6 +441,12 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        hopper_out = hopper_verify_attention(
+            self, positions, qkv, forward_batch, get_attn_backend()
+        )
+        if hopper_out is not None:
+            output, _ = self.o_proj(hopper_out)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -553,6 +590,10 @@ class MuseSpark1xMoE(nn.Module):
             reserve_projection_workspace(
                 ca_comm, max(self.expert_hidden_size, self.hidden_size)
             )
+        if self.pre_expert_proj is not None:
+            # push slots for the SM90 column split
+            # (pooler / unpooler / DFlash fc) on the supported config with a multicast push plane.
+            hopper_ag_reserve(self.tp_size)
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -723,6 +764,8 @@ class MuseSpark1xMoE(nn.Module):
             and not already_reduced
         ):
             output = tensor_model_parallel_all_reduce(output)
+        elif muse_spark_hopper_sp.hopper_sp_on() and get_forward().sp_active:
+            output = muse_spark_hopper_sp.hopper_sp_reduce(output)
         if self.post_expert_proj is not None:
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
@@ -811,7 +854,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and hopper_ag_capable(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -857,7 +900,12 @@ class MuseSpark1xMoE(nn.Module):
                     topk_ids, num_tokens=layernorm_sp.sp_num_tokens()
                 )
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
-        if getattr(get_forward(), "sp_active", False):
+        if sp_active and muse_spark_hopper_sp.hopper_sp_on():  # experts on every token
+            expert_input, topk_scores, topk_ids = muse_spark_hopper_sp.hopper_sp_moe(
+                expert_input, topk_scores, topk_ids
+            )
+            packed_topk_ids = None
+        elif getattr(get_forward(), "sp_active", False):
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
             )
@@ -875,6 +923,15 @@ class MuseSpark1xMoE(nn.Module):
         else:
             if self.pre_expert_norm is not None:
                 expert_input = self.pre_expert_norm(expert_input)
+            if getattr(self.experts, "_hopper_bf16_expert_ids", None) is not None:
+                # stock's _forward_triton on tuned tiles, no zero rows (hopper_bf16_moe_setup admitted the layer)
+                return hopper_bf16_moe_forward(
+                    self.experts,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts.post_expert_norm,
+                )
             output = self.experts(
                 expert_input,
                 topk_scores,
@@ -1211,6 +1268,9 @@ class MuseSpark1xModel(nn.Module):
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
         sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        sp_active = sp_active or muse_spark_hopper_sp.hopper_sp_runs(
+            forward_batch, hidden_states
+        )
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
@@ -1224,6 +1284,10 @@ class MuseSpark1xModel(nn.Module):
                 aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if sp_active and muse_spark_hopper_sp.hopper_sp_on():
+            hidden_states, aux_hidden_states = muse_spark_hopper_sp.hopper_sp_exit(
+                hidden_states, aux_hidden_states
+            )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1635,6 +1699,24 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+                if module.experts.use_triton:
+                    hopper_bf16_moe_setup(module.experts)
+        # Projection plans: TP rank 0 races them, the choice table is broadcast over the
+        # TP group and every rank builds the same plans; any error stops the server here.
+        hopper_proj_setup(
+            self,
+            world=get_parallel().tp_group.world_size,
+            rank=get_parallel().tp_group.rank_in_group,
+            group=get_parallel().tp_group.device_group,
+        )
+        # SM90 column split of the replicated projections: gather and numerics gate.
+        hopper_ag_check(self)
+        # Decisions taken here (stock code runs where a component is off), then one line on
+        # rank 0 with every component's on / off and the reason.
+        hopper_moe_gate(self)
+        hopper_verify_gate()
+        muse_spark_hopper_sp.hopper_sp_gate()
+        hopper_report()
 
 
 __all__ = [
