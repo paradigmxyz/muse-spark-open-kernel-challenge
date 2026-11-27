@@ -683,6 +683,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Subclasses that read `fc` directly in their own projection opt out.
+    shard_context_fc = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,7 +761,24 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
-        if self.quantizable:
+        # Context projection split by output features across the draft TP group:
+        # each rank computes its slice (the same dot products) and the slices are
+        # all-gathered, instead of every rank reading the whole replicated weight.
+        self.fc_tp_size = 1
+        if (
+            not self.quantizable
+            and self.shard_context_fc
+            and get_parallel().tp_size > 1
+            and hidden_size % get_parallel().tp_size == 0
+        ):
+            self.fc_tp_size = int(get_parallel().tp_size)
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=True,
+            )
+        elif self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
                 self.num_context_features * hidden_size,
@@ -829,7 +848,11 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.input_size
+            if self.quantizable or self.fc_tp_size > 1
+            else self.fc.in_features
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,9 +862,16 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self.fc_tp_size > 1:
+            # Plain local GEMM + all-gather over the draft TP group (the caller's
+            # draft_tp_context), outside any sequence-parallel forward state.
+            projected = tensor_model_parallel_all_gather(
+                F.linear(target_hidden, self.fc.weight), dim=-1
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -962,6 +992,12 @@ class DFlashDraftModel(nn.Module):
                         )
                     else:
                         expected_shape = tuple(param.shape)
+                        if getattr(self, "fc_tp_size", 1) > 1:
+                            # Checkpoint shape; a column-parallel fc keeps a slice.
+                            expected_shape = (
+                                int(self.config.hidden_size),
+                                int(self.num_context_features * self.config.hidden_size),
+                            )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1059,6 +1095,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    shard_context_fc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

@@ -12,6 +12,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -32,7 +33,26 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# sm90: gather at most this many output bytes. On H200 the GEMM over a 1 / world
+# row block of a 4096x8192 weight saves 13-21 us against the replicated GEMM at
+# 8-256 tokens; past ~2 MB the NVLink gather would eat most of that.
+HOPPER_PROJECTION_GATHER_MAX_BYTES = 2 * 1024 * 1024
 _VEC = 8
+
+
+@functools.cache
+def projection_gather_arch(device_index: int) -> bool:
+    """Whether column-parallel projections may gather above SMALL_PROJECTION_MAX_TOKENS.
+    """
+    return torch.cuda.get_device_capability(device_index) in ((10, 3), (9, 0))
+
+
+@functools.cache
+def projection_gather_max_bytes(device_index: int) -> int:
+    """Largest gathered output of a column-parallel projection above 8 tokens."""
+    if torch.cuda.get_device_capability(device_index) == (9, 0):
+        return HOPPER_PROJECTION_GATHER_MAX_BYTES
+    return MAX_TOKENS * 8192 * 2
 
 
 @cache_once
@@ -65,19 +85,24 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    max_bytes = projection_gather_max_bytes(x.device.index)
+    # sm90 prefill rows: the replicated GEMM is compute bound, so gather what fits
+    # one push phase (world slots); 8 x H200, 768 rows: 70 -> 43 us, 72 -> 63 us.
+    prefill = m > 256 and max_bytes == HOPPER_PROJECTION_GATHER_MAX_BYTES
     return (
-        1 <= m <= MAX_TOKENS
+        (1 <= m <= MAX_TOKENS or prefill)
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_gather_arch(x.device.index)
+                and (prefill or m * n * 2 <= max_bytes)
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * n * 2 <= comm.max_push_size * comm.world_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

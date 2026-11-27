@@ -49,6 +49,10 @@ _EPILOGUE_TILE_M = 128
 _BLOCK_K_BYTES = 128
 
 _SWIGLU = 3
+# From this many tokens the Triton path runs its GEMMs as CUTLASS grouped GEMMs
+# over per-expert row segments padded to _GROUP_ALIGN rows.
+_GROUPED_MIN_TOKENS = 4096
+_GROUP_ALIGN = 8
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
@@ -192,6 +196,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.use_grouped = hasattr(torch, "_grouped_mm") and torch.cuda.get_device_capability(self.gate_up_proj.device)[0] == 9
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -396,6 +401,8 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
+            if self.use_grouped and hidden_states.shape[0] >= _GROUPED_MIN_TOKENS:
+                return self._forward_grouped(hidden_states, topk_scores, topk_ids, post_expert_norm)
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
             )
@@ -542,6 +549,32 @@ class MuseSpark1xBf16Experts(nn.Module):
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
         ).to(hidden_states.dtype)
+
+    def _forward_grouped(self, hidden_states, topk_scores, topk_ids, post_expert_norm):
+        """_forward_triton's rounding points: FP32-accumulated GEMMs rounded once to
+        BF16, the same SwiGLU and finalize kernels (reading each route's row)."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter
+
+        e, a = self.num_local_experts, _GROUP_ALIGN
+        rows = (topk_ids.numel() // a + e + 1) * a  # every route local, every segment padded
+        local = topk_ids.long() - self.local_expert_offset
+        bucket = torch.where((local >= 0) & (local < e), local, e).flatten()
+        counts = torch.zeros(e + 1, dtype=torch.int32, device=bucket.device)
+        counts = counts.index_add_(0, bucket, torch.ones_like(bucket, dtype=torch.int32))[:e]
+        padded = (counts + a - 1) // a * a
+        x = hidden_states.new_empty((rows, self.expert_hidden_size))
+        row_expert, route_rows = counts.new_full((rows,), -1), counts.new_empty(topk_ids.shape)
+        ep_scatter(hidden_states, None, topk_ids, padded, counts, torch.empty_like(counts), x, None, row_expert, route_rows, expert_alignment=a, expert_start=self.local_expert_offset)
+        offs = padded.cumsum(0, dtype=torch.int32)
+        h = torch._grouped_mm(x, self.gate_up_proj.transpose(1, 2), offs=offs)
+        del x
+        act = h.new_empty((rows, self.intermediate_size))
+        silu_and_mul(h, act, expert_ids=row_expert, expert_step=1)
+        del h
+        y = torch._grouped_mm(act, self.down_proj.transpose(1, 2), offs=offs)
+        w, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(y, topk_scores, w, eps, weight_first, post_expert_norm is not None, route_rows).to(hidden_states.dtype)
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

@@ -23,6 +23,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ROWS: tl.constexpr = False,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -37,7 +38,10 @@ def _post_expert_norm_weighted_sum_kernel(
         base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
-            live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+            ids = tl.load(ids_ptr + tok * TOPK + k)
+            live = ids >= 0
+            if ROWS:  # ids are rows of x
+                base = ids.to(tl.int64) * H
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -80,7 +84,8 @@ def fused_post_expert_norm_weighted_sum(
     when combining an already normalized low-precision tensor.
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
+    rows = x.dim() == 2  # [rows, hidden]: slot_expert_ids hold each slot's row
+    tokens, topk, hidden = (*slot_expert_ids.shape, x.shape[1]) if rows else x.shape
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
@@ -116,6 +121,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
         HAS_IDS=slot_expert_ids is not None,
+        ROWS=rows,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
