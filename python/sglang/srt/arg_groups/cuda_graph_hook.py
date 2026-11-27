@@ -487,9 +487,12 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         list(range(4, 33, 4))
         + list(range(48, 257, 16))
         + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
-        + list(range(1280, 4096 + 1, 256))
-        + list(range(4608, max_bs + 1, 512))
+        + list(range(544, 1024 + 1, 32))
+        # From 512 tokens up, padding a batch to its graph size adds at most 1/16.
+        + list(range(1088, 2048 + 1, 64))
+        + list(range(2176, 4096 + 1, 128))
+        + list(range(4352, 8192 + 1, 256))
+        + list(range(8704, max_bs + 1, 512))
     )
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]

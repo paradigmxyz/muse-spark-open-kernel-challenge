@@ -1928,6 +1928,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _resolve_skips_prefilled_inputs(self) -> bool:
         """The DSpark target verify runner, whose verify batches are pre-planned by
         prepare_for_verify and then replayed from the same tensors."""
+        if self.model_runner.spec_algorithm.is_dflash():
+            return (
+                not self.model_runner.is_draft_worker
+                and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            )
         return (
             envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
             and not self.model_runner.is_draft_worker

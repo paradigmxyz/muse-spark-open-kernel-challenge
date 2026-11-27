@@ -34,6 +34,7 @@ like the system prompt, the tool list and earlier turns, is encoded once.
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
+import bisect
 import json
 import logging
 import os
@@ -41,8 +42,11 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from sglang.srt.environ import envs
 
@@ -91,6 +95,33 @@ _segment_encoders = weakref.WeakKeyDictionary()
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
+# Thread runs per prompt if TOKENIZERS_PARALLELISM is off; encode_batch drops the GIL.
+_ENCODE_RUNS = 8
+_thread_pool = None
+_thread_slot = threading.Lock()
+
+
+def _encode_in_threads(tokenizer, text, encode_kwargs, backend, split_args):
+    global _thread_pool
+    # One prompt at a time: concurrent ones already run on the executor's threads.
+    if not _thread_slot.acquire(blocking=False):
+        return tokenizer.encode(text, **encode_kwargs)
+    try:
+        chunks = split_prompt(text, *split_args)
+        if len(chunks) < 2:
+            return tokenizer.encode(text, **encode_kwargs)
+        if _thread_pool is None:
+            _thread_pool = ThreadPoolExecutor(
+                max_workers=_ENCODE_RUNS, thread_name_prefix="prompt-encode"
+            )
+        step = -(-len(chunks) // min(_ENCODE_RUNS, os.cpu_count() or 1))
+        runs = [chunks[i : i + step] for i in range(0, len(chunks), step)]
+        batches = _thread_pool.map(
+            lambda run: backend.encode_batch(run, add_special_tokens=False), runs
+        )
+        return [i for encodings in batches for e in encodings for i in e.ids]
+    finally:
+        _thread_slot.release()
 
 
 def _pre_tokenizer_safe(cfg):
@@ -258,11 +289,12 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
 
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
+    global _parallel_ok, _parallel_pid, _thread_pool, _thread_slot
     pid = os.getpid()
     if pid != _parallel_pid:
         _parallel_pid = pid
         _parallel_ok = None
+        _thread_pool, _thread_slot = None, threading.Lock()
     encode_kwargs = encode_kwargs or {}
     if (
         _parallel_ok is False
@@ -284,6 +316,10 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    if os.environ.get("TOKENIZERS_PARALLELISM") == "false":
+        return _encode_in_threads(
+            tokenizer, text, encode_kwargs, backend, (pattern, npattern, intra)
+        )
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
@@ -445,3 +481,152 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def common_prefix_len(a: str, b: str) -> int:
+    """len(os.path.commonprefix([a, b])), comparing doubling blocks."""
+    n = min(len(a), len(b))
+    if a.startswith(b) or b.startswith(a):
+        return n
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(lo + step, n)
+        if a[lo:hi] != b[lo:hi]:
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if a[lo:mid] == b[lo:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            return lo
+        lo, step = hi, step * 2
+    return n
+
+
+def trie_regex(words: List[str]) -> str:
+    """Trie regex matching any of ``words``, none a prefix of another."""
+    trie: dict = {}
+    for word in words:
+        node = trie
+        for ch in word:
+            node = node.setdefault(ch, {})
+
+    def emit(node):
+        alts = [re.escape(ch) + emit(child) for ch, child in node.items()]
+        if len(alts) < 2:
+            return alts[0] if alts else ""
+        return "(?:" + "|".join(alts) + ")"
+
+    return emit(trie)
+
+
+class _Entry(NamedTuple):
+    text: str
+    ids: array
+    ends_char: array  # Char offsets just past each added token.
+    ends_tok: array  # Token indices just past each added token.
+
+
+_EMPTY = _Entry("", array("q"), array("i"), array("i"))
+
+
+class PrefixEncodeCache:
+    """Encodes from the last added token shared with a recent prompt (none nested)."""
+
+    capacity = 128
+    max_tokens = 1 << 24
+    min_chars = 4096
+
+    def __init__(self, tokenizer: Any, encode_kwargs: Dict[str, Any]):
+        self.tokenizer = tokenizer
+        self.encode_kwargs = encode_kwargs
+        # Keyed by id(), least recently used first.
+        self._entries: OrderedDict[int, _Entry] = OrderedDict()
+        self._tokens = 0
+        self._lock = threading.Lock()
+        reason = self._check_tokenizer()
+        self.enabled = reason is None
+        if not self.enabled:
+            logger.info("Incremental chat prompt encoding is off: %s", reason)
+
+    def _encode(self, text):
+        return parallel_prompt_encode(self.tokenizer, text, self.encode_kwargs)
+
+    def _check_tokenizer(self) -> Optional[str]:
+        plan = _plan_for(self.tokenizer)
+        # _plan_for vets the rest (see module docstring).
+        if plan is None:
+            return "not a stock HF fast tokenizer"
+        backend = plan[0]
+        if backend.normalizer is not None:
+            return "a normalizer"
+        if getattr(backend.model, "dropout", None):
+            return "BPE dropout"
+        added = dict(sorted(backend.get_added_tokens_decoder().items()))
+        if not added:
+            return "no added tokens"
+        toks = added.values()
+        if any(t.normalized for t in toks):
+            return "a normalized added token"
+        contents = [t.content for t in toks]
+        ordered = sorted(contents)
+        source = trie_regex(contents)
+        # With no prefixes, a token containing another has a second match in it.
+        lookahead = re.compile(f"(?={source})")
+        if (
+            not ordered[0]
+            or any(b.startswith(a) for a, b in zip(ordered, ordered[1:]))
+            or any(len(lookahead.findall(c)) != 1 for c in contents)
+        ):
+            return "an added token is a substring of another"
+        if self._encode(""):  # e.g. a BOS added by the post-processor.
+            return 'encode("") yields tokens'
+        self._pattern = re.compile(source)
+        self._added_ids = frozenset(added)
+        return None
+
+    def encode(self, text: str, encode_kwargs: Dict[str, Any]) -> array:
+        """``tokenizer.encode(text, **encode_kwargs)``, reusing a cached prefix."""
+        if not (
+            self.enabled
+            and encode_kwargs == self.encode_kwargs
+            and len(text) >= self.min_chars
+        ):
+            return array(
+                "q", parallel_prompt_encode(self.tokenizer, text, encode_kwargs)
+            )
+        best, best_len = _EMPTY, 0
+        with self._lock:
+            for entry in reversed(self._entries.values()):
+                et = entry.text
+                if (
+                    best_len < min(len(et), len(text))
+                    and et[best_len] == text[best_len]
+                ):
+                    n = common_prefix_len(et, text)
+                    if n > best_len:
+                        best, best_len = entry, n
+        k = bisect.bisect_right(best.ends_char, best_len)
+        b, j = (best.ends_char[k - 1], best.ends_tok[k - 1]) if k else (0, 0)
+        suffix_ids = self._encode(text[b:])
+        entry = _Entry(text, best.ids[:j], best.ends_char[:k], best.ends_tok[:k])
+        entry.ids.extend(suffix_ids)
+        ids = entry.ids[:]  # The caller may truncate its ids in place.
+        entry.ends_char.extend(m.end() for m in self._pattern.finditer(text, b))
+        added = self._added_ids
+        entry.ends_tok.extend(j + i + 1 for i, t in enumerate(suffix_ids) if t in added)
+        # Plain text encoded to an added-token id would misalign the two lists.
+        if len(entry.ends_char) != len(entry.ends_tok):
+            return ids
+        with self._lock:
+            if k and id(best) in self._entries:
+                if k == len(best.ends_char):
+                    # Entry holds all of best that a later prompt could reuse.
+                    self._tokens -= len(self._entries.pop(id(best)).ids)
+                else:
+                    self._entries.move_to_end(id(best))
+            self._entries[id(entry)] = entry
+            self._tokens += len(entry.ids)
+            while len(self._entries) > self.capacity or self._tokens > self.max_tokens:
+                self._tokens -= len(self._entries.popitem(last=False)[1].ids)
+        return ids

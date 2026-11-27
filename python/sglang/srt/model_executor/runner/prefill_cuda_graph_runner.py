@@ -2002,6 +2002,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            contains_last_prefill_chunk=forward_batch.contains_last_prefill_chunk,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,

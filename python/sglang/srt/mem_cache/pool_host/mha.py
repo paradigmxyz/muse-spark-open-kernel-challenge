@@ -92,13 +92,26 @@ if _is_npu:
 
 logger = logging.getLogger(__name__)
 
+# Arbitrary K+V staging budget (all layers), so page_size 1 writes skip 64-token rounds.
+_WRITE_BACK_STAGING_BYTES = 32 << 20
+
+
+def mha_write_back_staging_pages(
+    buffer_info: MHABufferInfo, layer_num: int, page_size: int
+) -> int:
+    dims = buffer_info.head_dim + buffer_info.v_head_dim
+    page_bytes = (
+        page_size * layer_num * buffer_info.head_num * dims * buffer_info.dtype.itemsize
+    )
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_BYTES // page_bytes)
+
 
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +124,10 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    pages = mha_write_back_staging_pages(buffer_info, layer_num, page_size)
+    if page_capacity is not None:
+        pages = min(pages, page_capacity)
+    token_capacity = pages * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +388,10 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            mha_write_back_staging_pages(buffer_info, self.layer_num, self.page_size),
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

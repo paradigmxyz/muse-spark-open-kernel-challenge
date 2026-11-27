@@ -19,6 +19,7 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.kernels.ops.moe import muse_spark_fused_moe_prefill as prefill_moe
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -125,7 +126,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self.use_grouped_prefill = False
         self._triton_runner_config = None
+        self.route_stats = self.copy_table = self.copy_rows = None  # relabel's
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -192,6 +195,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.use_grouped_prefill = prefill_moe.bf16_supported(
+                    self.gate_up_proj, self.top_k
+                )
+                # Read by SP's owner combine, as the W4A16 experts' are.
+                weight, eps, _ = self._finalize_norm_params(post_expert_norm)
+                self._post_expert_norm_weight, self._post_expert_norm_eps = weight, eps
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -385,7 +394,19 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
-    ) -> torch.Tensor:
+        guest=None,
+        **slots,  # SP's owner and input slots: grouped path only
+    ) -> Optional[torch.Tensor]:
+        grouped = self.use_grouped_prefill and (
+            slots or hidden_states.shape[0] >= prefill_moe.BF16_MIN_TOKENS
+        )
+        if guest is not None or grouped:  # grouped GEMMs, the Triton path's bits
+            weight, eps, _ = self._finalize_norm_params(post_expert_norm)
+            experts = (self.gate_up_proj, self.down_proj, self.local_expert_offset)
+            if guest is not None:  # expert shipping's guest call: its experts instead
+                experts = guest.experts.w13, guest.experts.w2, 0
+            args = (hidden_states, topk_ids, topk_scores, *experts, weight, eps)
+            return prefill_moe.bf16_forward(*args, **slots)
         if self.use_trtllm:
             return self._forward_trtllm(
                 hidden_states,
@@ -510,21 +531,38 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe import MAX_TOKENS, bank_rows
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            fused_experts,
+            override_config,
+            try_get_optimal_moe_config,
+        )
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        w1, w2, config = self.gate_up_proj, self.down_proj, None
+        if self.copy_table is not None and (num_tokens := len(topk_ids)) <= MAX_TOKENS:
+            # The banks keep the tuned config of their local experts.
+            config = try_get_optimal_moe_config(
+                w1.shape, w2.shape, self.top_k, None, num_tokens
+            )
+            wide = num_tokens * self.top_k >= self.num_experts  # relabel's STEP
+            local_topk_ids = bank_rows(
+                topk_ids, self.route_stats[wide], self.copy_table, offset, len(w1)
+            )
+            w1, w2 = self.copy_rows
+        else:
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            )
+            local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
+        expert_output = override_config(config)(fused_experts)(
             hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
+            w1=w1,
+            w2=w2,
             topk_output=StandardTopKOutput(
                 topk_weights=topk_scores.to(torch.float32).contiguous(),
                 topk_ids=local_topk_ids,
@@ -541,6 +579,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

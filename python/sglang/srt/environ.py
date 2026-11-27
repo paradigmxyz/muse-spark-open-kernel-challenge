@@ -2026,6 +2026,22 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run NVFP4 experts with BF16 activations (sm90).
+    SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    # Decode tokens routed before muse_spark_relabel places EP8 W4A16 experts; 0: off.
+    SGLANG_MUSE_SPARK_RELABEL_TOKENS = EnvInt(8192)
+    # Off by default; Muse Spark serving turns these on (arg_groups/muse_spark_hook.py).
+    # Size the hybrid SWA pool from windows in use (radix + HiCache only).
+    SGLANG_ENABLE_SWA_POOL_FROM_NEED = EnvBool(False)
+    SGLANG_ENABLE_SERVING_EXPANDABLE_SEGMENTS = EnvBool(False)
+    # rho of ExtendBatchingDelayer (DFLASH default hold; same on every node); 0: off.
+    SGLANG_SPEC_EXTEND_BATCHING_RHO = EnvFloat(0.0)
+    # Column-shard DFLASH's replicated context fc over TP and all-gather.
+    SGLANG_ENABLE_DFLASH_SHARD_FC = EnvBool(False)
+    # Warm DFLASH's eager context-fill GEMM shapes after KV cache sizing.
+    SGLANG_ENABLE_DFLASH_CONTEXT_GEMM_WARMUP = EnvBool(False)
+    # Encode a chat prompt from where it extends a recent one; same ids.
+    SGLANG_ENABLE_CHAT_INCREMENTAL_ENCODE = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

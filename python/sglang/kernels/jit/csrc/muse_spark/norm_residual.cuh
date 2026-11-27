@@ -118,17 +118,10 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
-  float sum_sq = 0.0f;
+  // Constants before the wait; the stream row only into L2 (read after it).
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
-#pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -148,6 +141,22 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kPairs; ++q)
         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
+  }
+  for (int line = threadIdx.x; line < kHidden * 4 / 128; line += kNumThreads)
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(stream + line * 32));
+
+  PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();  // NL: dependents wait before reading our output
+
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    BF16Vec branch_v;
+    branch_v.load(branch, idx);
+#pragma unroll
+    for (int j = 0; j < kFParts; ++j)
+      stream_v[p][j].load(stream, idx * kFParts + j);
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);

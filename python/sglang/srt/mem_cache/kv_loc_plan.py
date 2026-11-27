@@ -45,6 +45,8 @@ from typing import TYPE_CHECKING, Callable, Dict, Hashable, Optional, Union
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_index_translator import (
@@ -231,6 +233,13 @@ class KVLocPlan:
         if isinstance(cols, TokenSpan):
             return ids[cols.start : cols.stop]
         if isinstance(cols, torch.Tensor):
+            if ids.is_cuda and ids.dim() == cols.dim() == 1 and ids.is_contiguous():
+                out = ids.new_empty(cols.shape)
+                n = cols.numel()
+                _cols_kernel[(triton.cdiv(n, 256),)](
+                    ids, cols.contiguous(), out, n, ids.numel(), BLOCK=256
+                )
+                return out
             return torch.where(cols >= 0, ids[cols.clamp(min=0)], 0)
         bs = int(self.req_pool_indices.numel())
         if bs == 1:
@@ -354,3 +363,13 @@ class KVLocPlan:
         indexes the virtual ids."""
         full = reader.space(IdSpaceKind.FULL)
         return full.write is not None and full.key == self._full_key
+
+
+@triton.jit(do_not_specialize=["n", "n_ids"])  # one compile per id / col dtype pair
+def _cols_kernel(ids_ptr, cols_ptr, out_ptr, n, n_ids, BLOCK: tl.constexpr):
+    # torch.where(cols >= 0, ids[cols.clamp(min=0)], 0) in one launch.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    c = tl.load(cols_ptr + i, mask=i < n, other=-1)
+    live = (c >= 0) & (c < n_ids)
+    v = tl.load(ids_ptr + tl.where(live, c, 0), mask=live, other=0)
+    tl.store(out_ptr + i, v, mask=i < n)

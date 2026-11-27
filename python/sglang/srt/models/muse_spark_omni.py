@@ -8,9 +8,16 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    all_gather,
+    projection_max_tokens,
+)
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -124,9 +131,25 @@ class _NormalizedEmbedding(nn.Module):
         super().__init__()
         object.__setattr__(self, "_embedding", embedding)
         object.__setattr__(self, "_norm", norm)
+        self.vocab_bases = None  # set by precompile_kernels_after_loading
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self._norm(self._embedding(input_ids))
+    def forward(self, input_ids: torch.Tensor, comm=None) -> torch.Tensor:
+        embed = self._embedding
+        if self.vocab_bases is None:
+            return self._norm(embed(input_ids))
+        # Each row from its shard's rank: the vocab-parallel sum's bits, no all-reduce.
+        ids, h = input_ids.flatten(), embed.embedding_dim
+        # With comm, each rank reads 1 / world of every row: a row leaves its rank once.
+        w = h // comm.world_size if _gathers_columns(comm, ids, embed.weight) else h
+        rows = embed.weight.new_empty((len(ids), w))
+        per, bw = embed.num_embeddings_per_partition, triton.next_power_of_2(w)
+        col = comm.rank * w if w < h else 0
+        _gather_vocab_rows[(len(ids),)](
+            ids, self.vocab_bases, rows, per, col, H=h, W=w, BW=bw
+        )
+        if w < h:
+            rows = all_gather(comm, rows, rows.new_empty((len(ids), h)))
+        return self._norm(rows.view(*input_ids.shape, h))
 
     @property
     def weight(self):
@@ -135,6 +158,39 @@ class _NormalizedEmbedding(nn.Module):
     @property
     def num_embeddings(self):
         return self._embedding.num_embeddings
+
+
+def _gathers_columns(comm, ids: torch.Tensor, weight: torch.Tensor) -> bool:
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    # gemm_ag_supported's conditions for an [m, h] output (8-element vectors).
+    m, h = len(ids), weight.shape[1]
+    return (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and weight.dtype == torch.bfloat16
+        and 1 <= m <= projection_max_tokens(comm.world_size, h, weight.device)
+        and h % (comm.world_size * 8) == 0
+        and m * h * 2 <= comm.max_push_size * comm.world_size
+        and comm.config.num_push_blocks >= 2
+    )
+
+
+@triton.jit
+def _gather_vocab_rows(
+    ids, bases, out, per, col, H: tl.constexpr, W: tl.constexpr, BW: tl.constexpr
+):
+    # -0.0 becomes +0.0, as the vocab-parallel sum with the other ranks' zeros gives it.
+    t = tl.program_id(0)
+    i = tl.load(ids + t)
+    h = tl.arange(0, BW)
+    shard = tl.load(bases + i // per).to(tl.pointer_type(out.dtype.element_ty))
+    row = tl.load(shard + (i % per) * H + col + h, h < W)
+    tl.store(out + t.to(tl.int64) * W + h, tl.where(row == 0, 0.0, row), h < W)
 
 
 class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
@@ -269,13 +325,52 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            input_embeds = self._text_input_embeds(input_ids, forward_batch)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
 
+    def _text_input_embeds(self, input_ids, forward_batch) -> torch.Tensor:
+        # SP: rows this rank reads, from symmetric vocab shards (else all, as stock).
+        embedding, n = self._normalized_embedding, len(input_ids)
+        group = get_parallel().tp_group
+        if embedding is None or embedding.vocab_bases is None:
+            return self.get_input_embeddings()(input_ids)
+        if not layernorm_sp.runs_sp(forward_batch.forward_mode, n):
+            # TP ranks embed the same ids unless attention runs data-parallel.
+            dp = get_parallel().attn_dp_enabled
+            return embedding(input_ids, None if dp else group.ca_comm)
+        ids = F.pad(input_ids, (0, -n % group.world_size))
+        block = len(ids) // group.world_size
+        rows = embedding(ids[group.rank_in_group * block :][:block])
+        # A graph replay passes its static input slot: writing there spares its copy.
+        output, start = forward_batch.input_embeds, group.rank_in_group * len(rows)
+        output = rows.new_empty((n, rows.shape[1])) if output is None else output[:n]
+        output[start : start + len(rows)] = rows[: max(n - start, 0)]
+        return output
+
     def get_input_embeddings(self) -> nn.Module:
         return self._normalized_embedding or super().get_input_embeddings()
+
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.runtime_context import get_flags
+        from sglang.srt.utils import nvlink_peer_access, symmetric_buffer
+
+        super().precompile_kernels_after_loading()
+        embed, group = self.model.language_model.embed_tokens, get_parallel().tp_group
+        if (  # TP collectives: the conditions are the same on every rank
+            self._normalized_embedding is not None
+            and get_flags().sp.auto_min_tokens > 0
+            and embed.tp_size == group.world_size > 1
+            and embed.num_added_embeddings == 0
+            and nvlink_peer_access(group, "SP text embedding gather")
+        ):
+            # Same values in the same Parameter, now in symmetric memory.
+            weight = embed.weight
+            buf, handle, ptrs = symmetric_buffer(weight.shape, group, weight.dtype)
+            weight.data = buf.copy_(weight)
+            handle.barrier(channel=0)  # every shard copied before any rank reads one
+            self._normalized_embedding.vocab_bases = ptrs
 
     def _encode_vision(self, inputs: list[torch.Tensor]) -> torch.Tensor:
         if not inputs:

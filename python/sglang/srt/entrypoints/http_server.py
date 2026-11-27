@@ -2357,6 +2357,52 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _send_model_warmup_requests(url, headers, ssl_verify, timeout):
+    """Needs the KV cache and draft (precompile_kernels_after_loading)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sglang.srt.model_loader.utils import get_model_architecture
+
+    tm = _global_state.tokenizer_manager
+    model_cls, _ = get_model_architecture(tm.model_config)
+    if not hasattr(model_cls, "get_warmup_requests"):
+        return
+    rounds = model_cls.get_warmup_requests(tm.model_config, tm.max_req_input_len)
+    if not rounds:
+        return
+    # Warm-up must not hold up readiness for long.
+    req_timeout = min(timeout, 120) if timeout > 0 else 120
+
+    def generate(body):
+        requests.post(
+            url + "/generate",
+            json=body,
+            headers=headers,
+            timeout=req_timeout,
+            verify=ssl_verify,
+        ).raise_for_status()
+
+    try:
+        with ThreadPoolExecutor(256) as pool:
+            for bodies in rounds:
+                list(pool.map(generate, bodies))
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Generation warm-up failed: {e}")
+    finally:
+        # Serve from an empty prefix cache.
+        key = get_serving().admin_api_key or get_serving().api_key
+        try:
+            requests.post(
+                url + "/flush_cache",
+                params={"timeout": 60},
+                headers={"Authorization": f"Bearer {key}"} if key else {},
+                timeout=90,
+                verify=ssl_verify,
+            ).raise_for_status()
+        except requests.exceptions.RequestException:
+            logger.warning("Cache flush after the warm-up failed", exc_info=True)
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2499,6 +2545,12 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            # A tensor-dump run sends only the dump input.
+            if (
+                model_info["is_generation"]
+                and not get_observability().debug_tensor_dump_input_file
+            ):
+                _send_model_warmup_requests(url, headers, ssl_verify, warmup_timeout)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

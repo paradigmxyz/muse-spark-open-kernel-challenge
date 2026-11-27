@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Automatic SP (set by the model): extends of more than this many tokens run SP.
+    auto_min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):
@@ -659,6 +661,8 @@ class Resources(_FlagGroupBase):
     tcp_store: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Work for the scheduler's full idle, alike on all TP ranks: may run collectives.
+    idle_tasks: list = msgspec.field(default_factory=list)
 
 
 class LoRABatchLayout(Enum):

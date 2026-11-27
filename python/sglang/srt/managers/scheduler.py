@@ -194,6 +194,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
+    ExtendBatchingDelayer,
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
@@ -1199,6 +1200,11 @@ class Scheduler(
         ):
             model_runner.post_capture_elastic_ep_recover()
 
+        # After KV sizing: the warm-up's buffers cannot shrink the pool.
+        if self.spec_algorithm.is_dflash() and self.draft_worker is not None:
+            with device_module.stream(forward_stream):
+                self.draft_worker.warm_context_gemms()
+
         # Dispatch the model worker
         if self.spec_algorithm.is_none() or self.draft_worker is None:
             # PP+spec: non-last stages have no draft worker; they run the
@@ -1234,6 +1240,9 @@ class Scheduler(
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
                 min_free_slots=min_free_slots
             )
+        self.extend_batching_delayer = ExtendBatchingDelayer.for_config(
+            get_schedule(), min_free_slots, self.require_mlp_sync
+        )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
@@ -3324,6 +3333,8 @@ class Scheduler(
             recv_req.pp_prefetch_ticketed = bool(self._prefetch_kvcache(req))
             self.tree_cache.bind_prefetch_ticket(req.rid, recv_req.pp_prefetch_ticketed)
 
+        if (delayer := self.extend_batching_delayer) is not None:  # Once, on receipt.
+            delayer.on_arrival(req, self.forward_ct, self.tree_cache)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -4110,6 +4121,23 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+            )
+        ):
+            return None, running_batch
+        if (
+            self.chunked_req is None
+            and self.extend_batching_delayer is not None
+            and not running_batch.is_prefill_only  # Held passes must decode.
+            and self.extend_batching_delayer.should_delay(
+                # Rows the in-flight forward finishes do not decode again.
+                running_bs=running_bs
+                - len(self._reqs_finishing_inflight(running_batch)),
+                num_allocatable_reqs=self.get_num_allocatable_reqs(
+                    running_bs, running_batch=running_batch
+                ),
+                forward_ct=self.forward_ct,
+                queue=self.waiting_queue,
+                token_budget=self.chunked_prefill_size or self.max_prefill_tokens,
             )
         ):
             return None, running_batch
@@ -5324,6 +5352,9 @@ class Scheduler(
             self.load_inquirer.get_loads, force=True, snapshot=snapshot
         )
 
+        for task in get_context().resources.idle_tasks:
+            task()
+
         # sleep until next event
         self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
@@ -6360,6 +6391,11 @@ def run_scheduler_process(
     scheduler = None
     try:
         scheduler = Scheduler(server_args, port_args)
+        # CUDA IPC cannot export expandable (VMM) memory: call after startup's exports.
+        if envs.SGLANG_ENABLE_SERVING_EXPANDABLE_SEGMENTS.get():
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+            s = torch._C._accelerator_getAllocatorSettings()
+            logger.info(f"Serving expandable segments: on ({s!r})")
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

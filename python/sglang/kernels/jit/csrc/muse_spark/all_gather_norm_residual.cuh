@@ -50,6 +50,7 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
 
 template <uint32_t kNLocal, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
+  if (!params.local) return;  // pushed by the GEMM
   const uint32_t num_local = params.num_rows * kNLocal;
   const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
   const uint32_t stride = gridDim.x * kNumThreads * kVec;
@@ -518,7 +519,7 @@ struct MuseSparkAllGatherNormResidual {
 
   static void
   run(CommunicatorRef ref,
-      const tvm::ffi::TensorView local,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> local,
       const tvm::ffi::TensorView stream,
       const tvm::ffi::TensorView output,
       const tvm::ffi::TensorView new_stream,
@@ -538,7 +539,7 @@ struct MuseSparkAllGatherNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    if (local) TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(*local);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -567,7 +568,7 @@ struct MuseSparkAllGatherNormResidual {
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
-        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes) * kWorld, "gathered rows exceed the push slots");
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);
@@ -585,7 +586,7 @@ struct MuseSparkAllGatherNormResidual {
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
         .num_rows = num_rows,
-        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .local = local ? static_cast<const bf16_t*>((*local).data_ptr()) : nullptr,
         .norm =
             NormResidualParams{
                 .branch = nullptr,

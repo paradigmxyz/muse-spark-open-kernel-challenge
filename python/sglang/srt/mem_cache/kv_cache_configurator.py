@@ -359,6 +359,14 @@ class KVCacheConfigurator:
     draft_swa_full_capacity: bool = field(init=False)
 
     @property
+    def draft_kv_follows_swa(self) -> bool:
+        return (
+            self.is_draft_worker
+            and self.memory_pool_config is not None
+            and self.memory_pool_config.draft_kv_follows_swa
+        )
+
+    @property
     def draft_attn_tp_size(self) -> int:
         if self.draft_parallel_layout is not None:
             return self.draft_parallel_layout.attn_tp_size
@@ -530,7 +538,7 @@ class KVCacheConfigurator:
         max_running_requests = config.max_running_requests
         full_max_total_num_tokens = None
         swa_max_total_num_tokens = None
-        if self.is_hybrid_swa:
+        if self.is_hybrid_swa or self.draft_kv_follows_swa:
             full_max_total_num_tokens = config.full_max_total_num_tokens
             swa_max_total_num_tokens = config.swa_max_total_num_tokens
 
@@ -1881,7 +1889,7 @@ class KVCacheConfigurator:
                     mla_pool_class=mla_pool_class,
                 )
         else:
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa or self.draft_kv_follows_swa:
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2523,6 +2531,10 @@ class KVCacheConfigurator:
         )
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
+        if self.draft_kv_follows_swa:
+            info = self.layer_info
+            swa_attention_layer_ids = list(range(info.start_layer, info.end_layer))
+            full_attention_layer_ids = []
         # The draft SWA ring must cover the target allocator's full token capacity.
         size_swa = (
             full_max_total_num_tokens
@@ -2949,7 +2961,7 @@ class KVCacheConfigurator:
 
         else:
             assert self.is_draft_worker
-            if self.is_hybrid_swa and (
+            if (self.is_hybrid_swa or self.draft_kv_follows_swa) and (
                 not isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
                 or token_to_kv_pool.needs_paged_swa_allocator
             ):

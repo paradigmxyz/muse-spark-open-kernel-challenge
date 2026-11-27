@@ -3992,6 +3992,51 @@ def log_info_on_rank0(logger, msg):
             logger.info(f"{msg} (rank-check failed: {e})")
 
 
+def kernel_unavailable_reason(op: str) -> Optional[str]:
+    from sglang.kernels import PlatformInfo, registry
+
+    platform = PlatformInfo.detect()
+    if not any(spec.is_available(platform) for spec in registry.get(op)):
+        return f"not built for sm_{get_device_sm() if is_cuda() else 0}"
+    return None
+
+
+def log_kernel_choice(logger, feature: str, reason: Optional[str], on: str = "on"):
+    log_info_on_rank0(
+        logger, f"{feature}: {on if reason is None else f'off ({reason})'}"
+    )
+
+
+def nvlink_peer_access(group, feature: str) -> bool:
+    """A collective: every rank calls it, whatever its own checks said."""
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_utils
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    return custom_all_reduce_utils.can_use_custom_all_reduce_with_nvlink(
+        group.cpu_group, device, [group.world_size], feature
+    )
+
+
+def symmetric_buffer(shape, group, dtype=torch.bfloat16):
+    """TP collective: a symmetric-memory tensor, its handle, every rank's address."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    buf = symm_mem.empty(shape, dtype=dtype, device="cuda")
+    handle = symm_mem.rendezvous(buf, group.device_group.group_name)
+    ptrs = [handle.buffer_ptrs[p] for p in range(group.world_size)]
+    return buf, handle, torch.tensor(ptrs, dtype=torch.int64, device="cuda")
+
+
+def multimem_all_gather(x: torch.Tensor, buf, group) -> torch.Tensor:
+    """``group.all_gather(x, dim=0)``: one multimem store per rank into ``buf``."""
+    n = len(x) * group.world_size
+    if buf is None or n > len(buf):
+        return group.all_gather(x, dim=0)
+    out = buf[:n]
+    torch.ops.symm_mem.multimem_all_gather_out(x, group.device_group.group_name, out)
+    return out
+
+
 def log_debug_on_rank0(logger, msg):
     """
     Log a debug message only on tensor model parallel rank 0.

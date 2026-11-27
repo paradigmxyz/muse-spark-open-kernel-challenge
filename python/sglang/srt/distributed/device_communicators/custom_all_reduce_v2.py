@@ -320,6 +320,7 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = slice_all([pull_bytes], pull_offset)[self.rank]
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -452,6 +453,19 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_staging_view(
+        self, rows: int, width: int, dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """The 2shot_pull workspace view, or None; the next all-reduce overwrites it."""
+        nbytes = rows * width * dtype.itemsize
+        if self.disabled or self.override_algo is not None:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        # The kernel reduces in place only an input at offset 0.
+        return self._pull_workspace[:nbytes].view(dtype).view(rows, width)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -16,12 +16,19 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# Its FREE_OUT_OF_WINDOW_SLOTS=False is left out: need-sized SWA pool needs True.
+# So is CUDA_GRAPH_DEDUP: it merges none of the prefill graph segments here.
 MUSE_SPARK_ENV_DEFAULTS = (
-    (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_ENABLE_CHAT_INCREMENTAL_ENCODE, True),
+    (envs.SGLANG_ENABLE_SWA_POOL_FROM_NEED, True),
+    (envs.SGLANG_ENABLE_SERVING_EXPANDABLE_SEGMENTS, True),
+    (envs.SGLANG_ENABLE_DFLASH_SHARD_FC, True),
+    (envs.SGLANG_ENABLE_DFLASH_CONTEXT_GEMM_WARMUP, True),
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
+    (envs.SGLANG_SPEC_EXTEND_BATCHING_RHO, 1.0),
 )
 
 
@@ -55,6 +62,11 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    # 32 NCCL channels: SP prefill collectives 1-2 % faster than 24 (8x H200, +192 MiB).
+    for name in ("NCCL_MIN_NCHANNELS", "NCCL_MIN_CTAS"):
+        if name not in os.environ:
+            os.environ[name] = "32"
+            applied.append(f"{name}=32")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"
@@ -62,6 +74,11 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
+    # Spec graphs pad odd bs 9..31 by a request; capture every bs.
+    if not cfg.enable_torch_compile and envs.SGLANG_RAGGED_VERIFY_MODE.get() != "compact":
+        from sglang.srt.arg_groups.overrides import declare_resolution
+
+        declare_resolution(server_args, "muse_spark", disable_cuda_graph_padding=True)
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 

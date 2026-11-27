@@ -543,7 +543,7 @@ def normal_decode_set_metadata(
 
     batch_size = cache_seqlens_int32.shape[0]
     # Lengths-only/unmapped token gathers use 256 columns, other gathers 128.
-    block_cols = (
+    block_cols = 8 * (  # 8 per thread: a grid sized by max_seq_pages idles fewer CTAs
         256
         if skip_page_table
         or (page_size == 1 and swa_page_table is None and full_v2p is None)
@@ -587,7 +587,7 @@ def normal_decode_set_metadata(
         BLOCK_COLS=block_cols,
         SKIP_PAGE_TABLE=skip_page_table,
         ZERO_TAIL=zero_tail,
-        num_warps=block_cols // 32,
+        num_warps=block_cols // 256,
         num_stages=3,
     )
 

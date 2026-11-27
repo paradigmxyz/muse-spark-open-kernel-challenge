@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.openai import (
     encoding_dsv32,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    PrefixEncodeCache,
     encode_prompt_segments,
     parallel_prompt_encode,
 )
@@ -471,6 +472,17 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        self._prompt_encode_cache: Optional[PrefixEncodeCache] = None
+        if (
+            envs.SGLANG_ENABLE_CHAT_INCREMENTAL_ENCODE.get()
+            and not self._prompt_text_round_trip_is_lossy
+            and get_serving().tokenizer_backend == "huggingface"
+        ):
+            auto_specials = self._tokenizer_auto_adds_specials
+            self._prompt_encode_cache = PrefixEncodeCache(
+                self.tokenizer_manager.tokenizer,
+                {"add_special_tokens": False} if auto_specials else {},
+            )
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -572,7 +584,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
             encoded = encoded[1:]
-        return prompt_ids + encoded
+        return [*prompt_ids, *encoded]
 
     def _resolve_inline_system_support(self) -> bool:
         if self.chat_encoding_spec is not None:
@@ -738,7 +750,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if self._encoding_adapter is not None:
             return self._encoding_adapter.encode_messages(
-                messages=messages,
+                messages=copy.deepcopy(messages),
                 request=request,
                 tools=tools,
                 thinking=thinking_mode == ThinkingMode.THINKING,
@@ -746,7 +758,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         if self.chat_encoding_spec == "kimi_k3":
             messages, image_count, assistant_prefix = self._prepare_kimi_k3_messages(
-                messages, request
+                copy.deepcopy(messages), request
             )
             template_kwargs = dict(request.chat_template_kwargs or {})
             template_kwargs.pop("tokenize", None)
@@ -1244,6 +1256,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
+            # A text-only prompt is decoded only when sent as text.
+            if processed_messages.prompt is None:
+                return "text", self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
             return "text", processed_messages.prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
@@ -1265,7 +1282,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
-            and isinstance(processed_messages.prompt_ids, list)
+            and not isinstance(processed_messages.prompt_ids, str)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
             and not processed_messages.video_data
@@ -2044,7 +2061,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
+            messages,
             request,
             thinking_mode,
             tools=tools,
@@ -2130,7 +2147,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=self.is_minimax_m3
                 )
-            for msg_dict in copy.deepcopy(messages):
+            for msg_dict in messages:
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
@@ -2194,9 +2211,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            text_only = self._prompt_encode_cache is not None and not (
+                image_data or video_data or audio_data or modalities
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
+                    text_only=text_only,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
@@ -2214,6 +2235,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 try:
                     prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                         openai_compatible_messages,
+                        text_only=text_only,
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
@@ -2237,7 +2259,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if is_multimodal:
                 prompt = (
                     decoded_prompt
-                    if decoded_prompt is not None
+                    if decoded_prompt is not None or text_only
                     else self.tokenizer_manager.tokenizer.decode(prompt_ids)
                 )
 
@@ -2265,9 +2287,11 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        text_only: bool = False,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
-        if use_cache:
+        # Not for text-only prompts, whose ids PrefixEncodeCache reuses across turns.
+        if use_cache and not text_only:
             try:
                 # Key order is part of the key: templates render dicts in their given order.
                 cache_key = orjson.dumps(
@@ -2328,9 +2352,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                if text_only:
+                    prompt_ids = self._prompt_encode_cache.encode(
+                        rendered_prompt, encode_kwargs
+                    )
+                else:
+                    prompt_ids = parallel_prompt_encode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None

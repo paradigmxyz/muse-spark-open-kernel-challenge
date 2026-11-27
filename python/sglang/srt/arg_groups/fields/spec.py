@@ -71,6 +71,21 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup: A[
+        int,
+        "DFLASH, greedy batches: when the request's last N or more tokens occurred earlier in its "
+        "own prompt or output, verify the tokens that followed instead of the drafts. 0 = off.",
+    ] = 0
+    speculative_dflash_prompt_lookup_max_ngram: A[
+        int,
+        "DFLASH prompt lookup: suffix tokens compared per match; longer matches rank first.",
+    ] = 8
+    speculative_dflash_tree: A[
+        bool,
+        "DFLASH with a DFlash2 selector draft, plain greedy batches: verify a tree of the "
+        "selector lattice's most probable paths (the prompt lookup's drafts where it fired) "
+        "instead of the chain, as many tokens per request.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

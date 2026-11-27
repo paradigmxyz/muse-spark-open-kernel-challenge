@@ -26,13 +26,17 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_fused_moe_prefill as fused_moe_prefill
+from sglang.kernels.ops.moe import muse_spark_w4a16_moe as w4a16_moe
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    REPACKED_SCALES,
     MuseSparkNvFp4FusedMoEMethod,
+    experts_of,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -192,6 +196,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             params_dtype=self.params_dtype,
             extra_weight_attrs={},
         )
+        # Set by select_layers; W4A16 kernels read FP32 scales from these buffers.
+        self.use_w4a16 = False
+        self.route_stats = self.copy_table = self.copy_rows = None  # relabel's
+        for name in REPACKED_SCALES:
+            self.register_buffer(name, None, persistent=False)
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
@@ -644,7 +653,31 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        # Expert shipping's guest slot: its expert runs instead of this layer's own.
+        guest=None,
+        out: Optional[torch.Tensor] = None,
+        **slots,  # SP's owner and input slots: fused_moe_prefill.forward's
     ) -> torch.Tensor:
+        if self.use_w4a16:
+            num_tokens = hidden_states.shape[0]
+            prologue = hot = None
+            if pre_expert_norm is not None and num_tokens <= w4a16_moe.MAX_TOKENS:
+                norm = pre_expert_norm._get_effective_weight(), pre_expert_norm.eps
+                if (stats := self.route_stats) is not None:  # split at relabel's STEP
+                    stats = stats[topk_ids.numel() >= self.global_num_experts]
+                # SP / guest calls (no pre_expert_norm) see every route, as stats need.
+                prologue, hot = (*norm, stats), self.copy_table
+            elif pre_expert_norm is not None:
+                hidden_states = pre_expert_norm(hidden_states)
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            experts = experts_of(self) if hot is None else self.copy_rows
+            experts = guest.experts if guest else experts
+            post = self._post_expert_norm_weight, self._post_expert_norm_eps
+            args = hidden_states, topk_ids, topk_scores, experts, *post
+            if num_tokens >= fused_moe_prefill.MIN_TOKENS:
+                return fused_moe_prefill.forward(*args, out=out, **slots)
+            return w4a16_moe.w4a16_moe_forward(*args, prologue, out, hot)
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

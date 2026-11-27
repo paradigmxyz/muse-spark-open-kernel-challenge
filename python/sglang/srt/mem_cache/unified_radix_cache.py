@@ -651,6 +651,13 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.match_prefix(MatchPrefixParams(key=key))
         self._apply_cache_actions(result.cache_actions)
 
+    def cached_prefix_len(self, req: Req) -> int:
+        if self.disable:
+            return 0
+        tokens = req.origin_input_ids + req.output_ids
+        key = RadixKey(tokens, req.extra_key, cache_salt=req.cache_salt)
+        return self.tree_core.match_full_device_prefix(key)[0]
+
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
 

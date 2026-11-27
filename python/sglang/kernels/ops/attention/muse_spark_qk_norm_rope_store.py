@@ -49,6 +49,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    QKV_ALIGNED: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -86,11 +87,9 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
-        xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
-        ).to(tl.float32)
-        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+        # The partner of column c is c ^ 1 of the same rounded row.
+        xe, xo = tl.split(tl.reshape(x, (BLOCK_M, BD // 2, 2)))
+        xp = tl.reshape(tl.join(xo, xe), (BLOCK_M, BD))
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
         freq = cols // 2
         cs_mask = row_mask[:, None] & (cols < D)[None, :]
@@ -120,8 +119,14 @@ def _qk_rms_norm_fwd_kernel(
             V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
         )
 
-    q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
+    # Plain offsets vectorize the stores (masked rows are not stored). With no cache
+    # store, one wider than the qkv load would change the norm's sum order.
+    q_dst = (token * NUM_Q_HEADS + head) * D
+    k_dst = (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D
+    if not HAS_KV_STORE:
+        q_dst = tl.where(is_q, q_dst, 0)
+        if not QKV_ALIGNED:
+            k_dst = tl.where(is_k, k_dst, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
@@ -137,7 +142,7 @@ def _triton_config(n_rows: int) -> tuple[int, int]:
         return 8, 4
     if n_rows < 65536:
         return 16, 4
-    return 32, 4
+    return 16, 2  # H200: bitwise to (32, 4), faster
 
 
 class FusedQKNorm(BaseFusedOp):
@@ -315,12 +320,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        fp8_kv |= fp8_q  # FP8 q (rounded as for the store), without the store
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
@@ -363,6 +370,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            QKV_ALIGNED=qkv.data_ptr() % 16 == 0 and qkv.stride(0) % 16 == 0,
             num_warps=num_warps,
             **pdl,
         )
