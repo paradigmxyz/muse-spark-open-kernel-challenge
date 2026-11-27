@@ -10,13 +10,13 @@ full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    projection_push_bytes,
 )
 
 if TYPE_CHECKING:
@@ -25,24 +25,24 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], widths: Sequence[int]
+) -> None:
     """Reserve shared push storage during model construction, before capture.
 
-    Keep the all-reduce thresholds and counter/launch geometry unchanged.
-    The gather strides over its output using the existing counter capacity.
+    One reservation covers the largest gather among the projections' output
+    ``widths``. Keep the all-reduce thresholds and counter/launch geometry
+    unchanged. The gather strides over its output using the existing counter
+    capacity.
     """
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
-    if (
-        isinstance(comm, CustomAllReduceV2)
-        and not comm.disabled
-        and comm.has_multicast
-        and comm.world_size in (4, 8)
-        and n in (4096, 8192)
-    ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+    if isinstance(comm, CustomAllReduceV2) and not comm.disabled and comm.has_multicast:
+        comm.reserve_push_capacity(
+            projection_push_bytes(comm.world_size, widths, comm.device)
+        )
 
 
 def gemm_local(

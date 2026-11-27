@@ -85,6 +85,10 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    # Set by the quant method on a layer whose weights were repacked for the
+    # Hopper NVFP4 W4A16 MoE op instead of Marlin.
+    nvfp4_sm90_experts = None
+
     def __init__(
         self,
         *,
@@ -541,6 +545,56 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
+        return self._finalize_expert_outputs(
+            expert_outputs, local_topk_ids, topk_scores, post_expert_norm
+        )
+
+    def _forward_nvfp4_sm90(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        """``_forward_marlin`` with the Hopper NVFP4 W4A16 MoE op in place of
+        Marlin, for a layer whose weights were repacked for it at load. The
+        rows of other ranks' routes are left unwritten, as Marlin leaves them
+        undefined; finalization skips them."""
+        from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import nvfp4_w4a16_sm90_moe
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        num_tokens, topk = topk_ids.shape
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        local_topk_ids = local_topk_ids.contiguous()
+        expert_outputs = nvfp4_w4a16_sm90_moe(
+            hidden_states.contiguous(),
+            local_topk_ids,
+            self.nvfp4_sm90_experts,
+            zero_other_routes=False,
+        )
+        return self._finalize_expert_outputs(
+            expert_outputs.view(num_tokens, topk, -1),
+            local_topk_ids,
+            topk_scores,
+            post_expert_norm,
+        )
+
+    def _finalize_expert_outputs(
+        self,
+        expert_outputs: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -556,7 +610,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
             post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
+            out_dtype=expert_outputs.dtype,
             slot_expert_ids=local_topk_ids,
         )
 
@@ -645,6 +699,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if (
+            self.use_marlin
+            and self.nvfp4_sm90_experts is not None
+            and post_expert_norm is not None
+        ):
+            return self._forward_nvfp4_sm90(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
