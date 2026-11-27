@@ -34,6 +34,11 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark_wgs_moe import (
+    WgsMoeBanks,
+    wgs_expert_outputs,
+    wgs_handles,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -85,6 +90,10 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    # Construction order across all experts modules; the WGS bank build
+    # (muse_spark_wgs_moe) spreads its memory budget evenly over this sequence.
+    _module_seq = 0
+
     def __init__(
         self,
         *,
@@ -98,6 +107,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         params_dtype: Optional[torch.dtype] = None,
     ) -> None:
         super().__init__()
+        MuseSpark1xFp4Experts._module_seq += 1
+        self._module_seq = MuseSpark1xFp4Experts._module_seq
+        # WGS kernel banks, built post-load by the quant method
+        # (muse_spark_wgs_moe); None until then and whenever this module was
+        # not selected for a bank or the build was disabled.
+        self._wgs_banks: Optional[WgsMoeBanks] = None
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.
         self.num_experts = num_local_experts
@@ -383,6 +398,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # WGS kernel: decode/verify-sized batches on modules with banks;
+        # everything else (small batches, prefill chunks, bankless modules)
+        # runs the Marlin path below, unchanged.
+        banks = self._wgs_banks
+        if banks is not None and wgs_handles(banks, hidden_states):
+            return wgs_expert_outputs(self, hidden_states, topk_scores, topk_ids)
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
 
@@ -407,8 +428,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # The marlin tile size follows expected routes per expert. Under expert
+        # parallelism every rank routes the whole token batch over the full
+        # expert set, so a local expert sees num_tokens * topk / E_global
+        # routes on average, not the local expert count: dividing by
+        # num_local_experts overstates occupancy by the EP width and picks
+        # tiles too large for the rows that actually arrive.
+        routes_denominator = (
+            self.global_num_experts if expert_map is not None else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / routes_denominator / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:

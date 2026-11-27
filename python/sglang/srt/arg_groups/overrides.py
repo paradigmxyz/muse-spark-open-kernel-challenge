@@ -325,7 +325,55 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if not cfg.enable_mixed_chunk and _okc_mixed_chunk_eligible(cfg):
+        logger.info("Enable mixed prefill+decode chunks by default for Muse Spark")
+        # enable_mixed_chunk is not a resolvable field, so the registry-dict
+        # path would fail validate_declarations at boot; declare directly.
+        declare_resolution(
+            server_args, "_muse_spark_overrides", enable_mixed_chunk=True
+        )
     return overrides
+
+
+def _okc_mixed_chunk_eligible(cfg: Any) -> bool:
+    """OKC serving lever: mixed chunk default for Muse Spark, self-disabling.
+
+    Declines (leaving the stock scheduler default) with a log line whenever a
+    known blocker applies, so the flip never turns into an init crash or a
+    silent behavior change on a launch shape it was not built for.
+    """
+    try:
+        if not envs.SGLANG_OKC_MIXED.get():
+            logger.info("[okc-mixed] DISABLED: SGLANG_OKC_MIXED=0")
+            return False
+        if not cfg.chunked_prefill_size or int(cfg.chunked_prefill_size) <= 0:
+            # is_mixed_chunk requires an active chunked prefill size.
+            logger.info("[okc-mixed] DISABLED: chunked prefill is off")
+            return False
+        if cfg.speculative_algorithm is not None:
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+            if not algo.supports_mixed_chunk():
+                logger.info(
+                    "[okc-mixed] DISABLED: %s does not support mixed chunks",
+                    cfg.speculative_algorithm,
+                )
+                return False
+        prefill_backend = cfg.cuda_graph_config.prefill.backend
+        if prefill_backend not in (Backend.BREAKABLE, Backend.FULL):
+            # PrefillCudaGraphRunner asserts a padded prefill graph backend
+            # (BREAKABLE or FULL) for mixed batches; DISABLED would abort boot.
+            logger.info(
+                "[okc-mixed] DISABLED: prefill cuda graph backend %s "
+                "does not support mixed batches",
+                prefill_backend,
+            )
+            return False
+        return True
+    except Exception as e:
+        logger.info("[okc-mixed] DISABLED: %s", e)
+        return False
 
 
 @register_model_override_predicate(

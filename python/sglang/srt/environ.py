@@ -1494,6 +1494,41 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Muse Spark NVFP4 experts (W4A16): route decode/verify-sized batches
+    # (17..256 tokens) through the persistent WGS RS-wgmma kernel
+    # (layers/muse_spark_wgs_moe.py) instead of the Marlin path. Banks are
+    # packed post-load from the native checkpoint tensors; Marlin stays as
+    # the prefill path and the fallback at every batch size.
+    SGLANG_OKC_WGS_MOE = EnvBool(False)
+    # Fused gated-attention decode/verify kernel (default off; see muse_spark_attn).
+    SGLANG_OKC_ATTN = EnvBool(True)
+    # Extra device memory the WGS banks may use per rank, in GB. The banks
+    # cost ~0.9 GB per experts module (62 MoE modules on Muse-Spark-Open-816B
+    # at EP8; 32 local experts x 4096x4096 NVFP4 weights + scales); the
+    # default banks 13 of the 62 modules, spreading them evenly over the
+    # model's experts modules.
+    SGLANG_OKC_WGS_MOE_MEM_GB = EnvFloat(12.0)
+    # Muse Spark serving: default-enable mixed prefill+decode chunking
+    # (enable_mixed_chunk) for Muse Spark launches, so decode rows ride
+    # along with every prefill chunk instead of stalling behind the
+    # chunked prefill. 0 restores the stock scheduler default (False).
+    SGLANG_OKC_MIXED = EnvBool(True)
+    # Muse Spark serving: enqueue the standalone pre-expert RMSNorm ahead of
+    # the router join so it overlaps the side-stream router instead of
+    # extending the post-join critical path (mechanism from upstream
+    # sglang#47985). 0 restores the stock post-join norm ordering.
+    SGLANG_OKC_NORMROUTE = EnvBool(True)
+    # Muse Spark serving (SM90): fuse the Marlin/WGS MoE finalize (post-expert
+    # norm + top-k weighted sum) with the TP all-reduce into one push-plane
+    # kernel (kernels/ops/muse_spark/moe_finalize_push_ar.py), saving one
+    # launch and one bf16 round trip per MoE layer per decode/verify step.
+    # 0 restores the stock separate finalize + all-reduce.
+    SGLANG_OKC_FINAR = EnvBool(True)
+    # Token cap for the fused finalize-AR: batches up to this many rows fuse;
+    # larger batches stay on the stock path (the one-shot push exchange's
+    # local poll+clear traffic grows linearly with rows). 16 keeps only the
+    # pure-win region (rows where the standalone AR is itself one-shot push).
+    SGLANG_OKC_FINAR_MAX_TOKENS = EnvInt(16)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
