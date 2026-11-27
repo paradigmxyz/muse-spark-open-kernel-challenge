@@ -468,6 +468,18 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
     if model_runner.canary_manager is not None and not model_runner.is_draft_worker:
         model_runner.canary_manager.mark_init_finished()
 
+    if envs.SGLANG_ENABLE_MUSE_SPARK_WGS_MOE.get() and not model_runner.is_draft_worker:
+        from sglang.srt.layers.moe.muse_spark_wgs.backend import (
+            report_aborted_launches,
+        )
+
+        report_aborted_launches()
+
+    if not model_runner.is_draft_worker:
+        from sglang.srt.layers.muse_spark import muse_spark_startup_report
+
+        muse_spark_startup_report.log_summary()
+
 
 def capture_prefill_graph(
     *,

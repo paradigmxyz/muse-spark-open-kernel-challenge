@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -125,6 +126,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if envs.SGLANG_ENABLE_MUSE_SPARK_WGS_MOE.get():
+            from sglang.srt.layers.moe.muse_spark_wgs.backend import prepare_experts
+
+            return prepare_experts(layer, prepare_marlin=self._prepare_marlin)
+        return self._prepare_marlin(layer)
+
+    def _prepare_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

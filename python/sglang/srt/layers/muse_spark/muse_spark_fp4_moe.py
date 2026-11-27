@@ -31,6 +31,12 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.muse_spark_wgs import backend as wgs_backend
+from sglang.srt.layers.moe.muse_spark_wgs.backend import (
+    MarlinExpertWeights,
+    WgsExpertWeights,
+)
+from sglang.srt.layers.muse_spark import muse_spark_startup_report as startup_report
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -128,6 +134,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set at load when the fused Hopper expert kernel replaces Marlin.
+        self.wgs_weights: Optional[WgsExpertWeights] = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -377,11 +385,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
-    def _marlin_expert_outputs(
+    def marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        marlin: MarlinExpertWeights,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -407,8 +416,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes per local expert: under expert parallelism every rank routes all
+        # tokens, so divide by the global expert count (sgl-project/sglang#50508).
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -453,10 +464,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
-            self.w13_weight,
+            marlin.w13,
             None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
+            marlin.w13_scale,
+            marlin.w13_global_scale,
             None,
             None,
             None,
@@ -489,10 +500,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
-            self.w2_weight,
+            marlin.w2,
             None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
+            marlin.w2_scale,
+            marlin.w2_global_scale,
             None,
             None,
             None,
@@ -538,11 +549,31 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if self.wgs_weights is None:
+            marlin = MarlinExpertWeights.from_layer(self)
+            startup_report.note_expert_path("Marlin", hidden_states.shape[0])
+        elif wgs_backend.forward_supported(
+            hidden_states,
+            norm_weight=self._post_expert_norm_weight,
+            weight_first=self._post_expert_norm_weight_first,
+        ):
+            return wgs_backend.forward(
+                self.wgs_weights,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                norm_weight=self._post_expert_norm_weight,
+                norm_eps=self._post_expert_norm_eps,
+                expert_offset=self.local_expert_offset,
+            )
+        else:
+            marlin = wgs_backend.rebuild_marlin(self.wgs_weights)
+            startup_report.note_expert_path("Marlin rebuild", hidden_states.shape[0])
+        expert_outputs, local_topk_ids = self.marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids, marlin
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
