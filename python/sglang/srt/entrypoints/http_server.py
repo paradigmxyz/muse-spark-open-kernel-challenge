@@ -532,6 +532,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2357,6 +2358,22 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _warm_verify_riders(url,headers,ssl_verify,num_requests):
+	po=partial(requests.post,headers=headers,verify=ssl_verify,timeout=60)
+	ri,streams= [],[]
+	try:
+		for i in range(num_requests):
+			ri.append(f"warmup-riders-{uuid.uuid4().hex}")
+			streams.append(po(url+"/generate",stream=True,json={"rid":ri[-1],"stream":True,"input_ids": [100+i]+ [7]*(299+i%2),"sampling_params": {"temperature":0,"max_new_tokens":32768,"ignore_eos":True}}).iter_lines())
+			next(line for line in streams[-1] if line.startswith(b"data:"))
+	except Exception:
+		logger.warning("Verify-rider warmup stopped early",exc_info=True)
+	finally:
+		for rid in ri:
+			try:
+				po(url+"/abort_request",json={"rid":rid})
+			except requests.exceptions.RequestException:
+				logger.warning("Verify-rider warmup could not abort %s",rid)
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2499,6 +2516,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if str(get_spec().speculative_algorithm).upper()=="DFLASH": _warm_verify_riders(url,headers,ssl_verify,24)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

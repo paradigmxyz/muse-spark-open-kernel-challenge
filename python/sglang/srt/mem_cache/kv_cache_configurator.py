@@ -3005,6 +3005,8 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        from sglang.srt.arg_groups.muse_spark_hook import _muse_spark_arch_of
+        if _muse_spark_arch_of(self.model_config.hf_config): slack_gb+=6.0*max(get_schedule().chunked_prefill_size or 0,0)/32768
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.

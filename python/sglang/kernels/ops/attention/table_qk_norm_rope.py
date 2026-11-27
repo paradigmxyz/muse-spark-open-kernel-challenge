@@ -31,6 +31,8 @@ def _table_qk_norm_rope_kernel(
     w_ptr = tl.where(is_q, q_weight_ptr.to(tl.int64), k_weight_ptr.to(tl.int64)).to(
         tl.pointer_type(tl.bfloat16)
     )
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
 
     row = qkv_ptr + t * row_stride + col0
     x = tl.load(row + d_ar).to(tl.float32)
@@ -80,4 +82,5 @@ def table_qk_norm_rope_(
         NHQ=num_q_heads,
         D=head_dim,
         EPS=eps,
+        launch_pdl=True,
     )

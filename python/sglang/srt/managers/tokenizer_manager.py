@@ -898,6 +898,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        self._serving.set()
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -2461,6 +2462,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
+        self._serving=asyncio.Event()
+        if envs.SGLANG_TOKENIZER_POLL_WHILE_SERVING.get(): self.asyncio_tasks.add(loop.create_task(print_exception_wrapper(self._poll_while_serving)))
+    async def _poll_while_serving(self):
+      while True:
+        await self._serving.wait()
+        self._serving.clear()
+        isi=None
+        while isi is None or time.monotonic()-isi<1.0:
+          await asyncio.sleep(0)
+          if self.rid_to_state or self._serving.is_set():
+            self._serving.clear()
+            isi=None
+          elif isi is None: isi=time.monotonic()
 
     async def handle_loop(self):
         """The event loop that handles requests"""

@@ -50,11 +50,13 @@ def _qk_rms_norm_fwd_kernel(
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
-    FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    STORE_K:tl.constexpr=True,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
+    if USE_PDL==2: tl.extra.cuda.gdc_launch_dependents()
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
+    if USE_PDL==1:
         # ---- PDL: Trigger next kernel here to increase overlap
         tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
@@ -106,8 +108,6 @@ def _qk_rms_norm_fwd_kernel(
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -121,9 +121,10 @@ def _qk_rms_norm_fwd_kernel(
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    if STORE_K:
+        k_dst=tl.where(is_k,(token*NUM_KV_HEADS+head-NUM_Q_HEADS)*D,0)
+        tl.store(K_OUT+k_dst[:,None]+cols[None,:],x,mask=mask&is_k[:,None])
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:
@@ -315,6 +316,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        pdl:int=True,
+        store_k:bool=True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -329,13 +332,14 @@ class FusedQKNorm(BaseFusedOp):
         )
         k_out = torch.empty(
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
-        )
+        ) if store_k else None
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
+        if fp8_kv: block_m=min(_triton_config(tokens*(self._num_q_heads+self._num_kv_heads))[0],16)
         has_rope = positions is not None
-        pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+        pdl= {"USE_PDL":pdl,"launch_pdl":True} if pdl and is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
@@ -345,7 +349,7 @@ class FusedQKNorm(BaseFusedOp):
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,
-            k_out,
+            qkv if k_out is None else k_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
             k_cache if has_kv else qkv,
@@ -363,6 +367,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            STORE_K=store_k,
             num_warps=num_warps,
             **pdl,
         )

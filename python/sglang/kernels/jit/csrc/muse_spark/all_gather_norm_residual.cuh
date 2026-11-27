@@ -51,8 +51,10 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
 template <uint32_t kNLocal, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
-  const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
-  const uint32_t stride = gridDim.x * kNumThreads * kVec;
+  const uint32_t kPushers = gridDim.x <= 64 || kNumThreads < 32 ? kNumThreads : 32;
+  if (threadIdx.x >= kPushers) return;
+  const uint32_t worker = blockIdx.x*kPushers + threadIdx.x;
+  const uint32_t stride = gridDim.x*kPushers*kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
@@ -63,6 +65,23 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
     }
     const uint32_t byte_off = half_off + (params.rank * num_local + elem) * sizeof(bf16_t);
     device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+  }
+}
+
+template <uint32_t kNLocal, int kNumThreads>
+SGL_DEVICE void push_row_slice(const Params& params, uint32_t half_off, uint32_t row) {
+  if (row >= params.num_rows) return;
+  const uint32_t num_local = params.num_rows * kNLocal;
+  for (uint32_t c = threadIdx.x * kVec; c < kNLocal; c += kNumThreads * kVec) {
+    const uint32_t elem = row * kNLocal + c;
+    uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
+    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
+      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
+    }
+    device::ptx::st_multimem_16B(raw, params.ws_mc + half_off + (params.rank * num_local + elem) * sizeof(bf16_t), 0);
   }
 }
 
@@ -110,6 +129,30 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
     }
   }
   return cache[pack % 2];
+}
+
+template <int kN, int kStride, uint32_t kNLocal>
+SGL_DEVICE void take_packs(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, uint4 (&raw)[kN]) {
+  bf16_t* src[kN];
+#pragma unroll
+  for (int i = 0; i < kN; ++i) {
+    const uint32_t c = col + i*kStride*kVec;
+    src[i] = gathered + ((c/kNLocal)*num_rows + row)*kNLocal + c%kNLocal;
+  }
+  bool pending;
+  do {
+    pending = false;
+#pragma unroll
+    for (int i = 0; i < kN; ++i) {
+      device::ptx::ld_relaxed_16B(raw[i], src[i], 0);
+      pending |= vector_pending(raw[i]);
+    }
+  } while (pending);
+  device::AlignedVector<uint32_t, 4> zero;
+  zero.fill(0);
+#pragma unroll
+  for (int i = 0; i < kN; ++i)
+    zero.store(src[i]);
 }
 
 }  // namespace muse_ag_norm
@@ -343,11 +386,22 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
-  PDLTriggerSecondary<kUsePDL>();
+  const bool pipe = params.num_rows > 512 && params.num_rows > 2 * gridDim.x;
+  if (pipe) {
+    muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, blockIdx.x);
+    muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, blockIdx.x + gridDim.x);
+  } else {
+    muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  bool pdl = !pipe;
   for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+    if (pipe) {
+      muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, row + 2 * gridDim.x);
+      if (!pdl && row + 3 * gridDim.x >= params.num_rows) { PDLTriggerSecondary<kUsePDL>(); pdl = true; }
+    }
     const int64_t base = static_cast<int64_t>(row) * kHidden;
     const auto stream = static_cast<const fp32_t*>(norm.stream) + base;
     const auto out = static_cast<bf16_t*>(norm.output) + base;
@@ -358,9 +412,8 @@ __global__ void __launch_bounds__(kNumThreads)
     F32Vec stream_v[kPacks][kFParts];
     F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
     BF16Vec pre_w_pf[kPreSlots];
-    uint4 receive_cache[2];
 
-    float sum_sq = 0.0f;
+
 #pragma unroll
     for (int p = 0; p < kPacks; ++p) {
       const int idx = threadIdx.x + p * kNumThreads;
@@ -386,9 +439,14 @@ __global__ void __launch_bounds__(kNumThreads)
         for (int q = 0; q < kPairs; ++q)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
-      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
-      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
+    }
+    uint4 raw[kPacks];
+    muse_ag_norm::take_packs<kPacks, kNumThreads, kNLocal>(gathered, params.num_rows, row, threadIdx.x*kVec, raw);
+
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw[p]);
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
         auto v = cast<fp32x2_t>(branch_v[q]);
@@ -633,6 +691,8 @@ struct MuseSparkAllGatherNormResidual {
         if constexpr (kClusterSize > 8) {
           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         }
+
+        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaLaunchConfig_t occupancy_config{};
         occupancy_config.gridDim = dim3(kClusterSize);
         occupancy_config.blockDim = dim3(kNumThreads);

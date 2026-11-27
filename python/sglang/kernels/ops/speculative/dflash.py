@@ -257,6 +257,8 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    candidate_out,
+    copy_ids:tl.constexpr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
 ):
@@ -289,6 +291,7 @@ def _selector_walk_kernel(
                 tl.where(uniform >= tl.cumsum(probabilities, axis=0), 1, 0), axis=0
             )
             index = tl.minimum(index, top_k - 1)
+        if copy_ids: tl.store(candidate_out+base+offsets,tl.load(candidate_ptr+base+offsets))
         tl.store(q_ptr + base + offsets, probabilities)
         tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
         previous = index
@@ -301,12 +304,15 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    outputs=None,
 ):
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    if outputs is None:
+        tokens=torch.empty((batch,slots),dtype=torch.int64,device=scores.device)
+        q_rows=torch.empty((batch,slots,top_k),dtype=torch.float32,device=scores.device)
+        candidate_out=candidate_ids
+    else:
+        tokens,q_rows,candidate_out=outputs
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -315,6 +321,8 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        candidate_out,
+        copy_ids=outputs is not None,
         slots=slots,
         top_k=top_k,
         num_warps=1,
@@ -399,3 +407,47 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def score_tile(cand,unary,state,anchor,pred_table,succ_table,output,
+    cand_cache,S:tl.constexpr,K:tl.constexpr,D:tl.constexpr,TILE:tl.constexpr,ANCHOR_STRIDE:tl.constexpr=1):
+    slot=tl.program_id(0)
+    b=tl.program_id(1)
+    row=b*S+slot
+    k=tl.arange(0,K)
+    pos=tl.arange(0,TILE)
+    next_ids=tl.load(cand+row*K+k).to(tl.int64)
+    if slot==0:
+        source=tl.load(anchor+b*ANCHOR_STRIDE).to(tl.int64)
+        previous=tl.full((K,),0,tl.int64)+source
+    else:
+        previous=tl.load(cand+(row-1)*K+k).to(tl.int64)
+    tl.store(cand_cache+row*K+k,next_ids)
+    acc=tl.full((K,K),0,tl.float32)
+    for i in tl.static_range(D//TILE):
+        d=i*TILE+pos
+        p=tl.load(pred_table+previous[:,None]*D+d[None,:])
+        h=tl.load(state+row*D+d)
+        mixed=(p.to(tl.float32)*h[None,:].to(tl.float32)).to(tl.bfloat16)
+        q=tl.load(succ_table+next_ids[:,None]*D+d[None,:])
+        acc=tl.dot(mixed,tl.trans(q),acc=acc,out_dtype=tl.float32)
+    logits=tl.load(unary+row*K+k)
+    score=acc.to(tl.bfloat16).to(tl.float32)+logits[None,:].to(tl.float32)
+    tl.store(output+row*K*K+k[:,None]*K+k[None,:],score)
+
+
+def try_score_tree(selector,tree,hidden,ids,unary,anchor,state=None):
+    ba,sl,k=ids.shape
+    pred,succ=selector.predecessor_codebook,selector.successor_codebook
+    if (torch.version.hip or torch.cuda.get_device_capability(ids.device)[0]<8
+        or k!=16 or sl!=tree.cand.size(1) or k!=tree.cand.size(2)
+        or ba>tree.cand.size(0) or pred.size(1)!=256 or succ.shape!=pred.shape
+        or hidden.dtype!=torch.bfloat16 or selector.hidden_projection.weight.dtype!=torch.bfloat16
+        or pred.dtype!=torch.bfloat16 or succ.dtype!=torch.bfloat16 or unary.dtype!=torch.float32
+        or not all(x.is_contiguous() for x in (ids,unary,pred,succ))):
+        return None
+    if state is None: state=selector.hidden_projection(hidden).contiguous()
+    sc=tree.scores[:ba]
+    score_tile[sl,ba](ids,unary,state,anchor,pred,succ,sc,tree.cand,sl,k,256,64,ANCHOR_STRIDE=anchor.stride(0),num_warps=4)
+    return sc

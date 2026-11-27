@@ -53,6 +53,7 @@ from sglang.srt.layers.attention.graph_variants import (
     Dsv41CandidateGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
+    create_dflash_copy_graph_variants,
 )
 from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
@@ -390,6 +391,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
         )
+        if self.attention_graph_variants is None:
+          self.attention_graph_variants=create_dflash_copy_graph_variants(model_runner,self.capture_forward_mode,self.capture_bs)
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
@@ -1333,6 +1336,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             attention_variants = (
                 variants.capture_labels if variants is not None else (None,)
             )
+            if hasattr(variants,"labels_for"): attention_variants=variants.labels_for(bs)
             if get_parallel().tp_rank == 0:
                 avail_mem = get_available_gpu_memory(
                     self.model_runner.device,

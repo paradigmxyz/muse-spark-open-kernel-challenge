@@ -21,6 +21,7 @@
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 
+#include <sgl_kernel/distributed/ptx.cuh>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
@@ -31,9 +32,9 @@ namespace sglang {
 
 struct NormResidualParams {
   const void* __restrict__ branch;
-  const void* __restrict__ stream;
+  const void* stream;
   void* __restrict__ output;
-  void* __restrict__ new_stream;
+  void* new_stream;
   void* __restrict__ router_out;
   const void* __restrict__ post_weight;
   const void* __restrict__ pre_weight;
@@ -45,6 +46,7 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+  void* rows;
 };
 
 namespace device::norm_residual {
@@ -64,6 +66,16 @@ inline constexpr int kFPairs = kFVec / 2;
 SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
+template <class V> SGL_DEVICE void ldcs(bool cs, V& d, const void* b, int i) {
+  if (!cs) return d.load(b, i);
+  uint4 u; asm volatile("ld.global.cs.v4.b32 {%0,%1,%2,%3},[%4];" : "=r"(u.x),"=r"(u.y),"=r"(u.z),"=r"(u.w) : "l"((const uint4*)b + i));
+  d = reinterpret_cast<const V&>(u);
+}
+template <class V> SGL_DEVICE void stcs(bool cs, const V& s, void* b, int i) {
+  if (!cs) return s.store(b, i);
+  const uint4 u = reinterpret_cast<const uint4&>(s);
+  asm volatile("st.global.cs.v4.b32 [%0],{%1,%2,%3,%4};" :: "l"((uint4*)b + i),"r"(u.x),"r"(u.y),"r"(u.z),"r"(u.w) : "memory");
+}
 
 }  // namespace device::norm_residual
 
@@ -79,7 +91,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kRows = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -118,17 +131,9 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
-  float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
-#pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -148,6 +153,39 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kPairs; ++q)
         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
+  }
+  uint4 landed_v[kPacks];
+  if constexpr (!kRows) {
+    PDLWaitPrimary<kUsePDL>();
+  } else {
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j) stream_v[p][j].load(stream, (threadIdx.x + p * kNumThreads) * kFParts + j);
+    }
+    const auto landed = static_cast<uint4*>(params.rows) + base / kVec;
+    for (bool pending = true; pending;) {
+      pending = false;
+#pragma unroll
+      for (int p = 0; p < kPacks; ++p) {
+        ptx::ld_relaxed_16B(landed_v[p], landed, threadIdx.x + p * kNumThreads);
+        pending |= !(landed_v[p].x && landed_v[p].y && landed_v[p].z && landed_v[p].w);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) landed[threadIdx.x + p * kNumThreads] = make_uint4(0, 0, 0, 0);
+  }
+
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    BF16Vec branch_v;
+    if constexpr (kRows) branch_v = reinterpret_cast<const BF16Vec&>(landed_v[p]);
+    else ldcs(!kPrefetchWeights, branch_v, branch, idx);
+#pragma unroll
+    for (int j = 0; j < kFParts && !kRows; ++j)
+      ldcs(!kPrefetchWeights, stream_v[p][j], stream, idx * kFParts + j);
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);
@@ -162,6 +200,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
+  PDLTriggerSecondary<kUsePDL>();
   sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
 
@@ -225,7 +264,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
-      new_stream_v[j].store(new_stream, idx * kFParts + j);
+      stcs(!kPrefetchWeights, new_stream_v[j], new_stream, idx * kFParts + j);
   }
 
   pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
@@ -267,8 +306,7 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
-
-  PDLTriggerSecondary<kUsePDL>();
+  if (kRows && blockIdx.x == gridDim.x - 1) PDLWaitPrimary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -451,6 +489,7 @@ __global__ void __launch_bounds__(kNumThreads)
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
+  if constexpr (kClusterSize >= 8) PDLTriggerSecondary<kUsePDL>();
 
   fp32x2_t values[kPacks][kPairs];
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
@@ -632,7 +671,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      int64_t rows) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -687,6 +727,7 @@ struct MuseSparkNormResidual {
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
+        .rows = reinterpret_cast<void*>(rows),
     };
     const auto device = device_.unwrap();
 
@@ -694,6 +735,11 @@ struct MuseSparkNormResidual {
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
       if constexpr (kClusterSize == 1) {
+        if (params.rows)
+          return LaunchKernel(num_rows, kNumThreads, device).config({.use_pdl = kUsePDL})(
+              muse_spark_norm_residual_kernel<kHidden, kNumThreads, kUsePDL, kPrefetchWeights, kPostNormIsInputScale,
+                                              kHasRouter, kHasPostWeight, kHasGate, true>,
+              params);
         LaunchKernel(num_rows, kNumThreads, device)
             .config({.use_pdl = kUsePDL})(
                 muse_spark_norm_residual_kernel<
@@ -721,6 +767,7 @@ struct MuseSparkNormResidual {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
           }
+          cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
           cudaLaunchConfig_t occupancy_config{};
           occupancy_config.gridDim = dim3(kClusterSize);
           occupancy_config.blockDim = dim3(kNumThreads);

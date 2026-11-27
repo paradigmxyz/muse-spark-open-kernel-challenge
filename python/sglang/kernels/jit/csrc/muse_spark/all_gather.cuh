@@ -24,7 +24,7 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+constexpr uint32_t kMaxBlock = 1024;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -44,14 +44,15 @@ struct Params {
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
 template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
-__global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
+__global__ __launch_bounds__(kMaxBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
   constexpr uint32_t kNLocal = N / kWorld;
   static_assert(N % kVec == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
   const auto bx = blockIdx.x;
   const auto tx = threadIdx.x;
-  const uint32_t tid = bx * kBlock + tx;
+  const uint32_t block = blockDim.x;
+  const uint32_t tid = bx*block + tx;
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = params.counter[bx].get() & 1;
   const uint32_t half_off = phase * params.half_bytes;
@@ -61,14 +62,14 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     [[unlikely]];
     PDLTriggerSecondary<kUsePDL>();
     __syncthreads();
-    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += kBlock) {
+    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += block) {
       params.counter[i].set(phase ^ 1);
     }
     return void();
   }
 
   // Bound the grid to the existing AR counters; larger batches use a stride.
-  const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
+  const uint32_t stride = (gridDim.x-1)*block*kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
@@ -161,10 +162,14 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
+    uint32_t block = 128;
+    while (block < muse_all_gather::kMaxBlock && block*(push.num_blocks-1) < num_vecs) block *= 2;
+    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, block), push.num_blocks-1);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+        num_tokens * N <= (256 << 10) ? cudaSharedmemCarveoutMaxShared : cudaSharedmemCarveoutDefault);
+    host::LaunchKernel(num_work_blocks+1, block, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };
 

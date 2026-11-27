@@ -77,6 +77,7 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
 
 
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
+    if torch.cuda.get_device_capability()[0]<10: return 1
     cluster_size = cluster_size_for_num_tokens(num_tokens)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
@@ -154,6 +155,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    rows:Optional[torch.Tensor]=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -203,6 +205,7 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
+    assert rows is None or cluster_size==1
     module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
     fn = getattr(
         module,
@@ -222,5 +225,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        0 if rows is None else rows.data_ptr(),
     )
     return output, new_stream_out, router_out

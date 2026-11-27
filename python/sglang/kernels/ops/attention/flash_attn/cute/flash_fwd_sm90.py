@@ -579,6 +579,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             block=[self.num_threads, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -801,6 +802,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         # Cluster wait before starting
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        cute.arch.griddepcontrol_wait()
 
         if warp_idx < 4:  # Producer
             cute.arch.setmaxregister_decrease(self.num_producer_regs)

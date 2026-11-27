@@ -379,6 +379,32 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        from sglang.srt.arg_groups.muse_spark_hook import _muse_spark_arch_of
+        self.extend_in_graph=self.use_captured_forward_metadata_for_breakable_cuda_graph = not (
+            self.fa_impl_ver!=3 or self.fa_skip_kv_cache or self._kv_shard_pool is not None
+            or self.kv_index_translator.is_translating or self._disable_scheduler_metadata_precompute
+            or _muse_spark_arch_of(model_runner.model_config.hf_config) is None)
+        self._bcg_md=None
+    def init_forward_metadata_for_breakable_cuda_graph_capture(self,forward_batch):
+      self.prepare_forward_metadata_for_breakable_cuda_graph_replay(None,forward_batch)
+      m=self.forward_metadata=self._bcg_md
+      m.max_seq_len_q=forward_batch.positions.numel()
+      return m
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(self,capture_metadata,forward_batch,**_):
+      self.init_forward_metadata(forward_batch)
+      e,m=self.forward_metadata,self._bcg_md
+      if m is None:
+        z = lambda *s:e.page_table.new_zeros(s)
+        r,w=self.req_to_token.shape
+        m=self._bcg_md=FlashAttentionMetadata(z(r),max_seq_len_k=w,cu_seqlens_q=z(r+1),cu_seqlens_k=z(r+1),page_table=z(r,w))
+        if e.swa_page_table is not None: m.swa_page_table,m.swa_out_cache_loc=z(r,w),torch.zeros_like(e.swa_out_cache_loc)
+      b,w=e.page_table.shape
+      for d,s,pad in (m.cache_seqlens_int32,e.cache_seqlens_int32,0),(m.cu_seqlens_q,e.cu_seqlens_q,e.cu_seqlens_q[-1]),(m.cu_seqlens_k,e.cu_seqlens_k,e.cu_seqlens_k[-1]),(m.swa_out_cache_loc,e.swa_out_cache_loc,0):
+        if s is not None: d[:len(s)],d[len(s):]=s,pad
+      for d,s in (m.page_table,e.page_table),(m.swa_page_table,e.swa_page_table):
+        if s is not None: d[:b,:w]=s
+      c=getattr(self.token_to_kv_pool,"layer_transfer_counter",None)
+      if c is not None: c.wait_until(c.num_layers-1)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1438,9 +1464,11 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self,layer,forward_batch,fp8_q=False):
+        fp8=fp8_q and self.kv_cache_dtype==torch.float8_e4m3fn and self.kv_cache_dtype_str!="auto"
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype!=torch.bfloat16 and not fp8
+            or fp8 and (layer.k_scale is not None or layer.v_scale is not None)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,8 +1814,20 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_view=q.reshape(-1,layer.tp_q_head_num,layer.head_dim)
+                if (
+                    self.is_draft_runner and self.fa_impl_ver==4
+                    and forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.spec_algorithm.is_dflash()
+                    and is_swa_layer and not causal and self.topk<=1
+                    and not kwargs and not return_lse and not use_local_attn
+                    and metadata.swa_spec_metadata is None and _fa_out is None
+                    and q_view.shape[0]==page_table.shape[0]*max_seqlen_q
+                ):
+                    q_view=q_view.unflatten(0,(page_table.shape[0],max_seqlen_q))
+                    cu_seqlens_q=None
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_view,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1800,7 +1840,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=1 if is_swa_layer and metadata is self._bcg_md and max_seqlen_q>=512 else self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2981,6 +3021,8 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
             skip_page_table=translated,
+            swa_window=(swa_w:=self.sliding_window_size+256 if self.has_swa and not self.is_prefill_aware_swa else 0),
+            swa_only=bool(swa_w and getattr(self.token_to_kv_pool,"full_layer_nums",None)==0),
         )
         if translated:
             # The plan's table reaches `cache_seqlens_int32`, which the kernels

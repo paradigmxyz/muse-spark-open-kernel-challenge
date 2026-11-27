@@ -1281,6 +1281,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
 
+        if is_finished and self.supports_swa() and 0<len(prompt_key)<len(radix_key): self.touch_prefix(prompt_key)
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node

@@ -165,3 +165,30 @@ def create_dsv41_candidate_graph_variants(
         # The verify backend adds this width to committed CPU lengths.
         verify_extra_tokens=captured_req_width if dspark_target_verify else 0,
     )
+DFLASH_COPY_ENTRIES="copy_entries"
+DFLASH_BLOCKS="blocks"
+@dataclass(frozen=True)
+class DFlashCopyGraphVariants:
+	capture_bs:tuple[int,...]
+	plain_max_bs:int=0
+	capture_labels:ClassVar[tuple[str,...]]=DFLASH_COPY_ENTRIES,DFLASH_BLOCKS
+	@property
+	def copy_sizes(self)->tuple[int,...]:
+		return tuple(bs for bs in self.capture_bs if bs>=2)
+	def select(self,forward_batch:ForwardBatch)->str:
+		if getattr(forward_batch.spec_info,"copy_entries",False): return DFLASH_COPY_ENTRIES
+		return DFLASH_BLOCKS
+	def labels_for(self,bs:int)->tuple[str,...]:
+		if self.plain_max_bs and bs>self.plain_max_bs: return (DFLASH_COPY_ENTRIES,)
+		return self.capture_labels if bs>=2 else (DFLASH_BLOCKS,)
+def create_dflash_copy_graph_variants(
+	model_runner,capture_forward_mode,capture_bs
+)->Optional[DFlashCopyGraphVariants]:
+	from sglang.srt.model_executor.forward_batch_info import ForwardMode
+	from sglang.srt.speculative import dflash_prompt_lookup as pl
+	if capture_forward_mode==ForwardMode.TARGET_VERIFY and not model_runner.is_draft_worker:
+		pm=max(capture_bs,default=0)
+		if model_runner.spec_algorithm.is_dflash() and 0<pm<pl.MAX_VERIFY_ENTRIES:
+			capture_bs.extend(range((pm//4+1)*4,pl.MAX_VERIFY_ENTRIES,4))
+			capture_bs.append(pl.MAX_VERIFY_ENTRIES)
+		return DFlashCopyGraphVariants(tuple(capture_bs),pm)

@@ -455,6 +455,9 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            output=self.__dict__.pop("sp_output",None),
+            new_stream_out=stream if self.__dict__.pop("inplace_stream",False) else None,
+            rows=(landing:=self.__dict__.pop("rows",None)),cluster_size=None if landing is None else 1,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

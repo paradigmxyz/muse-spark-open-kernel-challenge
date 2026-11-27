@@ -143,6 +143,11 @@ class RadixAttention(nn.Module):
             output, idx_output = allocate_attention_outputs(
                 self, q, v, kwargs.get("idx_q")
             )
+            if breakable_cg and not (kwargs or key_value_num_tokens or self.is_cross_attention or forward_batch.mha_return_lse) and getattr(get_attn_backend(),"extend_in_graph",False):
+              with attention_input_scope(forward_batch,output.zero_(),len(q),len(q),{}):
+                ret=get_attn_backend().forward(q,k,v,self,forward_batch,save_kv_cache)
+              if ret.data_ptr()!=output.data_ptr(): output.view(ret.shape).copy_(ret)
+              return output
             return_lse = not is_sparse and bool(
                 kwargs.get("return_lse") or forward_batch.mha_return_lse
             )

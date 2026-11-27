@@ -223,6 +223,8 @@ def _fused_decode_metadata_kernel(
     BLOCK_COLS: tl.constexpr,
     SKIP_PAGE_TABLE: tl.constexpr,
     ZERO_TAIL: tl.constexpr,
+    SWA_WINDOW:tl.constexpr=0,
+    SWA_ONLY:tl.constexpr=False,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -250,6 +252,8 @@ def _fused_decode_metadata_kernel(
     col_start = pid_c * BLOCK_COLS
     if not ZERO_TAIL and col_start >= num_live_pages:
         return
+    skip_swa = not ZERO_TAIL and SWA_WINDOW>0 and col_start+BLOCK_COLS<=tl.maximum(seq_len-SWA_WINDOW,0)//PAGE_SIZE
+    if SWA_ONLY and skip_swa: return
 
     row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0)
     cols = col_start + tl.arange(0, BLOCK_COLS)
@@ -273,6 +277,7 @@ def _fused_decode_metadata_kernel(
         cache_modifier=".cg",
     )
     if swa_page_table is not None:
+        if skip_swa: return
         swa_pages = _resolve_metadata_page_ids(
             token_ids,
             live_mask,
@@ -518,6 +523,8 @@ def normal_decode_set_metadata(
     full_v2p: Optional[torch.Tensor] = None,
     swa_v2p: Optional[torch.Tensor] = None,
     zero_tail: bool = False,
+    swa_window:int=0,
+    swa_only:bool=False,
 ):
     """Fill sequence lengths, their prefix sum and page tables in one launch.
 
@@ -549,6 +556,8 @@ def normal_decode_set_metadata(
         or (page_size == 1 and swa_page_table is None and full_v2p is None)
         else 128
     )
+    fast_p1 = not skip_page_table and not zero_tail and page_size==1 and full_v2p is None and swa_v2p is None
+    if fast_p1: block_cols=1024
     grid = (
         (1, 1)
         if skip_page_table or max_seq_pages == 0
@@ -587,8 +596,10 @@ def normal_decode_set_metadata(
         BLOCK_COLS=block_cols,
         SKIP_PAGE_TABLE=skip_page_table,
         ZERO_TAIL=zero_tail,
-        num_warps=block_cols // 32,
-        num_stages=3,
+        SWA_WINDOW=swa_window,
+        SWA_ONLY=swa_only,
+        num_warps=8 if fast_p1 else block_cols//32,
+        num_stages=2 if fast_p1 else 3,
     )
 
 

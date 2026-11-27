@@ -167,7 +167,13 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
     Dummy capture batches bypass eager padding. Unequal shards can mismatch
     collectives when a dense FFN runs with moe_dense_tp_size=1.
     """
-    return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+    sizes=sorted(set(capture_tokens))
+    extra= []
+    for lo,hi in zip(sizes,sizes[1:]):
+      step=hi-lo
+      while lo>=512 and step%64==0 and step*16>hi: step//=2
+      extra+=range(lo+step,hi,step)
+    return sorted({get_cuda_graph_max_batch_size(n) for n in sizes+extra})
 
 
 def _chunked_prefix_variant(num_chunks: int) -> str:
@@ -442,7 +448,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_size=input_embeds_hidden_size,
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            enable_input_embeds=(ie:=self._use_draft_input_embeds or self.is_multimodal and not getattr(self.model_runner.model,"captures_input_ids",False)),
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
             hc_hidden_size=getattr(
@@ -477,7 +483,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            register_input_embeds=ie,
             source=self.buffers,
         )
 
@@ -1352,7 +1358,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
         if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
+            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft or not self.buffer_registry.has_slot("input_embeds")
         ):
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -2120,6 +2126,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch.spec_info.hidden_states
             )
 
+        static_forward_batch._source_for_final_rows=forward_batch
         metadata_forward_batch = forward_batch
         if self.enable_cp_bcg_capture:
             assert self.prefill_cp_bcg_input is not None

@@ -47,7 +47,6 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +56,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and torch.cuda.get_device_capability(x.device.index)[0]>= (10 if x.shape[0]==1 else 9)
     )
 
 
@@ -136,9 +135,6 @@ def _kernel_type():
             warp = tidx // 32
             lane = tidx % 32
             n0 = bidx * self.experts
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
-                cute.arch.griddepcontrol_launch_dependents()
             atom = cute.make_copy_atom(
                 cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128
             )
@@ -163,6 +159,9 @@ def _kernel_type():
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
                     ws.append(frag)
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
             acc = []  # index t * experts + e
             for t in cutlass.range_constexpr(self.tokens):
                 xs = []

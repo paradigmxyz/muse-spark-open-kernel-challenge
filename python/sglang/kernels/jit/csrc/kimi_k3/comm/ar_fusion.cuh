@@ -755,6 +755,7 @@ struct AllReduceFusionKernel {
     const int64_t nbytes = int64_t(params.num_vecs) * 16;
     CHECK_HOST(nbytes <= push.slot_bytes) << "input size " << nbytes << " exceeds push slot size " << push.slot_bytes;
     const auto kernel = residual.has_value() ? res_push_kernel<true> : res_push_kernel<false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     host::LaunchKernel(push.num_blocks, choose_block_size(params.num_vecs), input.device())
         .enable_pdl(kUsePDL)(kernel, params);
   }

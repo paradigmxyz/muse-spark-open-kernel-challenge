@@ -926,7 +926,12 @@ class ModelRunner:
                 num_tokens_per_req,
                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
             )
-            max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
+            top_bs=max(capture_bs)
+            if self.spec_algorithm.is_dflash() and not self.is_draft_worker:
+                from sglang.srt.speculative import dflash_prompt_lookup as pl
+
+                top_bs=max(top_bs,pl.MAX_VERIFY_ENTRIES)
+            max_rows=max(max_rows,top_bs*num_tokens_per_req)
         return max_rows
 
     @property
@@ -1896,6 +1901,7 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        elif self.eplb_manager is None and not self.is_draft_worker and hasattr(self.model,"on_forward_end"): self.model.on_forward_end(forward_batch)
 
         if dumper.may_enable:
             dumper.step()
@@ -2059,6 +2065,9 @@ class ModelRunner:
                     )
                 can_run_graph = True
             else:
+                n,seen=forward_batch.positions.shape[0],getattr(self,"eager_tokens_cached",0)
+                if n>seen>0 and not self.is_draft_worker: current_platform.empty_cache()
+                self.eager_tokens_cached=max(seen,n)
                 # Eager: decode / extend / idle dispatched inside the runner.
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
