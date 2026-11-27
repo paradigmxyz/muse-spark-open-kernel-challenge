@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -668,6 +669,52 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+# The pooler's reserved push slot (SGLANG_MUSE_SPARK_SM90_POOLER_MAX_TOKENS rows x 4096) holds 256 rows of the
+# 8192-wide draft context, so the multicast gather path takes at most 256 rows. That is also the largest verify batch
+# (32 running requests x 8 draft tokens), so every verify step can take it. From 257 to 511 rows the fc runs
+# replicated, and from 512 rows (outside graph capture) as column slices plus an NCCL all-gather.
+_SPLIT_FC_GATHER_MAX_TOKENS = 256
+_SPLIT_FC_NCCL_MIN_TOKENS = 512
+
+
+def _split_fc(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` as this rank's column slice plus one all-gather.
+
+    Port of sgl-project/sglang#45895. Every TP rank holds the same rows, so the
+    replicated GEMM is wasted work: decode-sized calls gather through the Muse
+    projection multicast and long prefill appends through NCCL. Returns None when
+    the replicated path should run instead.
+    """
+    if not envs.SGLANG_DFLASH_SPLIT_FC.get() or x.dim() != 2:
+        return None
+    parallel = get_parallel()
+    tp_size = int(parallel.tp_size)
+    if tp_size < 2 or int(parallel.attn_tp_size) != tp_size:
+        return None
+    from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+    from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+    # The fc is a plain nn.Linear: DLPack-based GEMM backends reject weights that require grad.
+    weight = weight.detach()
+    group = parallel.tp_group
+    m, n = int(x.shape[0]), int(weight.shape[0])
+    if m <= _SPLIT_FC_GATHER_MAX_TOKENS:
+        comm = group.ca_comm
+        if gemm_ag_supported(comm, x, weight, max_tokens=_SPLIT_FC_GATHER_MAX_TOKENS):
+            return gemm_ag(comm, x, weight)
+        return None
+    if (
+        m < _SPLIT_FC_NCCL_MIN_TOKENS
+        or n % tp_size
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    n_local = n // tp_size
+    rank = int(group.rank_in_group)
+    local = F.linear(x, weight[rank * n_local : (rank + 1) * n_local])
+    return tensor_model_parallel_all_gather(local.contiguous(), dim=-1)
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -839,9 +886,13 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = (
+            None if self.quantizable else _split_fc(target_hidden, self.fc.weight)
+        )
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

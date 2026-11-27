@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
@@ -133,6 +134,8 @@ def prepare_mha_write_back_staging(
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    use_direct_backup = False
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -388,6 +391,13 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
         )
+        # Staged copy-out issues one D2H memcpy per K/V page, which costs more host
+        # time than the bytes are worth when pages are small.
+        self.use_direct_backup = bool(
+            envs.SGLANG_HICACHE_DIRECT_BACKUP.get()
+            and self.can_use_jit
+            and self.page_size * self.layout_dim < (128 << 10)
+        )
 
     @property
     def k_buffer(self):
@@ -615,7 +625,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         num_layers=self.layer_num,
                     )
             elif self.layout == "page_first":
-                if self.can_use_write_back_jit:
+                if self.can_use_write_back_jit and not self.use_direct_backup:
                     jit_transfer_hicache_all_layer_staged_lf_pf(
                         k_ptr_src=device_k_data_ptrs,
                         v_ptr_src=device_v_data_ptrs,
@@ -627,7 +637,19 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
                     )
-                elif self.can_use_jit and not self.device_rows_packed:
+                elif self.can_use_jit and (
+                    self.use_direct_backup or not self.device_rows_packed
+                ):
+                    if self.use_direct_backup and not host_indices.is_cuda:
+                        if host_indices.numel() == 0:
+                            return
+                        # Staged-path callers keep CPU host indices; upload them
+                        # on this device-to-host stream ahead of the kernel.
+                        host_indices = (
+                            host_indices.to(device_indices.dtype)
+                            .pin_memory()
+                            .to(device_indices.device, non_blocking=True)
+                        )
                     # The per-layer host views of page_first rows sit
                     # `layout_dim` apart, which the all-layer kernel can step.
                     jit_transfer_hicache_all_layer(

@@ -22,6 +22,13 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_FA3_VERIFY_SCHEDULE, True),
+    # This patch's changes to generic backends, on for Muse Spark only (off by default for every other model).
+    (envs.SGLANG_FA3_FUSED_EXTEND_KV, True),
+    (envs.SGLANG_FA3_GATHER_EXTEND_KV, True),
+    (envs.SGLANG_HICACHE_DIRECT_BACKUP, True),
+    (envs.SGLANG_DFLASH_SPLIT_FC, True),
+    (envs.SGLANG_DFLASH_PROMPT_LOOKUP, True),
 )
 
 

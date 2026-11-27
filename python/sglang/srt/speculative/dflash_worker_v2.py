@@ -92,6 +92,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.prompt_lookup import PromptLookup
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -600,6 +601,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._init_fused_kv_helper()
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
+        self._use_prompt_lookup = (
+            supports_gpu_triton and envs.SGLANG_DFLASH_PROMPT_LOOKUP.get()
+        )
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
         # The legacy compact-rebuild path host-syncs twice per step (masked
@@ -1813,6 +1817,20 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return out_tokens
 
+    def _get_prompt_lookup(self) -> PromptLookup:
+        lookup = self.__dict__.get("_prompt_lookup")
+        if lookup is None:
+            pool = self.model_runner.req_to_token_pool.req_to_token
+            lookup = PromptLookup(
+                pool.shape[0],
+                pool.shape[1],
+                pool.device,
+                envs.SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH.get(),
+                self.model_runner.model_config.vocab_size,
+            )
+            self._prompt_lookup = lookup
+        return lookup
+
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
         """The plan's write ids as the draft pool indexes them: the target's
         physical ids for a fused draft, the virtual ids for a private one."""
@@ -2419,6 +2437,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
             )
+            if self._use_prompt_lookup:
+                self._get_prompt_lookup().prefill(batch)
             return batch_output
 
         # Decode / target-verify stage.
@@ -2811,6 +2831,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # Greedy verification checks every token, so lookup drafts cannot change outputs,
+        # except through a custom logit processor that reads how far a request has got.
+        # Known limitation: penalties are computed once per verify block (dflash_utils), so with
+        # penalties the outputs depend on where blocks end, for lookup drafts as for DFlash drafts.
+        if (
+            self._use_prompt_lookup
+            and not batch.has_grammar
+            and _is_all_greedy(batch.sampling_info)
+            and not getattr(batch.sampling_info, "has_custom_logit_processor", False)
+        ):
+            self._get_prompt_lookup().propose(
+                batch.req_pool_indices, prefix_lens, block_ids[:, 0], draft_tokens
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2998,6 +3032,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
         )
+
+        if self._use_prompt_lookup:
+            self._get_prompt_lookup().commit(
+                batch.req_pool_indices, prefix_lens, candidates, accept_len, bonus
+            )
 
         return GenerationBatchResult(
             logits_output=logits_output,

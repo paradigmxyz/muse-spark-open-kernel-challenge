@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Tuple
 
+import functools
+
 import torch
 
 from sglang.kernels.jit.utils import (
@@ -76,8 +78,14 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
+@functools.lru_cache(maxsize=None)
+def _max_cluster_size() -> int:
+    # The 16-CTA decode clusters are non-portable; SM90 guarantees clusters of up to 8.
+    return 16 if torch.cuda.get_device_capability()[0] >= 10 else 8
+
+
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+    cluster_size = min(cluster_size_for_num_tokens(num_tokens), _max_cluster_size())
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,7 +192,8 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        # Thread-block clusters exist from SM90; _cluster_size_for_shape keeps SM90 at 8 CTAs.
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16

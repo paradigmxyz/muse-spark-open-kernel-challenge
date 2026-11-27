@@ -81,6 +81,16 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _prepare_moe_kernels(layer):
+    try:
+        from sglang.srt.layers.muse_spark.muse_spark_moe_kernels import (
+            prepare_from_layer,
+        )
+    except ImportError:
+        return None
+    return prepare_from_layer(layer)
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -125,6 +135,24 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if getattr(layer, "_moe_kernel_state", None) is not None:
+            raise RuntimeError(layer._derived_weight_cache_error)
+        kernel_state = _prepare_moe_kernels(layer)
+        if kernel_state is not None:
+            # One weight copy only: the kernel's repack replaces Marlin's.
+            layer._moe_kernel_state = kernel_state
+            # Existing updater guard rejects before any registered tensor write.
+            layer._derived_weight_cache_error = (
+                "Online weight updates/repacking are unsupported with the Muse Spark "
+                "MoE kernels. Restart the model and recapture CUDA graphs, or set "
+                "SGLANG_MUSE_SPARK_MOE_KERNELS=0 before loading to use Marlin updates."
+            )
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
