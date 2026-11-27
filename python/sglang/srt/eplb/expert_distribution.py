@@ -39,6 +39,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.environ import envs
+from sglang.srt.eplb.eplb_map_record_fused import eplb_map_and_record_fused
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_EXPERT_DISPATCH,
@@ -615,8 +616,16 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
-    # can optimize (e.g. fuse / compile)
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+        # One histogram kernel instead of the masked scatter below; None where Triton cannot run it.
+        # The [N, 1] view pins its TOP_K constexpr, so every top-k shares one compiled kernel.
+        if (
+            eplb_map_and_record_fused(
+                topk_ids.reshape(-1, 1), None, self._data[layer_idx], None
+            )
+            is not None
+        ):
+            return
         topk_ids = topk_ids.flatten()
         mask = (topk_ids >= 0) & (
             topk_ids < self._expert_location_metadata.num_physical_experts

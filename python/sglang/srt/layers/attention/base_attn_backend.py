@@ -96,6 +96,14 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def get_fused_fp8_kv_write_buffers(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return an FP8 pool's token-major K/V buffers and physical slots for a
+        fused writer that casts K, V and the query with ``Tensor.to``, so
+        attention takes that FP8 query as is."""
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

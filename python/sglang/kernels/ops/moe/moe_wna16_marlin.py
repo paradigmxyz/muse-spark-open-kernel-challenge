@@ -4,7 +4,14 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    get_activation_cuda_cflags,
+    get_jit_cuda_arch,
+    is_hip_runtime,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 if TYPE_CHECKING:
@@ -208,4 +215,86 @@ def moe_wna16_marlin_gemm(
         is_zp_float,
     )
 
+    return c
+
+
+# Constants matching device::marlin_moe:: in moe_nvfp4_large_m.cuh.
+_LARGE_M_TILE_N = 256
+_LARGE_M_STAGE_K = 64
+_LARGE_M_MAX_EXPERTS = 255
+
+
+def moe_nvfp4_large_m_supported(
+    *, dtype: torch.dtype, num_experts: int, size_n: int, size_k: int
+) -> bool:
+    """Whether ``moe_nvfp4_large_m_gemm`` takes a GEMM of these sizes on the current device."""
+    arch = get_jit_cuda_arch()
+    return (
+        not is_hip_runtime()
+        and (arch.major, arch.minor) == (9, 0)
+        and dtype == torch.bfloat16
+        and num_experts <= _LARGE_M_MAX_EXPERTS
+        and size_n % _LARGE_M_TILE_N == 0
+        and size_k % _LARGE_M_STAGE_K == 0
+    )
+
+
+@cache_once
+def _jit_moe_nvfp4_large_m_module() -> Module:
+    return load_jit(
+        "moe_nvfp4_large_m",
+        cuda_files=["gemm/marlin_moe/moe_nvfp4_large_m.cuh"],
+        cuda_wrappers=[("moe_nvfp4_large_m_gemm", "moe_nvfp4_large_m_gemm")],
+        # The fused SiLU must compile as in silu_and_mul's module to round the same way; the GEMM, dequantization
+        # and rounding are inline PTX and bf16 intrinsics, which these flags do not change.
+        extra_cuda_cflags=[
+            "-O3",
+            "-DNDEBUG",
+            "-DCUTE_USE_PACKED_TUPLE=1",
+            "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
+            *get_activation_cuda_cflags(),
+        ],
+        extra_dependencies=["cutlass"],
+    )
+
+
+@debug_kernel_api
+def moe_nvfp4_large_m_gemm(
+    a: torch.Tensor,
+    c: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_scales: torch.Tensor,
+    global_scale: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    moe_block_size: int,
+    top_k: int,
+    *,
+    apply_silu_and_mul: bool = False,
+) -> torch.Tensor:
+    """NVFP4 expert GEMM for many routes per expert, on Marlin-packed weights.
+
+    Writes the routed rows of ``c`` ([a.shape[0] * top_k, size_n]) like
+    ``moe_wna16_marlin_gemm`` without bias or top-k weighting, and differs from
+    it only in the order of the FP32 accumulation. Block expert IDs must ascend
+    within the padded token count, with any -1 blocks first. Takes the GEMMs
+    that ``moe_nvfp4_large_m_supported`` accepts.
+
+    With ``apply_silu_and_mul``, ``c`` is [a.shape[0] * top_k, size_n // 2] and
+    receives exactly what ``silu_and_mul`` makes of the product's routed rows.
+    """
+    _jit_moe_nvfp4_large_m_module().moe_nvfp4_large_m_gemm(
+        a,
+        c,
+        b_q_weight,
+        b_scales,
+        global_scale,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        moe_block_size,
+        top_k,
+        apply_silu_and_mul,
+    )
     return c

@@ -80,6 +80,11 @@ def _tensor(x):
     )
 
 
+def sp_collective_gemm_supported(device: torch.device) -> bool:
+    """Whether the kernels here can run on ``device``; they are built for SM100-family GPUs."""
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
 def _check_inputs(x, weight, group):
     if (
         not x.is_cuda
@@ -96,7 +101,7 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    if not sp_collective_gemm_supported(x.device):
         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):

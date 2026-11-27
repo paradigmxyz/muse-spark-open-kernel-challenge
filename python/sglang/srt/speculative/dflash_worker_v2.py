@@ -540,6 +540,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
+        # A target that shards the prefill sequence projects each shard itself.
+        # Not with mixed chunks: the runner turns a mixed batch into an extend that this worker still sees as mixed.
+        if hasattr(target_model, "set_dflash_context_projector") and not get_schedule().enable_mixed_chunk:
+            target_model.set_dflash_context_projector(
+                self.draft_model.project_target_hidden
+            )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
@@ -1827,8 +1833,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        `projected` marks a `target_hidden` the target model already passed
+        through `project_target_hidden`.
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1926,7 +1936,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                target_hidden
+                if projected
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2404,12 +2418,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            projects_context = getattr(
+                self.target_worker.model_runner.model, "projects_dflash_context", None
+            )
             # The draft KV goes to the slots the target prefill just wrote.
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=logits_output.hidden_states,
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=projects_context is not None
+                and projects_context(batch.forward_mode),
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.

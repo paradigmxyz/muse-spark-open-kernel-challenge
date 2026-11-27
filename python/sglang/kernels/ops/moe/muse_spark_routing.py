@@ -734,10 +734,13 @@ class FusedMuseSparkRouting(BaseFusedOp):
     def set_num_valid_tokens(self, num_valid_tokens: Optional[torch.Tensor]) -> None:
         """Set the device-scalar real token count for padded-row masking.
 
-        Pass ``forward_batch.num_token_non_padded`` (the local per-rank
+        Pass ``forward_batch.moe_num_token_non_padded()`` (the local per-rank
         non-padded count). ``None`` disables masking (all rows treated real).
         """
-        self.num_valid_tokens = num_valid_tokens
+        # The JIT kernel takes a 1-element vector; an eager batch holds a 0-dim scalar.
+        self.num_valid_tokens = (
+            None if num_valid_tokens is None else num_valid_tokens.reshape(1)
+        )
 
     def backend_eligible(
         self,

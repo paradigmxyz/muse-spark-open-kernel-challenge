@@ -143,6 +143,20 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(partial: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum the per-rank ``[M, h]`` partials over the TP group and return
+    this rank's ``[M_pad/tp, h]`` shard; the padding rows are zeros."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    num_tokens = partial.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        partial = torch.nn.functional.pad(partial, (0, 0, 0, padded - num_tokens))
+    output = partial.new_empty((padded // tp_size, *partial.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, partial.contiguous())
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -184,17 +198,24 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
+def _sp_fused_impl(linear) -> Optional[str]:
+    """"cutlass", "torch", or None for a GEMM next to an NCCL collective.
+
+    Torch symmetric memory is the default; a model overrides it per linear.
+    """
+    default = "torch" if _HAS_TORCH_SYMM_MEM_FUSED else None
+    return getattr(linear, "_sp_fused_impl", default)
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS where it runs and no fused path elsewhere; other
+    models keep the Torch symmetric-memory path. Both require an unquantized,
+    bias-free bf16/fp16 linear. The decision depends only on static layer
+    properties and is identical across TP ranks.
     """
-    if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
-    ):
+    if _sp_fused_impl(linear) is None or linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -215,7 +236,7 @@ def column_parallel_g_matmul(
     """
     num_tokens = sp_num_tokens()
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if _sp_fused_impl(linear) == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
             )
@@ -257,7 +278,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if _sp_fused_impl(linear) == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
             )
@@ -279,7 +300,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

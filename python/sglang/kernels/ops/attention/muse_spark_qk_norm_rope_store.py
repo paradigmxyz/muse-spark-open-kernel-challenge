@@ -28,6 +28,27 @@ FP8_E4M3_MAX = 448.0
 
 
 @triton.jit
+def _torch_e4m3fn_bits(x):
+    """E4M3 byte of fp32 ``x``, rounded as c10's ``fp8e4m3fn_from_fp32_value``:
+    nearest-even, saturating at the largest finite code.
+
+    Every NaN encodes as 0x7F, whatever its sign.
+    """
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = bits & 0x80000000
+    mag = bits ^ sign
+    # Below 2**-6 the code is subnormal: adding 2**14 rounds to its 2**-9 step.
+    small = (mag.to(tl.float32, bitcast=True) + 16384.0).to(tl.uint32, bitcast=True)
+    small = small - (141 << 23)
+    normal = (mag - (120 << 23) + 0x7FFFF + ((mag >> 20) & 1)) >> 20
+    code = tl.where(mag < (121 << 23), small, normal)
+    # 0x7F is NaN: a finite value that rounds to it, or reaches 480, saturates.
+    code = tl.where((mag >= (1087 << 20)) | (code == 0x7F), 0x7E, code)
+    code = tl.where(mag > 0x7F800000, 0x7F, code | (sign >> 24))
+    return code.to(tl.uint8)
+
+
+@triton.jit
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -49,6 +70,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    TORCH_FP8_CAST: tl.constexpr,  # Q_OUT and the caches are uint8 E4M3 bytes
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -106,8 +128,13 @@ def _qk_rms_norm_fwd_kernel(
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
+        if FP8_KV_STORE and not TORCH_FP8_CAST:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+    k_out = x
+    if TORCH_FP8_CAST:
+        # The caches and q take E4M3 bytes; K_OUT keeps the QKV dtype.
+        x = _torch_e4m3fn_bits(x)
+    if HAS_KV_STORE:
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -123,7 +150,7 @@ def _qk_rms_norm_fwd_kernel(
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    tl.store(K_OUT + k_dst[:, None] + cols[None, :], k_out, mask=mask & is_k[:, None])
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:
@@ -177,6 +204,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
@@ -184,6 +212,11 @@ class FusedQKNorm(BaseFusedOp):
         An FP8 cache also returns FP8 q, matching the TRT-LLM quantization the
         attention backend would otherwise do in its own kernel. Cache scales
         must be unity.
+
+        ``torch_fp8_cast`` encodes an FP8 cache and q as
+        ``Tensor.to(torch.float8_e4m3fn)`` does instead, so the store can stand
+        in for a pool writer and a query cast that use it; the Triton kernel
+        writes every NaN as 0x7F.
         """
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -196,11 +229,11 @@ class FusedQKNorm(BaseFusedOp):
         if positions is not None:
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
-            self._store_kv(qkv, normed, kv_store)
+            self._store_kv(qkv, normed, kv_store, torch_fp8_cast)
         return normed[0], normed[1]
 
-    def _store_kv(self, qkv, normed: list, kv_store) -> None:
-        """Reference KV-cache write; an FP8 pool saturates as the kernel does.
+    def _store_kv(self, qkv, normed: list, kv_store, torch_fp8_cast: bool) -> None:
+        """Reference KV-cache write; an FP8 pool saturates as the kernel does, unless ``torch_fp8_cast``.
 
         Rewrites ``normed[0]`` to FP8 for an FP8 pool, as the kernel does.
         """
@@ -213,7 +246,7 @@ class FusedQKNorm(BaseFusedOp):
         fp8 = k_cache.dtype == torch.float8_e4m3fn
 
         def cast(value):
-            if fp8:
+            if fp8 and not torch_fp8_cast:
                 value = value.float().clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
             return value.to(k_cache.dtype)
 
@@ -233,6 +266,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -240,7 +274,9 @@ class FusedQKNorm(BaseFusedOp):
         which is where the remaining CPU work for this op is.
         """
         if qkv.dtype not in (torch.bfloat16, torch.float16):
-            return self.forward_native(qkv, positions, cos_sin_cache, kv_store)
+            return self.forward_native(
+                qkv, positions, cos_sin_cache, kv_store, torch_fp8_cast
+            )
 
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -253,7 +289,7 @@ class FusedQKNorm(BaseFusedOp):
         if positions is not None:
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
-            self._store_kv(qkv, normed, kv_store)
+            self._store_kv(qkv, normed, kv_store, torch_fp8_cast)
         return normed[0], normed[1]
 
     def _rope_native(self, normed, positions, cos_sin_cache):
@@ -276,17 +312,22 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
         if backend is KernelBackend.HELION:
-            return self._helion_eligible(qkv, positions, cos_sin_cache, kv_store)
+            # Helion has no FP8 store, so it cannot round as torch does.
+            return not torch_fp8_cast and self._helion_eligible(
+                qkv, positions, cos_sin_cache, kv_store
+            )
         if backend is not KernelBackend.TRITON:
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
             return False
         if kv_store is not None and not (
             kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn)
+            and (not torch_fp8_cast or qkv.dtype == torch.bfloat16)
             and kv_store[0].dim() == 2
             and kv_store[0].shape[1] == self._num_kv_heads * self._head_dim
             and kv_store[1].shape == kv_store[0].shape
@@ -306,8 +347,11 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(
+            qkv, positions, cos_sin_cache, kv_store, torch_fp8_cast
+        )
 
     def _forward_triton(
         self,
@@ -315,12 +359,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        torch_cast = fp8_kv and torch_fp8_cast
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
@@ -342,9 +388,11 @@ class FusedQKNorm(BaseFusedOp):
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
+            if torch_cast:
+                k_cache, v_cache = k_cache.view(torch.uint8), v_cache.view(torch.uint8)
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
-            q_out,
+            q_out.view(torch.uint8) if torch_cast else q_out,
             k_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
@@ -363,6 +411,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            TORCH_FP8_CAST=torch_cast,
             num_warps=num_warps,
             **pdl,
         )
@@ -402,6 +451,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        torch_fp8_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
 
