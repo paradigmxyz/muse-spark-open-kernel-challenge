@@ -12,9 +12,11 @@ class SchedulerFlushWrapper:
         flush_cache: Callable[[], bool],
         is_fully_idle: Callable[[], bool],
         send_output: Callable[[FlushCacheReqOutput, FlushCacheReqInput], None],
+        agree: Callable[[bool, bool], Tuple[bool, bool]] = lambda idle, late: (idle, late),
     ) -> None:
         self._flush_cache = flush_cache
         self._is_fully_idle = is_fully_idle
+        self._agree = agree
         # Answers a deferred flush through the scheduler's control-reply path.
         self._send_output = send_output
         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
@@ -30,7 +32,7 @@ class SchedulerFlushWrapper:
         if timeout_s <= 0.0:
             return FlushCacheReqOutput(success=self._flush_cache())
 
-        if self._is_fully_idle():
+        if self._agree(self._is_fully_idle(), False)[0]:
             return FlushCacheReqOutput(success=self._flush_cache())
 
         self._pending = (recv_req, time.monotonic() + timeout_s)
@@ -41,14 +43,15 @@ class SchedulerFlushWrapper:
             return
 
         pending_req, deadline = self._pending
+        idle, timed_out = self._agree(self._is_fully_idle(), time.monotonic() >= deadline)
 
-        if self._is_fully_idle():
+        if idle:
             success = self._flush_cache()
             self._pending = None
             self._send_output(FlushCacheReqOutput(success=success), pending_req)
             return
 
-        if time.monotonic() >= deadline:
+        if timed_out:
             logging.warning(
                 "Deferred flush_cache timed out while waiting for idle state."
             )

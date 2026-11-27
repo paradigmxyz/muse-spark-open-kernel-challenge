@@ -126,10 +126,10 @@ __global__ void __launch_bounds__(kNumThreads)
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
-#pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
     if constexpr (kPrefetchWeights) {
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
         if (channel_wise) {
@@ -178,6 +178,12 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
+
+    if constexpr (!kPrefetchWeights) {
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+    }
     F32Vec alpha_v[kFParts], beta_v[kFParts];
     if constexpr (kGate) {
       if (channel_wise) {

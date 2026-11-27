@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Tuple
 
 import torch
@@ -142,7 +143,14 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_row_stride", "req_to_token_width", "block_size", "mask_token_id"
+    ],
+    do_not_specialize_on_alignment=[
+        "bonus_tokens_ptr", "prefix_lens_ptr", "req_pool_indices_ptr"
+    ],
+)
 def _prepare_dflash_draft_block_contig_kernel(
     bonus_tokens_ptr,
     prefix_lens_ptr,
@@ -248,7 +256,7 @@ def _prepare_dflash_draft_block_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_row_stride", "anchor_stride"])
 def _selector_walk_kernel(
     scores_ptr,
     candidate_ptr,
@@ -257,8 +265,14 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    copy_ids,
+    block_tokens_ptr,
+    anchor_ptr,
+    block_row_stride,
+    anchor_stride,
     slots: tl.constexpr,
     top_k: tl.constexpr,
+    WRITE_BLOCK: tl.constexpr,
 ):
     """One program per request: a slot's K scores stay in registers and the walk is a
     loop, so the slot-to-slot dependency costs nothing instead of one kernel each."""
@@ -266,6 +280,9 @@ def _selector_walk_kernel(
     offsets = tl.arange(0, top_k)
     temperature = tl.load(temperatures_ptr + row)
     greedy = tl.load(greedy_ptr + row) != 0
+    block_row_ptr = block_tokens_ptr + row.to(tl.int64) * block_row_stride
+    if WRITE_BLOCK:
+        tl.store(block_row_ptr, tl.load(anchor_ptr + row.to(tl.int64) * anchor_stride))
     previous = 0
     for slot in range(slots):
         base = (row * slots + slot) * top_k
@@ -280,6 +297,13 @@ def _selector_walk_kernel(
             hit = tl.where(has_nan, is_nan, scores == best)
             index = tl.min(tl.where(hit, offsets, top_k), axis=0)
             probabilities = tl.where(offsets == index, 1.0, 0.0)
+            if copy_ids is not None:
+                # copy_ids codes read by DFlashHistoryLookup: a candidate id within 4.0 of the best score, -1 outside
+                # that margin, -2 everywhere when the best score is under 10.0 (an unconfident slot).
+                ids = tl.load(candidate_ptr + base + offsets).to(tl.int32)
+                allowed = (best - scores <= 4.0) & ~has_nan
+                unconf = (best < 10.0) & ~has_nan
+                tl.store(copy_ids + base + offsets, tl.where(unconf, -2, tl.where(allowed, ids, -1)))
         else:
             scaled = scores / temperature
             exponentials = tl.exp(scaled - tl.max(scaled, axis=0))
@@ -290,7 +314,10 @@ def _selector_walk_kernel(
             )
             index = tl.minimum(index, top_k - 1)
         tl.store(q_ptr + base + offsets, probabilities)
-        tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
+        token = tl.load(candidate_ptr + base + index)
+        tl.store(tokens_ptr + row * slots + slot, token)
+        if WRITE_BLOCK:
+            tl.store(block_row_ptr + 1 + slot, token)
         previous = index
 
 
@@ -301,12 +328,21 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    tokens_out=None,
+    q_out=None,
+    copy_ids=None,
+    block_tokens_out=None,
+    anchor_token_ids=None,
 ):
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    tokens, q_rows = tokens_out, q_out
+    if tokens is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+    if q_rows is None:
+        q_rows = torch.empty(
+            (batch, slots, top_k), dtype=torch.float32, device=scores.device
+        )
+    write_block = block_tokens_out is not None
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -315,11 +351,96 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        copy_ids,
+        block_tokens_out if write_block else tokens,
+        anchor_token_ids if write_block else tokens,
+        block_tokens_out.stride(0) if write_block else 0,
+        anchor_token_ids.stride(0) if write_block else 0,
         slots=slots,
         top_k=top_k,
+        WRITE_BLOCK=write_block,
         num_warps=1,
     )
     return tokens, q_rows
+
+
+def prewarm_selector_kernels(*, slots, top_k, device, copy_ids=None):
+    zeros = partial(torch.zeros, device=device)
+    for write_block in (False, True):
+        selector_walk_triton(
+            candidate_ids=zeros((1, slots, top_k), dtype=torch.int64),
+            scores=zeros((1, slots, top_k, top_k), dtype=torch.float32),
+            uniforms=zeros((1, slots), dtype=torch.float32),
+            temperatures=torch.ones((1,), dtype=torch.float32, device=device),
+            greedy_mask=torch.ones((1,), dtype=torch.bool, device=device),
+            copy_ids=copy_ids,
+            block_tokens_out=(
+                zeros((1, slots + 1), dtype=torch.int64) if write_block else None
+            ),
+            anchor_token_ids=(zeros((1,), dtype=torch.int64) if write_block else None),
+        )
+
+
+@triton.jit
+def _pack_candidate_topk_kernel(
+    vals_ptr,
+    ids_ptr,
+    packed_ptr,
+    VALS_STRIDE0: tl.constexpr,
+    VALS_STRIDE1: tl.constexpr,
+    IDS_STRIDE0: tl.constexpr,
+    IDS_STRIDE1: tl.constexpr,
+    VOCAB_START: tl.constexpr,
+    K: tl.constexpr,
+    STRIDE_COLS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_K)
+    vals = tl.load(
+        vals_ptr + row * VALS_STRIDE0 + cols * VALS_STRIDE1, cols < K, other=0.0
+    ).to(tl.float32)
+    ids = tl.load(
+        ids_ptr + row * IDS_STRIDE0 + cols * IDS_STRIDE1, cols < K, other=0
+    ).to(tl.int32)
+    tl.store(
+        packed_ptr + row * STRIDE_COLS + cols, vals.to(tl.int32, bitcast=True), cols < K
+    )
+    tl.store(packed_ptr + row * STRIDE_COLS + K + cols, ids + VOCAB_START, cols < K)
+
+
+def packed_tp_candidate_gather(
+    vals: torch.Tensor,
+    ids: torch.Tensor,
+    org_vocab_start_index: int,
+    k: int,
+    tp_group,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Every rank's top-k values (as FP32) and global ids in one all-gather, returned
+    as the contiguous rank-major [N, tp * k] rows two tensor_model_parallel_all_gather
+    calls would give, so the global top-k that follows sees the same layout."""
+    n = vals.shape[0]
+    tp_size = int(tp_group.world_size)
+    packed = torch.empty((n, 2 * k), dtype=torch.int32, device=vals.device)
+    gathered = torch.empty((tp_size, n, 2 * k), dtype=torch.int32, device=vals.device)
+    _pack_candidate_topk_kernel[(n,)](
+        vals,
+        ids,
+        packed,
+        *vals.stride(),
+        *ids.stride(),
+        int(org_vocab_start_index),
+        k,
+        2 * k,
+        triton.next_power_of_2(k),
+        num_warps=1,
+    )
+    tp_group.all_gather_into_tensor(gathered.view(-1, 2 * k), packed)
+    rows = torch.empty((2, n, tp_size * k), dtype=torch.int32, device=vals.device)
+    rows.view(2, n, tp_size, k).copy_(
+        gathered.view(tp_size, n, 2, k).permute(2, 1, 0, 3)
+    )
+    return rows[0].view(torch.float32), rows[1]
 
 
 @triton.jit

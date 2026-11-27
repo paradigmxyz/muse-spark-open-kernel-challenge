@@ -611,11 +611,7 @@ def _fused_moe_kernel_sequence(
 
     if no_combine:
         assert not inplace
-        out_hidden_states = torch.empty(
-            (num_tokens, topk, w2.shape[1]),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
+        out_hidden_states = None
     elif inplace:
         out_hidden_states = hidden_states
     elif defer_sum:
@@ -869,12 +865,25 @@ def _fused_moe_kernel_sequence(
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
-    del intermediate_cache1
+    # gemm1_out may alias intermediate_cache1: drop both names so it is freed before the GEMM2 outputs exist.
+    del intermediate_cache1, gemm1_out
 
-    intermediate_cache3 = torch.empty(
-        (num_tokens, topk, w2.shape[1]),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
+    # Under no_combine GEMM2 writes straight into out_hidden_states (_use_intermediate below is False), so
+    # intermediate_cache3 is only needed when an after_down hook reads it.
+    if no_combine:
+        out_hidden_states = torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+    intermediate_cache3 = (
+        None
+        if no_combine and not (hooks and hooks.after_down)
+        else torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
     )
 
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
@@ -958,6 +967,8 @@ def _fused_moe_kernel_sequence(
         # Keep routing multiplication inside GEMM2, including its BF16 output
         # rounding. The consumer owns the FP32 sum and routed scaling.
         return intermediate_cache3
+    if no_combine:
+        return out_hidden_states
 
     return moe_combine_topk(
         intermediate_cache3=intermediate_cache3,

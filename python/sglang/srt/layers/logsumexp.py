@@ -296,3 +296,12 @@ def row_logsumexp_topk(
         num_warps=8,
     )
     return out_max, out_log_sum, top_vals, top_idx
+
+
+def prewarm_row_logsumexp(num_cols: int, device: torch.device) -> None:
+    """Build the input-logprob kernels for every top-k at start-up (k is a tl.constexpr: a new top-k would compile
+    inside a request); the probe matches the logits processor's fp32 rows."""
+    x = torch.zeros((1, num_cols), dtype=torch.float32, device=device)
+    row_logsumexp(x)
+    for k in range(1, min(FUSED_TOPK_MAX_K, num_cols) + 1):
+        row_logsumexp_topk(x, k)

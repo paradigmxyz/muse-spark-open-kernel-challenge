@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import functools
 import math
 from typing import Optional, Tuple, Union
 
@@ -17,9 +18,108 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+if _is_cuda:
+    import triton
+    import triton.language as tl
+    @triton.jit(do_not_specialize=["num_rows"])
+    def _rms_norm_kernel(
+        x_ptr,
+        weight_ptr,
+        out_ptr,
+        num_rows,
+        eps,
+        HIDDEN: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        ROWS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        INPUT_SCALE: tl.constexpr,
+        ROUND_SCALED: tl.constexpr,
+    ):
+        rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        cols = tl.arange(0, BLOCK_H)
+        col_mask = cols < HIDDEN
+        mask = (rows < num_rows)[:, None] & col_mask[None, :]
+        offsets = rows.to(tl.int64)[:, None] * HIDDEN + cols[None, :]
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            weight = tl.load(weight_ptr + cols, mask=col_mask, other=0.0)
+            weight = weight.to(tl.float32)[None, :]
+            if INPUT_SCALE:
+                x = weight * x
+                if ROUND_SCALED:
+                    x = x.to(x_ptr.dtype.element_ty).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HIDDEN + eps)
+        y = x * rstd[:, None]
+        if HAS_WEIGHT and not INPUT_SCALE:
+            y = y * weight
+        tl.store(out_ptr + offsets, y.to(out_ptr.dtype.element_ty), mask=mask)
+_TRITON_RMS_NORM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_RMS_NORM_MAX_WARPS = 16
+_TRITON_RMS_NORM_MAX_HIDDEN = _RMS_NORM_MAX_WARPS * 32 * 32
+
+
+def _can_use_triton_rms_norm(
+    x: torch.Tensor, weight: Optional[torch.Tensor], hidden_size: int
+) -> bool:
+    if (
+        not _is_cuda
+        or torch.compiler.is_compiling()
+        or not x.is_cuda
+        or x.dtype not in _TRITON_RMS_NORM_DTYPES
+        or x.shape[-1] != hidden_size
+        or hidden_size > _TRITON_RMS_NORM_MAX_HIDDEN
+        or not x.is_contiguous()
+        or x.data_ptr() % 16
+    ):
+        return False
+    return weight is None or (
+        weight.dtype in _TRITON_RMS_NORM_DTYPES
+        and (weight.dtype == x.dtype or x.dtype == torch.float32)
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _rms_norm_launch_config(hidden_size: int) -> Tuple[int, int, int]:
+    block_h = triton.next_power_of_2(hidden_size)
+    rows = max(1, 1024 // block_h)
+    num_warps = min(_RMS_NORM_MAX_WARPS, max(1, block_h * rows // 512))
+    return block_h, rows, num_warps
+
+
+def _triton_rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    *,
+    input_scale: bool,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    out = torch.empty_like(x) if out is None else out
+    hidden_size = x.shape[-1]
+    num_rows = x.numel() // hidden_size
+    block_h, rows, num_warps = _rms_norm_launch_config(hidden_size)
+    _rms_norm_kernel[(triton.cdiv(num_rows, rows),)](
+        x,
+        x if weight is None else weight,
+        out,
+        num_rows,
+        eps,
+        HIDDEN=hidden_size,
+        BLOCK_H=block_h,
+        ROWS=rows,
+        HAS_WEIGHT=weight is not None,
+        INPUT_SCALE=input_scale,
+        ROUND_SCALED=weight is not None and weight.dtype == x.dtype != torch.float32,
+        enable_fp_fusion=input_scale or weight is None or weight.dtype == x.dtype,
+        num_warps=num_warps,
+    )
+    return out
 
 
 class GainCenterType(enum.Enum):
@@ -102,6 +202,8 @@ class MuseSpark1xRMSNorm(nn.Module):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if _can_use_triton_rms_norm(x, weight, self.hidden_size):
+            return _triton_rms_norm(x, weight, self.eps, input_scale=False)
         if (
             _is_cpu
             and x.dtype in (torch.bfloat16, torch.float16)
@@ -123,6 +225,8 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if _can_use_triton_rms_norm(x, weight, self.hidden_size):
+            return _triton_rms_norm(x, weight, self.eps, input_scale=True)
         if weight is not None:
             x = weight * x
         if _is_cpu and x.dtype in (torch.bfloat16, torch.float16):

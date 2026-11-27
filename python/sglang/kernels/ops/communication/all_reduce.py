@@ -213,7 +213,10 @@ def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("all_reduce", f"AllReduceKernel<{args}>::run"),
+            ("reduce_scatter", f"AllReduceKernel<{args}>::reduce_scatter"),
+        ],
     )
 
 
@@ -233,6 +236,19 @@ def custom_all_reduce(
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+@debug_kernel_api
+def custom_reduce_scatter(
+    comm: Communicator,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    graph_params: torch.Tensor | None = None,
+    use_multicast: bool = False,
+) -> None:
+    module = get_all_reduce_module(input.dtype, comm.world_size)
+    module.reduce_scatter(comm, input, output, graph_params, use_multicast)
 
 
 @cache_once

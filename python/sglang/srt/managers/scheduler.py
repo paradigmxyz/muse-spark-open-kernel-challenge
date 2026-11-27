@@ -302,7 +302,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
@@ -1340,6 +1340,7 @@ class Scheduler(
         self.flush_wrapper = SchedulerFlushWrapper(
             flush_cache=self.flush_cache,
             is_fully_idle=self.is_fully_idle,
+            agree=self._flush_agree,
             send_output=self.send_control_output,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
@@ -2110,6 +2111,13 @@ class Scheduler(
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
+                if batch.riders is not None:
+                    riders, batch.riders = batch.riders, None
+                    rider_result = self.run_batch(riders)
+                    batch_result.riders = (riders.copy(), rider_result)
+                    batch.merge_batch(riders)
+                    self._apply_war_barrier()
+                    del riders, rider_result
             else:
                 batch_result = None
                 self._sched_idled = True
@@ -3989,7 +3997,13 @@ class Scheduler(
             new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
             need_mlp_sync = new_batch is None
 
-        if new_batch is not None:
+        if new_batch is not None and self._can_ride(new_batch, running_batch):
+            ret = self.update_running_batch(running_batch)
+            if ret is None or ret.is_empty():
+                ret = new_batch
+            else:
+                ret.riders = new_batch
+        elif new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
         else:
@@ -4024,6 +4038,38 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _can_ride(self, new_batch: ScheduleBatch, running: ScheduleBatch) -> bool:
+        """Admit whole prompts that fit the verify forward and preserve its router."""
+        rows = min(
+            getattr(self.model_worker, "rider_rows", 0),
+            self.chunked_prefill_size or 0,
+        )
+        if rows <= 0:
+            return False
+        verify_rows = get_spec().speculative_num_draft_tokens * running.batch_size()
+        return (
+            self.enable_overlap
+            and not self.require_mlp_sync
+            and not self.enable_lora
+            and not self.enable_hisparse
+            and self.dllm_config is None
+            and get_parallel().pp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and self.chunked_req is None
+            and new_batch.chunked_req is None
+            and new_batch.forward_mode == ForwardMode.EXTEND
+            and not new_batch.return_logprob
+            and not new_batch.has_grammar
+            and not new_batch.is_prefill_only
+            and new_batch.hicache_consumer_index < 0
+            and new_batch.input_embeds is None
+            and new_batch.replace_embeds is None
+            and not any(new_batch.multimodal_inputs or ())
+            and verify_rows >= self.model_worker.rider_min_rows
+            and not running.is_prefill_only
+            and new_batch.extend_num_tokens + verify_rows <= rows
+        )
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
@@ -4447,7 +4493,10 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch, queued_result = self.result_queue[0]
+        queued_reqs = set(queued_batch.reqs)
+        if riders := getattr(queued_result, "riders", None):
+            queued_reqs.update(riders[0].reqs)
         return [
             req
             for req in batch.reqs
@@ -4566,6 +4615,9 @@ class Scheduler(
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
         self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
 
+    _SCHEDULE_BATCH_FIELD_NAMES = tuple(
+        f.name for f in dataclasses.fields(ScheduleBatch)
+    )
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
         """Make SB transactional across one forward (overlap and non-overlap).
@@ -4587,7 +4639,7 @@ class Scheduler(
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
         sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
+            {name: getattr(batch, name) for name in self._SCHEDULE_BATCH_FIELD_NAMES}
             if snapshot_v2_full
             else None
         )
@@ -5116,6 +5168,9 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+        if riders := getattr(result, "riders", None):
+            result.riders = None
+            self.process_batch_result(*riders)
 
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
@@ -5515,9 +5570,18 @@ class Scheduler(
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
 
+    def _flush_agree(self, idle: bool, late: bool = False) -> Tuple[bool, bool]:
+        """Idle only if idle on every TP rank, timed out if timed out on any: a flush that some ranks take and others
+        refuse leaves different caches (and the placement exchange) on different ranks."""
+        group = get_parallel().tp_group
+        if group.world_size == 1 or get_parallel().attn_dp_enabled:
+            return idle, late
+        flags = torch.tensor([int(idle), -int(late)], dtype=torch.int32)
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+        return bool(flags[0]), bool(flags[1])
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-        if self.is_fully_idle(ignore_waiting=self._engine_paused):
+        if self._flush_agree(self.is_fully_idle(ignore_waiting=self._engine_paused))[0]:
             self.cur_batch_for_debug = None
             self.last_batch = None
             self.tree_cache.reset()
@@ -5529,6 +5593,9 @@ class Scheduler(
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
+            model = getattr(getattr(self.tp_worker, "model_runner", None), "model", None)
+            if hasattr(model, "on_flush_cache"):
+                model.on_flush_cache()
 
             if empty_cache:
                 current_platform.empty_cache()

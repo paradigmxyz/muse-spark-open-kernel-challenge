@@ -42,7 +42,24 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        sm90 = torch.cuda.get_device_capability(getattr(comm, "device", None))[0] == 9
+        comm.reserve_push_capacity(
+            MAX_TOKENS * n * 2 // (comm.world_size if sm90 else 1)
+        )
+
+
+def bf16_projection(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    prev = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        x = x.contiguous()
+        if out is not None:
+            return torch.mm(x, weight.t(), out=out)
+        return torch.nn.functional.linear(x, weight)
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev
 
 
 def gemm_local(
@@ -53,6 +70,8 @@ def gemm_local(
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9:
+        return bf16_projection(x.contiguous(), w_slice)
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
 
 
@@ -63,9 +82,10 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    signed_zero: bool = True,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
     local = gemm_local(comm, x, weight)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
-    return all_gather(comm, local, out, b, c)
+    return all_gather(comm, local, out, b, c, signed_zero)

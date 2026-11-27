@@ -2499,6 +2499,43 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if model_info["is_generation"]:
+                warmups = [([0], 2, 0), ([0], 2, 1.0)]
+                if server_args.enable_layernorm_sp:
+                    tm = _global_state.tokenizer_manager
+                    limit = min(
+                        tm.context_len - tm.num_reserved_tokens, tm.max_req_input_len
+                    )
+                    # Warm a full local sequence-parallel shard before ready.
+                    num_tokens = min(512 * server_args.tp_size, limit - 1)
+                    warmups.append(([0] * num_tokens, 1, 0))
+                for ids, new_tokens, temp in warmups:
+                    params = {"max_new_tokens": new_tokens, "temperature": temp}
+                    res = requests.post(
+                        url + "/generate",
+                        json={"input_ids": ids, "sampling_params": params},
+                        headers=headers,
+                        timeout=600,
+                        verify=ssl_verify,
+                    )
+                    if res.status_code != 200:
+                        break
+                assert res.status_code == 200, f"{res.text}"
+            admin_key = get_serving().admin_api_key or get_serving().api_key
+            flush_headers = (
+                {"Authorization": f"Bearer {admin_key}"} if admin_key else headers
+            )
+            for _ in range(150):
+                res = requests.post(
+                    url + "/flush_cache",
+                    headers=flush_headers,
+                    timeout=600,
+                    verify=ssl_verify,
+                )
+                if res.status_code == 200:
+                    break
+                time.sleep(0.2)
+            assert res.status_code == 200, f"{res.text}"
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

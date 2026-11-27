@@ -318,7 +318,7 @@ def fused_moe_kernel_gptq_awq(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,
@@ -382,6 +382,7 @@ def fused_moe_kernel(
     FUSE_SWIGLU: tl.constexpr = False,
     USE_GDC: tl.constexpr = False,
     GDC_EARLY: tl.constexpr = False,
+    A_SORTED: tl.constexpr = False,
     A_OUTPUT_SLICES: tl.constexpr = 1,
     A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
     A_OUTPUT_SLICE_K: tl.constexpr = 0,
@@ -488,11 +489,12 @@ def fused_moe_kernel(
         offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     if a_desc is not None:
-        assert use_fp8_w8a8 and group_n > 0 and group_k > 0
+        assert A_SORTED or (use_fp8_w8a8 and group_n > 0 and group_k > 0)
         start_offs_m = pid_m * BLOCK_SIZE_M
     else:
         a_ptrs = a_ptr + (
-            offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+            (offs_token_id if A_SORTED else offs_token // top_k)[:, None] * stride_am
+            + offs_k[None, :] * stride_ak
         )
         if A_OUTPUT_SLICES == 2:
             a_ptrs += output_slice * A_OUTPUT_SLICE_K * stride_ak
@@ -608,7 +610,9 @@ def fused_moe_kernel(
                 else:
                     accumulator += tl.dot(a, b)
         else:
-            accumulator += tl.dot(a, b)
+            if swap_ab:
+                a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
+            accumulator = tl.dot(a, b, acc=accumulator)
         # Advance the ptrs to the next K block.
         if a_desc is None:
             a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -840,6 +844,7 @@ def invoke_fused_moe_kernel(
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
+    a_sorted: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -883,8 +888,10 @@ def invoke_fused_moe_kernel(
         assert not (fuse_add_to_output or mask_output or fuse_sum_all_reduce)
         assert not lora_preserve_base
         assert compute_type == tl.bfloat16
+        assert _is_cuda
 
-    if use_fp8_w8a8:
+    # Hopper BF16 swap_ab.
+    if use_fp8_w8a8 or (compute_type == tl.bfloat16 and a_output_slices == 1 and bias is None and not (use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16 or fuse_add_to_output or mask_output or fuse_sum_all_reduce)):
         swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
     else:
         swap_ab = False
@@ -1098,6 +1105,7 @@ def invoke_fused_moe_kernel(
             c_sorted=c_sorted,
             swap_ab=swap_ab,
             FUSE_ADD_TO_OUTPUT=fuse_add_to_output,
+            A_SORTED=a_sorted,
             A_OUTPUT_SLICES=a_output_slices,
             A_OUTPUT_SLICE_WIDTH=a_output_slice_width,
             A_OUTPUT_SLICE_K=a_output_slice_k,

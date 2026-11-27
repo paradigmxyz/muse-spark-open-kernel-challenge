@@ -1147,6 +1147,13 @@ class GroupCoordinator:
             self._reduce_scatter_tensor(output, input)
         elif self._maybe_aiter_reduce_scatter(output, input):
             return
+        elif (
+            not is_hip()
+            and not torch.compiler.is_compiling()
+            and hasattr(self.ca_comm, "should_custom_rs")
+            and self.ca_comm.should_custom_rs(input)
+        ):
+            self.ca_comm.reduce_scatter(output, input)
         else:
             reg_reduce_scatter_tensor(output, input, group_name=self.unique_name)
 

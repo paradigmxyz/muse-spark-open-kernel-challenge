@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+MAX_TOKENS = 1024
 _VEC = 8
 
 
@@ -45,6 +45,11 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def sliced_projection_arch(device: Optional[torch.device] = None) -> bool:
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or capability[0] == 9
 
 
 def gemm_ag_supported(
@@ -72,12 +77,12 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and sliced_projection_arch(x.device)
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * n * 2 <= comm.max_push_size * comm.world_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )
@@ -89,9 +94,10 @@ def all_gather(
     out: torch.Tensor,
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
+    signed_zero: bool = True,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
-        comm.obj, local.contiguous(), b, c, out
+        comm.obj, local.contiguous(), b, c, out, signed_zero
     )
     return out

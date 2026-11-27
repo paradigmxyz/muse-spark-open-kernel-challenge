@@ -264,6 +264,10 @@ class GraphSlot:
 
     def reset_padding(self, raw_n: int, padded_n: int) -> None:
         """Reset the padded tail according to ``padding_policy``."""
+        if (reset := self.padding_tail(raw_n, padded_n)) is not None:
+            reset[0].fill_(reset[1])
+
+    def padding_tail(self, raw_n: int, padded_n: int) -> Optional[tuple]:
         if self.buffer is None or raw_n >= padded_n:
             return
         if self.padding_policy in (
@@ -292,9 +296,8 @@ class GraphSlot:
                 raise RuntimeError(
                     f"GraphSlot {self.name!r}: FILL_SENTINEL requires pad_value"
                 )
-            tail.fill_(self.pad_value)
-        elif self.padding_policy == PaddingPolicy.ZERO:
-            tail.zero_()
+            return tail, self.pad_value
+        return tail, 0
 
 
 class CudaGraphBufferRegistry:
@@ -457,12 +460,26 @@ class CudaGraphBufferRegistry:
             or raw_bs < padded_bs
             or raw_num_tokens < padded_num_tokens
         ):
+            zero_groups: Dict[Tuple[Any, ...], List[torch.Tensor]] = {}
             for slot in self._slots.values():
                 if not slot.enabled or slot.buffer is None or slot.name in skip_slots:
                     continue
                 raw_n = slot._raw_n(raw_bs, raw_num_tokens)
                 padded_n = slot._padded_n(padded_bs, padded_num_tokens)
-                slot.reset_padding(raw_n, padded_n)
+                if (reset := slot.padding_tail(raw_n, padded_n)) is None:
+                    continue
+                tail, val = reset
+                if val == 0:
+                    zero_groups.setdefault(
+                        (tail.device, tail.dtype, tail.is_contiguous()), []
+                    ).append(tail)
+                else:
+                    tail.fill_(val)
+            for tails in zero_groups.values():
+                if len(tails) > 1:
+                    torch._foreach_zero_(tails)
+                else:
+                    tails[0].zero_()
 
         # Phase 2: collect (dst, src) pairs and dispatch a grouped copy.
         gpu_dsts: List[torch.Tensor] = []

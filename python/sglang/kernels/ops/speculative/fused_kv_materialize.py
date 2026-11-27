@@ -23,7 +23,10 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["total_ctx"],
+    do_not_specialize_on_alignment=["cache_loc_ptr", "positions_ptr", "commit_lens_ptr"],
+)
 def _fused_norm_rope_kernel_stacked(
     kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
     k_norm_weight_ptr,  # [n_layers, head_dim]
@@ -43,6 +46,12 @@ def _fused_norm_rope_kernel_stacked(
     v_out_stride_ctx,
     v_out_stride_head,
     total_ctx,
+    cache_meta_ptr,
+    cache_loc_ptr,
+    commit_lens_ptr,
+    DIRECT: tl.constexpr,
+    PREFIX_VALID: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
     n_layers: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
@@ -57,6 +66,13 @@ def _fused_norm_rope_kernel_stacked(
     layer_id = tl.program_id(2)
     if ctx_id >= total_ctx or layer_id >= n_layers:
         return
+    if DIRECT and PREFIX_VALID:
+        # commit_lens per request: >= 0 commits a prefix of that many block slots; < 0 is ~keep_mask, a bit per
+        # committed slot from the draft tree's accept kernel (block size <= 32).
+        v = tl.load(commit_lens_ptr + ctx_id // BLOCK_SIZE)
+        c = ctx_id % BLOCK_SIZE
+        if tl.where(v < 0, ((~v >> (c & 31)) & 1) == 0, c >= v):
+            return
 
     position = tl.load(positions_ptr + ctx_id)
     eps = tl.load(eps_ptr + layer_id).to(tl.float32)
@@ -75,6 +91,13 @@ def _fused_norm_rope_kernel_stacked(
         + ctx_id * v_out_stride_ctx
         + head_id * v_out_stride_head
     )
+    if DIRECT:
+        loc = tl.load(cache_loc_ptr + ctx_id).to(tl.int64)
+        meta = cache_meta_ptr + layer_id * 4
+        k_ptr = tl.load(meta).to(tl.pointer_type(kv_ptr.dtype.element_ty))
+        v_ptr = tl.load(meta + 1).to(tl.pointer_type(kv_ptr.dtype.element_ty))
+        k_write = k_ptr + loc * tl.load(meta + 2) + head_id * head_dim
+        v_write = v_ptr + loc * tl.load(meta + 3) + head_id * head_dim
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
@@ -134,6 +157,7 @@ def _fused_norm_rope_stacked(
     rotary_dim: int,
     k_out: Optional[torch.Tensor] = None,
     v_out: Optional[torch.Tensor] = None,
+    direct_cache: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused RMSNorm + RoPE materialization for all layers."""
     if kv.ndim != 3:
@@ -180,6 +204,9 @@ def _fused_norm_rope_stacked(
         positions = positions.to(torch.int64)
 
     expected_shape = (n_layers, total_ctx, num_kv_heads, head_dim)
+    if direct_cache is not None:
+        k_out = v_out = kv
+        expected_shape = kv.shape
     if k_out is None:
         k_out = torch.empty(expected_shape, dtype=kv.dtype, device=kv.device)
     else:
@@ -209,6 +236,7 @@ def _fused_norm_rope_stacked(
                 f"expected device={kv.device}, dtype={kv.dtype}."
             )
 
+    meta, loc, commits, block_size = direct_cache or (None, None, None, 1)
     _fused_norm_rope_kernel_stacked[(total_ctx, num_kv_heads, n_layers)](
         kv,
         k_norm_weight,
@@ -228,6 +256,12 @@ def _fused_norm_rope_stacked(
         v_out.stride(1),
         v_out.stride(2),
         total_ctx,
+        meta,
+        loc,
+        commits,
+        direct_cache is not None,
+        commits is not None,
+        block_size,
         n_layers,
         num_kv_heads,
         head_dim,
@@ -358,13 +392,41 @@ class FusedKVMaterializeHelper:
             cos_sin_cache = cos_sin_cache.to(self.device)
         return cos_sin_cache
 
-    def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
+    def materialize_direct(
+        self,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        direct_cache: tuple,
+        proj_out: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+    ) -> None:
+        total_ctx = ctx_hidden.shape[0]
+        prev = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        try:
+            torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out[:total_ctx])
+        finally:
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev
+        _fused_norm_rope_stacked(
+            proj_out[:total_ctx].view(total_ctx, self.n_layers, self.layer_out_dim),
+            self.k_norm_weights,
+            self.eps_values,
+            cos_sin_cache,
+            positions,
+            self.num_kv_heads,
+            self.head_dim,
+            self.rotary_dim,
+            direct_cache=direct_cache,
+        )
+
+    def _ensure_workspace(
+        self, total_ctx: int, dtype: torch.dtype, *, need_kv: bool = True
+    ) -> None:
         if (
             self._workspace_capacity >= total_ctx
             and self._workspace_dtype == dtype
             and self._proj_workspace is not None
-            and self._k_workspace is not None
-            and self._v_workspace is not None
+            and (self._k_workspace is not None or not need_kv)
         ):
             return
 
@@ -377,6 +439,10 @@ class FusedKVMaterializeHelper:
             dtype=dtype,
             device=self.device,
         )
+        if not need_kv:
+            self._k_workspace = self._v_workspace = None
+            self._workspace_capacity, self._workspace_dtype = new_capacity, dtype
+            return
         self._k_workspace = torch.empty(
             (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
             dtype=dtype,
@@ -391,6 +457,7 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        direct_cache: Optional[tuple] = None,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -423,6 +490,12 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
+        if direct_cache is not None:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype, need_kv=False)
+            self.materialize_direct(
+                ctx_hidden, positions, direct_cache, self._proj_workspace, cos_sin_cache
+            )
+            return
         self._ensure_workspace(total_ctx, ctx_hidden.dtype)
         assert self._proj_workspace is not None
         assert self._k_workspace is not None

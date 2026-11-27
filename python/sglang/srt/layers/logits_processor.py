@@ -233,6 +233,7 @@ class LogitsProcessorOutput:
     # (--enable-return-aux-hidden-states).
     # For in-process consumers of this output; not copied into the response path.
     last_hidden_states: Optional[torch.Tensor] = None
+    hidden_states_projected: bool = False
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
@@ -392,7 +393,7 @@ class LogitsMetadata:
         if forward_batch.forward_mode.is_draft_extend_v2():
             draft_extend_select_index = forward_batch.spec_info.select_index
         else:
-            draft_extend_select_index = None
+            draft_extend_select_index = forward_batch.logits_row_index
 
         return cls(
             forward_mode=forward_mode,
@@ -674,11 +675,14 @@ class LogitsProcessor(nn.Module):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
         token_to_seq_idx = []
+        if not logits_metadata.capture_hidden_mode.is_last():
+            aux_hidden_states = None
 
         if (
             logits_metadata.forward_mode.is_decode_or_idle()
             or logits_metadata.forward_mode.is_target_verify()
             or logits_metadata.forward_mode.is_draft_extend_v2()
+            or logits_metadata.draft_extend_select_index is not None
         ):
             draft_extend_select_index = logits_metadata.draft_extend_select_index
             if draft_extend_select_index is not None:
@@ -930,6 +934,7 @@ class LogitsProcessor(nn.Module):
         """
         if (
             self._aux_hidden_states_checked
+            or not logits_metadata.capture_hidden_mode.need_capture()
             or logits_metadata.forward_mode.is_idle()
             or hidden_states.shape[0] == 0
         ):
@@ -1011,9 +1016,9 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify()
+                or logits_metadata.draft_extend_select_index is not None
             ):
                 return logits
             return self._gather_softcap_fused(

@@ -320,6 +320,41 @@ def eager_on_graph(
     return decorator(fn) if fn is not None else decorator
 
 
+_SKIP_REGION = object()
+
+
+def eager_region_gate(fn: Callable[..., bool]) -> Callable[..., bool]:
+    """Let ``fn`` replace a captured region at replay: when ``fn`` returns True, the captured segments up to the
+    next ``eager_region_end`` break are skipped (that break still runs). While capturing, the region is captured
+    and ``fn`` is recorded; outside capture ``fn`` is not called. Returns False to the caller in both cases."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        capture = _current_capture_var.get()
+        if capture is None:
+            return False
+        capture._end_current_segment()
+        args = tuple(_weak_ref_if_tensor(a) for a in args)
+        kwargs = {k: _weak_ref_if_tensor(v) for k, v in kwargs.items()}
+        capture.cuda_graph._break_fns.append(
+            lambda: _SKIP_REGION if fn(*args, **kwargs) else None
+        )
+        capture._begin_new_segment()
+        return False
+    return wrapper
+
+
+def eager_region_end(fn: Callable) -> Callable:
+    """An ``eager_on_graph`` break ending an ``eager_region_gate`` region."""
+    graph_fn = eager_on_graph(fn)
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        output = graph_fn(*args, **kwargs)
+        if (capture := _current_capture_var.get()) is not None:
+            capture.cuda_graph._break_fns[-1].ends_region = True
+        return output
+    return wrapper
+
+
 class BreakableCUDAGraph:
     """Container holding one torch.cuda.CUDAGraph per segment plus an
     eager break function between consecutive segments."""
@@ -333,10 +368,14 @@ class BreakableCUDAGraph:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
+            skipping = False
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if not skipping:
+                    seg.replay()
                 if i < len(self._break_fns):
-                    self._break_fns[i]()
+                    fn = self._break_fns[i]
+                    if not skipping or getattr(fn, "ends_region", False):
+                        skipping = fn() is _SKIP_REGION
         finally:
             _current_stream_var.reset(token)
 

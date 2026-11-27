@@ -129,15 +129,18 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
         if self._shared_output_buffer is None:
+            self._shared_output_buffer = {}
+        layout = self._output_layout(warmup_out)
+        if layout not in self._shared_output_buffer:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
             if capacity_rows is None:
                 capacity_rows = size
-            self._shared_output_buffer = self._alloc_full_buffer(
+            self._shared_output_buffer[layout] = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )
-        buffer = self._shared_output_buffer
+        buffer = self._shared_output_buffer[layout]
         with (
             graph_pool_capture_scope(),
             BreakableCUDAGraphCapture(
@@ -171,6 +174,18 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
 
+    def _output_layout(self, output: Any) -> Any:
+        if torch.is_tensor(output):
+            return (torch.Tensor, output.dtype, output.device, output.shape[1:])
+        if isinstance(output, PPProxyTensors):
+            return tuple(
+                (key, self._output_layout(value))
+                for key, value in output.tensors.items()
+            )
+        if isinstance(output, (list, tuple)):
+            return (type(output), tuple(self._output_layout(item) for item in output))
+        return type(output)
+
     def _output_rows(self, output: Any, cap: int) -> int:
         """Leading-dim row count actually produced by the body, clamped to ``cap``.
 
@@ -194,6 +209,18 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         if output is None:
             return None
         if torch.is_tensor(output):
+            aux_buf = getattr(
+                getattr(self._cuda_graph_runner, "buffers", None),
+                "aux_hidden_states",
+                None,
+            )
+            if (
+                aux_buf is not None
+                and output.data_ptr() == aux_buf.data_ptr()
+                and aux_buf.shape[0] >= size
+                and output.shape[1:] == aux_buf.shape[1:]
+            ):
+                return aux_buf[:size]
             return output.new_empty((size, *output.shape[1:]))
         if isinstance(output, PPProxyTensors):
             return PPProxyTensors(
@@ -232,7 +259,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 f"{type(output)} vs {type(output_buffer)}"
             )
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
-            output_buffer[:num_tokens].copy_(output[:num_tokens])
+            if output.data_ptr() != output_buffer.data_ptr():
+                output_buffer[:num_tokens].copy_(output[:num_tokens])
             return
         if isinstance(output, PPProxyTensors) and isinstance(
             output_buffer, PPProxyTensors

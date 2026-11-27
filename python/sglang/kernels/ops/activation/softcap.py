@@ -4,7 +4,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ncols", "row_stride", "output_row_stride"])
 def softcap_inplace_logits_kernel(
     full_logits_ptr,
     softcapping_value,
@@ -43,6 +43,8 @@ def softcap_inplace_logits_kernel(
 def _softcap_logits(full_logits, final_logit_softcapping, output=None):
     if output is not None:
         assert output.shape == full_logits.shape and output.dtype == torch.float32
+    if full_logits.numel() == 0:
+        return full_logits if output is None else output
     if full_logits.is_contiguous() and (output is None or output.is_contiguous()):
         nrows, ncols = 1, full_logits.numel()
         row_stride = ncols
@@ -86,12 +88,26 @@ def softcap_to_float32_logits(logits, final_logit_softcapping, output):
     return _softcap_logits(logits, final_logit_softcapping, output)
 
 
+def prewarm_softcap(device, final_logit_softcapping):
+    """Compile every logits dtype variant before serving."""
+    if device.type != "cuda":
+        return
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        logits = torch.zeros((1, 1024), dtype=dtype, device=device)
+        output = torch.empty_like(logits, dtype=torch.float32)
+        softcap_inplace_logits(logits, final_logit_softcapping)
+        softcap_to_float32_logits(logits, final_logit_softcapping, output)
+        gathered_softcap_logits(logits[None], final_logit_softcapping, output)
+
+
 def cast_to_float32_logits(logits, output):
     """Write FP32 logits to an equally shaped, row-contiguous output."""
     return _softcap_logits(logits, None, output)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_tokens", "shard_width", "vocab_size", "output_row_stride"]
+)
 def _gathered_softcap_logits_kernel(
     gathered_ptr,
     output_ptr,
