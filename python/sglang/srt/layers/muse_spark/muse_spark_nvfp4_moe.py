@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe import muse_spark_w4a16_stream
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -125,6 +126,29 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # On SM90 the streaming kernel serves every batch from its own lossless repack; the native tensors are freed
+        # layer by layer, so the experts are held once, as in the Marlin layout this replaces.
+        if muse_spark_w4a16_stream.is_supported(
+            device=layer.gate_up_proj.device,
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            num_local_experts=layer.num_local_experts,
+            top_k=layer.top_k,
+        ):
+            # The loader frees the previous layer's checkpoint tensors only after its hook returns; return their
+            # blocks before allocating here, or the repacked tensors (sized unlike them) split and pin them.
+            torch.cuda.empty_cache()
+            layer.stream_experts = muse_spark_w4a16_stream.repack_experts(
+                gate_up=layer.gate_up_proj.data,
+                gate_up_scale=layer.gate_up_proj_weight_scale.data,
+                gate_up_global_scale=layer.gate_up_proj_weight_scale_2.data,
+                down=layer.down_proj.data,
+                down_scale=layer.down_proj_weight_scale.data,
+                down_global_scale=layer.down_proj_weight_scale_2.data,
+            )
+            for name in [n for n in layer._parameters if n.startswith(("gate_up_proj", "down_proj"))]:
+                del layer._parameters[name]
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
