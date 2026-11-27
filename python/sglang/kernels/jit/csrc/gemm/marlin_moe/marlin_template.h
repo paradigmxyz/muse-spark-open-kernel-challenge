@@ -356,6 +356,10 @@ __global__ void Marlin(
     bool use_atomic_add,   // whether to use atomic add to reduce
     bool use_fp32_reduce,  // whether to use fp32 global reduce
     int max_shared_mem) {
+#ifdef SGL_MARLIN_MOE_USE_PDL
+  // Programmatic launch may start this grid early; block before any global access.
+  device::PDLWaitPrimary<true>();
+#endif
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
   // `thread_n_blocks`). Stripes are defined as shown in the 3x3 matrix 5 SM

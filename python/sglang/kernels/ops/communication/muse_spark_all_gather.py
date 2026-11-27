@@ -1,10 +1,10 @@
-"""Multicast all-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
+"""Bit-exact bf16 all-gather through the CustomAllReduceV2 push workspace.
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
-slice: one kernel multicast-stores the slice into every peer's push workspace
-and Lamport-spins the full rows together. Any TP world size; needs the plane's
-multicast mapping. The column-parallel projection that produces the slices
-lives in ``sglang.srt.layers.communication.muse_spark_gemm_ag``.
+slice. One kernel stores raw payloads and separate readiness flags through
+every peer's unicast mapping. Any TP world size on a multicast-capable plane.
+The column-parallel projection that produces the slices lives in
+``sglang.srt.layers.communication.muse_spark_gemm_ag``.
 
 Unlike ``communication.gemm_ag`` (Kimi-K3), whose producer fuses the GEMV for
 one fixed TP8 shape, this gathers slices an external GEMM already computed.
@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+
+
+def gather_slot_bytes(num_tokens: int, hidden_size: int, world_size: int) -> int:
+    """Per-rank push capacity for aligned BF16 payloads and readiness flags."""
+    return num_tokens * (hidden_size // (world_size * _VEC)) * 20
 
 
 @cache_once
@@ -65,6 +70,10 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    capability = torch.cuda.get_device_capability(x.device)
+    # H200 telemetry: unicast gather polling lost to NVLS AR + local projection.
+    if capability == (9, 0):
+        return False
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -72,12 +81,12 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and capability in ((9, 0), (10, 3))
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and gather_slot_bytes(m, n, comm.world_size) <= comm.max_push_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

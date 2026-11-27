@@ -4,9 +4,12 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
+#include "gather_transport.cuh"
 #include "norm_residual.cuh"
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 
 namespace sglang {
 
@@ -15,18 +18,19 @@ namespace muse_ag_norm {
 using device::distributed::Counter;
 
 struct Params {
+  std::array<uint8_t*, device::distributed::kMaxWorldSize> ws_peers;
   uint8_t* ws_local;      // LOCAL VA of the push workspace base (poll + reset)
-  uint8_t* ws_mc;         // multicast VA of the push workspace base (push)
   Counter* counter;       // per-block phase counters
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
+  uint32_t ready_offset;  // fixed readiness tail within each half
   uint32_t rank;
   uint32_t num_rows;
   const bf16_t* local;  // [M, H / world]
   NormResidualParams norm;
 };
 
-inline constexpr uint32_t kVec = 8;  // bf16 per 16B
+inline constexpr uint32_t kVec = muse_gather::kVec;
 
 SGL_DEVICE fp32x2_t mul_pair(fp32x2_t a, fp32x2_t b) {
   return {a.x * b.x, a.y * b.y};
@@ -48,65 +52,35 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
   return phase;
 }
 
-template <uint32_t kNLocal, int kNumThreads>
+template <uint32_t kWorld, uint32_t kNLocal, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
   const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
   const uint32_t stride = gridDim.x * kNumThreads * kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
-    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
-      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
-    }
-    const uint32_t byte_off = half_off + (params.rank * num_local + elem) * sizeof(bf16_t);
-    device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    const uint32_t index = (params.rank * num_local + elem) / kVec;
+    muse_gather::publish_vector<kWorld>(params.ws_peers.data(), half_off, params.ready_offset, index, raw);
   }
 }
 
-SGL_DEVICE bool vector_pending(uint4 raw) {
-  return (raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
-         (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0;
-}
-
-// Spins until every rank's copy of the vector at (row, col) arrived, then clears the slot.
+// Readiness is independent of every BF16 payload bit.
 template <uint32_t kNLocal>
-SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col) {
-  bf16_t* src = gathered + ((col / kNLocal) * num_rows + row) * kNLocal + col % kNLocal;
-  uint4 raw;
-  bool pending;
-  do {
-    device::ptx::ld_relaxed_16B(raw, src, 0);
-    pending = vector_pending(raw);
-  } while (pending);
-  device::AlignedVector<uint32_t, 4> zero;
-  zero.fill(0);
-  zero.store(src);
-  return raw;
+SGL_DEVICE uint4
+take_gathered(bf16_t* gathered, uint32_t ready_off, uint32_t num_rows, uint32_t row, uint32_t col) {
+  const uint32_t index = (((col / kNLocal) * num_rows + row) * kNLocal + col % kNLocal) / kVec;
+  return muse_gather::take_vector(reinterpret_cast<uint8_t*>(gathered), ready_off, index);
 }
 
 template <int kPacks, int kVectorStride, uint32_t kNLocal>
 SGL_DEVICE uint4
-receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2]) {
+receive_pack(
+    bf16_t* gathered, uint32_t ready_off, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2]) {
   if (pack % 2 == 0) {
+    cache[0] = take_gathered<kNLocal>(gathered, ready_off, num_rows, row, col);
     if (pack + 1 < kPacks) {
       const uint32_t next_col = col + kVectorStride * kVec;
-      bf16_t* src0 = gathered + ((col / kNLocal) * num_rows + row) * kNLocal + col % kNLocal;
-      bf16_t* src1 = gathered + ((next_col / kNLocal) * num_rows + row) * kNLocal + next_col % kNLocal;
-      bool pending;
-      do {
-        device::ptx::ld_relaxed_16B(cache[0], src0, 0);
-        device::ptx::ld_relaxed_16B(cache[1], src1, 0);
-        pending = vector_pending(cache[0]) | vector_pending(cache[1]);
-      } while (pending);
-      device::AlignedVector<uint32_t, 4> zero;
-      zero.fill(0);
-      zero.store(src0);
-      zero.store(src1);
-    } else {
-      cache[0] = take_gathered<kNLocal>(gathered, num_rows, row, col);
+      cache[1] = take_gathered<kNLocal>(gathered, ready_off, num_rows, row, next_col);
     }
   }
   return cache[pack % 2];
@@ -167,7 +141,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kWorld, kNLocal, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -211,7 +185,7 @@ __global__ void __launch_bounds__(kNumThreads)
       }
     }
     const uint4 raw = muse_ag_norm::take_gathered<kNLocal>(
-        gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+        gathered, params.ready_offset, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
     const auto& branch_values = *reinterpret_cast<const BF16Vec*>(&raw);
 
 #pragma unroll
@@ -343,7 +317,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kWorld, kNLocal, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -387,7 +361,7 @@ __global__ void __launch_bounds__(kNumThreads)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
       const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+          gathered, params.ready_offset, params.num_rows, row, idx * kVec, p, receive_cache);
       const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
@@ -516,6 +490,64 @@ struct MuseSparkAllGatherNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static constexpr int64_t kNLocal = kHidden / kWorld;
 
+  static constexpr auto cluster_kernel() {
+    return muse_spark_all_gather_norm_residual_cluster_kernel<
+        kHidden,
+        kWorld,
+        kNumThreads,
+        kClusterSize,
+        kUsePDL,
+        kPostNormIsInputScale,
+        kHasPostWeight,
+        kHasGate>;
+  }
+
+  // Configures and validates the cluster launch once per process; throws on failure.
+  static void configure_cluster() {
+    using namespace host;
+    [[maybe_unused]] static const bool configured = [] {
+      constexpr auto kernel = cluster_kernel();
+      if constexpr (kClusterSize > 8) {
+        RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      }
+      cudaLaunchConfig_t occupancy_config{};
+      occupancy_config.gridDim = dim3(kClusterSize);
+      occupancy_config.blockDim = dim3(kNumThreads);
+      int max_cluster_size = 0;
+      RuntimeDeviceCheck(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kernel, &occupancy_config));
+      RuntimeCheck(
+          max_cluster_size >= kClusterSize,
+          "Requested cluster size ",
+          kClusterSize,
+          " exceeds this kernel/device limit ",
+          max_cluster_size);
+      return true;
+    }();
+  }
+
+  // Host-only launchability check with no communication, so a rank-local
+  // failure can be agreed on before any peer enters the push protocol.
+  static void preflight() {
+    using namespace host;
+    if constexpr (kClusterSize == 1) {
+      cudaFuncAttributes attrs{};
+      RuntimeDeviceCheck(cudaFuncGetAttributes(
+          &attrs,
+          muse_spark_all_gather_norm_residual_row_kernel<
+              kHidden,
+              kWorld,
+              kNumThreads,
+              kUsePDL,
+              kPrefetchWeights,
+              kPostNormIsInputScale,
+              kHasPostWeight,
+              kHasGate>));
+      RuntimeCheck(attrs.maxThreadsPerBlock >= kNumThreads, "row kernel cannot launch ", kNumThreads, " threads");
+    } else {
+      configure_cluster();
+    }
+  }
+
   static void
   run(CommunicatorRef ref,
       const tvm::ffi::TensorView local,
@@ -567,7 +599,11 @@ struct MuseSparkAllGatherNormResidual {
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
-        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+        muse_gather::slot_bytes(int64_t(num_rows) * kNLocal) <= push.slot_bytes,
+        "gather payload and readiness exceed the push slot size");
+    RuntimeCheck(
+        2 * push.slot_bytes * kWorld <= std::numeric_limits<uint32_t>::max(),
+        "gather push plane exceeds the 32-bit offset range");
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);
@@ -578,11 +614,12 @@ struct MuseSparkAllGatherNormResidual {
     }
 
     const auto params = muse_ag_norm::Params{
+        .ws_peers = push.workspaces,
         .ws_local = push.workspaces[push.rank],
-        .ws_mc = push.mc_workspace,
         .counter = push.counter,
         .num_counters = push.num_blocks,
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
+        .ready_offset = muse_gather::ready_offset(static_cast<uint32_t>(push.slot_bytes * push.world_size)),
         .rank = push.rank,
         .num_rows = num_rows,
         .local = static_cast<const bf16_t*>(local.data_ptr()),
@@ -620,32 +657,8 @@ struct MuseSparkAllGatherNormResidual {
                   kHasGate>,
               params);
     } else {
-      constexpr auto kernel = muse_spark_all_gather_norm_residual_cluster_kernel<
-          kHidden,
-          kWorld,
-          kNumThreads,
-          kClusterSize,
-          kUsePDL,
-          kPostNormIsInputScale,
-          kHasPostWeight,
-          kHasGate>;
-      [[maybe_unused]] static const bool cluster_configured = [kernel] {
-        if constexpr (kClusterSize > 8) {
-          RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        }
-        cudaLaunchConfig_t occupancy_config{};
-        occupancy_config.gridDim = dim3(kClusterSize);
-        occupancy_config.blockDim = dim3(kNumThreads);
-        int max_cluster_size = 0;
-        RuntimeDeviceCheck(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kernel, &occupancy_config));
-        RuntimeCheck(
-            max_cluster_size >= kClusterSize,
-            "Requested cluster size ",
-            kClusterSize,
-            " exceeds this kernel/device limit ",
-            max_cluster_size);
-        return true;
-      }();
+      constexpr auto kernel = cluster_kernel();
+      configure_cluster();
       LaunchKernel(grid, kNumThreads, device)
           .config({
               .use_pdl = kUsePDL,

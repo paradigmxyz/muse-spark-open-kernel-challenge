@@ -22,6 +22,9 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Exact: an unpadded replay's padding reset is a no-op, and a single
+    # integer dtype pair is the same foreach copy the fallback issues.
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
 )
 
 

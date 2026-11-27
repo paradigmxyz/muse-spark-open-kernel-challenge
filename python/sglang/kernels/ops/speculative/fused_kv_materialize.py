@@ -16,6 +16,7 @@
 Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
 """
 
+import copy
 from typing import Callable, List, Optional
 
 import torch
@@ -357,6 +358,19 @@ class FusedKVMaterializeHelper:
         if cos_sin_cache.device != self.device:
             cos_sin_cache = cos_sin_cache.to(self.device)
         return cos_sin_cache
+
+    def clone_with_disjoint_workspace(
+        self, max_rows: int, dtype: torch.dtype
+    ) -> "FusedKVMaterializeHelper":
+        """Share immutable weights and caches; own a fresh, pre-sized workspace."""
+        clone = copy.copy(self)
+        clone._workspace_capacity = 0
+        clone._workspace_dtype = None
+        clone._proj_workspace = None
+        clone._k_workspace = None
+        clone._v_workspace = None
+        clone._ensure_workspace(max_rows, dtype)
+        return clone
 
     def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
         if (

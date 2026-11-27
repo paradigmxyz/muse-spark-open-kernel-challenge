@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import logging
 from typing import Iterable, List, Optional, Tuple
 
@@ -26,6 +27,9 @@ from sglang.kernels.ops.communication.muse_spark_all_gather import (
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
     all_gather_norm_residual_supported,
+)
+from sglang.kernels.ops.communication.muse_spark_all_reduce_norm_residual import (
+    all_reduce_norm_residual,
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
@@ -50,9 +54,16 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+from sglang.srt.layers.communication.muse_spark_ar_norm import (
+    can_defer_ar_norm,
+    prepare_hopper_ar_norm,
+    reserve_ar_norm_workspace,
+)
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+    agree_preparation_config,
     gemm_ag,
     gemm_local,
+    preparation_step,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -106,6 +117,9 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+# Largest decode/verify M with Hopper-gated norm shapes and calibrated Marlin
+# blocks. Prefill leaves norm and routing preparation to the Marlin experts.
+_PREPARE_MARLIN_MAX_TOKENS = 256
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -185,6 +199,11 @@ def _uses_gptq_int4_experts(
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
+
+
+def _finalize_ar_arch_supported(major: int) -> bool:
+    # Hopper workspace admission remains empty until eager and replay validation.
+    return major in (9, 10)
 
 
 def _use_split_bf16_router(num_tokens: int) -> bool:
@@ -406,6 +425,8 @@ class MuseSpark1xAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -433,7 +454,7 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
+        output, _ = self.o_proj(output, skip_all_reduce=skip_all_reduce)
         return output
 
 
@@ -455,10 +476,12 @@ class MuseSpark1xMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, *, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
         gate, up = gate_up.chunk(2, dim=-1)
-        output, _ = self.down_proj(F.silu(gate) * up)
+        output, _ = self.down_proj(F.silu(gate) * up, skip_all_reduce=skip_all_reduce)
         return output
 
 
@@ -547,7 +570,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -795,7 +818,14 @@ class MuseSpark1xMoE(nn.Module):
             and not sp_active
             and not getattr(self.experts, "use_marlin", False)
         )
+        prepare_marlin = (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+            and hidden_states.shape[0] <= _PREPARE_MARLIN_MAX_TOKENS
+        )
         prepared_input = None
+        prepared_routing = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
@@ -811,7 +841,8 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in ((9, 0), (10, 3))
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -823,6 +854,8 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        if prepare_marlin and self.pre_expert_norm is not None:
+            expert_input = self._normalize_expert_input(expert_input)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -836,6 +869,10 @@ class MuseSpark1xMoE(nn.Module):
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+            if prepare_marlin:
+                prepared_routing = self.experts.prepare_marlin_routing(
+                    topk_scores, topk_ids
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -846,6 +883,9 @@ class MuseSpark1xMoE(nn.Module):
             )
             for tensor in cross_stream_tensors:
                 if tensor is not None:
+                    tensor.record_stream(main_stream)
+            if prepared_routing is not None:
+                for tensor in prepared_routing.tensors():
                     tensor.record_stream(main_stream)
 
         if (capturer := get_global_experts_capturer()) is not None:
@@ -867,8 +907,9 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if prepare_marlin else self.pre_expert_norm,
                 prepared_input=prepared_input,
+                prepared_routing=prepared_routing,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
@@ -884,6 +925,19 @@ class MuseSpark1xMoE(nn.Module):
                 ar_workspace=ar_workspace,
             )
         return output
+
+    def _normalize_expert_input(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] in getattr(self, "_optimized_pre_norm_shapes", ()):
+            from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+                rms_norm,
+            )
+
+            return rms_norm(
+                x,
+                self.pre_expert_norm._get_effective_weight(),
+                self.pre_expert_norm.eps,
+            )
+        return self.pre_expert_norm(x)
 
     def _forward_sp_experts(
         self,
@@ -1014,20 +1068,67 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
-        attn_output = self.self_attn(positions, attn_input, forward_batch)
+        can_fuse = self.operator_dtype == torch.bfloat16 and stream.is_cuda
+        parallel = get_parallel() if can_fuse else None
+        distributed_layout = can_fuse and (
+            get_forward().sp_active
+            or is_cp_active(forward_batch)
+            or is_dp_attention_enabled()
+        )
+        fuse_attn_ar = can_fuse and can_defer_ar_norm(
+            parallel.attn_tp_group,
+            self._fused_attn_boundary,
+            stream,
+            forward_batch,
+            self.operator_dtype,
+            distributed_layout=distributed_layout,
+        )
+        attn_output = self.self_attn(
+            positions, attn_input, forward_batch, skip_all_reduce=fuse_attn_ar
+        )
         router_dtype = self._router_dtype
         if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
             router_dtype = None
-        ffn_input, stream, router_input = self._fused_attn_boundary(
-            stream,
-            attn_output,
-            branch_dtype=self.operator_dtype,
-            router_dtype=router_dtype,
+        ffn_input, stream, router_input = (
+            all_reduce_norm_residual(
+                parallel.attn_tp_group.ca_comm,
+                attn_output,
+                stream,
+                **self._fused_attn_boundary.jit_kernel_kwargs(),
+                want_router=router_dtype is not None,
+            )
+            if fuse_attn_ar
+            else self._fused_attn_boundary(
+                stream,
+                attn_output,
+                branch_dtype=self.operator_dtype,
+                router_dtype=router_dtype,
+            )
+        )
+        fuse_ffn_ar = (
+            can_fuse
+            and not self.is_moe_layer
+            and can_defer_ar_norm(
+                parallel.tp_group,
+                self._fused_ffn_boundary,
+                stream,
+                forward_batch,
+                self.operator_dtype,
+                distributed_layout=distributed_layout,
+            )
         )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
         else:
-            ffn_output = self.mlp(ffn_input)
+            ffn_output = self.mlp(ffn_input, skip_all_reduce=fuse_ffn_ar)
+        if fuse_ffn_ar:
+            next_attn_input, stream, _ = all_reduce_norm_residual(
+                parallel.tp_group.ca_comm,
+                ffn_output,
+                stream,
+                **self._fused_ffn_boundary.jit_kernel_kwargs(),
+            )
+            return stream, next_attn_input
         # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
         if ffn_output.shape[-1] != stream.shape[-1]:
             next_attn_input, stream = all_gather_norm_residual(
@@ -1104,6 +1205,14 @@ class MuseSpark1xModel(nn.Module):
             self.layers.append(layer)
         for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
+        if is_cuda() and self.operator_dtype == torch.bfloat16:
+            # Attention and dense FFNs need not own the same communicator.
+            parallel = get_parallel()
+            seen = set()
+            for group in (parallel.attn_tp_group, parallel.tp_group):
+                if id(group.ca_comm) not in seen:
+                    reserve_ar_norm_workspace(group.ca_comm, config.hidden_size)
+                    seen.add(id(group.ca_comm))
         self._sp_moe_dispatcher = None
         self._finalize_ar_workspace = None
         if is_cuda() and envs.SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR.get():
@@ -1119,11 +1228,13 @@ class MuseSpark1xModel(nn.Module):
                 get_parallel().tp_size not in (4, 8)
                 or get_parallel().moe_ep_size != get_parallel().tp_size
                 or is_dp_attention_enabled()
-                or torch.cuda.get_device_capability()[0] != 10
+                or not _finalize_ar_arch_supported(
+                    torch.cuda.get_device_capability()[0]
+                )
             ):
                 logger.warning(
-                    "Finalize AR fusion unavailable: requires Blackwell TP4/EP4 or TP8/EP8 "
-                    "without DP attention. Using separate finalize and AR."
+                    "Finalize AR fusion unavailable: requires Hopper/Blackwell "
+                    "TP4/EP4 or TP8/EP8 without DP attention."
                 )
             else:
                 moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
@@ -1246,6 +1357,118 @@ class MuseSparkModel(nn.Module):
         return self.language_model.layers
 
 
+def _startup_gate_summary(layers, comm) -> str:
+    """Report host-recorded admission state, not runtime activation or parity proof.
+
+    Projection dimensions use weight layout [out, in]. Verify coverage describes
+    exact table keys for eight tokens per request at bs1..32; a calibrated key
+    may still select the heuristic tile.
+    """
+    from sglang.kernels.ops.moe import (
+        muse_spark_post_expert_finalize_triton as triton_finalize,
+    )
+
+    moes = [layer.mlp for layer in layers if layer.is_moe_layer]
+    marlin_moe = next(
+        (moe for moe in moes if getattr(moe.experts, "use_marlin", False)),
+        None,
+    )
+    projection_layouts = {}
+    verify_coverage = {}
+    ar_norm_coverage = {}
+    verify_m = tuple(range(8, 257, 8))
+    for layer in layers:
+        boundaries = [getattr(layer, "_fused_attn_boundary", None)]
+        if not layer.is_moe_layer:
+            boundaries.append(getattr(layer, "_fused_ffn_boundary", None))
+        for boundary in boundaries:
+            if boundary is not None:
+                widths = tuple(sorted(getattr(boundary, "_muse_ar_norm_m", ())))
+                ar_norm_coverage[widths] = ar_norm_coverage.get(widths, 0) + 1
+    for moe in moes:
+        layout = tuple(
+            tuple(int(dim) for dim in linear.weight.shape)
+            if linear is not None
+            else None
+            for linear in (
+                getattr(moe, "pre_expert_proj", None),
+                getattr(moe, "post_expert_proj", None),
+            )
+        )
+        projection_layouts[layout] = projection_layouts.get(layout, 0) + 1
+        if getattr(moe.experts, "use_marlin", False):
+            layer_table = getattr(moe.experts, "_marlin_block_sizes", {})
+            calibrated = tuple(m for m in verify_m if m in layer_table)
+            verify_coverage[calibrated] = verify_coverage.get(calibrated, 0) + 1
+    device = torch.device(comm.device)
+    table = (
+        getattr(marlin_moe.experts, "_marlin_block_sizes", {})
+        if marlin_moe is not None
+        else {}
+    )
+    summary = {
+        "gather_transport": "flag_tail_bit_exact",
+        **{
+            f"finalize_{kind}_m": (
+                sorted(
+                    set.intersection(
+                        *(
+                            set(
+                                getattr(
+                                    getattr(moe, "finalize_ar_workspace", None),
+                                    f"{kind}_validated_shapes",
+                                    (),
+                                )
+                            )
+                            for moe in moes
+                        )
+                    )
+                )
+                if moes
+                else []
+            )
+            for kind in ("one_shot", "two_shot")
+        },
+        "ar_norm_fusion_m": (
+            sorted(set.intersection(*(set(widths) for widths in ar_norm_coverage)))
+            if ar_norm_coverage
+            else []
+        ),
+        "ar_norm_boundary_coverage": [
+            {"m": widths, "boundaries": count}
+            for widths, count in ar_norm_coverage.items()
+        ],
+        "projection_layouts": [
+            {"pre": pre, "post": post, "layers": count}
+            for (pre, post), count in projection_layouts.items()
+        ],
+        "marlin_verify_coverage": [
+            {
+                "calibrated_m": calibrated,
+                "heuristic_m": [m for m in verify_m if m not in calibrated],
+                "layers": count,
+            }
+            for calibrated, count in verify_coverage.items()
+        ],
+        "proj_shapes_count": len(getattr(comm, "_muse_projection_shapes", ())),
+        "unpool_gather_m": sorted(
+            int(m) for _, m in getattr(comm, "_muse_unpool_gather_shapes", ())
+        ),
+        "pre_norm_m": sorted(
+            int(m) for m in getattr(marlin_moe, "_optimized_pre_norm_shapes", ())
+        ),
+        "triton_pdl_enabled": device in triton_finalize._pdl_verified_devices
+        and device not in triton_finalize._pdl_unsupported_devices,
+        "marlin_layer0_table": {int(m): int(b) for m, b in table.items()},
+        "marlin_pdl_layers": sum(
+            bool(getattr(moe.experts, "_marlin_pdl", False)) for moe in moes
+        ),
+        "prep_alloc_mb": round(torch.cuda.memory_allocated() / 2**20, 1),
+        "prep_reserved_mb": round(torch.cuda.memory_reserved() / 2**20, 1),
+    }
+    return json.dumps(summary, sort_keys=True)
+
+
 class MuseSparkTextForCausalLM(nn.Module):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1358,6 +1581,122 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     def get_layers(self):
         return self.model.language_model.layers
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        """Calibrate once with loaded weights, outside all serving graphs."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (9, 0):
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Muse Hopper preparation must precede CUDA graph capture"
+            )
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_prepare import (
+            prepare_finalize_one_shot,
+            prepare_finalize_two_shot,
+            prepare_hopper_moe,
+            prepare_hopper_unpool_gather,
+        )
+
+        tp = get_parallel().tp_group
+        comm = tp.ca_comm
+        with preparation_step(tp.cpu_group, "model preflight"):
+            complete = getattr(self, "_serving_optimizations_prepared", False)
+            supported = (
+                isinstance(comm, CustomAllReduceV2)
+                and not comm.disabled
+                and comm.has_multicast
+                and comm.world_size == 8
+            )
+            layers = list(self.get_layers())
+            config = (
+                complete,
+                supported,
+                tuple(
+                    (
+                        layer.is_moe_layer,
+                        getattr(layer.mlp.experts, "use_marlin", False)
+                        if layer.is_moe_layer
+                        else False,
+                        getattr(layer.mlp, "finalize_ar_workspace", None) is not None
+                        if layer.is_moe_layer
+                        else False,
+                        getattr(layer.mlp, "unpool_gather_boundary", None) is not None
+                        if layer.is_moe_layer
+                        else False,
+                    )
+                    for layer in layers
+                ),
+            )
+        agree_preparation_config(tp.cpu_group, "model preparation", config)
+        if complete:
+            return
+        if not supported:
+            logger.warning(
+                "Muse Hopper preparation requires TP8 custom AR with multicast; "
+                "retaining stock projection and norm paths"
+            )
+            return
+        for layer in layers:
+            if layer.is_moe_layer and getattr(layer.mlp.experts, "use_marlin", False):
+                prepare_hopper_moe(layer.mlp, comm)
+                workspace = getattr(layer.mlp, "finalize_ar_workspace", None)
+                if workspace is not None:
+                    prepare_finalize_one_shot(layer.mlp.experts, workspace, comm)
+                    prepare_finalize_two_shot(layer.mlp.experts, workspace, comm)
+        # Needs the gemm_ag shapes frozen above: deferral starts from gemm_ag.
+        with preparation_step(tp.cpu_group, "unpool gather dispatch"):
+            gather_moes = [
+                layer.mlp
+                for layer in layers
+                if layer.is_moe_layer
+                and getattr(layer.mlp, "unpool_gather_boundary", None) is not None
+            ]
+            gather_hidden = gather_moes[0].hidden_size if gather_moes else None
+        agree_preparation_config(
+            tp.cpu_group, "unpool gather dispatch", (len(gather_moes), gather_hidden)
+        )
+        if gather_hidden is not None:
+            prepare_hopper_unpool_gather(gather_moes, comm, gather_hidden)
+        with preparation_step(tp.cpu_group, "AR norm dispatch"):
+            attn_group = get_parallel().attn_tp_group
+            ar_groups = [
+                (
+                    attn_group,
+                    [
+                        (layer._fused_attn_boundary, layer.is_moe_layer)
+                        for layer in layers
+                    ],
+                )
+            ]
+            dense_boundaries = [
+                (layer._fused_ffn_boundary, False)
+                for layer in layers
+                if not layer.is_moe_layer and layer._fused_ffn_boundary is not None
+            ]
+            if dense_boundaries:
+                if attn_group.ca_comm is comm:
+                    ar_groups[0][1].extend(dense_boundaries)
+                else:
+                    ar_groups.append((tp, dense_boundaries))
+            ar_config = tuple(len(boundaries) for _, boundaries in ar_groups)
+        agree_preparation_config(tp.cpu_group, "AR norm dispatch", ar_config)
+        for group, boundaries in ar_groups:
+            prepare_hopper_ar_norm(group, boundaries, self.config.hidden_size)
+        # Return calibration graph pools before serving graphs are captured.
+        with preparation_step(tp.cpu_group, "preparation cleanup"):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        if model_runner is not None and tp.rank_in_group == 0:
+            try:
+                model_runner._muse_startup_gate_summary = _startup_gate_summary(
+                    layers, comm
+                )
+            except Exception as error:
+                logger.warning("Muse Hopper startup gate summary failed: %s", error)
+        self._serving_optimizations_prepared = True
 
     def get_attention_sliding_window_size(self) -> Optional[int]:
         if "sliding_attention" in self.config.layer_types:

@@ -1567,6 +1567,15 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_SPARSE_VERIFY = EnvBool(True)
+    # "auto" selects "compact_tie_safe" unless
+    # SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES=1 forces "full_stock".
+    SGLANG_DFLASH_VERIFY_MODE = EnvStr("auto")
+    # Override compact policies with full-domain top-k and dense acceptance.
+    SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_SOFTCAP_TEMPERATURE = EnvBool(False)
+    SGLANG_DFLASH_PREFILL_DECODE_MIN_BS = EnvInt(12)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2024,8 +2033,19 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_TRITON_FINALIZE_PDL = EnvBool(True)
+    # Extend TP8 finalize AR fusion past one-shot with an in-kernel two-shot push.
+    SGLANG_ENABLE_MUSE_SPARK_FINALIZE_TWO_SHOT = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Hopper (sm_90) unicast gather fusions lost to stock NVLS multicast on H200.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_UNPOOL_GATHER = EnvBool(False)
+    # Opt-in; admission requires all-rank eager and CUDA-graph raw-bit parity.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_AR_NORM_FUSION = EnvBool(False)
+    # Opt-in Marlin block-size timing sweep; the H200 table matched the heuristic.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_CALIBRATION = EnvBool(False)
+    # Hopper PDL launch for both Marlin GEMMs; admitted per layer by bitwise preflight.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_PDL = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

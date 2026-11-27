@@ -7,9 +7,15 @@ The kernel is ``FusedPostExpertNormWeightedSumTRTLLM`` in
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
+
+TWO_SHOT_MAX_TOKENS = 256
+
 
 class FinalizePushWorkspace:
     """Borrow TP push buffers before capture; dependency-ordered launches only."""
+
+    one_shot_gate_required = False
 
     def __init__(
         self,
@@ -57,11 +63,53 @@ class FinalizePushWorkspace:
                 "Finalize push requires H divisible by 256 and sufficient buffer capacity"
             )
         self.max_tokens = min(384, self.slot_bytes // (hidden_dim * 2))
+        self.one_shot_capacity = min(16, self.max_tokens)
+        self.one_shot_gate_required = (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device)[0] == 9
+        )
+        self.one_shot_validated_shapes: frozenset[int] = frozenset()
+        self.one_shot_gate_complete = False
+        # Two-shot slots hold M * H / world partials plus as many reduced values.
+        self.two_shot_capacity = 0
+        if (
+            envs.SGLANG_ENABLE_MUSE_SPARK_FINALIZE_TWO_SHOT.get()
+            and self.world_size > 4
+            and hidden_dim % (self.world_size * 8) == 0
+        ):
+            self.two_shot_capacity = min(
+                TWO_SHOT_MAX_TOKENS,
+                self.slot_bytes // (hidden_dim // self.world_size * 4),
+            )
+        # Off until prepare_finalize_two_shot validates it bit for bit, so a
+        # skipped or failed startup gate keeps the separate finalize + stock AR.
+        self.two_shot_max_tokens = 0
+        self.two_shot_validated_shapes: frozenset[int] = frozenset()
+        self.two_shot_gate_complete = False
+        self.max_tokens = max(self.max_tokens, self.two_shot_capacity)
         self.fallback_logged = False
         self.fusion_logged = False
 
+    def one_shot_candidate(self, num_tokens: int) -> bool:
+        # Storage may also serve projection sharding. Capacity alone must never
+        # lift TP8's tuned 128 KiB one-shot limit (M=16 at H=4096, BF16).
+        return num_tokens > 0 and self.communicator.uses_one_shot_push(
+            num_tokens * self.hidden_dim * 2
+        )
+
     def uses_one_shot_push(self, num_tokens: int) -> bool:
-        return self.communicator.uses_one_shot_push(num_tokens * self.hidden_dim * 2)
+        return self.one_shot_candidate(num_tokens) and (
+            not self.one_shot_gate_required
+            or num_tokens in self.one_shot_validated_shapes
+        )
+
+    def uses_two_shot_fusion(self, num_tokens: int) -> bool:
+        """Only shapes approved by every layer sharing this workspace may run."""
+        return (
+            0 < num_tokens <= self.two_shot_max_tokens
+            and num_tokens in self.two_shot_validated_shapes
+            and not self.one_shot_candidate(num_tokens)
+        )
 
     def can_fuse(self, tp_group, num_tokens: int) -> bool:
         """Use custom AR storage while respecting explicit algorithm overrides.
@@ -79,9 +127,16 @@ class FinalizePushWorkspace:
             or not 0 < num_tokens <= self.max_tokens
         ):
             return False
-        if self.world_size > 4 and not self.uses_one_shot_push(num_tokens):
+        two_shot = self.uses_two_shot_fusion(num_tokens)
+        if (
+            (self.world_size > 4 or self.one_shot_gate_required)
+            and not two_shot
+            and not self.uses_one_shot_push(num_tokens)
+        ):
             return False
-        if self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
+        if not two_shot and self.communicator.uses_two_shot_push(
+            num_tokens * self.hidden_dim * 2
+        ):
             return False
         output = (
             self.peers[self.rank]
@@ -94,7 +149,7 @@ class FinalizePushWorkspace:
             and tp_group._resolve_outplace_all_reduce_method(output) == "ca"
             and (
                 self.communicator.override_algo is None
-                or self.uses_one_shot_push(num_tokens)
+                or (not two_shot and self.uses_one_shot_push(num_tokens))
             )
         )
 
@@ -118,6 +173,15 @@ class FinalizePushWorkspace:
 
         if output.shape[0] == 0:
             raise ValueError("Finalize push requires M>0")
+        if (
+            (self.world_size > 4 or self.one_shot_gate_required)
+            and not self.uses_one_shot_push(output.shape[0])
+            and not self.uses_two_shot_fusion(output.shape[0])
+        ):
+            raise ValueError(
+                "Finalize TP>4 requires the one-shot or two-shot push range; "
+                "use standalone finalize and the original TP all-reduce"
+            )
         if cluster_size > 1 and output.shape[0] * cluster_size > self.controller_count:
             raise ValueError(
                 "Single-token clusters require M * C <= controller_count; use C=1 otherwise"

@@ -1355,6 +1355,27 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        # Waiting-queue depth at which a deferred prefill runs anyway, so a
+        # burst of new turns cannot stack decode rounds onto their TTFT.
+        self.prefill_decode_interval_backlog = int(
+            os.environ.get("SGLANG_PREFILL_DECODE_INTERVAL_BACKLOG", "6")
+        )
+        self.prefill_decode_min_extend_tokens = int(
+            os.environ.get("SGLANG_PREFILL_DECODE_MIN_EXTEND_TOKENS", "4096")
+        )
+        self._consecutive_extend_tokens = 0
+        # Running batch size from which short extends accumulate toward
+        # min_extend_tokens before arming the decode interval (0: any size).
+        # Smaller running batches arm the interval after every extend.
+        self.prefill_decode_short_extend_min_bs = int(
+            os.environ.get("SGLANG_PREFILL_DECODE_SHORT_EXTEND_MIN_BS", "12")
+        )
+        # Chunks of one chunked prefill that run back to back before a decode
+        # round (0: unbounded; 1: a decode round after every chunk).
+        self.prefill_decode_max_consecutive_chunks = int(
+            os.environ.get("SGLANG_PREFILL_DECODE_MAX_CONSECUTIVE_CHUNKS", "2")
+        )
+        self._consecutive_prefill_chunks = 0
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1398,6 +1419,10 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        chunked_req = getattr(self, "chunked_req", None)
+        if chunked_req is None:
+            # The next prefill starts a new request's first chunk.
+            self._consecutive_prefill_chunks = 0
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1407,10 +1432,36 @@ class Scheduler(
             self._prefill_decode_interval_remaining = 0
             return False
 
+        # Every input below is scheduler state that each TP rank derives
+        # identically, so ranks stay on one cadence (no wall clock). A deep
+        # waiting queue drains as stock would.
+        backlog = getattr(self, "prefill_decode_interval_backlog", 0)
+        if backlog > 0 and len(getattr(self, "waiting_queue", ())) >= backlog:
+            self._prefill_decode_interval_remaining = 0
+            return False
+
+        # A chunked prefill runs up to max_chunks chunks back to back, then
+        # yields one decode interval: c1 c2 | decode | c3 c4 | decode | c5.
+        max_chunks = getattr(self, "prefill_decode_max_consecutive_chunks", 0)
+        if chunked_req is not None and (
+            max_chunks <= 0 or self._consecutive_prefill_chunks < max_chunks
+        ):
+            self._prefill_decode_interval_remaining = 0
+            return False
+
+        # The chunk budget stays spent until the whole interval is serviced,
+        # so an interval of N yields N decode rounds between chunk bursts.
         self._prefill_decode_interval_remaining -= 1
+        if self._prefill_decode_interval_remaining == 0:
+            self._consecutive_prefill_chunks = 0
+            self._consecutive_extend_tokens = 0
         return True
 
-    def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
+    def _arm_prefill_decode_interval(
+        self,
+        batch: Optional[ScheduleBatch],
+        running_batch: Optional[ScheduleBatch] = None,
+    ) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
             return
 
@@ -1423,7 +1474,36 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            extend_tokens = int(getattr(batch, "extend_num_tokens", 0) or 0)
+            self._consecutive_extend_tokens = (
+                getattr(self, "_consecutive_extend_tokens", 0) + extend_tokens
+            )
+            self._consecutive_prefill_chunks = (
+                getattr(self, "_consecutive_prefill_chunks", 0) + 1
+            )
+            min_extend_tokens = getattr(self, "prefill_decode_min_extend_tokens", 4096)
+            if running_batch is None:
+                running_batch = getattr(self, "running_batch", None)
+            running_bs = running_batch.batch_size() if running_batch is not None else 0
+            short_min_bs = getattr(self, "prefill_decode_short_extend_min_bs", 0)
+            accumulate_short = (
+                short_min_bs <= 0 or running_bs == 0 or running_bs >= short_min_bs
+            )
+            # Short independent prefills drain together only beside a large
+            # running batch; chunked or unknown work keeps the decode cadence.
+            if (
+                not accumulate_short
+                or min_extend_tokens <= 0
+                or getattr(self, "chunked_req", None) is not None
+                or extend_tokens <= 0
+                or self._consecutive_extend_tokens >= min_extend_tokens
+            ):
+                self._prefill_decode_interval_remaining = self.prefill_decode_interval
+        else:
+            self._consecutive_extend_tokens = 0
+            if self._prefill_decode_interval_remaining == 0:
+                # A decode round outside a pending interval also services decode.
+                self._consecutive_prefill_chunks = 0
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -4012,7 +4092,7 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
-        self._arm_prefill_decode_interval(ret)
+        self._arm_prefill_decode_interval(ret, running_batch)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -4201,6 +4281,7 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
+        num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
@@ -4222,7 +4303,6 @@ class Scheduler(
             candidate_beam_width = (
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
@@ -4272,6 +4352,9 @@ class Scheduler(
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            # Admission only appends; request rows stay owned until batch setup.
+            if adder.can_run_list and adder.can_run_list[-1] is req:
+                num_held_rows += req.kv.holds_kv
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)

@@ -663,16 +663,44 @@ def validate_prefill_decode_interval(server_args: Any):
 
 
 def default_unset_prefill_decode_interval(server_args: Any):
-    """Leave Qwen3-VL Hopper free to pick 22; everyone else stays disabled."""
-    from sglang.srt.arg_groups.overrides import declare_resolution
-
+    """Keep model/explicit intervals; bound prefill bursts for busy DFlash."""
     cfg = resolving_view(server_args)
-    if cfg.prefill_decode_interval is None:
+    if cfg.prefill_decode_interval is not None:
+        return
+    if (
+        cfg.speculative_algorithm == "DFLASH"
+        and cfg.device == "cuda"
+        and cfg.pp_size == 1
+        and not attn_dp_enabled_of(cfg)
+        and cfg.disaggregation_mode == "null"
+        and cfg.decoupled_spec_role == "null"
+        and cfg.chunked_prefill_size is not None
+        and cfg.chunked_prefill_size > 0
+        and not cfg.enable_mixed_chunk
+        and not cfg.enable_priority_scheduling
+        and not cfg.enable_hisparse
+    ):
+        automatic_min_bs = envs.SGLANG_DFLASH_PREFILL_DECODE_MIN_BS.get()
+        if automatic_min_bs < 0:
+            raise ValueError("SGLANG_DFLASH_PREFILL_DECODE_MIN_BS must be non-negative.")
+        min_bs = max(automatic_min_bs, cfg.prefill_decode_interval_min_bs)
         declare_resolution(
             server_args,
             "prefill_decode_interval_default",
-            prefill_decode_interval=0,
+            prefill_decode_interval=1,
+            prefill_decode_interval_min_bs=min_bs,
         )
+        logger.info(
+            "DFlash prefill/decode interleaving: one decode round between "
+            "prefills at running batch size >= %d.",
+            min_bs,
+        )
+        return
+    declare_resolution(
+        server_args,
+        "prefill_decode_interval_default",
+        prefill_decode_interval=0,
+    )
 
 
 def validate_sampling_mask_max_tokens(server_args: Any):

@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -31,6 +32,11 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_marlin_calibration import (
+    MarlinRouting,
+    calibrate_layer,
+    heuristic_block_size,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -50,7 +56,6 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
-_MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
 def _resolve_moe_runner_backend():
@@ -107,6 +112,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size_per_partition = intermediate_size
         self.top_k = top_k
+        self._marlin_block_sizes = MappingProxyType({})
+        self._marlin_calibration_complete = False
+        # Set only by prepare_marlin_pdl after an all-rank bitwise preflight.
+        self._marlin_pdl = False
         self.params_dtype = params_dtype or torch.get_default_dtype()
         self.quant_config = quant_config
         self.moe_runner_backend = _resolve_moe_runner_backend()
@@ -158,13 +167,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm: Optional[nn.Module] = None
         self._post_expert_norm_eps = 1e-8
         self._post_expert_norm_weight_first = True
-        self._fused_finalize_op = (
-            None
-            if self.use_marlin
-            else FusedPostExpertNormWeightedSumTRTLLM(
+        # Candidate construction does not admit fusion. The shared workspace
+        # separately validates the shape and communication algorithm on each rank.
+        self._fused_finalize_op = None
+        if not self.use_marlin or (
+            torch.cuda.is_available() and self._sm_major in (9, 10)
+        ):
+            self._fused_finalize_op = FusedPostExpertNormWeightedSumTRTLLM(
                 topk=top_k, hidden_dim=hidden_size, eps=1e-8, weight_first=False
             )
-        )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
         expert_map = None
@@ -229,7 +240,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=self.w13_weight.device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -377,40 +388,78 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
-    def _marlin_expert_outputs(
+    @torch.no_grad()
+    def calibrate_marlin_block_sizes(self) -> dict[int, int]:
+        """Calibrate once after weight loading and before any serving capture.
+
+        This intentionally has no inference-time trigger. Non-Muse/EP8 layers
+        retain their original heuristic, as do candidates failing exact parity.
+        """
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+            agree_preparation_config,
+            preparation_step,
+        )
+
+        tp = get_tp_group()
+        with preparation_step(tp.cpu_group, "Marlin layer dispatch"):
+            config = (
+                self._marlin_calibration_complete,
+                self.use_marlin,
+                self.global_num_experts,
+                self.num_local_experts,
+                self.top_k,
+            )
+        agree_preparation_config(tp.cpu_group, "Marlin layer dispatch", config)
+        if self._marlin_calibration_complete:
+            return dict(self._marlin_block_sizes)
+        if not (
+            self.use_marlin
+            and self.global_num_experts == 256
+            and self.num_local_experts == 32
+            and self.top_k == 8
+        ):
+            return {}
+        table = calibrate_layer(self, tp.device_group, tp.cpu_group)
+        self._marlin_block_sizes = MappingProxyType(table)
+        self._marlin_calibration_complete = True
+        return dict(table)
+
+    def prepare_marlin_routing(
         self,
-        hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
-        from sgl_kernel.scalar_type import scalar_types
+        *,
+        block_size_m: int | None = None,
+    ) -> MarlinRouting:
+        """Map and align routes on the router stream, before its main-stream join.
 
-        from sglang.kernels.ops.activation.activation import silu_and_mul
-        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        The consumer must record all tensor tuple members on its CUDA stream.
+        ``block_size_m`` is only for the explicit startup calibration sweep.
+        """
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        hidden_states = hidden_states.contiguous()
-        num_tokens, size_k = hidden_states.shape
-        topk = topk_ids.shape[1]
-        size_n = self.intermediate_size_per_partition
-        gemm1_n = 2 * size_n
+        num_tokens, topk = topk_ids.shape
         expert_map = self._expert_map
-
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
-
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
-
+        load_experts = (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
+        if block_size_m is None:
+            block_size_m = getattr(self, "_marlin_block_sizes", {}).get(
+                num_tokens, heuristic_block_size(num_tokens, topk, load_experts)
+            )
+        elif block_size_m not in (8, 16, 32):
+            raise ValueError("Marlin calibration supports only block sizes 8, 16, 32")
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -422,17 +471,56 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                load_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
+        return MarlinRouting(
+            local_topk_ids,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        )
+
+    def _marlin_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        prepared_routing: MarlinRouting | None = None,
+        block_size_m: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project local routes; finalization skips undefined inactive slots."""
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        expert_map = self._expert_map
+
+        if prepared_routing is None:
+            prepared_routing = self.prepare_marlin_routing(
+                topk_scores, topk_ids, block_size_m=block_size_m
+            )
+        (
+            local_topk_ids,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        ) = prepared_routing
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
@@ -479,6 +567,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            use_pdl=self._marlin_pdl,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -515,6 +604,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            use_pdl=self._marlin_pdl,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
@@ -524,6 +614,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        ar_workspace: FinalizePushWorkspace | None = None,
+        prepared_routing: MarlinRouting | None = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,13 +631,69 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if prepared_routing is None:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                prepared_routing=prepared_routing,
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        return self._finalize_marlin_outputs(
+            expert_outputs,
+            topk_scores,
+            local_topk_ids,
+            post_expert_norm,
+            out_dtype=hidden_states.dtype,
+            ar_workspace=ar_workspace,
+        )
+
+    def _finalize_marlin_outputs(
+        self,
+        expert_outputs: torch.Tensor,
+        topk_scores: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        *,
+        out_dtype: torch.dtype,
+        ar_workspace: FinalizePushWorkspace | None = None,
+    ) -> torch.Tensor:
+        """Combine ``[M, topk, H]`` Marlin outputs; all-reduce if delegated.
+
+        A non-None ``ar_workspace`` means the model skipped its own TP
+        all-reduce, so every branch here must reduce exactly once.
+        """
+        if (
+            ar_workspace is not None
+            and self._fused_finalize_op is not None
+            and self._post_expert_norm_weight is not None
+        ):
+            num_tokens, topk, hidden = expert_outputs.shape
+            weights = topk_scores
+            if weights.dtype not in (torch.bfloat16, torch.float32):
+                weights = weights.float()
+            output = torch.empty(
+                (num_tokens, hidden),
+                dtype=expert_outputs.dtype,
+                device=expert_outputs.device,
+            )
+            self._fused_finalize_op(
+                gemm2_output=expert_outputs.reshape(num_tokens * topk, hidden),
+                expert_weights=weights.contiguous(),
+                expanded_idx_to_permuted_idx=None,
+                slot_expert_ids=local_topk_ids,
+                rms_norm_weight=self._post_expert_norm_weight,
+                output=output,
+                ar_workspace=ar_workspace,
+            )
+            return output
         if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
+            output = fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
                 norm_weight=self._post_expert_norm_weight,
@@ -552,13 +701,17 @@ class MuseSpark1xFp4Experts(nn.Module):
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
             )
-        return finalize_identity_with_post_expert_norm(
-            expert_outputs=expert_outputs,
-            topk_scores=topk_scores,
-            post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
-            slot_expert_ids=local_topk_ids,
-        )
+        else:
+            output = finalize_identity_with_post_expert_norm(
+                expert_outputs=expert_outputs,
+                topk_scores=topk_scores,
+                post_expert_norm=post_expert_norm,
+                out_dtype=out_dtype,
+                slot_expert_ids=local_topk_ids,
+            )
+        if ar_workspace is not None:
+            torch.distributed.all_reduce(output, group=ar_workspace.group)
+        return output
 
     def prepare_input(
         self,
@@ -644,6 +797,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        prepared_routing: MarlinRouting | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +806,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
+                prepared_routing=prepared_routing,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
