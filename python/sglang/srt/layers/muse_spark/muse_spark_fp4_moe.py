@@ -31,6 +31,10 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.marlin_ep_schedule import (
+    stock_slice,
+    verify_marlin_slices,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -50,7 +54,6 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
-_MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
 def _resolve_moe_runner_backend():
@@ -407,35 +410,54 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
-
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
+        # None keeps the stock tile: not Hopper expert-parallel Marlin, or a
+        # batch wide enough that the stock occupancy tile is already the one.
+        slices = verify_marlin_slices(
+            num_tokens,
+            topk,
+            self.num_local_experts,
+            self.global_num_experts,
+            use_marlin=self.use_marlin,
+            ep=expert_map is not None,
+            sm_major=self._sm_major,
+        )
+        if slices is None:
+            slices = (
+                stock_slice(
+                    num_tokens,
+                    topk,
+                    self.num_local_experts,
+                    self.global_num_experts,
+                    ep=expert_map is not None,
+                ),
             )
 
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
+        def align(ids, block, align_experts):
+            # One token and no expert map: the single-warp aligner. EP skips it,
+            # matching stock, because remote ids are already -1.
+            if ids.shape[0] == 1 and topk <= 32 and expert_map is None:
+                from sglang.kernels.ops.moe.moe_align_single_token import (
+                    moe_align_single_token,
                 )
-            )
-        else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
+
+                return moe_align_single_token(
+                    ids, block, return_inactive_prefix_count=True
+                )
+            return moe_align_block_size(
+                ids,
+                block,
+                align_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
-        # Both aligners emit ascending block IDs with inactive blocks first;
-        # no expert remapping occurs after this ordering is established.
+        aligned = tuple(
+            align(
+                local_topk_ids[sl.start : sl.stop],
+                sl.block_size_m,
+                sl.align_experts,
+            )
+            for sl in slices
+        )
         workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
@@ -449,30 +471,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
-
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
+        common = dict(
             mul_topk_weights=False,
             is_ep=expert_map is not None,
             b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
             is_k_full=True,
             use_atomic_add=False,
             use_fp32_reduce=True,
@@ -480,42 +482,65 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
         )
+        # Gate-up for every slice before the down projection. The two buffers
+        # share storage, so a down write must not start until every gate-up
+        # read is finished.
+        for sl, (sorted_ids, expert_ids, n_padded) in zip(slices, aligned):
+            rows = slice(sl.start * topk, sl.stop * topk)
+            moe_wna16_marlin_gemm(
+                hidden_states[sl.start : sl.stop],
+                cache1[rows],
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_ids,
+                expert_ids,
+                n_padded,
+                topk_weights[sl.start : sl.stop],
+                moe_block_size=sl.block_size_m,
+                top_k=topk,
+                size_m=sl.stop - sl.start,
+                size_n=gemm1_n,
+                size_k=size_k,
+                **common,
+            )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        for sl, (sorted_ids, expert_ids, n_padded) in zip(slices, aligned):
+            rows = slice(sl.start * topk, sl.stop * topk)
+            width = sl.stop - sl.start
+            moe_wna16_marlin_gemm(
+                cache2[rows],
+                cache3[rows],
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_ids,
+                expert_ids,
+                n_padded,
+                topk_weights[sl.start : sl.stop],
+                moe_block_size=sl.block_size_m,
+                top_k=1,
+                size_m=width * topk,
+                size_n=size_k,
+                size_k=size_n,
+                **common,
+            )
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
         self,
@@ -544,6 +569,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
+            # Already the fused norm: RMSNorm then the weighted sum, skipping
+            # inactive slots. The Hopper schedule above does not add a second one.
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,

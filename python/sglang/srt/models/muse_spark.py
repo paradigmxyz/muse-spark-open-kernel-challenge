@@ -251,6 +251,28 @@ class MuseSpark1xRouter(nn.Module):
         return F.linear(hidden_states, self.weight)
 
 
+def _contiguous_kv_rows(buf: torch.Tensor) -> Optional[torch.Tensor]:
+    """``[slots, heads, dim]`` as a contiguous ``[slots, heads * dim]`` row."""
+    if buf.dim() == 2 and buf.is_contiguous():
+        return buf
+    if buf.dim() != 3 or not buf.is_contiguous():
+        return None
+    return buf.view(buf.shape[0], -1)
+
+
+def _flash_attention_backend(backend, forward_batch):
+    from sglang.srt.layers.attention.flashattention_backend import (
+        FlashAttentionBackend,
+    )
+    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+    if isinstance(backend, HybridAttnBackend):
+        backend = backend._select_backend(forward_batch.forward_mode)
+    if isinstance(backend, FlashAttentionBackend):
+        return backend
+    return None
+
+
 class MuseSpark1xAttention(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
@@ -374,32 +396,54 @@ class MuseSpark1xAttention(nn.Module):
         # path, whose attention-backend cache writer supports these strides.
         if get_memory().enable_unified_memory:
             return None
-        backend = get_attn_backend()
-        pool = get_token_to_kv_pool()
-        if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
-            and self.attn.k_scale is None
-            and self.attn.v_scale is None
-            and forward_batch.dcp_kv_mask is None
-            # Prefill excluded: the fused store segfaults at breakable prefill replay.
-            and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
-            )
-            and not is_cp_active(forward_batch)
+        if (
+            forward_batch.dcp_kv_mask is not None
+            or is_cp_active(forward_batch)
+            or self.attn.k_scale is not None
+            or self.attn.v_scale is not None
         ):
             return None
-        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
-        k_cache = pool.get_key_buffer(self.layer_idx)
-        v_cache = pool.get_value_buffer(self.layer_idx)
-        return (
-            k_cache.view(k_cache.shape[0], -1),
-            v_cache.view(v_cache.shape[0], -1),
-            cache_loc,
+        # Prefill excluded: the fused store segfaults at breakable prefill replay.
+        if not (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            return None
+        backend = get_attn_backend()
+        pool = get_token_to_kv_pool()
+        if isinstance(backend, TRTLLMHAAttnBackend):
+            if not (
+                backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+                and pool.dtype == backend.data_type
+                and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            ):
+                return None
+            cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
+            k_cache = pool.get_key_buffer(self.layer_idx)
+            v_cache = pool.get_value_buffer(self.layer_idx)
+            return (
+                k_cache.view(k_cache.shape[0], -1),
+                v_cache.view(v_cache.shape[0], -1),
+                cache_loc,
+            )
+        fa = _flash_attention_backend(backend, forward_batch)
+        if fa is None or pool.dtype != fa.kv_cache_dtype:
+            return None
+        if pool.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            return None
+        got = fa.get_fused_kv_write_buffers(
+            self.attn,
+            forward_batch,
+            dtypes=(torch.bfloat16, torch.float8_e4m3fn),
         )
+        if got is None:
+            return None
+        k_cache, v_cache, cache_loc = got
+        flat_k = _contiguous_kv_rows(k_cache)
+        flat_v = _contiguous_kv_rows(v_cache)
+        if flat_k is None or flat_v is None or flat_k.shape != flat_v.shape:
+            return None
+        return flat_k, flat_v, cache_loc
 
     def forward(
         self,
