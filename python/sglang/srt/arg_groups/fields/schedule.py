@@ -266,6 +266,11 @@ class Schedule(msgspec.Struct):
             "5000; defaults to 5000 if unset."
         ),
     ] = None
+    prefill_delayer_skip_idle_negotiate: A[
+        bool,
+        "Without DP attention, skip the prefill delayer's all-gather on passes with no "
+        "waiting, chunked or grammar request (TP ranks share that state). Same outputs.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)

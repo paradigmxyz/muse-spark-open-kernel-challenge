@@ -300,6 +300,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.fp8_verify_attention_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.fp8_verify_attention_sm90:fp8_verify_attention_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fast_kpool_topk_transform_fused",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsa.kpool_topk_transform:fast_kpool_topk_transform_fused",

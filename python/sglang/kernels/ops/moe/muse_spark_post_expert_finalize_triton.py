@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
 _MIN_TOKENS_FOR_FUSED = 32
 
 
@@ -23,7 +25,11 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
@@ -73,6 +79,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,7 +88,10 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    assert out.shape == (tokens, hidden) and out.dtype == x.dtype
+    assert out.is_contiguous()
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
@@ -100,7 +110,7 @@ def fused_post_expert_norm_weighted_sum(
         else:
             y = y.float()
         y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
+        return out.copy_(y.sum(dim=1))
 
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
@@ -118,8 +128,10 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        USE_PDL=is_arch_support_pdl(),
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        launch_pdl=is_arch_support_pdl(),
     )
     return out
 

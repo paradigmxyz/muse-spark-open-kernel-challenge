@@ -250,6 +250,42 @@ class Parallel(msgspec.Struct):
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
         "NVLink/NVSwitch.",
     ] = False
+    enable_muse_spark_prefill_sequence_parallel: A[
+        bool,
+        "Muse Spark, pure TP, all-MoE layers: extend/mixed batches from the min-tokens "
+        "flag shard per-token work over TP. Same precision, other reduction order.",
+    ] = False
+    muse_spark_prefill_comm_sm_carveout: A[
+        int,
+        "Muse Spark SP prefill: GEMMs overlapping a collective leave it this many "
+        "SMs. Bitwise-identical. 0: off.",
+    ] = 0
+    muse_spark_prefill_direct_all_gather_blocks: A[
+        int,
+        "Muse Spark SP prefill: all-gathers on this many CTAs of the multicast kernel "
+        "(symmetric buffers, ~0.4 GB/GPU), not NCCL. Bitwise-identical. 0: off.",
+    ] = 0
+    muse_spark_prefill_direct_reduce_scatter_blocks: A[
+        int,
+        "Muse Spark SP prefill: reduce-scatters on this many CTAs of the multicast "
+        "pull kernel, not NCCL; fp32 sum, one bf16 rounding, as NCCL NVLS. 0: off.",
+    ] = 0
+    muse_spark_prefill_sequence_parallel_min_tokens: A[
+        int,
+        "Muse Spark SP prefill: shard batches from this many tokens (0: 256 per TP "
+        "rank).",
+    ] = 0
+    muse_spark_prefill_ep_rebalance_pull_blocks: A[
+        int,
+        "Muse Spark SP prefill, wgmma experts: underloaded EP ranks compute overloaded "
+        "ranks' rows, pulling weights over NVLink on this many CTAs. Deterministic; "
+        "only moved rows' reduce-scatter grouping changes. 0: off.",
+    ] = 0
+    enable_muse_spark_prefill_chained_qkv_gather: A[
+        bool,
+        "Muse Spark SP prefill: gather each attention input piece as the previous "
+        "unpooler produces it. Bitwise-identical.",
+    ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

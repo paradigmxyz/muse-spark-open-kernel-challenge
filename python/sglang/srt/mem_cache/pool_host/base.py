@@ -30,6 +30,11 @@ HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
 
+def write_back_staging_page_chunk(page_size: int) -> int:
+    """Pages per staged write-back chunk: 64, or 1024 tokens' worth of smaller pages."""
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, 1024 // page_size)
+
+
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(
     "hicache_host_memory_budget", default=None
 )

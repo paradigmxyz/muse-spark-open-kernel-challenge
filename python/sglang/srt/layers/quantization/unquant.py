@@ -128,6 +128,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_skinny_gemm = None
+_hopper_skinny_gemm_config = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -328,6 +330,15 @@ def initialize_bf16_gemm_config() -> None:
 
         _hopper_bf16_gemv = hopper_bf16_gemv
         _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+        if torch.cuda.get_device_capability() == (9, 0):
+            global _hopper_skinny_gemm, _hopper_skinny_gemm_config
+            from sglang.kernels.ops.gemm.hopper_skinny_gemm import (
+                hopper_skinny_gemm,
+                hopper_skinny_gemm_operands_config,
+            )
+
+            _hopper_skinny_gemm = hopper_skinny_gemm
+            _hopper_skinny_gemm_config = hopper_skinny_gemm_operands_config
     elif backend.is_cutedsl():
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
@@ -443,6 +454,16 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _hopper_skinny_gemm_config is not None
+        and bias is None
+        and addend is None
+        and x.dtype == torch.bfloat16
+        and (skinny_config := _hopper_skinny_gemm_config(x, weight)) is not None
+    ):
+        output = _hopper_skinny_gemm(
+            x.view(-1, x.shape[-1]), weight, skinny_config
+        ).view(*x.shape[:-1], -1)
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
         m, weight.shape[0], weight.shape[1]
     ):

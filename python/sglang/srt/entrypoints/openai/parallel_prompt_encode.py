@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +55,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# ~16 MB of int32 ids (plus the text): room for a few dozen long conversations.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -396,8 +398,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -445,3 +448,22 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """``parallel_prompt_encode`` cut at added tokens, reusing the segment cache across turns."""
+    encoder = None
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _segment_encoder_for(tokenizer)
+    if encoder is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    segments, pos = [], 0
+    for start, end in _added_spans(text, encoder.pattern, encoder.npattern):
+        segments += (text[pos:start], text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)

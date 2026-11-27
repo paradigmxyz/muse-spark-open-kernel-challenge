@@ -177,6 +177,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         *,
         post_norm_is_input_scale: bool,
         use_residual_gate: bool,
+        allow_sm90_clusters: bool = False,
     ):
         """``post_norm_is_input_scale``: the post-norm scales its input by the
         weight before normalizing. ``use_residual_gate``: ``residual_add`` is the
@@ -190,6 +191,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
 
         self._post_norm_is_input_scale = post_norm_is_input_scale
         self._use_residual_gate = use_residual_gate
+        self._allow_sm90_clusters = allow_sm90_clusters
         self._hidden_size = post_norm.hidden_size
 
     def backend_eligible(
@@ -455,7 +457,50 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            allow_sm90_clusters=self._allow_sm90_clusters,
         )
+
+    def forward_into(
+        self,
+        stream: torch.Tensor,
+        branch: torch.Tensor,
+        *,
+        output: torch.Tensor,
+        new_stream_out: torch.Tensor,
+        router_out: torch.Tensor | None = None,
+    ) -> None:
+        """``forward`` writing into the given (e.g. row-slice) buffers, dtypes taken from them."""
+        assert output.shape == branch.shape and new_stream_out.shape == stream.shape
+        assert new_stream_out.dtype == stream.dtype
+        assert output.is_contiguous() and new_stream_out.is_contiguous()
+        assert router_out is None or (
+            router_out.shape == stream.shape and router_out.is_contiguous()
+        )
+        router_dtype = None if router_out is None else router_out.dtype
+        if self.jit_selected() and self._triton_supported(
+            stream, branch, output.dtype, router_dtype, None
+        ):
+            from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+                fused_norm_residual as _jit_fused_norm_residual,
+            )
+
+            _jit_fused_norm_residual(
+                branch,
+                stream,
+                **self.jit_kernel_kwargs(output.dtype),
+                want_router=router_out is not None,
+                output=output,
+                new_stream_out=new_stream_out,
+                router_out=router_out,
+                allow_sm90_clusters=self._allow_sm90_clusters,
+            )
+            return
+        results = self(
+            stream, branch, branch_dtype=output.dtype, router_dtype=router_dtype
+        )
+        for buffer, result in zip((output, new_stream_out, router_out), results):
+            if buffer is not None:
+                buffer.copy_(result)
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
         """Norm and residual-gate arguments of the JIT kernels for this boundary.

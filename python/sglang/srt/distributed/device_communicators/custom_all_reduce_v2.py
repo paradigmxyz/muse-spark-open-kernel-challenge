@@ -25,6 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
+import math
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -76,6 +77,8 @@ _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
 _FORCE_PUSH_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB.get()
+# --custom-all-reduce-graph-{one,two}-shot-push-max-kb, set before any group; None = tuned
+GRAPH_PUSH_MAX_KB: Tuple[Optional[int], Optional[int]] = (None, None)
 
 
 def _ceil_align(nbytes: int, align: int) -> int:
@@ -144,6 +147,12 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        for field, kb in zip(("one_shot", "two_shot"), GRAPH_PUSH_MAX_KB):
+            if kb is not None:
+                new = {f"{field}_push_threshold": kb * 1024}
+                base_config = base_config._replace(
+                    graph=base_config.graph._replace(**new)
+                )
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -333,6 +342,9 @@ class CustomAllReduceV2:
             )
         if not self.has_multicast or not self.pull_enabled:
             self.config = self.config._replace(num_mc_blocks=None)
+        # This rank's pull buffer and its multicast alias, for in_place_view.
+        self._pull_local = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
+        self._pull_mc = mc_at(pull_offset)
 
         self.obj = Communicator(push=push_plane, pull=pull_plane)
         if self.config.num_mc_blocks is not None:
@@ -444,6 +456,38 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.ONE_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.ONE_SHOT_PUSH
+
+    def in_place_view(self, shape: Tuple[int, ...], dtype: torch.dtype):
+        """A ``shape`` view of the pull buffer that :meth:`all_reduce_in_place` reduces as the
+        multicast 2-shot pull, without its staging copies (valid until the next pull); or None."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        if (
+            self.disabled
+            or self.override_algo is not None
+            or dtype != torch.bfloat16
+            or not 0 < nbytes <= self.max_pull_size
+            or nbytes % 16
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
+
+    def all_reduce_in_place(self, x: torch.Tensor) -> torch.Tensor:
+        """Reduce an :meth:`in_place_view` tensor in place; returns it."""
+        from sglang.kernels.ops.communication import all_reduce_residual as k3
+
+        if k3._COMM_MAP.get(self.world_size) is not self.obj:
+            k3.register_comm(self.obj)
+        offset = x.data_ptr() - self._pull_local.data_ptr()
+        # The deep-pipelined stock NVLS pull at this arch's multicast width.
+        return k3.all_reduce_pull_res(
+            self.world_size,
+            x,
+            input_mc_ptr=self._pull_mc + offset,
+            num_blocks=self.config.num_mc_blocks,
+        )
 
     def uses_two_shot_push(self, nbytes: int) -> bool:
         if self.disabled or nbytes <= 0 or nbytes % 16:

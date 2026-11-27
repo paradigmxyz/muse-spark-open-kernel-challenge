@@ -2021,6 +2021,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             global_dp_buffer_len=forward_batch.global_dp_buffer_len,
             mrope_positions=mrope_positions,
             spec_algorithm=forward_batch.spec_algorithm,
+            num_mixed_verify_reqs=forward_batch.num_mixed_verify_reqs,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             num_token_non_padded=num_token_non_padded,
@@ -2303,6 +2304,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if output.last_hidden_states is not None
                 else None
             ),
+            mixed_verify_logits=output.mixed_verify_logits,
             input_token_logprobs=output.input_token_logprobs,
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,

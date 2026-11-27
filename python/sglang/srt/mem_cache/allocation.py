@@ -688,7 +688,8 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     return out_cache_loc
 
 
-@triton.jit
+# out_cache_loc slices the allocator's free list at any offset: one build for every alignment.
+@triton.jit(do_not_specialize=["out_cache_loc"])
 def assign_req_to_token_pool(
     req_pool_indices,
     req_to_token,

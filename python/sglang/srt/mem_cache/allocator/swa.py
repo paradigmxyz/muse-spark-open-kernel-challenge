@@ -532,7 +532,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def _free_swa_pages(self, free_index: torch.Tensor, start_pos: int):
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
-        full_page_representatives = free_index[::ps]
+        # int32 like req_to_token rows (slots < 2**31): one get_and_clear variant.
+        full_page_representatives = free_index.int()[::ps]
         # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
         if not _is_npu and free_index.is_cuda:
             swa_pages = self._free_swa_pages_cuda(full_page_representatives)

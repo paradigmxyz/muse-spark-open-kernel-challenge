@@ -25,8 +25,11 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+    align_wgmma_routes,
     finalize_with_post_expert_norm,
+    wgmma_expert_outputs,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
 
 logger = logging.getLogger(__name__)
@@ -126,6 +129,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        # Set by the MoE layer: these are an NVFP4 checkpoint's BF16-excluded experts.
+        self.on_nvfp4_checkpoint = False
+        # Prefill (allow_wgmma) batches with this many rows per expert run wgmma.
+        self.wgmma_prefill_min_rows_per_expert = 0
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -192,6 +199,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.wgmma_prefill_min_rows_per_expert = self._resolve_wgmma()
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -385,6 +393,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        allow_wgmma: bool = False,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -397,7 +406,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         if self.use_triton:
             return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+                hidden_states, topk_scores, topk_ids, post_expert_norm, allow_wgmma
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
@@ -509,6 +518,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        allow_wgmma: bool = False,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -520,6 +530,16 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+
+        min_rows = self.wgmma_prefill_min_rows_per_expert
+        if (
+            allow_wgmma
+            and min_rows > 0
+            and topk_ids.numel() >= min_rows * self.num_experts
+        ):
+            return self._forward_wgmma(
+                hidden_states, topk_scores, local_topk_ids, post_expert_norm
+            )
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -541,6 +561,63 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+        ).to(hidden_states.dtype)
+
+    def _resolve_wgmma(self) -> int:
+        """The flag value for an NVFP4 checkpoint's BF16 experts on SM90, else 0."""
+        min_rows = get_exec().moe.marlin_moe_wgmma_prefill_min_rows_per_expert
+        if min_rows == 0 or not self.on_nvfp4_checkpoint:
+            return 0
+        from sglang.kernels.ops.moe import marlin_nvfp4_moe_wgmma as wgmma
+        from sglang.srt.utils.common import print_warning_once
+
+        hidden, inter = self.expert_hidden_size, self.intermediate_size
+        if not (
+            torch.cuda.get_device_capability() == (9, 0)
+            and self.gate_up_proj.dtype == torch.bfloat16
+            and wgmma.marlin_nvfp4_moe_wgmma_supported(
+                size_n=2 * inter, size_k=hidden, bf16=True
+            )
+            and wgmma.marlin_nvfp4_moe_wgmma_supported(
+                size_n=hidden, size_k=inter, bf16=True
+            )
+        ):
+            print_warning_once("BF16 experts: --marlin-moe-wgmma-* ignored")
+            return 0
+        wgmma.warmup_marlin_nvfp4_moe_wgmma()
+        return min_rows
+
+    def _forward_wgmma(
+        self, hidden_states, topk_scores, local_topk_ids, post_expert_norm
+    ) -> torch.Tensor:
+        """_forward_triton with the Triton GEMMs on the SM90 wgmma kernel."""
+        from sglang.kernels.ops.moe.marlin_nvfp4_moe_wgmma import moe_wgmma_bf16_gemm
+
+        tables = align_wgmma_routes(
+            local_topk_ids, num_local_experts=self.num_local_experts
+        )
+        expert_output = wgmma_expert_outputs(
+            hidden_states,
+            sorted_token_ids=tables[0],
+            expert_ids=tables[1],
+            num_tokens_post_padded=tables[2],
+            top_k=local_topk_ids.shape[1],
+            intermediate_size=self.intermediate_size,
+            gate_up_gemm=lambda **kw: moe_wgmma_bf16_gemm(
+                weight=self.gate_up_proj, **kw
+            ),
+            down_gemm=lambda **kw: moe_wgmma_bf16_gemm(weight=self.down_proj, **kw),
+        )
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        # Other ranks' slots are undefined; skipping them sums as zeros would.
+        return fused_post_expert_norm_weighted_sum(
+            expert_output,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

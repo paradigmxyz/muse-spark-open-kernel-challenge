@@ -5,7 +5,8 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# out_cache_loc slices the allocator's free list at any offset: one build for every alignment.
+@triton.jit(do_not_specialize=["out_cache_loc"])
 def write_req_to_token_pool_triton(
     req_to_token_ptr,  # [max_batch, max_context_len]
     req_pool_indices,

@@ -71,6 +71,11 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_column_parallel_fc: A[
+        bool,
+        "DFLASH: shard an unquantized single-group draft fc column-wise over draft TP "
+        "and all-gather it (same full-K dot products).",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

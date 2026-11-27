@@ -571,6 +571,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     spec_algorithm: SpeculativeAlgorithm = None
+    # Trailing MIXED rows that need logits at every token (a verify block).
+    num_mixed_verify_reqs: int = 0
     # For matryoshka embeddings
     dimensions: Optional[list[int]] = None
     # Whether to return pooled hidden states (pre-head transformer output)
@@ -1089,6 +1091,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             is_prefill_only=batch.is_prefill_only,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             spec_algorithm=batch.spec_algorithm,
+            num_mixed_verify_reqs=batch.num_mixed_verify_reqs,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,

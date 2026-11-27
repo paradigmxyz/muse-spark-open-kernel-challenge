@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import _is_supported_rmsnorm_hidden_size
+from sglang.kernels.ops.layernorm.norm import rmsnorm as jit_rmsnorm
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -17,9 +19,10 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 
 
 class GainCenterType(enum.Enum):
@@ -63,6 +66,7 @@ class MuseSpark1xRMSNorm(nn.Module):
         post_norm_gain_center_type: str = "one",
         output_norm_gain_center_type: str = "zero",
         residual_id: Optional[int] = None,
+        use_jit_kernel: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -70,6 +74,13 @@ class MuseSpark1xRMSNorm(nn.Module):
         self.has_weight = has_weight
         self.zero_centered_gamma = zero_centered_gamma
         self.weight = nn.Parameter(torch.empty(hidden_size)) if has_weight else None
+        # F.rms_norm's FP32 math, one rounding; only the sum-of-squares order differs.
+        self.jit_kernel_eligible = (
+            use_jit_kernel
+            and _is_cuda
+            and has_weight
+            and _is_supported_rmsnorm_hidden_size(hidden_size)
+        )
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
@@ -114,7 +125,21 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if self._runs_jit_kernel(x, weight):
+            output = torch.empty_like(x)
+            jit_rmsnorm(x, weight, out=output, eps=self.eps)
+            return output
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+
+    def _runs_jit_kernel(self, x: torch.Tensor, weight: Optional[torch.Tensor]) -> bool:
+        return (
+            self.jit_kernel_eligible
+            and weight is not None
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == x.dtype
+            and x.dim() == 2
+            and x.is_contiguous()
+        )
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

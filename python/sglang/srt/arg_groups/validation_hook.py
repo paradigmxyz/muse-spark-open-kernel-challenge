@@ -209,6 +209,11 @@ def check_server_args(server_args: Any):
         1,
         cfg.tp_size,
     ), "moe_dense_tp_size only supports None, 1, or tp_size currently"
+    for kind in ("wgmma_prefill_min", "decode_kernel_max"):
+        flag = f"marlin_moe_{kind}_rows_per_expert"
+        assert getattr(cfg, flag) >= 0, (
+            f"--{flag.replace('_', '-')} must be non-negative"
+        )
 
     # Check served model name to not have colon as it is reserved for LoRA adapter syntax
     if not is_runai_obj_uri(cfg.served_model_name):
