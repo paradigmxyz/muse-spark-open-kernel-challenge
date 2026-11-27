@@ -623,6 +623,7 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
+        reserve_next_decode_swa: bool = False,
     ):
         self.page_size = page_size
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
@@ -678,6 +679,11 @@ class PrefillAdder:
                     for r in running_batch.reqs
                 ]
             )
+            if running_batch.reqs and reserve_next_decode_swa:
+                # A running request's next step writes window rows too.
+                self.memory_budget.swa_offset += (
+                    running_batch.new_tokens_required_next_decode()
+                )
 
         # DeepSeek V4 HiSparse wraps an SWATokenToKVPoolAllocator internally and
         # exposes the full SWA allocator interface.
@@ -1428,7 +1434,14 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        # A host hit also takes its load-back's own pin.
+        with (
+            self._lock_node(req.last_node),
+            self._lock_node(req.best_match_node, lock_host=True)
+            if req.needs_host_load_back()
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext(),
+        ):
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,

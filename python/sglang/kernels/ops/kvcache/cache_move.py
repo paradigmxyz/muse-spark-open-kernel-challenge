@@ -10,7 +10,7 @@ if _is_cpu:
     from sgl_kernel import copy_all_layer_kv_cache_cpu
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=range(6))
 def set_kv_buffer_prefix_valid_tiled(
     src_k_ptr,
     src_v_ptr,
@@ -76,7 +76,7 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     return tl.where(val < -FP8_MAX, -FP8_MAX, val).to(DTYPE)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=range(6))
 def set_kv_buffer_prefix_valid_tiled_fp8(
     src_k_ptr,
     src_v_ptr,
@@ -203,6 +203,51 @@ def copy_all_layer_kv_cache_func(
         src_loc,
         num_locs,
         num_locs_upper,
+        BYTES_PER_TILE=kv_copy_config["bytes_per_tile"],
+        num_warps=kv_copy_config["num_warps"],
+        num_stages=2,
+    )
+
+
+@triton.jit(
+    do_not_specialize=["num_locs"],
+    do_not_specialize_on_alignment=["tgt_loc_ptr", "src_loc_ptr"],
+)
+def copy_all_layer_kv_rows_looped(
+    data_ptrs,
+    strides,
+    tgt_loc_ptr,
+    src_loc_ptr,
+    num_locs,
+    ROWS: tl.constexpr,
+    BYTES_PER_TILE: tl.constexpr,
+):
+    """Not safe for overlapping source and target rows."""
+    bid = tl.program_id(0)
+    tid = tl.program_id(1)
+    stride = tl.load(strides + bid)
+    base_ptr = tl.cast(tl.load(data_ptrs + bid), tl.pointer_type(tl.uint8))
+    byte_off = tid * BYTES_PER_TILE + tl.arange(0, BYTES_PER_TILE)
+    mask_byte = byte_off < stride
+    for start in range(0, num_locs, ROWS):
+        loc_idx = start + tl.arange(0, ROWS)
+        mask_loc = loc_idx < num_locs
+        src = tl.load(src_loc_ptr + loc_idx, mask=mask_loc, other=0)
+        tgt = tl.load(tgt_loc_ptr + loc_idx, mask=mask_loc, other=0)
+        mask = mask_loc[:, None] & mask_byte[None, :]
+        vals = tl.load(base_ptr + src[:, None] * stride + byte_off[None, :], mask=mask)
+        tl.store(base_ptr + tgt[:, None] * stride + byte_off[None, :], vals, mask=mask)
+
+
+def copy_kv_rows_looped(data_ptrs, strides, tgt_loc, src_loc, kv_copy_config):
+    grid = (data_ptrs.numel(), kv_copy_config["byte_tiles"])
+    copy_all_layer_kv_rows_looped[grid](
+        data_ptrs,
+        strides,
+        tgt_loc,
+        src_loc,
+        tgt_loc.numel(),
+        ROWS=16,
         BYTES_PER_TILE=kv_copy_config["bytes_per_tile"],
         num_warps=kv_copy_config["num_warps"],
         num_stages=2,

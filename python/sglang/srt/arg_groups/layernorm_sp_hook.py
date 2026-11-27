@@ -18,6 +18,11 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     Runs in the resolution pipeline rather than in the layers so a model that
     does not use layer boundaries rejects the flag instead of ignoring it.
     """
+    from sglang.srt.layers.layernorm_sp import (
+        is_muse_spark_architecture,
+        muse_gathers_sp_experts,
+    )
+
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
     if not cfg.enable_layernorm_sp:
@@ -27,6 +32,16 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
         return
     architectures = model_config_of(server_args).hf_config.architectures
+    if (
+        cfg.enable_deterministic_inference
+        and architectures
+        and is_muse_spark_architecture(architectures[0])
+        and muse_gathers_sp_experts(cfg.moe_a2a_backend, cfg.moe_runner_backend)
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp with all-gather experts picks SP and its collectives "
+            "by token count, so it cannot run under --enable-deterministic-inference."
+        )
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
         tp_size=cfg.tp_size,
@@ -98,7 +113,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -123,6 +138,7 @@ def validate_layernorm_sp(
     from sglang.srt.layers.layernorm_sp import (
         SP_SUPPORTED_ARCHITECTURES,
         is_muse_spark_architecture,
+        muse_gathers_sp_experts,
     )
 
     if enable_megamoe_for_layernorm_sp and not is_muse_spark_architecture(architecture):
@@ -153,21 +169,24 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        gather_experts = not enable_megamoe_for_layernorm_sp and (
+            muse_gathers_sp_experts(moe_a2a_backend, moe_runner_backend)
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif not gather_experts and moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or none with all-gather experts."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not gather_experts and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or --moe-a2a-backend none."
             )
     if attn_dp_enabled:
         raise ValueError(

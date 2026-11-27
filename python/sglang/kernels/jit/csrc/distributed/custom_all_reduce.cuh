@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace sglang {
@@ -156,6 +157,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
@@ -206,7 +208,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -215,7 +216,21 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
 /// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
 /// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
 /// the owner reads its own partial straight from the input.
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+// kExact: a word of two +0 travels as two NaNs of a payload arithmetic never makes.
+template <typename V>
+SGL_DEVICE void swap_zero(V& v) {
+  for (auto& w : reinterpret_cast<uint32_t (&)[4]>(v))
+    w = w == 0x7F817F81u ? 0x7FFF7FFFu : w ? w : 0x7F817F81u;
+}
+
+template <typename V>
+SGL_DEVICE void restore_zero(V& v) {
+  for (auto& w : reinterpret_cast<uint32_t (&)[4]>(v))
+    w = w == 0x7F817F81u ? 0u : w;
+}
+
+// kSent: the producer already stored this rank's partials, swap_zero'd, into every owner's slot of this epoch.
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kExact, bool kSent = false>
 ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -243,15 +258,19 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto peer_len = get_chunk_len(peer);
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // reduce-scatter: my partial of the peer's chunk to its owner
-  {
+  if constexpr (!kSent) {
     const auto push_ptr = epoch.slot_ptr(/*dst=*/peer, /*src=*/r);
     for (auto j = group_tid; j < peer_len; j += group_stride) {
       vec_t vec;
       vec.load(params.input, peer * chunk_vecs + j);
-      Lamport::clear_pos_zero(vec.data());
+      if constexpr (kExact)
+        swap_zero(vec);
+      else
+        Lamport::clear_pos_zero(vec.data());
       ptx::st_relaxed_16B(vec, push_ptr, j);
     }
   }
@@ -286,15 +305,22 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     } while (true);
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      if (i == r) vec[i] = local_vec;
+      if (i == r)
+        vec[i] = local_vec;
+      else if constexpr (kExact)
+        restore_zero(vec[i]);
     }
     auto out_vec = reduce_vec(vec);
     // remap before the local store too, so every rank holds identical bits
-    Lamport::clear_pos_zero(out_vec.data());
+    if constexpr (kExact)
+      swap_zero(out_vec);
+    else
+      Lamport::clear_pos_zero(out_vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
     }
+    if constexpr (kExact) restore_zero(out_vec);
     out_vec.store(params.output, vid);
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -310,12 +336,12 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       do {
         ptx::ld_relaxed_16B(vec, poll_ptr, chunk_vecs + j);
       } while (Lamport::has_pos_zero(vec.data()));
+      if constexpr (kExact) restore_zero(vec);
       vec.store(params.output, peer * chunk_vecs + j);
       ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -382,6 +408,43 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL, bool kGather>
+ALL_REDUCE_KERNEL void scatter_gather_pull_kernel(
+    const __grid_constant__ AllReducePullParams<kWorldSize> params, const void* __restrict__ input) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  const auto num_vecs = params.num_vecs / kWorldSize;
+  const auto impl = Impl{params, params.rank * num_vecs};
+  PDLWaitPrimary<kUsePDL>();
+  const auto barrier = distributed::Barrier<kWorldSize>{
+      params.ws.semaphores.data(),
+      params.rank,
+      /*num_arrives=*/2,
+  };
+  // gather: every peer has copied its previous result out before anyone overwrites a workspace
+  barrier.arrive_relaxed(/*n=*/0);
+  __syncthreads();
+
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    vec_t vec;
+    if constexpr (kGather) {
+      vec.load(input, vid);
+      impl.store_multi(vec, vid);
+    } else {
+      impl.load_reduce(vec, vid);
+      vec.store(params.output, vid);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  // scatter: no peer may restage its workspace until every rank has read its chunk from it
+  barrier.arrive_rel_acq(/*n=*/1);
+}
+
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -417,6 +480,25 @@ struct AllReduceKernel {
   using PullParams = AllReducePullParams<kWorldSize>;
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
 
+  static void stage_copy(void* dst, const void* src, int64_t nbytes, cudaStream_t stream) {
+    using namespace host;
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
+      // based on micro benchmark, only enable when batch size is small + aligned
+      constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
+      if (nbytes % device::kMaxVecBytes == 0 && nbytes <= threshold_MB * 1024 * 1024) {
+        const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
+        const uint32_t num_copy_vecs = nbytes / device::kMaxVecBytes;
+        const uint32_t num_copy_threads = 128u;
+        const uint32_t num_copy_blocks = div_ceil(num_copy_vecs, num_copy_threads);
+        LaunchKernel(num_copy_blocks, num_copy_threads, stream)
+            .enable_pdl(kUsePDL)(copy_kernel, dst, src, num_copy_vecs);
+        return;
+      }
+    }
+    // safe fallback to cudaMemcpyAsync for large size or older architecture
+    CHECK_CUDA(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream));
+  }
+
  public:
   static Tensor
   run(const CommunicatorRef comm_ref,
@@ -426,7 +508,10 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
+    const auto sent = algo == "2shot_push_exact_sent";
+    const auto exact = sent || algo == "2shot_push_exact";
+    CHECK_HOST(exact || algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push")
+        << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
     const auto num_elems_int64 = in.numel();
@@ -438,10 +523,10 @@ struct AllReduceKernel {
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto use_graph = graph_params_opt.has_value();
 
-    if (algo == "1shot_push" || algo == "2shot_push") {
+    if (exact || algo == "1shot_push" || algo == "2shot_push") {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
-      const auto two_shot = algo == "2shot_push";
+      const auto two_shot = exact || algo == "2shot_push";
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
@@ -451,8 +536,10 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      const auto kernel = sent       ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, true, true>
+                          : exact    ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, true>
+                          : two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, false>
+                                     : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {
@@ -538,6 +625,44 @@ struct AllReduceKernel {
       if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
+  }
+
+  static void run_scatter_gather(
+      const CommunicatorRef comm_ref, const TensorView full, const TensorView part, const std::string op) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(op == "reduce_scatter" || op == "all_gather") << op;
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    for (const auto& t : {full, part}) {
+      CHECK_HOST(t.IsContiguous() && is_type<T>(t.dtype()) && t.device().device_type == kDLCUDA);
+      CHECK_HOST(reinterpret_cast<intptr_t>(t.data_ptr()) % 16 == 0);
+    }
+    const auto nbytes = static_cast<int64_t>(full.numel() * sizeof(T));
+    CHECK_HOST(full.numel() == part.numel() * kWorldSize) << full.numel() << " vs " << part.numel();
+    CHECK_HOST(nbytes % (16 * kWorldSize) == 0 && nbytes <= std::numeric_limits<uint32_t>::max()) << nbytes;
+    const auto stream = LaunchKernel::resolve_device(full.device());
+    const auto& pull = comm.get_pull_obj();
+    const auto params = PullParams{
+        .output = part.data_ptr(),
+        .num_vecs = static_cast<uint32_t>(nbytes / 16),
+        .rank = pull.rank,
+        .graph_params = nullptr,
+        .ws = pull.get_workspace<kWorldSize>(nbytes),
+    };
+    CHECK_HOST(params.ws.mc_workspace != nullptr) << "scatter and gather need a plane with an mc workspace";
+    const auto local_workspace = params.ws.workspaces[pull.rank];
+    using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    const uint32_t num_blocks = comm.get_pull_multicast_blocks();
+    const bool in_place = full.data_ptr() == local_workspace;
+    if (op == "reduce_scatter") {
+      if (!in_place) stage_copy(local_workspace, full.data_ptr(), nbytes, stream);
+      LaunchKernel(num_blocks, 512u, stream)
+          .enable_pdl(kUsePDL)(scatter_gather_pull_kernel<MC, T, kWorldSize, kUsePDL, false>, params, nullptr);
+    } else {
+      LaunchKernel(num_blocks, 512u, stream)
+          .enable_pdl(kUsePDL)(scatter_gather_pull_kernel<MC, T, kWorldSize, kUsePDL, true>, params, part.data_ptr());
+      if (!in_place) stage_copy(full.data_ptr(), local_workspace, nbytes, stream);
+    }
   }
 };
 

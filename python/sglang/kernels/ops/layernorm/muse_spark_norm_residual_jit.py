@@ -87,7 +87,9 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = 1
+    if torch.cuda.get_device_capability()[0] >= 10:
+        cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 

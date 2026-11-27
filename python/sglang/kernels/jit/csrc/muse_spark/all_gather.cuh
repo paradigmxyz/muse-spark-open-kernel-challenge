@@ -24,7 +24,9 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+// 512 measured on 8 x H200 only; the grid stays sized by 128, bound to the AR counters
+constexpr uint32_t kBlock = SGL_CUDA_ARCH == 900 ? 512 : 128;
+constexpr uint32_t kGridBlock = 128;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -142,8 +144,8 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes) * kWorld)
+        << "gathered rows exceed the push phase half of " << kWorld << " slots of " << push.slot_bytes;
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
@@ -161,7 +163,7 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
+    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kGridBlock), push.num_blocks - 1);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
     host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);

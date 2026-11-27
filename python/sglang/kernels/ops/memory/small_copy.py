@@ -47,8 +47,12 @@ def _small_copy_kernel(
             tl.store(dst + dst_offset, values, offsets < sizes[i])
 
 
+# Triton 3.8 specializes tuple items on alignment and on the value 1.
+_ONE_VARIANT = False
+
+
 def try_small_copy(dsts, srcs):
-    if len(dsts) < 2 or len(dsts) != len(srcs):
+    if not _ONE_VARIANT or len(dsts) < 2 or len(dsts) != len(srcs):
         return False
     supported = (
         torch.bool,

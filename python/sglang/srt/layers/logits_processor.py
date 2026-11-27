@@ -228,6 +228,7 @@ class LogitsProcessorOutput:
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
 
+    mixed_verify_logits: Optional[torch.Tensor] = None
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
     # (--enable-return-aux-hidden-states).
@@ -357,6 +358,9 @@ class LogitsMetadata:
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
 
+    mixed_verify_logit_rows: Optional[torch.Tensor] = None
+    mixed_verify_sample_rows: Optional[torch.Tensor] = None
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -418,6 +422,8 @@ class LogitsMetadata:
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
+            mixed_verify_logit_rows=forward_batch.mixed_verify_logit_rows,
+            mixed_verify_sample_rows=forward_batch.mixed_verify_sample_rows,
             draft_extend_select_index=draft_extend_select_index,
         )
 
@@ -642,6 +648,9 @@ class LogitsProcessor(nn.Module):
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
+                mixed_verify_logits=logits
+                if logits_metadata.mixed_verify_logit_rows is not None
+                else None,
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
@@ -719,7 +728,11 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = (
+                torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+                if logits_metadata.mixed_verify_logit_rows is None
+                else logits_metadata.mixed_verify_logit_rows
+            )
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -729,7 +742,7 @@ class LogitsProcessor(nn.Module):
                     if isinstance(aux_hidden_states, torch.Tensor)
                     else [hidden[last_index] for hidden in aux_hidden_states]
                 )
-            sample_indices = None
+            sample_indices = logits_metadata.mixed_verify_sample_rows
             input_logprob_indices = None
         else:
             # Prefill with input logprobs.

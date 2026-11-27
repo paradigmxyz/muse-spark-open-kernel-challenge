@@ -29,7 +29,7 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -127,6 +127,13 @@ class _NormalizedEmbedding(nn.Module):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self._norm(self._embedding(input_ids))
+
+    def forward_distinct(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed each distinct id once, then gather the rows."""
+        if not input_ids.is_cuda or torch.cuda.is_current_stream_capturing():
+            return self(input_ids)
+        ids, inverse = torch.unique(input_ids, return_inverse=True)
+        return self(ids)[inverse]
 
     @property
     def weight(self):
@@ -269,7 +276,14 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            embed = self.get_input_embeddings()
+            if embed is self._normalized_embedding and forward_batch.forward_mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+            ):
+                input_embeds = embed.forward_distinct(input_ids)
+            else:
+                input_embeds = embed(input_ids)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )

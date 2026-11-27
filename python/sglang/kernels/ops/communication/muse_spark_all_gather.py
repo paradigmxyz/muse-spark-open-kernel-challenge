@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -32,7 +33,18 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# two phases of a gathered row at the model's width, a projection's wider side
+SM90_PUSH_BYTES = 64 << 20
 _VEC = 8
+
+
+def wide_projection_max_tokens(device: torch.device) -> int:
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3) or (
+        capability[0] == 9 and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+    ):
+        return MAX_TOKENS
+    return 0
 
 
 @cache_once
@@ -66,18 +78,18 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m <= wide_projection_max_tokens(x.device)
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * n * 2 <= comm.max_push_size * comm.world_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

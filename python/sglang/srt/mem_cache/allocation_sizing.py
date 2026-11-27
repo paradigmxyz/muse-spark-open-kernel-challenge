@@ -7,6 +7,9 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 
+# Verify blocks a DFLASH prompt-lookup request may take in a step.
+LOOKUP_ROWS = 4
+
 
 def get_mamba_tracking_slots(
     *, extra_buffer: bool, overlap: bool, lazy: bool = False
@@ -49,6 +52,13 @@ def get_alloc_len_per_decode() -> int:
             raise RuntimeError("UNO requires speculative_num_draft_tokens")
         # UNO retains an additional clean-root position beside Q/F draft slots.
         return spec_tokens + 1
+    if spec_algo.is_dflash():
+        from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
+        from sglang.srt.utils import is_cuda
+
+        # DFlashWorkerV2._lookup_fits: a lookup row may verify LOOKUP_ROWS blocks.
+        if spec_tokens in range(2, 9) and is_cuda() and runs_muse_spark():
+            return LOOKUP_ROWS * spec_tokens
     if page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
         return max(spec_steps * spec_topk, spec_tokens)
     else:
@@ -93,6 +103,39 @@ def page_aligned_decode_alloc_lens(
     return cur_kv_lens, nxt_kv_lens, num_needed_tokens
 
 
+# Pages beyond the page-aligned need a request gets on a spec step that allocates anyway.
+SPEC_DECODE_HEADROOM_PAGES = 2
+
+
+def add_spec_decode_headroom_pages(
+    batch, nxt_kv_lens, num_needed_tokens, *, reserve, page_size
+):
+    """Top every request up to SPEC_DECODE_HEADROOM_PAGES spare pages in an allocation
+    that happens anyway; off at page 1, under HiSparse and when free pages are low."""
+    if (
+        num_needed_tokens == 0
+        or page_size == 1
+        or batch.hisparse_coordinator is not None
+    ):
+        return nxt_kv_lens, num_needed_tokens
+    row_cap = batch.req_to_token_pool.req_to_token.shape[1] // page_size * page_size
+    lens = list(nxt_kv_lens)
+    extra = 0
+    for i, req in enumerate(batch.reqs):
+        need = (
+            (req.kv.kv_committed_len + reserve + page_size - 1) // page_size * page_size
+        )
+        target = min(row_cap, need + SPEC_DECODE_HEADROOM_PAGES * page_size)
+        if target > lens[i]:
+            extra += target - lens[i]
+            lens[i] = target
+    # Stay clear of the paged extend's eviction demand (needed + one page a request).
+    free = batch.token_to_kv_pool_allocator.available_size()
+    if extra == 0 or free < num_needed_tokens + len(lens) * page_size + 4 * extra:
+        return nxt_kv_lens, num_needed_tokens
+    return lens, num_needed_tokens + extra
+
+
 def get_req_to_token_extra_context_len() -> int:
     """req_to_token row headroom beyond the model context length.
 
@@ -106,10 +149,15 @@ def get_req_to_token_extra_context_len() -> int:
     page_size = get_alloc_page_size()
     spec_algorithm = get_spec().speculative_algorithm
     if spec_algorithm is not None:
+        from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
-        if page_size > 1 or spec_algo.is_uno():
+        if (
+            page_size > 1
+            or spec_algo.is_uno()
+            or (spec_algo.is_dflash() and runs_muse_spark())
+        ):
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)

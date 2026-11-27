@@ -115,7 +115,11 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
 
     - Prefill: H2D copy from pinned CPU staging (prefill_input_ids_cpu).
     - Decode/spec_v2: gather from FutureMap (last iter's sampled token).
+    Also copies staged token ids into the pool's rows, on the forward stream.
     """
+    if batch.token_ids_staged is not None:
+        batch.req_to_token_pool.copy_staged_token_ids(batch.token_ids_staged)
+        batch.token_ids_staged = None
     if batch.prefill_input_ids_cpu is not None:
         prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
         if batch.mix_running_indices is not None:

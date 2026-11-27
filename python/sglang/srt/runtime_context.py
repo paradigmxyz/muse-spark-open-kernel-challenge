@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    min_tokens: int = 0
+    # Muse's all-gather-expert SP takes the custom all-reduce's kernels; others keep NCCL's.
+    custom_collectives: bool = False
 
 
 class Flags(_FlagGroupBase):

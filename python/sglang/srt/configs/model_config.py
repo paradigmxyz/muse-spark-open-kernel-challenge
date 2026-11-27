@@ -2677,6 +2677,18 @@ def is_hybrid_swa_model(
         "InklingForConditionalGenerationMTP",
         "UnlimitedOCRForCausalLM",
     }
+    if "DFlash2DraftModel" in model_architectures and hf_text_config is not None:
+        # An all-sliding DFLASH draft keeps its KV in the window sub-pool.
+        from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        layer_types = get_dflash_layer_types(hf_text_config)
+        if (
+            layer_types
+            and all(t == "sliding_attention" for t in layer_types)
+            and runs_muse_spark()
+        ):
+            return True
     if any(arch in hybrid_swa_archs for arch in model_architectures):
         if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
             # A schedule without sliding layers uses the ordinary KV pool; the
@@ -2760,6 +2772,7 @@ def get_hybrid_layer_ids(
         or "MellumForCausalLM" in model_architectures
         or "MuseGlimmerForCausalLM" in model_architectures
         or "MuseGlimmerForConditionalGeneration" in model_architectures
+        or "DFlash2DraftModel" in model_architectures
     ):
         layer_types = getattr(hf_text_config, "layer_types", [])
         swa_attention_layer_ids = [

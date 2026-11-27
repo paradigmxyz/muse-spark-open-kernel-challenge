@@ -815,6 +815,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_output.shape[1] > len(self.expert_bias):
+            gating_output = torch.add(*gating_output.chunk(2, 1))
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -915,6 +917,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """Fused Triton kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_output.shape[1] > len(self.expert_bias):
+            gating_output = torch.add(*gating_output.chunk(2, 1))
         # Capture routing into the SoL buffer (the routing's own write is the capture
         # -- no copy). The decode-vs-prefill gate is upstream: MuseSparkMoE.forward only
         # sets sol_topk_out on decode-class forwards (None for prefill). This

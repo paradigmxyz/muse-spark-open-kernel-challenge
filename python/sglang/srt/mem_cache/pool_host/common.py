@@ -11,6 +11,10 @@ from functools import lru_cache
 
 import torch
 
+from sglang.kernels.ops.kvcache.hicache import (
+    add_registered_host_ranges,
+    remove_registered_host_ranges,
+)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.runtime_context import get_memory
@@ -190,6 +194,7 @@ def _cuda_host_register(
         # cudaHostUnregister to receive each base pointer, not just the tensor's
         # original base once after several independent registrations.
         setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, registered_ranges)
+        add_registered_host_ranges(registered_ranges)
     except Exception:
         remaining_ranges = _cuda_host_unregister_ranges(
             cudart, registered_ranges, operation="registration rollback"
@@ -221,7 +226,8 @@ def _cuda_host_unregister_ranges(
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     cudart = torch.cuda.cudart()
-    registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    tracked_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    registered_ranges = tracked_ranges
     if registered_ranges is None:
         # Compatibility for buffers registered before range metadata was added.
         registered_ranges = [
@@ -233,6 +239,10 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     remaining_ranges = _cuda_host_unregister_ranges(
         cudart, registered_ranges, operation="host-pool destroy"
     )
+    if tracked_ranges is not None:
+        remove_registered_host_ranges(
+            [r for r in registered_ranges if r not in remaining_ranges]
+        )
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
 
 

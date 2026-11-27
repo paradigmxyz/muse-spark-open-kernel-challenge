@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=range(8))
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,
@@ -142,7 +142,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=range(7))
 def _prepare_dflash_draft_block_contig_kernel(
     bonus_tokens_ptr,
     prefix_lens_ptr,
@@ -399,3 +399,199 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit(do_not_specialize=[2])
+def _wide_count_kernel(pre_ptr, out_ptr, bs, DEPTHS: tl.constexpr):
+    for depth in tl.static_range(1, DEPTHS + 1):
+        n = tl.zeros((), tl.int64)
+        for s in range(0, bs, 64):
+            j = s + tl.arange(0, 64)
+            pre = tl.load(pre_ptr + j, mask=j < bs, other=0)
+            n += tl.sum(((pre >> 3) >= depth).to(tl.int64))
+        tl.store(out_ptr + depth - 1, n)
+
+
+def dflash_wide_count(pre, out):
+    """``out[d]``: rows of ``pre`` whose lookup pick fills a block at depth d + 1."""
+    _wide_count_kernel[(1,)](pre, out, pre.numel(), DEPTHS=out.numel())
+
+
+@triton.jit(do_not_specialize=[17, 18], do_not_specialize_on_alignment=range(17))
+def _wide_rows_kernel(
+    wide_ptr,
+    want_ptr,
+    prefix_ptr,
+    rpi_ptr,
+    tokens_ptr,
+    pos_ptr,
+    wide_ids_ptr,
+    b_row_ptr,
+    rows_ptr,
+    offset_ptr,
+    seq_ptr,
+    rpi_out_ptr,
+    ids_ptr,
+    pos_out_ptr,
+    b_rpi_ptr,
+    b_start_ptr,
+    b_end_ptr,
+    bs,
+    room,
+    DEPTHS: tl.constexpr,
+    block: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0)
+    c = tl.arange(0, BLOCK)
+    cm = c < block
+    wide = tl.load(wide_ptr + i)
+    prefix = tl.load(prefix_ptr + i)
+    rpi = tl.load(rpi_ptr + i)
+    pos = tl.load(pos_ptr + i * block + c, mask=cm)
+    tl.store(seq_ptr + i, prefix)
+    tl.store(rpi_out_ptr + i, rpi)
+    tl.store(
+        ids_ptr + i * block + c, tl.load(tokens_ptr + i * block + c, mask=cm), mask=cm
+    )
+    tl.store(pos_out_ptr + i * block + c, pos, mask=cm)
+    base = tl.zeros((), tl.int64)
+    stop = i < 0
+    live = i >= 0
+    for d in tl.static_range(DEPTHS):
+        n = tl.minimum(tl.load(want_ptr + d), room - base)
+        stop = stop | (n == 0)
+        n = tl.where(stop, 0, n)
+        # The row's place in torch.argsort(rank, descending=True, stable=True).
+        rank = tl.where((wide >> 3) > d, (wide & 7) + 1, 0)
+        before = tl.zeros((), tl.int32)
+        for s in range(0, bs, 64):
+            j = s + tl.arange(0, 64)
+            w = tl.load(wide_ptr + j, mask=j < bs, other=0)
+            r = tl.where((w >> 3) > d, (w & 7) + 1, 0)
+            ahead = (r > rank) | ((r == rank) & (j < i))
+            before += tl.sum((ahead & (j < bs)).to(tl.int32))
+        picked = before < n
+        # The counts are a pass before the draft, so a picked row may not widen; a
+        # row widens at a depth only behind its own row at the depth before.
+        live = live & picked & ((wide >> 3) > d)
+        k = base + before
+        tl.store(b_row_ptr + d * bs + i, tl.where(live, bs + k, -1).to(tl.int32))
+        off = (d + 1) * block
+        tl.store(rows_ptr + k, i.to(tl.int64), mask=picked)
+        tl.store(offset_ptr + k, tl.full((), off, tl.int32), mask=picked)
+        tl.store(seq_ptr + bs + k, prefix + off, mask=picked)
+        tl.store(b_start_ptr + k, prefix + off, mask=picked)
+        tl.store(b_end_ptr + k, prefix + off + block, mask=picked)
+        tl.store(rpi_out_ptr + bs + k, rpi, mask=picked)
+        tl.store(b_rpi_ptr + k, rpi, mask=picked)
+        ids = tl.load(wide_ids_ptr + (i * DEPTHS + d) * block + c, mask=cm)
+        tl.store(ids_ptr + (bs + k) * block + c, ids, mask=cm & picked)
+        tl.store(pos_out_ptr + (bs + k) * block + c, pos + off, mask=cm & picked)
+        base += n
+
+
+def dflash_wide_rows(
+    wide, want, room, n_wide, prefix_lens, rpi, tokens, positions, wide_ids
+):
+    """A widened verify's rows, picked as the host picked its counts from ``want``."""
+    bs, block = tokens.shape
+    total = bs + n_wide
+    out = (
+        torch.empty((want.numel(), bs), dtype=torch.int32, device=wide.device),
+        torch.empty((n_wide,), dtype=torch.int64, device=wide.device),
+        torch.empty((n_wide,), dtype=torch.int32, device=wide.device),
+        prefix_lens.new_empty((total,)),
+        rpi.new_empty((total,)),
+        tokens.new_empty((total * block,)),
+        positions.new_empty((total * block,)),
+        rpi.new_empty((n_wide,)),
+        prefix_lens.new_empty((n_wide,)),
+        prefix_lens.new_empty((n_wide,)),
+    )
+    _wide_rows_kernel[(bs,)](
+        wide,
+        want,
+        prefix_lens,
+        rpi,
+        tokens,
+        positions,
+        wide_ids,
+        *out,
+        bs,
+        room,
+        DEPTHS=want.numel(),
+        block=block,
+        BLOCK=triton.next_power_of_2(block),
+    )
+    return out
+
+
+@triton.jit(do_not_specialize=[6], do_not_specialize_on_alignment=range(6))
+def _wide_accept_inputs_kernel(
+    tokens_ptr,
+    wide_ids_ptr,
+    b_row_ptr,
+    predict_ptr,
+    cand_ptr,
+    target_ptr,
+    bs,
+    DEPTHS: tl.constexpr,
+    block: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0)
+    c = tl.arange(0, BLOCK)
+    cm = c < block
+    out = i * (DEPTHS + 1) * block + c
+    tl.store(cand_ptr + out, tl.load(tokens_ptr + i * block + c, mask=cm), mask=cm)
+    tl.store(target_ptr + out, tl.load(predict_ptr + i * block + c, mask=cm), mask=cm)
+    for d in tl.static_range(DEPTHS):
+        r = tl.load(b_row_ptr + d * bs + i)
+        # A row without a block at a depth gets -1 ids, which match no target id.
+        ids = tl.load(wide_ids_ptr + (i * DEPTHS + d) * block + c, mask=cm)
+        tl.store(cand_ptr + out + (d + 1) * block, tl.where(r >= 0, ids, -1), mask=cm)
+        tgt = tl.load(predict_ptr + tl.maximum(r, 0) * block + c, mask=cm)
+        tl.store(target_ptr + out + (d + 1) * block, tgt, mask=cm)
+
+
+def dflash_wide_accept_inputs(tokens, wide_ids, b_row, predict):
+    """Each request's block then its lookup blocks by depth, and the target's ids."""
+    bs, block = tokens.shape
+    width = (b_row.shape[0] + 1) * block
+    cand, target = tokens.new_empty((bs, width)), predict.new_empty((bs, width))
+    _wide_accept_inputs_kernel[(bs,)](
+        tokens,
+        wide_ids,
+        b_row,
+        predict,
+        cand,
+        target,
+        bs,
+        DEPTHS=b_row.shape[0],
+        block=block,
+        BLOCK=triton.next_power_of_2(block),
+    )
+    return cand, target
+
+
+@triton.jit(do_not_specialize=[4, 5], do_not_specialize_on_alignment=range(4))
+def _wide_commit_kernel(commit_ptr, rows_ptr, offset_ptr, out_ptr, bs, total, block):
+    for s in range(0, total, 64):
+        j = s + tl.arange(0, 64)
+        m = j < total
+        w = j >= bs
+        src = tl.where(w, tl.load(rows_ptr + j - bs, mask=m & w, other=0), j)
+        off = tl.load(offset_ptr + j - bs, mask=m & w, other=0)
+        v = tl.load(commit_ptr + src, mask=m) - off
+        v = tl.where(w, tl.maximum(v, 0), v)
+        tl.store(out_ptr + j, tl.minimum(v, block), mask=m)
+
+
+def dflash_wide_commit_lens(commit_lens, rows, offset, block):
+    """Ids each verify row commits, up to ``block``: past the offset for a lookup row."""
+    out = commit_lens.new_empty((commit_lens.numel() + rows.numel(),))
+    _wide_commit_kernel[(1,)](
+        commit_lens, rows, offset, out, commit_lens.numel(), out.numel(), block
+    )
+    return out

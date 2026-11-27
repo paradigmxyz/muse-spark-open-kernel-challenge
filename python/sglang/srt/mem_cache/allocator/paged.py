@@ -133,6 +133,10 @@ def alloc_decode_naive(
     out_indices.copy_(torch.where(need_new_page.bool(), new_page_start, last_loc + 1))
 
 
+# bs_upper is a constexpr; one build at 64 serves every batch of 64 or fewer
+_BS_UPPER = 64
+
+
 class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """Same interface as `TokenToKVPoolAllocator`, but the indices handed to one
     request are always page-aligned.
@@ -249,7 +253,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 self.free_pages,
                 out_indices,
-                next_power_of_2(bs),
+                max(_BS_UPPER, next_power_of_2(bs)),
                 self.page_size,
             )
         else:
@@ -306,7 +310,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 self.free_pages,
                 out_indices,
-                next_power_of_2(bs),
+                max(_BS_UPPER, next_power_of_2(bs)),
                 self.page_size,
             )
         else:

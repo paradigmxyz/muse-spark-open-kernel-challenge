@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -9,6 +10,9 @@ from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
     prepare_swa_spec_page_table_triton,
+)
+from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import (
+    _e4m3_hw_read_equal,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
 from sglang.kernels.ops.attention.suffix_attention_merge import (
@@ -19,8 +23,14 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.attention.verify_split_kv import (
+    verify_split_attention,
+    verify_split_tile,
+)
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.fa3_dense_kv import dense_kv_call, warm_dense_kv
+from sglang.srt.layers.attention.fa3_whole_rounds import whole_rounds_call
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -50,9 +60,10 @@ from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
-from sglang.srt.utils import get_compiler_backend
+from sglang.srt.utils import get_compiler_backend, is_cuda
 from sglang.srt.utils.common import get_device_capability
 
+_is_cuda = is_cuda()
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -128,6 +139,8 @@ class FlashAttentionMetadata:
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
 
+    ride_rows: Optional[tuple] = None
+
 
 class FlashAttentionBackend(AttentionBackend):
     """FlashAttention backend implementation.
@@ -157,6 +170,9 @@ class FlashAttentionBackend(AttentionBackend):
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
+
+    # Set by muse_spark.py alone: its FA3 wrappers were checked on that model only.
+    muse_spark_fa3 = False
 
     def __init__(
         self,
@@ -212,6 +228,13 @@ class FlashAttentionBackend(AttentionBackend):
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
             and model_runner.token_to_kv_pool.swa_layer_nums > 0
+        )
+        # An extend's window write ids, at one address for every forward.
+        chunk = get_schedule().chunked_prefill_size
+        self.extend_swa_out_cache_loc = (
+            torch.zeros(chunk, dtype=torch.int64, device=self.device)
+            if self.muse_spark_fa3 and self.use_sliding_window_kv_pool and chunk > 0
+            else None
         )
 
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
@@ -330,6 +353,10 @@ class FlashAttentionBackend(AttentionBackend):
         self.num_kv_heads = model_runner.model_config.get_num_kv_heads(
             attention_tp_size
         )
+        if self.muse_spark_fa3 and self.fa_impl_ver == 3:
+            warm_dense_kv(
+                self.device, self.num_kv_heads, self.head_dim, self.kv_cache_dtype
+            )
         _softcapping = getattr(
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
@@ -1217,6 +1244,30 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
 
+            riders = forward_batch.mixed_verify_riders
+            if riders:
+                n = batch_size - riders
+                t = sum(forward_batch.extend_seq_lens_cpu[:n])
+                # The prompts' full-layer calls take the dense key copy.
+                prompt = (
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND,
+                        batch_size=n,
+                        extend_num_tokens=t,
+                        seq_lens_sum=sum(forward_batch.extend_prefix_lens_cpu[:n]) + t,
+                        seqlens=metadata.cache_seqlens_int32[:n],
+                    )
+                    if 0 < n <= 3
+                    else None
+                )
+                metadata.ride_rows = (
+                    n,
+                    t,
+                    max(forward_batch.extend_seq_lens_cpu[n:]),
+                    metadata.cu_seqlens_q[n:] - t,
+                    metadata.cu_seqlens_k[n:] - metadata.cu_seqlens_k[n],
+                    prompt,
+                )
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
@@ -1274,6 +1325,17 @@ class FlashAttentionBackend(AttentionBackend):
             if self.use_sliding_window_kv_pool
             else None
         )
+        stable = self.extend_swa_out_cache_loc
+        if (
+            swa_out_cache_loc is not None
+            and stable is not None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and swa_out_cache_loc.shape[0] <= stable.shape[0]
+        ):
+            n = swa_out_cache_loc.shape[0]
+            stable[:n].copy_(swa_out_cache_loc)
+            stable[n:].zero_()
+            swa_out_cache_loc = stable[:n]
         if _unified_read:
             # The plan's table covers this forward's reads, a verify's and a
             # draft decode's window included; the kernels bound each row by
@@ -1438,10 +1500,48 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def casts_query_to_e4m3(self, layer) -> bool:
+        return (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver != 4
+            and _e4m3_hw_read_equal()
+        )
+
+    def _fp8_kv_write_buffers(self, layer, forward_batch, k):
         if (
-            self.kv_cache_dtype != torch.bfloat16
-            or self.use_mla
+            self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_cache_is_mxfp8
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or k.dtype not in (torch.bfloat16, torch.float16)
+            or not (_is_cuda and self.token_to_kv_pool.dtype == self.kv_cache_dtype)
+        ):
+            return None
+        return self._kv_write_buffers(layer, forward_batch)
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if self.kv_cache_dtype != torch.bfloat16:
+            return None
+        return self._kv_write_buffers(layer, forward_batch)
+
+    def extend_kv_write_buffers(self, layer, forward_batch, k):
+        """The FP8 store's KV write ids on an extend."""
+        stable = self.extend_swa_out_cache_loc
+        ids = self.forward_metadata.swa_out_cache_loc
+        if (
+            self.use_sliding_window_kv_pool
+            and layer.sliding_window_size >= 0
+            and (stable is None or ids is None or ids.data_ptr() != stable.data_ptr())
+        ):
+            return None
+        return self._fp8_kv_write_buffers(layer, forward_batch, k)
+
+    def _kv_write_buffers(self, layer, forward_batch):
+        if (
+            self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
             or self._kv_shard_pool is not None
@@ -1785,8 +1885,70 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                metadata.ride_rows is not None
+                and not layer.is_cross_attention
+                and not (use_local_attn or use_cascade_attn or return_lse)
+                and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+                and set(kwargs) <= {"k_descale", "v_descale", "sinks"}
+            ):
+                result = self._ride_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    layer,
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    causal,
+                    window_size,
+                    _fa_out,
+                    kwargs,
+                    metadata.ride_rows,
+                )
+            elif (
+                self.muse_spark_fa3
+                and forward_batch.forward_mode.is_target_verify()
+                and self.num_splits == 0
+                and causal
+                and not (use_local_attn or use_cascade_attn or return_lse)
+                and not (kwargs or layer.logit_cap)
+                and (
+                    split_tile := verify_split_tile(
+                        q,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        layer,
+                        max_seqlen_q,
+                        window_size,
+                    )
+                )
+                is not None
+            ):
+                result = verify_split_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    layer.scaling,
+                    window_size[0],
+                    _fa_out,
+                    split_tile,
+                )
             else:
-                result = flash_attn_with_kvcache(
+                fa3 = flash_attn_with_kvcache
+                if self.muse_spark_fa3:
+                    fa3 = whole_rounds_call(self, layer, fa3)
+                    fa3 = dense_kv_call(self, forward_batch, fa3)
+                result = fa3(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -2067,6 +2229,76 @@ class FlashAttentionBackend(AttentionBackend):
                 raise RuntimeError("This extend path does not return an LSE.")
             return o, extend_lse
         return o
+
+    def _ride_attention(
+        self,
+        q,
+        layer,
+        key_cache,
+        value_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        causal,
+        window_size,
+        out,
+        kwargs,
+        ride_rows,
+    ):
+        n, t, rider_q, rider_cu_q, rider_cu_k, prompt = ride_rows
+        if out is None:
+            out = q.new_empty(
+                q.shape[0],
+                layer.tp_q_head_num,
+                layer.v_head_dim,
+                dtype=torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype,
+            )
+        parts = (
+            (
+                slice(0, n),
+                slice(0, t),
+                cu_seqlens_q[: n + 1],
+                cu_seqlens_k[: n + 1],
+                max_seqlen_q,
+            ),
+            (slice(n, None), slice(t, None), rider_cu_q, rider_cu_k, rider_q),
+        )
+        fa3 = flash_attn_with_kvcache
+        if self.muse_spark_fa3:
+            fa3 = whole_rounds_call(self, layer, fa3)
+        for seqs, rows, cu_q, cu_k, max_q in parts:
+            call = fa3
+            lens = cache_seqlens[seqs]
+            if (
+                self.muse_spark_fa3
+                and prompt is not None
+                and rows.start == 0
+                and tuple(window_size) == (-1, -1)
+            ):
+                call = dense_kv_call(self, prompt, fa3)
+                lens = prompt.seqlens
+            call(
+                q=q[rows],
+                k_cache=key_cache,
+                v_cache=value_cache,
+                page_table=page_table[seqs],
+                cache_seqlens=lens,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k_new=cu_k,
+                max_seqlen_q=max_q,
+                softmax_scale=layer.scaling,
+                causal=causal,
+                window_size=window_size,
+                softcap=layer.logit_cap,
+                return_softmax_lse=False,
+                num_splits=self.num_splits,
+                out=out[rows],
+                ver=self.fa_impl_ver,
+                **{k: v[seqs] if k != "sinks" else v for k, v in kwargs.items()},
+            )
+        return out
 
     def forward_decode(
         self,

@@ -52,6 +52,7 @@ import tqdm
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
+from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
@@ -72,6 +73,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.layers.layernorm_sp import runs_sp
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -739,6 +741,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return graph_shared_output.get_logits_buffer(
             self.model_runner.model_config.vocab_size, rows=rows
         )
+
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        if not runs_muse_spark():
+            return None
+        # Shapes are captured largest first, so the first shape's output rows bound the rest.
+        unsharded = [
+            n for n in self.capture_num_tokens if not runs_sp(ForwardMode.EXTEND, n)
+        ]
+        return max([self.backend._output_rows(output, self.max_num_tokens), *unsharded])
 
     def _uses_eager_prefill_tail(self) -> bool:
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
@@ -2230,6 +2241,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # MTP consumes the target model's live multimodal embeddings in its
             # eager wrapper before the captured transformer body is replayed.
             tail_batch.mm_input_embeds = forward_batch.mm_input_embeds
+            tail_batch.mixed_verify_logit_rows = forward_batch.mixed_verify_logit_rows
+            tail_batch.mixed_verify_sample_rows = forward_batch.mixed_verify_sample_rows
         model_kwargs = kwargs
         if self._use_draft_input_embeds:
             # Draft forwards that accept `input_embeds` (all current EAGLE
@@ -2311,6 +2324,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_logprobs_copy_done=output.input_logprobs_copy_done,
             customized_info=output.customized_info,
             mm_input_embeds=mm_input_embeds,
+            mixed_verify_logits=output.mixed_verify_logits,
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,

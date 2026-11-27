@@ -67,6 +67,7 @@ try:
     )
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
+from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -410,6 +411,9 @@ PAUSE_WINDOWS_MAX = 1024
 # DP-balancing writer and the router-facing socket.
 LOAD_STALL_REFRESH_S = 0.05
 
+# Reserved growth past the last release's high-water mark that makes a prompt pass release the cache (a card sync).
+RELEASE_STEP_BYTES = 512 << 20
+
 
 @dataclasses.dataclass(frozen=True)
 class _MultimodalInputBroadcast:
@@ -613,6 +617,22 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        if (
+            isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.page_size > 1
+            and runs_muse_spark()
+        ):
+            self.tree_cache.attach_kv_runners(
+                [self.tp_worker.model_runner]
+                + list(
+                    self.draft_worker._draft_model_runners()
+                    if self.draft_worker
+                    else ()
+                ),
+                self.tp_worker.model_runner.forward_stream,
+            )
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -1192,6 +1212,25 @@ class Scheduler(
         )
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
+        self.release_reserved = runs_muse_spark()
+        self.ride_logits_shapes = ()
+        if (
+            self.release_reserved
+            and self.draft_worker is not None
+            and self.spec_algorithm.is_dflash()
+            and (get_schedule().chunked_prefill_size or 0) > 0
+            and get_schedule().enable_mixed_chunk
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            block = int(self.draft_worker.block_size)
+            rows = self.draft_worker._prewarm_batch_size(block) * block
+            shard = model_runner.model.lm_head.weight.shape[0]
+            tp = get_parallel().tp_group.world_size
+            width = min(model_runner.model_config.vocab_size, tp * shard)
+            self.ride_logits_shapes = ((rows, shard), (rows, tp * shard), (rows, width))
+            self.ride_logits_stream = forward_stream
+            self.ride_logits_device = model_runner.device
+        self.reserved_level = torch.cuda.memory_reserved()
 
         if (
             get_exec().moe.elastic_ep_backend is not None
@@ -1232,7 +1271,10 @@ class Scheduler(
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
+                min_free_slots=min_free_slots,
+                max_running_requests=(
+                    self.max_running_requests if self.release_reserved else None
+                ),
             )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -1348,6 +1390,16 @@ class Scheduler(
         self._engine_paused = False
         self._deferred_input_requests: List = []
 
+    def _reserve_ride_logits(self) -> None:
+        if not self.ride_logits_shapes:
+            return
+        with torch.get_device_module().stream(self.ride_logits_stream):
+            blocks = [
+                torch.empty(shape, dtype=torch.float32, device=self.ride_logits_device)
+                for shape in self.ride_logits_shapes
+            ]
+            del blocks
+
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
@@ -1376,6 +1428,20 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.mixed_tokens_per_running_req = (
+            int(get_spec().speculative_num_draft_tokens)
+            if self.is_mixed_chunk
+            and self.spec_algorithm.is_dflash()
+            and runs_muse_spark()
+            else 1
+        )
+        if self.mixed_tokens_per_running_req > 1:
+            logger.info(
+                "DFLASH rides are off under --enable-deterministic-inference"
+                if get_exec().deterministic.enable_deterministic_inference
+                else "DFLASH rides are on: running rows ride mixed steps with their "
+                f"{self.mixed_tokens_per_running_req}-token verify blocks"
+            )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2482,6 +2548,7 @@ class Scheduler(
             get_last_batch=lambda: self.last_batch,
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            muse_spark=self.release_reserved,
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -4110,6 +4177,7 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return None, running_batch
@@ -4146,6 +4214,15 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
+        self._ride_will_mix = (
+            self.mixed_tokens_per_running_req > 1
+            and not running_batch.is_empty()
+            and self.draft_worker.rides(running_batch)
+            and all(self.draft_worker.may_ride(r) for r in self.waiting_queue)
+            and (
+                self.chunked_req is None or self.draft_worker.may_ride(self.chunked_req)
+            )
+        )
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -4162,7 +4239,17 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            (
+                (
+                    running_bs * self.mixed_tokens_per_running_req
+                    if self._ride_will_mix
+                    else 0
+                )
+                if self.mixed_tokens_per_running_req > 1
+                else running_bs
+            )
+            if self.is_mixed_chunk
+            else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4170,6 +4257,7 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
+            reserve_next_decode_swa=self.release_reserved,
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
@@ -4376,7 +4464,12 @@ class Scheduler(
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
-            and not (new_batch.return_logprob or running_batch.return_logprob)
+            and (
+                self._ride_will_mix
+                and self._mixes_with_riders(new_batch, running_batch)
+                if self.mixed_tokens_per_running_req > 1
+                else not (new_batch.return_logprob or running_batch.return_logprob)
+            )
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
@@ -4412,6 +4505,19 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    def _mixes_with_riders(self, new_batch, running_batch) -> bool:
+        """A ride computes no input log-probabilities, so a row asking for them does not ride."""
+        return (
+            self.draft_worker.rides(new_batch)
+            and self.draft_worker.rides(running_batch)
+            and all(
+                start >= length
+                for start, length in zip(
+                    new_batch.extend_logprob_start_lens, new_batch.extend_lens
+                )
+            )
+        )
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
@@ -4490,7 +4596,9 @@ class Scheduler(
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode()
+            retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
+                requeue_last=self.chunked_req is not None and self.release_reserved
+            )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
             mamba_num_gained = (
@@ -5097,6 +5205,13 @@ class Scheduler(
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+            # The level is the size a release trims from, so refilling the cache to a size it held fires no release.
+            if self.release_reserved:
+                reserved = torch.cuda.memory_reserved()
+                if reserved - self.reserved_level > RELEASE_STEP_BYTES:
+                    torch.cuda.empty_cache()
+                    self._reserve_ride_logits()
+                    self.reserved_level = reserved
         elif batch.forward_mode.is_prebuilt():
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():

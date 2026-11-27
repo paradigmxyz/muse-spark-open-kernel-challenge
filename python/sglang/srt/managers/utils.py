@@ -107,6 +107,9 @@ class GenerationBatchResult:
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
+    mixed_verify_tokens: Optional[torch.Tensor] = None
+    mixed_verify_lens: Optional[torch.Tensor] = None
+    mixed_verify_logprobs: Optional[LogitsProcessorOutput] = None
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
@@ -203,6 +206,23 @@ class GenerationBatchResult:
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)
 
+        if self.mixed_verify_tokens is not None:
+            self.mixed_verify_tokens = _async_d2h(self.mixed_verify_tokens)
+            self.mixed_verify_lens = _async_d2h(self.mixed_verify_lens)
+        lp = self.mixed_verify_logprobs
+        if lp is not None:
+            lp.next_token_logprobs = _async_d2h(lp.next_token_logprobs)
+            if lp.next_token_top_logprobs_val is not None:
+                lp.next_token_top_logprobs_val = [
+                    _async_d2h(v) for v in lp.next_token_top_logprobs_val
+                ]
+                lp.next_token_top_logprobs_idx = [
+                    _async_d2h(x) for x in lp.next_token_top_logprobs_idx
+                ]
+            if lp.next_token_token_ids_logprobs_val is not None:
+                lp.next_token_token_ids_logprobs_val = [
+                    _async_d2h(v) for v in lp.next_token_token_ids_logprobs_val
+                ]
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)
 
