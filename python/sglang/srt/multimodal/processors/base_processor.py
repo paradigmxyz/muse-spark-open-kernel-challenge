@@ -238,6 +238,14 @@ def _forget_parent_executor_wakeups():
     concurrent.futures.process._threads_wakeups.clear()
 
 
+def _init_cpu_worker():
+    # Workers encode serially whatever the parent's setting: a forked one has
+    # none of the parent's tokenizers (rayon) pool threads, and a spawned one
+    # should not start a pool of its own next to its siblings.
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    _forget_parent_executor_wakeups()
+
+
 class BaseMultimodalProcessor(ABC):
     models = []
     gpu_image_decode = True  # Enable GPU decoding by default
@@ -540,7 +548,7 @@ class BaseMultimodalProcessor(ABC):
         return concurrent.futures.ProcessPoolExecutor(
             mp_context=mp.get_context(start_method),
             max_workers=int(os.environ.get("SGLANG_CPU_WORKERS", os.cpu_count())),
-            initializer=_forget_parent_executor_wakeups,
+            initializer=_init_cpu_worker,
         )
 
     def _replace_broken_cpu_executor(

@@ -614,6 +614,37 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Built in init_cuda_graphs, once the request pool exists.
+        self._prompt_lookup = None
+        self._fc_row_split = self._resolve_fc_row_split()
+
+    def _resolve_fc_row_split(self) -> bool:
+        """Whether prefill splits the draft's fc by rows across TP ranks.
+
+        Decided once from the loaded draft and the TP group, so every rank
+        takes the same branch (the split's all-gather is collective)."""
+        if not envs.SGLANG_ENABLE_DFLASH_PREFILL_FC_ROW_SPLIT.get():
+            return False
+        with draft_tp_context(self.draft_parallel_layout):
+            split = self.draft_model.fc_row_split_supported()
+            world = get_parallel().tp_size
+        if split:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                ROW_SPLIT_MIN_ROWS_PER_RANK,
+            )
+
+            logger.info(
+                "DFLASH draft fc: prefill row split over %d TP ranks from %d tokens",
+                world,
+                ROW_SPLIT_MIN_ROWS_PER_RANK * world,
+            )
+        else:
+            logger.info("DFLASH draft fc: replicated (row split not supported here)")
+        return split
+
+    @property
+    def prompt_lookup_enabled(self) -> bool:
+        return self._prompt_lookup is not None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -696,6 +727,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
+        if self._use_triton_prepare_block:
+            from sglang.srt.speculative.dflash_prompt_lookup import (
+                DFlashPromptLookup,
+            )
+
+            # Allocated before capture; it runs eagerly between the draft and
+            # verify forwards and adds nothing to either graph. Enabled only if
+            # every TP rank can run it, so all ranks verify the same rows.
+            self._prompt_lookup = DFlashPromptLookup.maybe_create(
+                req_to_token_pool=self.model_runner.req_to_token_pool,
+                block_size=int(self.block_size),
+                device=self.device,
+                vocab_size=int(self.model_runner.model_config.vocab_size),
+                tp_group=get_parallel().tp_group,
+            )
         target_dp_enabled = get_parallel().attn_dp_enabled
         with (
             draft_pp_context(),
@@ -1827,6 +1873,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        split_fc_rows: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -1834,6 +1881,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
         only the live prefix rows without constructing masked/packed index tensors.
         `cache_loc_2d` holds the same ids as `cache_loc`, row-major.
+        `split_fc_rows` (prefill) splits the draft's fc by rows across TP ranks.
         """
         if target_hidden is None:
             raise RuntimeError("DFLASH missing target hidden context features.")
@@ -1926,7 +1974,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self.draft_model.project_target_hidden(
+                target_hidden, split_rows=split_fc_rows
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2410,10 +2460,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                split_fc_rows=self._fc_row_split,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.record_extend(batch)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2811,6 +2865,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        prompt_lookup_step = (
+            self._prompt_lookup is not None
+            and self._prompt_lookup.begin_decode_step(batch, bs)
+        )
+        # A sampled selector verifies against the q rows it drew its chain
+        # from, which do not describe a copied row; greedy and point-mass
+        # sampled verification accept any proposal row.
+        if prompt_lookup_step and self._selector_sample is None:
+            self._prompt_lookup.propose(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2934,6 +3002,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if prompt_lookup_step:
+            self._prompt_lookup.commit(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                commit_lens=commit_lens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

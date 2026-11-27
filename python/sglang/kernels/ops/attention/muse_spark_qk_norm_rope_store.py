@@ -28,6 +28,18 @@ FP8_E4M3_MAX = 448.0
 
 
 @triton.jit
+def _store_fp8_nan_sign(ptrs, x, mask):
+    """After an FP8 store of ``x``: the convert writes every NaN as 0x7F, while
+    torch's ``.to(torch.float8_e4m3fn)`` keeps the sign (0xFF). Rewrite those."""
+    negative_nan = (x != x) & (x.to(tl.int32, bitcast=True) < 0)
+    tl.store(
+        ptrs.to(tl.pointer_type(tl.uint8)),
+        negative_nan.to(tl.uint8) * 0xFF,
+        mask=mask & negative_nan,
+    )
+
+
+@triton.jit
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -107,22 +119,27 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            # Saturate as torch's float8_e4m3fn cast does; NaN stays NaN.
+            x = tl.where(x != x, x, tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX))
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
-        tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
-        )
-        tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
-        )
+        k_ptrs = K_CACHE + kv_dst[:, None] + cols[None, :]
+        v_ptrs = V_CACHE + kv_dst[:, None] + cols[None, :]
+        tl.store(k_ptrs, x, mask=kv_mask & is_k[:, None])
+        tl.store(v_ptrs, x, mask=kv_mask & is_v[:, None])
+        if FP8_KV_STORE:
+            _store_fp8_nan_sign(k_ptrs, x, kv_mask & is_k[:, None])
+            _store_fp8_nan_sign(v_ptrs, x, kv_mask & is_v[:, None])
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    q_ptrs = Q_OUT + q_dst[:, None] + cols[None, :]
+    tl.store(q_ptrs, x, mask=mask & is_q[:, None])
+    if FP8_KV_STORE:
+        _store_fp8_nan_sign(q_ptrs, x, mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
@@ -269,6 +286,13 @@ class FusedQKNorm(BaseFusedOp):
             out.append(rot.reshape(t.shape).to(t.dtype))
         return out[0], out[1]
 
+    def store_keeps_norm_bits(self, tokens: int) -> bool:
+        """Whether the Triton kernel normalises ``tokens`` rows to the same bits
+        with a KV store as without one. At BLOCK_M 32 Triton gives the FP8-store
+        variant a wider per-thread layout, which reorders the norm's sum."""
+        rows = tokens * (self._num_q_heads + self._num_kv_heads)
+        return _triton_config(rows)[0] < 32
+
     def backend_eligible(
         self,
         backend: KernelBackend,
@@ -333,7 +357,11 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # Tile from the Q/K rows only: the norm's reduction order follows the
+        # tile, so its bits must not depend on whether V rows ride along.
+        block_m, num_warps = _triton_config(
+            tokens * (self._num_q_heads + self._num_kv_heads)
+        )
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

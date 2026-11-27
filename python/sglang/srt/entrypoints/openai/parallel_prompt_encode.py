@@ -9,14 +9,28 @@ tokenizers (rayon) thread pool.
 
 A single message is often most of the prompt, so long gaps between added
 tokens are also cut at pre-token boundaries, but only for the exact
-Split-regex + ByteLevel + BPE pipeline of GLM / Llama-3 style tokenizers
-(``_INTRA_SPLIT_REGEX``). For that regex, a match containing a letter ends at
+Split-regex + ByteLevel + BPE pipeline with a regex in ``_INTRA_SPLIT_REGEXES``.
+For the GLM / Llama-3 style regex, a match containing a letter ends at
 the last letter of a run (only the ``'s``-style and ``?\p{L}+`` alternatives
 contain letters) and a match containing ``\n`` never continues into a letter,
 so "letter|space letter" and "\n|letter" are always pre-token boundaries.
 Truncating a chunk after a letter cannot change any match; after ``\n`` the
 only lookahead that could flip (``\s+(?!\S)``) is shadowed by the earlier
 ``\s*[\r\n]+`` alternative. BPE never merges across pre-tokens.
+
+The same cuts are exact for the o200k / Llama-4 style regex
+(``_O200K_SPLIT_REGEX``), which differs in its word alternatives (case-split
+words with marks and an optional ``'s``-style suffix) and in the ``[\r\n/]*``
+tail of its punctuation alternative. Its two word alternatives are the only
+ones that contain letters, and after an optional first character that is not a
+letter, digit or newline they match only letters, marks and that suffix (which
+starts with an apostrophe), so a match containing a letter never continues
+into a space. No alternative matches
+``\n`` followed by a letter: the word alternatives exclude ``\r\n`` from their
+first character, `` ?[^\s\p{L}\p{N}]+[\r\n/]*`` ends with its newlines, and the
+rest match whitespace only. The regex has no lookbehind, and at "\n|letter" the
+``\s*[\r\n]+`` alternative again precedes ``\s+(?!\S)``, so truncating a chunk
+at either cut changes no match on either side of it.
 
 Any configuration where that argument does not hold falls back to the original
 encode: slow or wrapped tokenizers, specials added by the post-processor,
@@ -77,11 +91,20 @@ _ID_PRESERVING_POST_PROCESSORS = {
     "RobertaProcessing",
 }
 
-# Pre-token regex for which the intra-gap cut points below were verified.
+# Pre-token regexes for which the intra-gap cut points below were verified:
+# GLM / Llama-3 style and o200k / Llama-4 style.
 _INTRA_SPLIT_REGEX = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+_O200K_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_INTRA_SPLIT_REGEXES = (_INTRA_SPLIT_REGEX, _O200K_SPLIT_REGEX)
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
@@ -136,7 +159,7 @@ def _intra_cut_safe(cfg):
     return (
         cfg.get("normalizer") is None
         and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("pattern") in [{"Regex": r} for r in _INTRA_SPLIT_REGEXES]
         and split.get("behavior") == "Isolated"
         and not split.get("invert")
         and bl.get("type") == "ByteLevel"
@@ -288,7 +311,9 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
 
-    check = _parallel_ok is None
+    # Judge rayon only on a balanced batch: a chunk holding most of the text
+    # keeps one thread busy and would read as serial.
+    check = _parallel_ok is None and 4 * max(map(len, chunks)) <= len(text)
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
     encodings = backend.encode_batch(chunks, add_special_tokens=False)
