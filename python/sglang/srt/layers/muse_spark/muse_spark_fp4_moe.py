@@ -407,8 +407,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Size blocks by the mean rows per local expert. Under expert parallelism
+        # the routes spread over all experts and only this rank's share is local,
+        # so dividing by the local count would overestimate the load ep_size times
+        # and pad every active expert's block with rows that carry no route.
+        routed_experts = (
+            self.global_num_experts if expert_map is not None else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / routed_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -422,19 +429,20 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # The IDs are local here, so the local expert count bounds them.
+            # Routes owned by other ranks (-1) get no blocks: nothing reads their
+            # rows, since the activation and the finalization filter by route ID,
+            # and a block table without them spares the aligner and both GEMMs
+            # a pass over an inactive prefix that grows with ep_size.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
+                ignore_invalid_expert=expert_map is not None,
                 return_inactive_prefix_count=expert_map is None,
             )
 
-        # Both aligners emit ascending block IDs with inactive blocks first;
+        # The aligners emit ascending block IDs, with any inactive blocks first;
         # no expert remapping occurs after this ordering is established.
         workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
