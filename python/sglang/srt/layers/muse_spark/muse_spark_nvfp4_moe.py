@@ -142,6 +142,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            from sglang.kernels.ops.moe.muse_spark_hopper_nvfp4_moe import (
+                hopper_nvfp4_moe_supported,
+                prepare_hopper_nvfp4_moe_weights,
+            )
+
+            if hopper_nvfp4_moe_supported(layer):
+                prepare_hopper_nvfp4_moe_weights(layer)
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

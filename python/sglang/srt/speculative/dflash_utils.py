@@ -24,6 +24,22 @@ from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_npu
 
+try:
+    from flashinfer import top_k as _flashinfer_top_k
+except ImportError:
+    _flashinfer_top_k = None
+
+
+def _fast_topk(
+    scores: torch.Tensor, k: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if _flashinfer_top_k is not None and scores.is_cuda and 1 <= k <= 1024:
+        vals, ids = _flashinfer_top_k(
+            scores.contiguous(), k, sorted=True, deterministic=True
+        )
+        return vals, ids.to(torch.int64)
+    return torch.topk(scores, k=k, dim=-1)
+
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 
 logger = logging.getLogger(__name__)
@@ -1071,7 +1087,7 @@ def build_speculative_verify_target_probs(
 
         # Sparse exact path for top-k/top-p (top-k-first semantics), then scatter to dense.
         if 0 < max_top_k < vocab_size:
-            topk_logits, topk_indices = torch.topk(scaled_logits, k=max_top_k, dim=-1)
+            topk_logits, topk_indices = _fast_topk(scaled_logits, max_top_k)
             if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
                 ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[
                     None, :
@@ -1103,6 +1119,59 @@ def build_speculative_verify_target_probs(
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
             )
     return target_probs.view(bs, draft_token_num, -1).contiguous()
+
+
+def build_speculative_verify_sparse_topk_probs(
+    *,
+    sampling_info: Any,
+    draft_token_num: int,
+    bs: int,
+    max_top_k: int,
+    uniform_top_k_value: Optional[int] = None,
+    topk_logits: Optional[torch.Tensor] = None,
+    topk_indices: Optional[torch.Tensor] = None,
+    next_token_logits: Optional[torch.Tensor] = None,
+    vocab_size: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build compact ``(topk_probs, topk_indices)`` ``[bs, draft_token_num, K]``
+    without materializing dense ``[bs * draft_token_num, vocab]`` probability matrices."""
+    k = int(max_top_k)
+    if topk_logits is None or topk_indices is None:
+        assert next_token_logits is not None
+        vocab_size = int(next_token_logits.shape[-1])
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures, draft_token_num, dim=0
+        )
+        scaled_logits = next_token_logits / expanded_temperature
+        topk_logits, topk_indices = _fast_topk(scaled_logits, k)
+    else:
+        if topk_indices.dtype != torch.int64:
+            topk_indices = topk_indices.to(torch.int64)
+
+    device = topk_logits.device
+    if uniform_top_k_value is None or int(uniform_top_k_value) != k:
+        repeated_top_ks = torch.repeat_interleave(
+            sampling_info.top_ks, draft_token_num, dim=0
+        ).to(dtype=torch.int64)
+        if vocab_size is not None:
+            repeated_top_ks = repeated_top_ks.clamp(min=1, max=int(vocab_size))
+        else:
+            repeated_top_ks = repeated_top_ks.clamp(min=1)
+        ranks = torch.arange(k, device=device, dtype=torch.int64)[None, :]
+        valid = ranks < repeated_top_ks.unsqueeze(1)
+        topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
+
+    topk_probs = F.softmax(topk_logits.float(), dim=-1)
+    if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+        repeated_top_ps = torch.repeat_interleave(
+            sampling_info.top_ps, draft_token_num, dim=0
+        )
+        topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
+
+    return (
+        topk_probs.view(bs, draft_token_num, k).contiguous(),
+        topk_indices.view(bs, draft_token_num, k).contiguous(),
+    )
 
 
 def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:

@@ -108,6 +108,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    swa_scheduler_metadata: torch.Tensor = None
+    scheduler_causal: bool = True
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -253,6 +255,21 @@ class FlashAttentionBackend(AttentionBackend):
         self.has_swa = (
             self.sliding_window_size is not None and self.sliding_window_size > -1
         )
+        self._verify_causal = True
+        model_obj = getattr(model_runner, "model", None)
+        if model_obj is not None:
+            attn_mods = [
+                m
+                for m in model_obj.modules()
+                if getattr(m, "attn_type", None) is not None
+                and not getattr(m, "is_cross_attention", False)
+            ]
+            if attn_mods and all(
+                m.attn_type
+                in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
+                for m in attn_mods
+            ):
+                self._verify_causal = False
 
         self.is_prefill_aware_swa = getattr(model_runner, "prefill_aware_swa", False)
         if self.is_prefill_aware_swa:
@@ -355,6 +372,9 @@ class FlashAttentionBackend(AttentionBackend):
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
         self.full_cg_prefill_metadata = None
+        self._sched_meta_buf = None
+        self._verify_sched_meta_buf = None
+        self._verify_swa_sched_meta_buf = None
 
         # In embedding mode with no chunked prefill and radix cache disabled,
         # skip KV cache write and use flash_attn_varlen_func with raw K/V
@@ -407,9 +427,17 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self,
+        batch_size,
+        max_seq_len_k,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q: int = 1,
+        causal: bool = True,
+        cu_seqlens_k_new: Optional[torch.Tensor] = None,
+        window_size: tuple[int, int] = (-1, -1),
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode / target verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +445,9 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -429,8 +455,10 @@ class FlashAttentionBackend(AttentionBackend):
             cache_seqlens=cache_seqlens,
             qkv_dtype=self.kv_cache_dtype,
             cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=cu_seqlens_k_new,
             page_size=self.page_size,
-            causal=True,
+            causal=causal,
+            window_size=window_size,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
@@ -468,8 +496,19 @@ class FlashAttentionBackend(AttentionBackend):
         # Ragged layouts and encoder offsets still use their eager builders.
         return (
             forward_batch.forward_mode.is_target_verify()
-            and self.fa_impl_ver == 4
-            and self.kv_index_translator.reads_are_translated
+            and self.fa_impl_ver in (3, 4)
+            and (
+                self.kv_index_translator.reads_are_translated
+                or (
+                    not self.kv_index_translator.is_translating
+                    and not self.is_prefill_aware_swa
+                    and self.local_attn_builder is None
+                    and (
+                        not self.use_sliding_window_kv_pool
+                        or self._in_graph_full_to_swa_index_mapping() is not None
+                    )
+                )
+            )
             and self.topk <= 1
             and forward_batch.encoder_lens is None
             and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
@@ -477,24 +516,86 @@ class FlashAttentionBackend(AttentionBackend):
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         if self._capture_unified_verify_metadata(forward_batch):
-            metadata = self.target_verify_metadata[forward_batch.batch_size]
+            bs = forward_batch.batch_size
+            metadata = self.target_verify_metadata[bs]
             translator = self.kv_index_translator
+            translated = translator.reads_are_translated
             swa = translator.space(IdSpaceKind.SLIDING_WINDOW)
+            mapping = (
+                None if translated else self._in_graph_full_to_swa_index_mapping()
+            )
+            has_swa_out = (
+                mapping is not None
+                and metadata.swa_out_cache_loc is not None
+                and forward_batch.out_cache_loc is not None
+            )
             normal_decode_set_metadata(
                 metadata.cache_seqlens_int32,
                 metadata.cu_seqlens_k,
                 metadata.page_table,
                 self.req_to_token,
-                forward_batch.req_pool_indices,
+                forward_batch.req_pool_indices[:bs],
                 self.max_num_pages,
-                forward_batch.seq_lens,
+                forward_batch.seq_lens[:bs],
                 self.speculative_num_draft_tokens,
                 self.page_size,
                 metadata.swa_page_table,
-                full_v2p=translator.space(IdSpaceKind.FULL).read_v2p,
-                swa_v2p=None if swa is None else swa.read_v2p,
-                zero_tail=True,
+                full_to_swa_index_mapping=mapping,
+                full_v2p=(
+                    translator.space(IdSpaceKind.FULL).read_v2p if translated else None
+                ),
+                swa_v2p=None if (not translated or swa is None) else swa.read_v2p,
+                zero_tail=translated,
+                out_cache_loc=(
+                    forward_batch.out_cache_loc[: metadata.swa_out_cache_loc.shape[0]]
+                    if has_swa_out
+                    else None
+                ),
+                swa_out_cache_loc=metadata.swa_out_cache_loc if has_swa_out else None,
             )
+            if (
+                self.fa_impl_ver == 3
+                and self._verify_sched_meta_buf is not None
+                and metadata.scheduler_metadata is not None
+            ):
+                verify_causal = metadata.scheduler_causal
+                sched = self._compute_scheduler_metadata(
+                    bs,
+                    max(self.max_context_len, 1),
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_q,
+                    max_seqlen_q=metadata.max_seq_len_q,
+                    causal=verify_causal,
+                    cu_seqlens_k_new=metadata.cu_seqlens_k,
+                )
+                if sched is not None:
+                    n = metadata.scheduler_metadata.shape[0]
+                    if sched.shape[0] == n:
+                        self._verify_sched_meta_buf[:n].copy_(sched)
+                        if n < self._verify_sched_meta_buf.shape[0]:
+                            self._verify_sched_meta_buf[n:].zero_()
+                swa_buf = getattr(self, "_verify_swa_sched_meta_buf", None)
+                if swa_buf is not None and metadata.swa_scheduler_metadata is not None:
+                    swa_win = (
+                        self.sliding_window_size,
+                        0 if verify_causal else self.sliding_window_size,
+                    )
+                    swa_sched = self._compute_scheduler_metadata(
+                        bs,
+                        max(self.max_context_len, 1),
+                        metadata.cache_seqlens_int32,
+                        metadata.cu_seqlens_q,
+                        max_seqlen_q=metadata.max_seq_len_q,
+                        causal=verify_causal,
+                        cu_seqlens_k_new=metadata.cu_seqlens_k,
+                        window_size=swa_win,
+                    )
+                    if swa_sched is not None:
+                        ns = metadata.swa_scheduler_metadata.shape[0]
+                        if swa_sched.shape[0] == ns:
+                            swa_buf[:ns].copy_(swa_sched)
+                            if ns < swa_buf.shape[0]:
+                                swa_buf[ns:].zero_()
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
@@ -610,23 +711,39 @@ class FlashAttentionBackend(AttentionBackend):
         spec_info = forward_batch.spec_info
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
 
+        unified_verify = self._capture_unified_verify_metadata(forward_batch)
+        in_graph_swa_out = (
+            unified_verify
+            and not self.kv_index_translator.reads_are_translated
+            and self._in_graph_full_to_swa_index_mapping() is not None
+        )
+
         # Refill the SWA write-target buffer (bound as a metadata view in
         # _bind_metadata_buffers) from the live out_cache_loc before replay.
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
-            swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
-            n = swa_out_cache_loc.shape[0]
-            assert_buffer_fits(
-                n,
-                self.cuda_graph_swa_out_cache_loc.shape[0],
-                "full decode SWA write locations",
-            )
-            self.cuda_graph_swa_out_cache_loc[n:].zero_()
-            if in_capture:
-                self.cuda_graph_swa_out_cache_loc[:n].zero_()
+            if in_graph_swa_out:
+                if in_capture:
+                    assert_buffer_fits(
+                        out_cache_loc.shape[0],
+                        self.cuda_graph_swa_out_cache_loc.shape[0],
+                        "full decode SWA write locations",
+                    )
+                    self.cuda_graph_swa_out_cache_loc.zero_()
             else:
-                self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
+                swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
+                n = swa_out_cache_loc.shape[0]
+                assert_buffer_fits(
+                    n,
+                    self.cuda_graph_swa_out_cache_loc.shape[0],
+                    "full decode SWA write locations",
+                )
+                self.cuda_graph_swa_out_cache_loc[n:].zero_()
+                if in_capture:
+                    self.cuda_graph_swa_out_cache_loc[:n].zero_()
+                else:
+                    self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
 
-        if self._capture_unified_verify_metadata(forward_batch):
+        if unified_verify:
             if in_capture:
                 self._bind_metadata_buffers(
                     bs,
@@ -636,6 +753,51 @@ class FlashAttentionBackend(AttentionBackend):
                     spec_info,
                     seq_lens.device,
                 )
+                if self.fa_impl_ver == 3 and self._verify_sched_meta_buf is not None:
+                    metadata = self.target_verify_metadata[bs]
+                    verify_causal = getattr(self, "_verify_causal", True)
+                    metadata.scheduler_causal = verify_causal
+                    sched = self._compute_scheduler_metadata(
+                        bs,
+                        self.max_context_len,
+                        metadata.cache_seqlens_int32,
+                        metadata.cu_seqlens_q,
+                        max_seqlen_q=metadata.max_seq_len_q,
+                        causal=verify_causal,
+                        cu_seqlens_k_new=metadata.cu_seqlens_k,
+                    )
+                    if (
+                        sched is not None
+                        and sched.shape[0] <= self._verify_sched_meta_buf.shape[0]
+                    ):
+                        n = sched.shape[0]
+                        self._verify_sched_meta_buf[:n] = sched
+                        self._verify_sched_meta_buf[n:] = 0
+                        metadata.scheduler_metadata = self._verify_sched_meta_buf[:n]
+                    swa_buf = getattr(self, "_verify_swa_sched_meta_buf", None)
+                    if swa_buf is not None and self.has_swa:
+                        swa_win = (
+                            self.sliding_window_size,
+                            0 if verify_causal else self.sliding_window_size,
+                        )
+                        swa_sched = self._compute_scheduler_metadata(
+                            bs,
+                            self.max_context_len,
+                            metadata.cache_seqlens_int32,
+                            metadata.cu_seqlens_q,
+                            max_seqlen_q=metadata.max_seq_len_q,
+                            causal=verify_causal,
+                            cu_seqlens_k_new=metadata.cu_seqlens_k,
+                            window_size=swa_win,
+                        )
+                        if (
+                            swa_sched is not None
+                            and swa_sched.shape[0] <= swa_buf.shape[0]
+                        ):
+                            ns = swa_sched.shape[0]
+                            swa_buf[:ns] = swa_sched
+                            swa_buf[ns:] = 0
+                            metadata.swa_scheduler_metadata = swa_buf[:ns]
             self.forward_metadata = self.target_verify_metadata[bs]
             self.forward_metadata_spec_decode_expand = None
             # The runner records the device-side update at the start of the
@@ -719,6 +881,55 @@ class FlashAttentionBackend(AttentionBackend):
                         self._sched_meta_buf[:n] = sched
                         self._sched_meta_buf[n:] = 0
                         metadata.scheduler_metadata = self._sched_meta_buf[:n]
+
+            if (
+                forward_mode.is_target_verify()
+                and self.fa_impl_ver == 3
+                and self.topk <= 1
+                and getattr(spec_info, "ragged_verify_layout", None) is None
+                and self._verify_sched_meta_buf is not None
+            ):
+                metadata = self.target_verify_metadata[bs]
+                verify_causal = getattr(self, "_verify_causal", True)
+                metadata.scheduler_causal = verify_causal
+                sched = self._compute_scheduler_metadata(
+                    bs,
+                    self.max_context_len,
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_q,
+                    max_seqlen_q=metadata.max_seq_len_q,
+                    causal=verify_causal,
+                    cu_seqlens_k_new=metadata.cu_seqlens_k,
+                )
+                if (
+                    sched is not None
+                    and sched.shape[0] <= self._verify_sched_meta_buf.shape[0]
+                ):
+                    n = sched.shape[0]
+                    self._verify_sched_meta_buf[:n] = sched
+                    self._verify_sched_meta_buf[n:] = 0
+                    metadata.scheduler_metadata = self._verify_sched_meta_buf[:n]
+                swa_buf = getattr(self, "_verify_swa_sched_meta_buf", None)
+                if swa_buf is not None and self.has_swa:
+                    swa_win = (
+                        self.sliding_window_size,
+                        0 if verify_causal else self.sliding_window_size,
+                    )
+                    swa_sched = self._compute_scheduler_metadata(
+                        bs,
+                        self.max_context_len,
+                        metadata.cache_seqlens_int32,
+                        metadata.cu_seqlens_q,
+                        max_seqlen_q=metadata.max_seq_len_q,
+                        causal=verify_causal,
+                        cu_seqlens_k_new=metadata.cu_seqlens_k,
+                        window_size=swa_win,
+                    )
+                    if swa_sched is not None and swa_sched.shape[0] <= swa_buf.shape[0]:
+                        ns = swa_sched.shape[0]
+                        swa_buf[:ns] = swa_sched
+                        swa_buf[ns:] = 0
+                        metadata.swa_scheduler_metadata = swa_buf[:ns]
 
             if forward_mode.is_draft_extend_v2():
                 # CUDA graph bakes max_seq_len_q as a constant. replay() sets it to
@@ -1076,6 +1287,35 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         (1, 0),
                     )
+                    if self.fa_impl_ver == 3:
+                        verify_causal = getattr(self, "_verify_causal", True)
+                        metadata.scheduler_causal = verify_causal
+                        metadata.scheduler_metadata = self._compute_scheduler_metadata(
+                            batch_size,
+                            max(metadata.max_seq_len_k, 1),
+                            metadata.cache_seqlens_int32,
+                            metadata.cu_seqlens_q,
+                            max_seqlen_q=metadata.max_seq_len_q,
+                            causal=verify_causal,
+                            cu_seqlens_k_new=metadata.cu_seqlens_k,
+                        )
+                        if self.has_swa:
+                            swa_win = (
+                                self.sliding_window_size,
+                                0 if verify_causal else self.sliding_window_size,
+                            )
+                            metadata.swa_scheduler_metadata = (
+                                self._compute_scheduler_metadata(
+                                    batch_size,
+                                    max(metadata.max_seq_len_k, 1),
+                                    metadata.cache_seqlens_int32,
+                                    metadata.cu_seqlens_q,
+                                    max_seqlen_q=metadata.max_seq_len_q,
+                                    causal=verify_causal,
+                                    cu_seqlens_k_new=metadata.cu_seqlens_k,
+                                    window_size=swa_win,
+                                )
+                            )
                 metadata.page_table = self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
                 ]
@@ -1440,7 +1680,20 @@ class FlashAttentionBackend(AttentionBackend):
 
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or (
+                self.kv_cache_dtype == torch.float8_e4m3fn
+                and (
+                    layer.k_scale is not None
+                    or layer.v_scale is not None
+                    or self.kv_cache_is_mxfp8
+                )
+            )
+            or (
+                forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_target_verify()
+                and self.fa_impl_ver == 4
+            )
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,6 +2039,21 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                sched_meta = None
+                if (
+                    self.fa_impl_ver == 3
+                    and forward_batch.forward_mode.is_target_verify()
+                    and causal == metadata.scheduler_causal
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                ):
+                    if not is_swa_layer:
+                        sched_meta = metadata.scheduler_metadata
+                    elif layer.sliding_window_size == self.sliding_window_size:
+                        sched_meta = metadata.swa_scheduler_metadata
+                if sched_meta is not None:
+                    kwargs["scheduler_metadata"] = sched_meta
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -2457,8 +2725,20 @@ class FlashAttentionBackend(AttentionBackend):
             self._sched_meta_buf = torch.zeros(
                 1 + b_rounded * 4, dtype=torch.int32, device=self.device
             )
+            self._verify_sched_meta_buf = torch.zeros(
+                max(256, 1 + b_rounded * 8), dtype=torch.int32, device=self.device
+            )
+            self._verify_swa_sched_meta_buf = (
+                torch.zeros(
+                    max(256, 1 + b_rounded * 8), dtype=torch.int32, device=self.device
+                )
+                if self.has_swa
+                else None
+            )
         else:
             self._sched_meta_buf = None
+            self._verify_sched_meta_buf = None
+            self._verify_swa_sched_meta_buf = None
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
@@ -3191,6 +3471,58 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                if (
+                    ragged_layout is None
+                    and self._verify_sched_meta_buf is not None
+                    and metadata.scheduler_metadata is not None
+                ):
+                    max_k = (
+                        min(
+                            int(seq_lens_cpu.max().item()) + verify_delta,
+                            self.max_context_len,
+                        )
+                        if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+                        else self.max_context_len
+                    )
+                    verify_causal = metadata.scheduler_causal
+                    sched = self._compute_scheduler_metadata(
+                        bs,
+                        max(max_k, 1),
+                        metadata.cache_seqlens_int32,
+                        metadata.cu_seqlens_q,
+                        max_seqlen_q=metadata.max_seq_len_q,
+                        causal=verify_causal,
+                        cu_seqlens_k_new=metadata.cu_seqlens_k,
+                    )
+                    if sched is not None:
+                        n = metadata.scheduler_metadata.shape[0]
+                        if sched.shape[0] == n:
+                            self._verify_sched_meta_buf[:n] = sched
+                            self._verify_sched_meta_buf[n:] = 0
+                    swa_buf = getattr(self, "_verify_swa_sched_meta_buf", None)
+                    if (
+                        swa_buf is not None
+                        and metadata.swa_scheduler_metadata is not None
+                    ):
+                        swa_win = (
+                            self.sliding_window_size,
+                            0 if verify_causal else self.sliding_window_size,
+                        )
+                        swa_sched = self._compute_scheduler_metadata(
+                            bs,
+                            max(max_k, 1),
+                            metadata.cache_seqlens_int32,
+                            metadata.cu_seqlens_q,
+                            max_seqlen_q=metadata.max_seq_len_q,
+                            causal=verify_causal,
+                            cu_seqlens_k_new=metadata.cu_seqlens_k,
+                            window_size=swa_win,
+                        )
+                        if swa_sched is not None:
+                            ns = metadata.swa_scheduler_metadata.shape[0]
+                            if swa_sched.shape[0] == ns:
+                                swa_buf[:ns] = swa_sched
+                                swa_buf[ns:] = 0
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

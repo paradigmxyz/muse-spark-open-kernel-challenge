@@ -229,7 +229,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=next(self.parameters()).device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -524,6 +524,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,6 +538,35 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if getattr(self, "_use_hopper_nvfp4_moe", False):
+            from sglang.kernels.ops.moe.muse_spark_hopper_nvfp4_moe import (
+                hopper_nvfp4_moe_forward,
+            )
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if self._post_expert_norm_weight is not None:
+                pre_w = None
+                pre_eps = 1e-5
+                if pre_expert_norm is not None:
+                    pre_w = self._pre_norm_weight(pre_expert_norm)
+                    if pre_w is None:
+                        hidden_states = pre_expert_norm(hidden_states)
+                    else:
+                        pre_eps = float(pre_expert_norm.eps)
+                return hopper_nvfp4_moe_forward(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    pre_weight=pre_w,
+                    pre_eps=pre_eps,
+                    post_weight=self._post_expert_norm_weight,
+                    post_eps=self._post_expert_norm_eps,
+                    weight_first=self._post_expert_norm_weight_first,
+                    ar_workspace=ar_workspace,
+                )
+
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
@@ -544,7 +575,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
+            out = fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
                 norm_weight=self._post_expert_norm_weight,
@@ -552,13 +583,19 @@ class MuseSpark1xFp4Experts(nn.Module):
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
             )
-        return finalize_identity_with_post_expert_norm(
-            expert_outputs=expert_outputs,
-            topk_scores=topk_scores,
-            post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
-            slot_expert_ids=local_topk_ids,
-        )
+        else:
+            out = finalize_identity_with_post_expert_norm(
+                expert_outputs=expert_outputs,
+                topk_scores=topk_scores,
+                post_expert_norm=post_expert_norm,
+                out_dtype=hidden_states.dtype,
+                slot_expert_ids=local_topk_ids,
+            )
+        if ar_workspace is not None:
+            from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+            out = tensor_model_parallel_all_reduce(out)
+        return out
 
     def prepare_input(
         self,
@@ -652,6 +689,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

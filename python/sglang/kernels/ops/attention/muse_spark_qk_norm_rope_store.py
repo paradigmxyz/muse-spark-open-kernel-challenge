@@ -110,7 +110,7 @@ def _qk_rms_norm_fwd_kernel(
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        kv_mask = mask & ((loc > 0) & (loc < kv_capacity))[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
@@ -121,9 +121,10 @@ def _qk_rms_norm_fwd_kernel(
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    if not HAS_KV_STORE:
+        k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
+        tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:

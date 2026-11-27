@@ -5,6 +5,10 @@ from enum import IntEnum
 
 import torch
 
+from sglang.kernels.ops.speculative.muse_spark_dflash_topk import (
+    try_pull_broadcast_accept_bonus,
+    try_pull_broadcast_commit_accept,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -120,6 +124,8 @@ class SpecTpSync:
 
     def __init__(self, tp_group) -> None:
         self._tp_group = tp_group
+        self._packed_pair_buf: torch.Tensor | None = None
+        self._dummy_i32: torch.Tensor | None = None
         # Parsed even on a single rank so a typo fails on every deployment.
         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
         self._sites = sites if tp_group.world_size > 1 else frozenset()
@@ -134,8 +140,99 @@ class SpecTpSync:
 
     def sync(self, site: SpecTpSyncSite, values: torch.Tensor) -> torch.Tensor:
         if site in self._sites:
+            n = int(values.numel())
+            if (
+                values.is_cuda
+                and values.dtype == torch.int64
+                and values.is_contiguous()
+                and 0 < n <= 4096
+            ):
+                dummy = self._dummy_i32
+                if (
+                    dummy is None
+                    or dummy.shape[0] < n
+                    or dummy.device != values.device
+                ):
+                    if not torch.cuda.is_current_stream_capturing():
+                        cap = (
+                            max(256, n)
+                            if dummy is None
+                            else max(n, int(dummy.shape[0]) * 2)
+                        )
+                        dummy = torch.zeros(
+                            (cap,), dtype=torch.int32, device=values.device
+                        )
+                        self._dummy_i32 = dummy
+                    else:
+                        dummy = None
+                if dummy is not None and try_pull_broadcast_accept_bonus(
+                    dummy[:n], values.view(-1), self._tp_group
+                ):
+                    return values
             self._tp_group.broadcast(values, src=0)
         return values
+
+    def sync_accept_bonus(
+        self,
+        site: SpecTpSyncSite,
+        accept_len: torch.Tensor,
+        bonus: torch.Tensor,
+    ) -> None:
+        if site not in self._sites:
+            return
+        if try_pull_broadcast_accept_bonus(accept_len, bonus, self._tp_group):
+            return
+        bs = int(accept_len.numel())
+        if (
+            bs <= 0
+            or accept_len.ndim != 1
+            or bonus.shape != accept_len.shape
+            or accept_len.device != bonus.device
+        ):
+            self._tp_group.broadcast(accept_len, src=0)
+            self._tp_group.broadcast(bonus, src=0)
+            return
+        buf = self._packed_pair_buf
+        if buf is None or buf.shape[0] < bs or buf.device != bonus.device:
+            cap = bs if buf is None else max(bs, int(buf.shape[0]) * 2)
+            buf = torch.empty((cap, 2), dtype=torch.int64, device=bonus.device)
+            self._packed_pair_buf = buf
+        view = buf[:bs]
+        if self._tp_group.rank_in_group == 0:
+            view[:, 0].copy_(accept_len)
+            view[:, 1].copy_(bonus)
+        self._tp_group.broadcast(view, src=0)
+        if self._tp_group.rank_in_group != 0:
+            accept_len.copy_(view[:, 0])
+            bonus.copy_(view[:, 1])
+
+    def sync_and_commit_accept(
+        self,
+        site: SpecTpSyncSite,
+        accept_len: torch.Tensor,
+        bonus: torch.Tensor,
+        candidates: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        commit_lens_out: torch.Tensor,
+        out_tokens_out: torch.Tensor,
+        new_seq_lens_out: torch.Tensor,
+    ) -> bool:
+        """Broadcast `(accept_len, bonus)` and materialize committed outputs in one op."""
+        if site not in self._sites:
+            return False
+        if try_pull_broadcast_commit_accept(
+            accept_len,
+            bonus,
+            candidates,
+            prefix_lens,
+            commit_lens_out,
+            out_tokens_out,
+            new_seq_lens_out,
+            self._tp_group,
+        ):
+            return True
+        self.sync_accept_bonus(site, accept_len, bonus)
+        return False
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""

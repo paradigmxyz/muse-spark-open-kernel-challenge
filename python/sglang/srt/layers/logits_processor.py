@@ -25,7 +25,9 @@ from torch import nn
 
 from sglang.kernels.ops.activation.softcap import (
     cast_to_float32_logits,
+    gathered_copy_logits,
     gathered_softcap_logits,
+    softcap_temp_scale_shard,
 )
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
@@ -33,7 +35,11 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_to_float32_logits,
 )
-from sglang.kernels.ops.sampling.softcap_row_argmax import softcap_row_argmax
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    softcap_row_argmax,
+    softcap_row_argmax_pair,
+)
+from sglang.kernels.ops.speculative.muse_spark_dflash_topk import try_pull_topk_gather
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -79,6 +85,11 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+
+try:
+    from flashinfer import top_k as _flashinfer_top_k
+except ImportError:
+    _flashinfer_top_k = None
 
 _UNQUANTIZED_LM_HEAD_METHODS = {
     "UnquantizedEmbeddingMethod",
@@ -1108,15 +1119,100 @@ class LogitsProcessor(nn.Module):
         num_tokens, shard_width = logits.shape
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
-        local = softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
-        )
+        if group.world_size in (4, 8) and logits.is_cuda:
+            vals, ids = softcap_row_argmax_pair(
+                logits, self.final_logit_softcapping, valid_width
+            )
+            pulled = try_pull_topk_gather(
+                vals, ids, 1, col_offset=col_offset, tp_group=group
+            )
+            if pulled is not None:
+                return pulled[0].squeeze(-1)
+            local = torch.empty(
+                (num_tokens, 2), dtype=torch.float32, device=logits.device
+            )
+            local[:, 0:1].copy_(vals)
+            local[:, 1:2].copy_((ids + col_offset).to(torch.float32))
+        else:
+            local = softcap_row_argmax(
+                logits, self.final_logit_softcapping, valid_width, col_offset
+            )
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+    def deferred_topk(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        rows_per_request: int,
+        k: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Global top-``k`` ``(logits, indices)`` of the softcapped temperature-scaled
+        logits from a target-verify vocab shard. Ties resolve to the lowest global
+        vocab index, matching ``torch.topk`` over the gathered row."""
+        group = get_parallel().tp_group
+        num_tokens, shard_width = logits.shape
+        k = int(k)
+        col_offset = group.rank_in_group * shard_width
+        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        scaled_shard = softcap_temp_scale_shard(
+            logits,
+            temperatures=temperatures,
+            rows_per_request=rows_per_request,
+            valid_width=valid_width,
+            final_logit_softcapping=self.final_logit_softcapping,
+            min_width=k,
+        )
+        if _flashinfer_top_k is not None and scaled_shard.is_cuda:
+            local_vals, local_ids = _flashinfer_top_k(
+                scaled_shard, k, sorted=True, deterministic=True
+            )
+        else:
+            local_vals, local_ids = torch.topk(scaled_shard, k=k, dim=-1)
+        if group.world_size == 1:
+            return local_vals, local_ids.to(torch.int64) + col_offset
+        pulled = try_pull_topk_gather(
+            local_vals,
+            local_ids,
+            k,
+            col_offset=col_offset,
+            tp_group=group,
+        )
+        if pulled is not None:
+            top_ids, top_vals = pulled
+            return top_vals, top_ids
+        packed_local = torch.empty(
+            (num_tokens, k, 2), dtype=torch.int64, device=logits.device
+        )
+        packed_local[..., 0] = local_vals.view(torch.int32).to(torch.int64)
+        packed_local[..., 1] = local_ids.to(torch.int64) + col_offset
+        gathered = torch.empty(
+            (group.world_size, num_tokens, k, 2),
+            dtype=torch.int64,
+            device=logits.device,
+        )
+        group.all_gather_into_tensor(
+            gathered.view(-1, 2), packed_local.view(-1, 2)
+        )
+        all_vals = (
+            gathered[..., 0]
+            .to(torch.int32)
+            .view(torch.float32)
+            .permute(1, 0, 2)
+            .reshape(num_tokens, group.world_size * k)
+        )
+        all_ids = (
+            gathered[..., 1]
+            .permute(1, 0, 2)
+            .reshape(num_tokens, group.world_size * k)
+        )
+        top_vals, sel = torch.topk(all_vals, k=k, dim=-1)
+        top_ids = torch.gather(all_ids, -1, sel)
+        return top_vals, top_ids
 
     def _gather_softcap_fused(
         self,
@@ -1126,6 +1222,8 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
+        if self.final_logit_softcapping:
+            fused_softcap(logits, self.final_logit_softcapping)
         gathered = torch.empty(
             (group.world_size, num_tokens, shard_width),
             dtype=logits.dtype,
@@ -1139,7 +1237,7 @@ class LogitsProcessor(nn.Module):
                 (num_tokens, width), dtype=torch.float32, device=logits.device
             )
         assert output.dtype == torch.float32
-        return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+        return gathered_copy_logits(gathered, output)
 
     def _compute_lm_head(
         self,

@@ -145,7 +145,14 @@ class CustomAllReduceV2:
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
         if max_pull_size is None:
-            max_pull_size = min(base_config.max_pull_bytes, max_size)
+            if (
+                self.world_size == 8
+                and max_size == _DEFAULT_MAX_SIZE
+                and torch.cuda.get_device_capability(self.device)[0] == 9
+            ):
+                max_pull_size = base_config.max_pull_bytes
+            else:
+                max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
             max_push_size = min(base_config.max_push_bytes(self.world_size), max_size)
         if _FORCE_PULL_SIZE_KB is not None:

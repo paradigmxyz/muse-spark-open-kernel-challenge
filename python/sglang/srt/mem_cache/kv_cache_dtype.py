@@ -25,10 +25,10 @@ def allow_target_draft_different_cache_dtype(
 ) -> bool:
     """Whether fused draft KV may use a different dtype from the target.
 
-    DFLASH-family FA4 drafts use their compute dtype for KV, even when the
+    DFLASH-family FA4/FA3 drafts use their compute dtype for KV, even when the
     target's KV is quantized. Their fused region has its own typed views.
     """
-    return is_dflash and speculative_draft_attention_backend == "fa4"
+    return is_dflash and speculative_draft_attention_backend in ("fa4", "fa3")
 
 
 def configure_kv_cache_dtype(
@@ -94,12 +94,13 @@ def configure_kv_cache_dtype(
     if (
         is_draft_worker
         and is_dflash
-        and speculative_draft_attention_backend == "fa4"
+        and speculative_draft_attention_backend in ("fa4", "fa3")
         and kv_cache_dtype != model_dtype
     ):
         logger.info(
-            "DFLASH fa4 draft: overriding KV cache dtype %s -> %s "
-            "(fa4 needs K.dtype == Q.dtype; cannot read the target's quantized KV).",
+            "DFLASH %s draft: overriding KV cache dtype %s -> %s "
+            "(keeping compute-dtype draft KV separate from target's quantized KV).",
+            speculative_draft_attention_backend,
             kv_cache_dtype,
             model_dtype,
         )

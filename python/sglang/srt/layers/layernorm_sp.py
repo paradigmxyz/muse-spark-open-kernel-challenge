@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils.common import ceil_align
 
@@ -52,6 +53,9 @@ from sglang.srt.utils.common import ceil_align
 # The mechanism is generic; extend the allowlist as families are validated.
 MUSE_SP_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
 SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalLM"})
+# Below 513 tokens, CustomAllReduceV2 gemm_ag + all_gather_norm_residual
+# already shards projections with 1-shot NVSwitch multicast.
+SP_MIN_TOKENS = 513
 
 
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
@@ -62,18 +66,28 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
-    )
+    arch = architectures[0] if architectures else None
+    parallel = get_parallel()
+    enabled = bool(parallel.enable_layernorm_sp and arch in SP_SUPPORTED_ARCHITECTURES)
+    if (
+        not enabled
+        and arch in MUSE_SP_ARCHITECTURES
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 9
+        and (parallel.tp_size, parallel.moe_ep_size) in ((4, 4), (8, 8))
+        and parallel.attn_dp_size == 1
+        and parallel.pp_size == 1
+        and getattr(get_spec(), "speculative_algorithm", None) in (None, "DFLASH")
+    ):
+        enabled = True
+    get_flags().sp.enabled = enabled
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,7 +96,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= SP_MIN_TOKENS)
+    )
 
 
 class _SPForwardState:
@@ -156,7 +174,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -229,14 +247,18 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
-        group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        if num_tokens >= 8192 and not torch.cuda.is_current_stream_capturing():
+            try:
+                group_name = get_parallel().tp_group.device_group.group_name
+                _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                    input_parallel.contiguous(),
+                    [linear.weight.t()],
+                    gather_dim=0,
+                    group_name=group_name,
+                )
+                return mm_outputs[0][:num_tokens]
+            except Exception:
+                pass
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -271,14 +293,21 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
-        )
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_device_capability(x.device)[0] != 9
+        ):
+            try:
+                group_name = get_parallel().tp_group.device_group.group_name
+                return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                    x,
+                    linear.weight.t(),
+                    "sum",
+                    scatter_dim=0,
+                    group_name=group_name,
+                )
+            except Exception:
+                pass
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)

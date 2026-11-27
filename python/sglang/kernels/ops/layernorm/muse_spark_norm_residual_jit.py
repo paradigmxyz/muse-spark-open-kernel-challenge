@@ -76,8 +76,18 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _max_cluster_size(device: Optional[torch.device] = None) -> int:
+    # H100/H200 GPCs carry 15-18 SMs (132 SMs across 8 GPCs on H200), so
+    # 16-CTA clusters are non-portable on SM90; 8-CTA clusters fit natively.
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9:
+        return 8
+    return 16
+
+
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, device: Optional[torch.device] = None
+) -> int:
+    cluster_size = min(cluster_size_for_num_tokens(num_tokens), _max_cluster_size(device))
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,9 +194,9 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
+            _cluster_size_for_shape(hidden_size, m, branch.device)
             if supports_clusters and not pre_norm_bf16
             else 1
         )
