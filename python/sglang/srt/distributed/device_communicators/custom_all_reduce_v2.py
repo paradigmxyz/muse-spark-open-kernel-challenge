@@ -70,8 +70,6 @@ MB = 1024 * 1024
 _ALIGN_BYTES = 1024
 _SEMAPHORE_BYTES = 128
 _MAX_GRAPH_INPUTS = 131072
-# resolved once at import time; explicit constructor sizes take precedence
-_DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
@@ -111,7 +109,7 @@ class CustomAllReduceV2:
         self,
         group: ProcessGroup,
         device: torch.device,
-        max_size: int = _DEFAULT_MAX_SIZE,
+        max_size: Optional[int] = None,
         *,
         max_pull_size: Optional[int] = None,
         max_push_size: Optional[int] = None,
@@ -138,6 +136,10 @@ class CustomAllReduceV2:
         self.disabled = True
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
+        # Model defaults resolve after imports. Read the cap when creating the
+        # communicator, not when Python first defines its default arguments.
+        if max_size is None:
+            max_size = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 
         self.group = group
         self.device = device

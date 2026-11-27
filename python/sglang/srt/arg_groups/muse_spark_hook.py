@@ -22,6 +22,14 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_DFLASH_REQUEST_LOOKUP, True),
+    # Custom all-reduce up to 256 MB instead of the generic 16 MB cap; each
+    # arch's table clips this to its own largest size. A prefill chunk of M
+    # rows reduces M x 16 KB after attention and M x 8 KB after the experts, so
+    # from about 1K and 2K rows these otherwise fall back to NCCL ring (NVLS is
+    # off). 256 MB is a 16K-row chunk of the residual stream.
+    # Costs up to 240 MB more symmetric memory per rank, taken before KV sizing.
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB, 256 * 1024),
 )
 
 

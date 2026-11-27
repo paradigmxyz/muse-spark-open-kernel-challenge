@@ -4,6 +4,7 @@ import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
@@ -92,6 +93,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.request_lookup import RequestLookup
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -384,6 +386,40 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)]
+
+    # Request-local lookup drafts (request_lookup.py), set in alloc_memory_pool.
+    # After startup, failures must propagate: a rank-local fallback could make
+    # peers verify different drafts. Only startup has an all-rank fallback.
+    _request_lookup: Optional[RequestLookup] = None
+
+    def _build_request_lookup(self) -> Optional[RequestLookup]:
+        if not envs.SGLANG_DFLASH_REQUEST_LOOKUP.get():
+            return None
+        lookup = None
+        try:
+            lookup = RequestLookup.create(
+                self.model_runner, int(self.block_size), self.device
+            )
+            if lookup is not None:
+                lookup.warmup()
+        except Exception:
+            logger.exception("DFLASH request lookup setup failed")
+            lookup = None
+        # A rank verifying other drafts than its peers would corrupt the TP
+        # forward, so the lookup runs only if every rank built it.
+        group = get_dp_tp_group()
+        if group.world_size > 1:
+            built = torch.tensor(int(lookup is not None), dtype=torch.int32)
+            dist.all_reduce(built, op=dist.ReduceOp.MIN, group=group.cpu_group)
+            if not built.item():
+                lookup = None
+        if lookup is not None and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH request lookup on: %d x %d history table",
+                lookup.num_slots,
+                lookup.max_len,
+            )
+        return lookup
 
     def __init__(
         self,
@@ -681,6 +717,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        # The target's request pool exists now. Every rank gets here once at
+        # startup, so the lookup is built, compiled and agreed on here.
+        self._request_lookup = self._build_request_lookup() if is_cuda() else None
 
     def init_attention_backends(self):
         with (
@@ -2415,6 +2454,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            lookup = self._request_lookup
+            if lookup is not None:
+                lookup.note_extend(batch.reqs, batch.prefix_lens, batch.extend_lens)
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2853,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        lookup = self._request_lookup
+        if (
+            lookup is not None
+            and not batch.has_grammar
+            and _is_all_greedy(batch.sampling_info)
+        ):
+            lookup.propose(batch.req_pool_indices, prefix_lens, draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2984,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        lookup = self._request_lookup
+        if lookup is not None:
+            lookup.commit(
+                batch.req_pool_indices,
+                prefix_lens,
+                draft_tokens,
+                out_tokens,
+                commit_lens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
