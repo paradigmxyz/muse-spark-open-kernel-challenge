@@ -507,7 +507,9 @@ exec_config_t determine_exec_config(
     bool has_zp,
     bool is_zp_float,
     int max_shared_mem,
-    int sms) {
+    int sms,
+    bool use_atomic_add,
+    bool use_fp32_reduce) {
 #if SGL_CUDA_ARCH == 900
   if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && !kIsEP && !kHasBias) {
     // H200 TP8 DeepSeek-V4.1 gate/up: six sparse expert rows need a narrower
@@ -515,6 +517,14 @@ exec_config_t determine_exec_config(
     if (q_type == host::kFE2M1f && group_size == 32 && prob_m == 1 && prob_n == 640 && prob_k == 5120 && top_k == 6 &&
         thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
       return exec_config_t{2, thread_config_t{128, 64, 128}};
+    }
+  }
+  if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && kIsEP && !kHasBias) {
+    // H200 Muse Spark NVFP4 experts under EP, 64-row prefill tiles:
+    // one 256-column block re-reads each activation panel half as often as two of 128.
+    if (q_type == host::kFE2M1f && group_size == 16 && prob_k == 4096 && (prob_n == 8192 || prob_n == 4096) &&
+        thread_m_blocks == 4 && !has_act_order && !has_zp && use_fp32_reduce && !use_atomic_add) {
+      return exec_config_t{1, thread_config_t{64, 256, 256}};
     }
   }
 #endif
@@ -770,7 +780,9 @@ void marlin_mm(
         has_zp,
         is_zp_float,
         max_shared_mem,
-        sms);
+        sms,
+        use_atomic_add,
+        use_fp32_reduce);
     thread_tfg = exec_cfg.tb_cfg;
   }
 

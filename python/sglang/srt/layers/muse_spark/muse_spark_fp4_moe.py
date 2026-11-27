@@ -31,10 +31,17 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_fp4_dense_moe import (
+    DENSE_MIN_ROUTES_PER_EXPERT,
+    dense_chunk_experts,
+    dense_dequant_buffer,
+    dense_expert_outputs,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs as lora_flags
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -85,6 +92,9 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    # None keeps every forward on the stock Marlin path.
+    _dense_chunk_experts: Optional[int] = None
+
     def __init__(
         self,
         *,
@@ -129,9 +139,23 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         self.dispatcher = _DirectDispatcher()
 
-        capability = get_device_capability() if is_cuda() else None
+        capability = (
+            get_device_capability(torch.cuda.current_device()) if is_cuda() else None
+        )
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # The BF16 grouped-GEMM prefill path is only measured on Hopper. The LoRA
+        # JIT aligner keeps -1 routes despite ignore_invalid_expert, which would
+        # let one chunk's GEMM zero the rows of another, so it disables the path.
+        if (
+            self.use_marlin
+            and self._sm_major == 9
+            and self.params_dtype == torch.bfloat16
+            and not lora_flags.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get()
+        ):
+            self._dense_chunk_experts = dense_chunk_experts(
+                hidden_size=hidden_size, intermediate_size=intermediate_size
+            )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -377,6 +401,50 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return local_topk_ids.contiguous()
+
+    def _use_dense_experts(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> bool:
+        # No forward-mode check: no mode reaches here and prefill graph capture
+        # clears is_extend_in_batch. Decode, verify and draft batches stay off
+        # this path only because they fall below the route-count floor.
+        # Routes spread over every expert, with or without EP, as for Marlin's
+        # block size: each local expert expects numel / global_num_experts rows.
+        return (
+            self._dense_chunk_experts is not None
+            and hidden_states.dtype == torch.bfloat16
+            and topk_ids.numel()
+            >= DENSE_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        )
+
+    def reserve_dense_buffer(self) -> None:
+        """Lease the shared dequant buffer at load time, outside graph capture."""
+        if self._dense_chunk_experts is not None:
+            dense_dequant_buffer(self.w13_weight.device)
+
+    def _dense_expert_outputs(
+        self, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        return dense_expert_outputs(
+            hidden_states=hidden_states.contiguous(),
+            local_topk_ids=local_topk_ids,
+            w13=(self.w13_weight, self.w13_weight_scale, self.w13_weight_scale_2),
+            w2=(self.w2_weight, self.w2_weight_scale, self.w2_weight_scale_2),
+            intermediate_size=self.intermediate_size_per_partition,
+            chunk_experts=self._dense_chunk_experts,
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -389,9 +457,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -401,14 +466,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        local_topk_ids = self._local_topk_ids(topk_ids)
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes spread over every expert, with or without EP:
+        # a local expert expects num_tokens * topk / global_num_experts rows.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -538,9 +602,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self._use_dense_experts(hidden_states, topk_ids):
+            local_topk_ids = self._local_topk_ids(topk_ids)
+            expert_outputs = self._dense_expert_outputs(hidden_states, local_topk_ids)
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:

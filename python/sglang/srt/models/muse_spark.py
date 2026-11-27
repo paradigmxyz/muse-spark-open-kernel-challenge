@@ -53,6 +53,9 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
+    gemm_row_shards,
+    gemm_row_shards_supported,
+    reduce_gemm_row_shards,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -722,6 +725,10 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(get_forward(), "sp_active", False)
             and not already_reduced
         ):
+            if self._projects_reduced_row_shards(output):
+                return reduce_gemm_row_shards(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
             output = tensor_model_parallel_all_reduce(output)
         if self.post_expert_proj is not None:
             if _is_cpu:
@@ -735,8 +742,24 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if not get_forward().sp_active and gemm_row_shards_supported(
+                comm, output, self.post_expert_proj.weight
+            ):
+                return gemm_row_shards(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
+
+    def _projects_reduced_row_shards(self, partial: torch.Tensor) -> bool:
+        if self.post_expert_proj is None or _is_cpu:
+            return False
+        tp_group = get_parallel().tp_group
+        # A reduce-scatter is the first half of NCCL's all-reduce,
+        # so it stands in only where the group would give NCCL the all-reduce.
+        return gemm_row_shards_supported(
+            tp_group.ca_comm, partial, self.post_expert_proj.weight
+        ) and tp_group._resolve_outplace_all_reduce_method(partial) in (None, "pynccl")
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -815,6 +838,12 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif not sp_active and gemm_row_shards_supported(
+                comm, hidden_states, self.pre_expert_proj.weight
+            ):
+                expert_input = gemm_row_shards(
+                    get_parallel().tp_group, hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
