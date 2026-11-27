@@ -167,7 +167,14 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
     Dummy capture batches bypass eager padding. Unequal shards can mismatch
     collectives when a dense FFN runs with moe_dense_tp_size=1.
     """
-    return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+    buckets = sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+    parallel = get_parallel()
+    if parallel.enable_layernorm_sp and parallel.layernorm_sp_min_tokens > 0:
+        # Filter AFTER alignment: rounding a bucket up across the threshold
+        # would capture SP, while the eager logits/DFLASH tail may see raw rows.
+        # LayerNorm SP does not itself imply sharded graph inputs.
+        buckets = [n for n in buckets if n < parallel.layernorm_sp_min_tokens]
+    return buckets
 
 
 def _chunked_prefix_variant(num_chunks: int) -> str:

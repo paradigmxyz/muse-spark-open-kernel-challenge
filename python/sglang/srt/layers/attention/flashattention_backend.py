@@ -18,8 +18,12 @@ from sglang.kernels.ops.attention.suffix_attention_merge import (
 from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
+from sglang.kernels.ops.attention import (
+    muse_spark_gated_verify_attention as gated_verify,
+)
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -35,9 +39,15 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -51,7 +61,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -379,6 +389,39 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+
+        # forward_gated_verify: Muse Spark's linear-chain verify attention as one
+        # kernel, on Hopper FA3 with an FP8 E4M3 cache of page size 1 held in plain
+        # per-layer pools (optionally split into full and sliding-window pools).
+        pool = self.token_to_kv_pool
+        self._gated_verify_supported = (
+            envs.SGLANG_MUSE_SPARK_FUSED_VERIFY_ATTN.get()
+            and self.fa_impl_ver == 3
+            and is_cuda()
+            and tuple(device_capability) == (9, 0)
+            and not self.use_mla
+            and not self.is_draft_runner
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str == "fp8_e4m3"
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == gated_verify.QUERY_LEN
+            and self.local_attn_builder is None
+            and self.attn_cp_size == 1
+            and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating
+            and (
+                type(pool) is MHATokenToKVPool
+                or (
+                    type(pool) is SWAKVPool
+                    and type(pool.full_kv_pool) is MHATokenToKVPool
+                    and type(pool.swa_kv_pool) is MHATokenToKVPool
+                )
+            )
+        )
+        # A GatedVerifyAttentionWorkspace, allocated by the first covered call,
+        # which is an eager warmup run before any CUDA graph capture.
+        self._gated_verify_workspace = None
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1472,6 +1515,139 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def forward_gated_verify(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        eps: float,
+    ) -> Optional[torch.Tensor]:
+        """Gated attention of a linear-chain TARGET_VERIFY step as one kernel.
+
+        Takes the fused ``[q | k | v | gate]`` projection output and does what the
+        unfused path does with it: per-head RMS norm (no weight) of q and k, with
+        interleaved RoPE from ``cos_sin_cache`` when given; the FP8 KV store at
+        this step's write locations (the sliding-window pool's on SWA layers);
+        causal attention with ``layer.scaling`` through this step's page table;
+        then ``rms_norm(attention) * sigmoid(gate)``. Every input comes from the
+        step's metadata buffers, so the call can be captured in a CUDA graph.
+
+        Returns None when the step or layer is not covered; the caller then runs
+        the unfused ops.
+        """
+        if not (
+            self._gated_verify_supported
+            and forward_batch.forward_mode.is_target_verify()
+            # Graph modes that route attention through split custom ops.
+            and get_tc_piecewise_forward_context() is None
+            and not is_in_breakable_cuda_graph()
+        ):
+            return None
+        metadata = self.forward_metadata
+        if (
+            metadata is None
+            or metadata.swa_spec_metadata is not None
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or self.fa_skip_kv_cache
+            or layer.is_cross_attention
+            or layer.attn_type != AttentionType.DECODER
+            or layer.v_head_dim != layer.head_dim
+            or layer.tp_v_head_num != layer.tp_k_head_num
+            or not gated_verify.gated_verify_attention_supported(
+                layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim
+            )
+        ):
+            return None
+        cache_seqlens = metadata.cache_seqlens_int32
+        batch, num_tokens = cache_seqlens.shape[0], qkv.shape[0]
+        qkv_width = (2 * layer.tp_q_head_num + 2 * layer.tp_k_head_num) * layer.head_dim
+        if (
+            batch > gated_verify.MAX_BATCH
+            or cache_seqlens.dtype != torch.int32
+            or num_tokens != gated_verify.QUERY_LEN * batch
+            or qkv.dtype != torch.bfloat16
+            or qkv.shape[1] != qkv_width
+            or qkv.stride(1) != 1
+            or positions.shape != (num_tokens,)
+            or positions.dtype != torch.int64
+        ):
+            return None
+
+        # Read and write the same pool locations as forward_extend's KV store
+        # and FA3 call: the sliding-window pool's on its layers, the full pool's
+        # otherwise.
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        page_table, cache_loc = metadata.page_table, forward_batch.out_cache_loc
+        if self.use_sliding_window_kv_pool:
+            if self.token_to_kv_pool.layers_mapping[layer.layer_id][1] != is_swa_layer:
+                return None
+            if is_swa_layer:
+                page_table = metadata.swa_page_table
+                cache_loc = metadata.swa_out_cache_loc
+        if (
+            page_table is None
+            or page_table.dtype != torch.int32
+            or page_table.shape[0] != batch
+            or page_table.stride(1) != 1
+            or cache_loc is None
+            or cache_loc.dtype != torch.int64
+            or cache_loc.shape != (num_tokens,)
+        ):
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        cache_shape = (layer.tp_k_head_num, gated_verify.HEAD_DIM)
+        if not all(
+            c.dtype == torch.float8_e4m3fn
+            and c.dim() == 3
+            and tuple(c.shape[1:]) == cache_shape
+            and c.is_contiguous()
+            for c in (k_cache, v_cache)
+        ):
+            return None
+        if cos_sin_cache is not None and not (
+            cos_sin_cache.dtype == torch.float32
+            and cos_sin_cache.dim() == 2
+            and cos_sin_cache.shape[1] == gated_verify.HEAD_DIM
+            and cos_sin_cache.is_contiguous()
+        ):
+            return None
+
+        workspace = self._gated_verify_workspace
+        if workspace is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            workspace = gated_verify.GatedVerifyAttentionWorkspace(qkv.device)
+            self._gated_verify_workspace = workspace
+        k_scale, v_scale = (
+            workspace.unit_scale if s is None else s.reshape(1)
+            for s in (layer.k_scale, layer.v_scale)
+        )
+        if k_scale.dtype != torch.float32 or v_scale.dtype != torch.float32:
+            return None
+        return gated_verify.gated_verify_attention(
+            qkv,
+            positions,
+            cos_sin_cache,
+            cache_seqlens,
+            cache_loc,
+            k_cache,
+            v_cache,
+            page_table,
+            k_scale,
+            v_scale,
+            workspace,
+            window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+            softmax_scale=layer.scaling,
+            eps=eps,
+        )
 
     def forward_extend(
         self,

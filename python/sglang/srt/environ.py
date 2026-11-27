@@ -1567,6 +1567,15 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Greedy DFLASH batches: replace the model drafts of a request with the
+    # tokens that followed the longest earlier match of its current suffix in
+    # its own context, when the match has at least MIN_MATCH tokens (or
+    # MIN_MATCH_AGREE tokens and either the first lookup draft equals the
+    # model's or the context is repeating with a period shorter than the block).
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MAX_MATCH = EnvInt(32)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(24)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH_AGREE = EnvInt(8)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1575,11 +1584,13 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
-    # Which speculative decisions rank 0 broadcasts to its TP group; narrowing
-    # it under live traffic isolates where ranks actually diverge. Comma
+    # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
-    # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # and numbers, each negatable with a leading "-": "all,-dspark-plan,-6".
+    # The default drops only DFLASH's greedy accept broadcast: every rank already
+    # derives the same argmax from all-gathered logits. If TP ranks still diverge
+    # or hang, set "all".
+    SGLANG_SPEC_TP_SYNC = EnvStr("all,-dflash-accept-greedy")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2037,12 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run NVFP4 routed experts on Hopper through the fused W4A16 MoE kernel
+    # instead of Marlin (decided per layer at weight loading).
+    SGLANG_MUSE_SPARK_FUSED_MOE = EnvBool(True)
+    # Run Muse Spark's speculative-verify attention (QK norm + RoPE, FP8 KV
+    # store, FA3, output norm x gate) as one fused kernel on Hopper (FA3 backend).
+    SGLANG_MUSE_SPARK_FUSED_VERIFY_ATTN = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -128,6 +128,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set at weight loading when the fused Hopper W4A16 kernel replaces Marlin.
+        self.moe_w4a16_bank = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -269,11 +271,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         """Run expert-owned SP rows and build the BF16 A2A combine payload."""
         if self.use_marlin:
             raise ValueError(
-                "Muse Spark sequence-parallel prefill dispatches the routed "
-                "experts through the TRT-LLM FP4 MoE runner, which needs a "
-                f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
-                "sequence-parallel prefill on SM80-SM90."
+                "Muse Spark Marlin SP uses the local-expert forward with TP "
+                "all-gather and reduce-scatter, not FlashInfer dispatched inputs. "
+                "Launch with --moe-a2a-backend none."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
@@ -434,9 +434,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 return_inactive_prefix_count=expert_map is None,
             )
 
-        # Both aligners emit ascending block IDs with inactive blocks first;
-        # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Marlin returns its lock counters to zero, so the workspace allocated
+        # with the repacked weights is reused rather than re-zeroed per call.
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -538,6 +540,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.moe_w4a16_bank is not None:
+            return self._forward_moe_w4a16(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +564,36 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_moe_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Experts, post-expert norm and top-k sum in the fused Hopper kernel.
+
+        Returns the same BF16 partial as the Marlin path; the caller all-reduces.
+        """
+        from sglang.kernels.ops.moe.muse_spark_moe_w4a16_wgs import moe_w4a16_wgs
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise RuntimeError(
+                "The fused NVFP4 MoE kernel applies only the weight-first "
+                "post-expert norm; set SGLANG_MUSE_SPARK_FUSED_MOE=0 to run this "
+                "checkpoint on Marlin."
+            )
+        return moe_w4a16_wgs(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.moe_w4a16_bank,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
         )
 
     def prepare_input(

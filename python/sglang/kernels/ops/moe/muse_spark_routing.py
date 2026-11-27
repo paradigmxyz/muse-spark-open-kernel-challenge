@@ -30,6 +30,7 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.moe.muse_spark_routing_jit import covered
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.environ import envs
 from sglang.srt.utils import fast_topk
@@ -754,13 +755,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
             return False
         if backend is not KernelBackend.JIT:
             return True
-        # 128-bit row loads need num_experts % 4; the rest are static_asserts
-        # in routing.cuh that would otherwise fail at compile time.
-        return (
-            1 <= topk <= 32
-            and gating_output.shape[-1] % 4 == 0
-            and self.router_score_normalization in ("sigmoid", "softmax")
-        )
+        # The warp router covers sigmoid scoring with num_experts a multiple of
+        # 128 (up to 512); softmax and other expert counts stay on Triton.
+        return covered(gating_output.shape[-1], topk, self.router_score_normalization)
 
     def forward_jit(
         self,

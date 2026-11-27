@@ -1,12 +1,13 @@
 """Fused MuseSpark MoE routing (CUDA JIT).
 
 Drop-in replacement for the Triton ``fused_muse_spark_routing`` topk8 path in
-``sglang.kernels.ops.moe.muse_spark_routing``: sigmoid/softmax normalization,
-bias-scored iterative top-k, and renormalization by the selected unbiased score
-sum, fused into one kernel with one warp per token.
+``sglang.kernels.ops.moe.muse_spark_routing``: sigmoid
+normalization, bias-scored top-k, and renormalization by the selected unbiased
+score sum, fused into one kernel with one warp per token.
 
-Bit-exact with the Triton kernel (same emitted expert ids, same fp32 weights)
-for the sigmoid path; see ``routing.cuh``.
+Same emitted expert ids and fp32 weights as the Triton kernel; see
+``routing.cuh``. Covers sigmoid scoring with ``num_experts`` a multiple of 128
+up to 512 (see :func:`covered`); other configs stay on Triton.
 """
 
 from __future__ import annotations
@@ -25,7 +26,6 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_NORMALIZATION_MODES = {"sigmoid": 0, "softmax": 1}
 # Measured on B300 over warps/CTA in {1, 2, 4, 8, 16}: a single warp per CTA
 # wins up to ~2k tokens (finer-grained scheduling), 4 wins above it.
 _LARGE_BATCH_TOKENS = 2048
@@ -36,12 +36,8 @@ def _warps_per_block(num_tokens: int) -> int:
 
 
 @cache_once
-def _jit_module(
-    topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
-) -> Module:
-    args = make_cpp_args(
-        topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
-    )
+def _jit_module(topk: int, experts_per_lane: int, warps_per_block: int) -> Module:
+    args = make_cpp_args(topk, experts_per_lane, warps_per_block, is_arch_support_pdl())
     return load_jit(
         "muse_spark_routing",
         *args,
@@ -52,9 +48,15 @@ def _jit_module(
     )
 
 
-def _experts_per_lane(num_experts: int) -> int:
-    per_lane = max(4, -(-num_experts // 32))
-    return -(-per_lane // 4) * 4
+def covered(num_experts: int, topk: int, router_score_normalization: str) -> bool:
+    """Whether the warp router serves this config: each of the 32 lanes loads
+    ``num_experts / 32`` experts as 128-bit vectors and keeps them in registers."""
+    return (
+        router_score_normalization == "sigmoid"
+        and num_experts % 128 == 0
+        and num_experts <= 512
+        and 1 <= topk <= 32
+    )
 
 
 def fused_muse_spark_routing_jit(
@@ -75,8 +77,8 @@ def fused_muse_spark_routing_jit(
     assert gating_output.dtype == torch.float32
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts and bias.is_contiguous()
+    assert covered(num_experts, topk, router_score_normalization)
 
-    norm_mode = _NORMALIZATION_MODES[router_score_normalization]
     bias_f32 = bias if bias.dtype == torch.float32 else bias.float()
 
     if topk_weights is None:
@@ -93,12 +95,7 @@ def fused_muse_spark_routing_jit(
         packed_topk_ids[:num_tokens, :topk] if packed_topk_ids is not None else None
     )
 
-    module = _jit_module(
-        topk,
-        _experts_per_lane(num_experts),
-        norm_mode,
-        _warps_per_block(num_tokens),
-    )
+    module = _jit_module(topk, num_experts // 32, _warps_per_block(num_tokens))
     module.fused_muse_spark_routing(
         gating_output,
         bias_f32,

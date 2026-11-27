@@ -73,7 +73,7 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,7 +82,13 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or forward_mode != ForwardMode.EXTEND:
+        return False
+    min_tokens = get_parallel().layernorm_sp_min_tokens
+    # Use the replicated input length at both entry and exit, never a Python
+    # flag written inside capture. Captured buckets stay below the threshold;
+    # eager fallbacks use their actual input length, even below the threshold.
+    return min_tokens == 0 or (num_tokens is not None and num_tokens >= min_tokens)
 
 
 class _SPForwardState:
@@ -120,12 +126,16 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     tp_size = tp_group.world_size
     if tp_size == 1:
         return hidden_states
-    padded = ceil_align(num_tokens, tp_size)
-    if padded != num_tokens:
-        hidden_states = torch.nn.functional.pad(
-            hidden_states, (0, 0, 0, padded - num_tokens)
-        )
-    return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
+    shard_rows = ceil_align(num_tokens, tp_size) // tp_size
+    start = shard_rows * tp_group.rank_in_group
+    local = hidden_states[start : start + shard_rows]
+    # Own only the local rows: a contiguous slice still retains the full input
+    # allocation. Pad locally, avoiding a second full-sequence allocation.
+    if local.shape[0] == shard_rows:
+        return local.clone()
+    shard = hidden_states.new_zeros((shard_rows, *hidden_states.shape[1:]))
+    shard[: local.shape[0]].copy_(local)
+    return shard
 
 
 def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
@@ -156,7 +166,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,12 +197,14 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell and ordinary TP collectives on
+    older GPUs; other models keep the Torch symmetric-memory path. Fused paths
+    require an unquantized, bias-free bf16/fp16 linear. The decision depends
+    only on static layer properties and is identical across TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_disable_fused_matmul", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False

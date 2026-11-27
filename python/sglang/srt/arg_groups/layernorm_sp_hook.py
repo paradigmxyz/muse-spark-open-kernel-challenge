@@ -19,6 +19,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     does not use layer boundaries rejects the flag instead of ignoring it.
     """
     cfg = resolving_view(server_args)
+    if cfg.layernorm_sp_min_tokens < 0:
+        raise ValueError("--layernorm-sp-min-tokens must be non-negative.")
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
@@ -39,8 +41,59 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
     )
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+
+    if (
+        architectures
+        and architectures[0] == "MuseSparkForConditionalGeneration"
+        and cfg.moe_runner_backend == "marlin"
+        and cfg.layernorm_sp_min_tokens > 0
+    ):
+        # The runner filters aligned capture buckets strictly below the SP
+        # threshold. Keep the selected backend (including disabled); larger
+        # prefills run eagerly inside the configured --mem-fraction-static headroom.
+        logger.info(
+            "Muse Marlin LayerNorm SP starts at %d tokens; prefill CUDA graph "
+            "buckets below that threshold retain backend=%s.",
+            cfg.layernorm_sp_min_tokens,
+            cfg.cuda_graph_config.prefill.backend,
+        )
+        return
+
+    if cfg.layernorm_sp_min_tokens > 0:
+        # Graph buckets may pad a short prefill past the threshold. Entry and
+        # logits/auxiliary exit must agree on whether the rows were sharded.
+        declare_resolution(
+            server_args,
+            "handle_layernorm_sp",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+            ),
+        )
+        logger.info(
+            "LayerNorm SP minimum prefill tokens: %d; prefill CUDA graphs are disabled.",
+            cfg.layernorm_sp_min_tokens,
+        )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
+
+        if cfg.moe_runner_backend == "marlin":
+            # Keep the new grouped NCCL gather/local-expert path eager until
+            # its capture/replay lifecycle has been validated. Decode retains
+            # its existing graph backend and replicated expert path.
+            declare_resolution(
+                server_args,
+                "handle_layernorm_sp",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
+            logger.info(
+                "Muse LayerNorm SP uses Marlin local experts with TP all-gather "
+                "and reduce-scatter; prefill CUDA graphs are disabled."
+            )
+            return
 
         if use_megamoe:
             if cfg.enable_mixed_chunk:
@@ -48,13 +101,6 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                     "--enable-megamoe-for-layernorm-sp is incompatible with "
                     "--enable-mixed-chunk: mixed batches bypass SP prefill."
                 )
-            from sglang.srt.arg_groups.overrides import declare_resolution
-            from sglang.srt.model_executor.cuda_graph_config import (
-                Backend,
-                Phase,
-                with_phase,
-            )
-
             validate_muse_megamoe_token_budget(
                 tp_size=cfg.tp_size,
                 chunked_prefill_size=cfg.chunked_prefill_size,
@@ -153,7 +199,16 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        use_marlin = (
+            moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        )
+        if use_marlin:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Marlin LayerNorm SP requires --moe-a2a-backend none; "
+                    "local experts use TP all-gather and reduce-scatter."
+                )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -164,7 +219,7 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not use_marlin and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
