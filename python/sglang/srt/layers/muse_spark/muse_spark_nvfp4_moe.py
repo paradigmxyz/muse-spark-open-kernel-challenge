@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import torch
@@ -11,6 +12,39 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+_HUMMING_NVFP4_CONFIG = {"quant_method": "modelopt", "quant_algo": "nvfp4"}
+# humming's stream-K adds split-K partials into the BF16 output
+# (epilogue/gmem_writer.cuh), where Marlin's use_fp32_reduce reduces them in FP32.
+# False keeps each output tile on one CTA so the K reduction stays in FP32.
+_HUMMING_USE_STREAM_K = False
+
+
+def _humming_indexed_gemm_configs(layer) -> dict:
+    """``HummingRunnerCore.get_humming_gemm_configs`` for INDEXED, FP32 accumulation."""
+    from humming.config import GemmType
+    from humming.layer import HummingMethod
+
+    compute_config = {"use_f16_accum": False, "gemm_type": GemmType.INDEXED.value}
+    configs = {"compute_config_str": json.dumps(compute_config)}
+    for sublayer_name in ("w13", "w2"):
+        tuning_config = [
+            [min_shape_m, max_shape_m, dict(config)]
+            for min_shape_m, max_shape_m, config in (
+                HummingMethod.get_default_tuning_configs(
+                    layer=layer,
+                    use_f16_accum=False,
+                    gemm_type=GemmType.INDEXED,
+                    sublayer_name=sublayer_name,
+                )
+            )
+        ]
+        if not _HUMMING_USE_STREAM_K:
+            for _, _, config in tuning_config:
+                config["use_stream_k"] = False
+        configs[f"{sublayer_name}_tuning_config"] = tuning_config
+        configs[f"{sublayer_name}_tuning_config_str"] = json.dumps(tuning_config)
+    return configs
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -84,6 +118,10 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    @staticmethod
+    def _is_pre_blackwell_backend(moe_runner_backend) -> bool:
+        return moe_runner_backend.is_marlin() or moe_runner_backend.is_humming()
+
     def create_weights(
         self,
         layer,
@@ -138,9 +176,35 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_humming(self, layer):
+        from sglang.srt.layers.quantization.humming_utils import (
+            prepare_humming_moe_layer,
+        )
+
+        # prepare_humming_moe_layer reads FusedMoE's w13_*/w2_* names; rename so
+        # the raw tensors are converted, then freed, leaving one copy.
+        for alias, native in self._MARLIN_PARAM_ALIASES:
+            tensor = layer._parameters.pop(native).data
+            if alias == "w13_weight_scale_2" and tensor.dim() == 2:
+                # The Marlin branch's collapse to the gate column, so both paths
+                # compute the same outputs; the post-expert norm cancels the gain.
+                tensor = tensor[:, 0].contiguous()
+            layer.register_parameter(
+                alias, torch.nn.Parameter(tensor, requires_grad=False)
+            )
+        # FusedMoE fields prepare_humming_moe_layer reads; layer_name is matched
+        # against SGLANG_HUMMING_INPUT_QUANT_CONFIG's ignore lists.
+        layer.layer_name = "experts"
+        layer.with_bias = False
+        prepare_humming_moe_layer(layer, _HUMMING_NVFP4_CONFIG)
+        layer.humming_gemm_configs = _humming_indexed_gemm_configs(layer)
+        layer.warm_up_humming_kernels()
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_humming():
+            return self._process_weights_for_humming(layer)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()

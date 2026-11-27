@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -35,6 +36,7 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -52,6 +54,14 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
+# Warm-up cap when chunked prefill is disabled; arbitrary.
+_HUMMING_WARMUP_MAX_TOKENS = 8192
+# (num_local_experts, hidden_size, intermediate_size) whose humming kernels are built;
+# layers of one shape share humming's kernel cache.
+_humming_warmed_shapes: set[tuple[int, int, int]] = set()
+
+logger = logging.getLogger(__name__)
+
 
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
@@ -60,6 +70,24 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+def _humming_block_size_m(tuning_config: list, shape_m: int) -> int:
+    # Same bucket rule as HummingRunnerCore: min_shape_m < shape_m <= max_shape_m.
+    for min_shape_m, max_shape_m, config in tuning_config:
+        if min_shape_m < shape_m <= max_shape_m:
+            return config["block_shape"][0]
+    raise ValueError(f"No humming tuning bucket covers shape_m={shape_m}")
+
+
+def _humming_warmup_token_counts(
+    *, tables: tuple[list, ...], top_k: int, max_tokens: int
+) -> list[int]:
+    """The smallest token count of every bucket in ``tables``, up to ``max_tokens``."""
+    counts = {max_tokens}
+    for tuning_config in tables:
+        counts.update(min_shape_m // top_k + 1 for min_shape_m, _, _ in tuning_config)
+    return sorted(count for count in counts if count <= max_tokens)
 
 
 class _DirectDispatcher:
@@ -130,16 +158,26 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.dispatcher = _DirectDispatcher()
 
         capability = get_device_capability() if is_cuda() else None
-        self.use_marlin = self.moe_runner_backend.is_marlin()
+        # humming replaces only the two expert GEMMs of the BF16-activation
+        # (Marlin) path; routing, activation and finalize are shared.
+        self.use_humming = self.moe_runner_backend.is_humming()
+        self.use_marlin = self.moe_runner_backend.is_marlin() or self.use_humming
         self._sm_major = capability[0] if capability is not None else 0
+        if self.use_humming and self._sm_major != 9:
+            raise ValueError(
+                "--moe-runner-backend humming supports packed NVFP4 experts on "
+                f"Hopper (SM90) only, but this device reports SM{self._sm_major}x."
+            )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
                 f"Blackwell (SM100+) device for packed NVFP4 experts, but this "
                 f"device reports SM{capability[0]}{capability[1]}. Launch with "
-                "--moe-runner-backend marlin, or with auto, which selects marlin "
-                "on SM80-SM90."
+                "--moe-runner-backend marlin (or humming on SM90), or with auto, "
+                "which selects marlin on SM80-SM90."
             )
+        # Tuning tables and compute config, set by humming weight preparation.
+        self.humming_gemm_configs: Optional[dict] = None
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -272,7 +310,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Muse Spark sequence-parallel prefill dispatches the routed "
                 "experts through the TRT-LLM FP4 MoE runner, which needs a "
                 f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
+                f"and resolved the {self.moe_runner_backend.value} W4A16 backend. "
+                "Launch without "
                 "sequence-parallel prefill on SM80-SM90."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -517,6 +556,176 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _humming_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_marlin_expert_outputs`` with both GEMMs on humming's INDEXED kernel."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        local_topk_ids = local_topk_ids.contiguous()
+        expert_outputs = self._humming_local_expert_outputs(
+            hidden_states=hidden_states.contiguous(), local_topk_ids=local_topk_ids
+        )
+        return expert_outputs, local_topk_ids
+
+    def _humming_local_expert_outputs(
+        self, *, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Expert outputs ``[num_tokens, topk, hidden]`` for local expert ids (-1: skip).
+
+        Wired as ``HummingRunnerCore._run_indexed_gemm``; only shapes select
+        branches, so it is CUDA-graph safe.
+        """
+        from humming.layer import HummingMethod
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        configs = self.humming_gemm_configs
+        if num_tokens == 0:
+            return hidden_states.new_empty((0, topk, size_k))
+
+        # Non-local slots (-1) are skipped and never written; both GEMMs share
+        # the block size of the w13 tuning bucket.
+        valid_shape_m = num_tokens * topk
+        sorted_ids, expert_ids, num_tokens_padded = moe_align_block_size(
+            local_topk_ids,
+            _humming_block_size_m(configs["w13_tuning_config"], valid_shape_m),
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+        cache2 = torch.empty(
+            (num_tokens * topk, size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache13 = torch.empty(
+            (num_tokens * topk * max(gemm1_n, size_k),),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
+        cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+        common_kwargs = dict(
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            compute_config=configs["compute_config_str"],
+            valid_shape_m=valid_shape_m,
+        )
+
+        inputs, input_scale = HummingMethod.may_quant_input(
+            layer=self,
+            inputs=hidden_states,
+            input_scale=None,
+            quanted_input=None,
+            sublayer_name="w13",
+        )
+        HummingMethod.forward_layer(
+            layer=self,
+            inputs=inputs,
+            input_scale=input_scale,
+            outputs=cache1,
+            sublayer_name="w13",
+            top_k=topk,
+            tuning_config=configs["w13_tuning_config_str"],
+            **common_kwargs,
+        )
+        silu_and_mul(
+            cache1,
+            cache2,
+            expert_ids=local_topk_ids.view(-1),
+            expert_step=1,
+        )
+        inputs, input_scale = HummingMethod.may_quant_input(
+            layer=self,
+            inputs=cache2,
+            quanted_input=None,
+            sublayer_name="w2",
+        )
+        HummingMethod.forward_layer(
+            layer=self,
+            inputs=inputs,
+            input_scale=input_scale,
+            outputs=cache3,
+            sublayer_name="w2",
+            top_k=1,
+            tuning_config=configs["w2_tuning_config_str"],
+            **common_kwargs,
+        )
+        return cache3.view(num_tokens, topk, size_k)
+
+    @torch.no_grad()
+    def warm_up_humming_kernels(self) -> None:
+        """Run every humming tuning bucket once so its JIT build happens at load.
+
+        Compiling during CUDA-graph capture or serving would stall or fail.
+        """
+        shape = (
+            self.num_local_experts,
+            self.hidden_size,
+            self.intermediate_size_per_partition,
+        )
+        if shape in _humming_warmed_shapes:
+            return
+        _humming_warmed_shapes.add(shape)
+
+        chunked_prefill_size = get_schedule().chunked_prefill_size
+        max_tokens = (
+            chunked_prefill_size
+            if chunked_prefill_size is not None and chunked_prefill_size > 0
+            else _HUMMING_WARMUP_MAX_TOKENS
+        )
+        configs = self.humming_gemm_configs
+        token_counts = _humming_warmup_token_counts(
+            tables=(configs["w13_tuning_config"], configs["w2_tuning_config"]),
+            top_k=self.top_k,
+            max_tokens=max_tokens,
+        )
+        device = self.w13_weight.device
+        for num_tokens in token_counts:
+            hidden_states = torch.zeros(
+                (num_tokens, self.hidden_size), dtype=self.params_dtype, device=device
+            )
+            local_topk_ids = (
+                torch.arange(num_tokens * self.top_k, dtype=torch.int32, device=device)
+                .remainder_(self.num_local_experts)
+                .view(num_tokens, self.top_k)
+            )
+            self._humming_local_expert_outputs(
+                hidden_states=hidden_states, local_topk_ids=local_topk_ids
+            )
+        torch.cuda.synchronize(device)
+        # Return the warm-up activations before free memory is measured for the KV cache.
+        torch.cuda.empty_cache()
+
+        if get_parallel().tp_rank == 0:
+            import humming
+
+            logger.info(
+                "humming %s indexed MoE GEMM: %d w13 / %d w2 tuning buckets, "
+                "warmed %d token counts up to %d",
+                humming.__version__,
+                len(configs["w13_tuning_config"]),
+                len(configs["w2_tuning_config"]),
+                len(token_counts),
+                token_counts[-1],
+            )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,7 +747,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+        expert_outputs_fn = (
+            self._humming_expert_outputs
+            if self.use_humming
+            else self._marlin_expert_outputs
+        )
+        expert_outputs, local_topk_ids = expert_outputs_fn(
             hidden_states, topk_scores, topk_ids
         )
         if self._post_expert_norm is not post_expert_norm:
