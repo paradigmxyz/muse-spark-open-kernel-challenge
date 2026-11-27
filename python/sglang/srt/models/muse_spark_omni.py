@@ -140,6 +140,20 @@ class _NormalizedEmbedding(nn.Module):
 class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
     """Muse 1.2 decoder with NaViT image/video and waveform audio inputs."""
 
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        # Only an explicit --init-expert-location map is read: the NVFP4 experts load in place there
+        # (no redundant experts, no rebalancing); by default no expert-location state is built.
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+        from sglang.srt.runtime_context import get_exec
+
+        if get_exec().moe.init_expert_location == "trivial":
+            return None
+        return ModelConfigForExpertLocation(
+            num_layers=config.text_config.num_hidden_layers,
+            num_logical_experts=config.text_config.num_local_experts,
+        )
+
     # Features are single tensors, eagerly reconstructed by the scheduler on
     # every consumer rank before entering the encoder (no deferred DP lease).
     supports_cuda_vmm_feature_transport = True

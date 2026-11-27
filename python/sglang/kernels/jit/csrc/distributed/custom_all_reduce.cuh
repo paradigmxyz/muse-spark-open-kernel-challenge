@@ -466,17 +466,26 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    // Graph mode reduces over the caller's registered buffers; eager modes stage here.
+    const auto ws_slice = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes);
+    // Only input_buffer's tensor (the workspace base) may overlap the workspace: any other
+    // overlapping input would be staged by an overlapping copy.
+    const auto local_ws = pull.workspaces[pull.rank];
+    const auto in_bytes = static_cast<const uint8_t*>(in.data_ptr());
+    CHECK_HOST(
+        use_graph || in_bytes == local_ws || in_bytes + nbytes <= local_ws || in_bytes >= local_ws + pull.num_bytes)
+        << "all-reduce input overlaps the pull workspace; only all_reduce_input_buffer's tensor may be in it";
+    // An input produced in this rank's workspace (input_buffer) needs no copy-in.
+    const auto staged = !use_graph && in.data_ptr() != ws_slice.workspaces[pull.rank];
+    // 2shot pull reduces in place (caller's buffers in graph mode, else the workspace).
+    const auto is_inplace = (use_graph || !staged) && algo == "2shot_pull";
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
         .rank = pull.rank,
         .graph_params = static_cast<void* const*>(graph_params),
-        // Graph mode reduces over the caller's own registered buffers and only
-        // barriers on this plane; the eager modes stage the input through it.
-        .ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes),
+        .ws = ws_slice,
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
@@ -507,7 +516,7 @@ struct AllReduceKernel {
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (staged) cuda_memcpy(local_workspace, in.data_ptr());
       const auto kernel = use_graph ? all_reduce_1shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                     : all_reduce_1shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
       // then launch kernel to reduce and write to output
@@ -516,7 +525,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (staged) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +544,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!is_inplace) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

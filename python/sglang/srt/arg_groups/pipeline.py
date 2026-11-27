@@ -82,6 +82,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_moe_ep_work_stealing,
+        validate_muse_spark_w4a16,
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
@@ -298,6 +300,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_expert_distribution_metrics, server_args)
     run_hook(handle_elastic_ep, server_args)
     run_hook(validate_experimental_sgl_marlin, server_args)
+    run_hook(validate_muse_spark_w4a16, server_args)
+    run_hook(validate_moe_ep_work_stealing, server_args)
 
     run_post_process_pass(server_args, _pipeline_parallel_overlap_disable)
 

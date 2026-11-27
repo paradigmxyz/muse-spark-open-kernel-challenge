@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                 "--enable-megamoe-for-layernorm-sp requires --enable-layernorm-sp."
             )
         return
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
     architectures = model_config_of(server_args).hf_config.architectures
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
@@ -38,6 +40,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        full_prefill_graph=cfg.cuda_graph_config.prefill.backend == Backend.FULL,
+        sm90=get_platform().is_sm90,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -50,7 +54,6 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                 )
             from sglang.srt.arg_groups.overrides import declare_resolution
             from sglang.srt.model_executor.cuda_graph_config import (
-                Backend,
                 Phase,
                 with_phase,
             )
@@ -98,6 +101,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_a2a_backend == "none":
+            return
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -118,10 +123,13 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    full_prefill_graph: bool = False,
+    sm90: bool = False,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
         SP_SUPPORTED_ARCHITECTURES,
+        check_muse_sp_tp_experts,
         is_muse_spark_architecture,
     )
 
@@ -159,15 +167,30 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend not in ("none", "flashinfer"):
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "Muse Spark --enable-layernorm-sp requires --moe-a2a-backend "
+                "flashinfer, or none for TP experts (all-gathered tokens, "
+                "all-reduced outputs)."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        # TP experts (no A2A backend, no MegaMoE) take any runner; the FlashInfer
+        # A2A combine and MegaMoE's shared weights need the TRT-LLM runner.
+        if (
+            moe_a2a_backend == "flashinfer" or enable_megamoe_for_layernorm_sp
+        ) and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "Muse Spark --enable-layernorm-sp with --moe-a2a-backend flashinfer "
+                "or MegaMoE requires --moe-runner-backend flashinfer_trtllm."
+            )
+        tp_experts = moe_a2a_backend == "none" and not enable_megamoe_for_layernorm_sp
+        if tp_experts:
+            check_muse_sp_tp_experts(sm90=sm90, tp_size=tp_size, ep_size=ep_size)
+        # Not validated with TP experts: their token floor has only been tested
+        # with breakable-graph and eager prefill.
+        if tp_experts and full_prefill_graph:
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with TP experts supports "
+                "breakable or disabled prefill CUDA graphs, not full."
             )
     if attn_dp_enabled:
         raise ValueError(

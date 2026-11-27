@@ -9,7 +9,12 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
-from sglang.srt.utils import get_device_module
+from sglang.srt.utils import get_device_module, is_cuda
+
+try:
+    from cuda.bindings import runtime as cuda_rt
+except ImportError:
+    cuda_rt = None
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -49,13 +54,25 @@ class TransferCompletion(NamedTuple):
     timing_enabled: bool
 
 
+def _private_stream():
+    """A stream outside torch's round-robin pool. A pooled stream can be the same
+    stream as the forward or schedule stream, which would order every transfer
+    behind that stream's work."""
+    if not is_cuda() or cuda_rt is None:
+        return device_module.Stream()
+    err, handle = cuda_rt.cudaStreamCreateWithFlags(cuda_rt.cudaStreamNonBlocking)
+    if err != cuda_rt.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaStreamCreateWithFlags failed: {err}")
+    return torch.cuda.ExternalStream(int(handle))
+
+
 class L2TransferEngine:
     """Runs resolved device↔host transfers without owning cache state."""
 
     def __init__(self, io_backend: str):
         self.io_backend = io_backend
-        self.device_to_host_stream = device_module.Stream()
-        self.host_to_device_stream = device_module.Stream()
+        self.device_to_host_stream = _private_stream()
+        self.host_to_device_stream = _private_stream()
 
     @staticmethod
     def _resolve_device_indices(transfer: L2Transfer) -> torch.Tensor:

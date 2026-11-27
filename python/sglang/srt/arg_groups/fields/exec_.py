@@ -889,6 +889,17 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    enable_moe_ep_work_stealing: A[
+        bool,
+        "Balance large MoE calls (prefill chunks) across expert-parallel ranks: under-loaded ranks compute part of "
+        "the busiest rank's routes with copies of its expert weights and add them to their own partial sums, which "
+        "the collective after the MoE combines. Same precision, no skipped or repeated work; outputs can differ from "
+        "a run without the flag in the last bits, because which rank's BF16 partial sum holds a moved route depends "
+        "on the whole call's routing (the same batch always gives the same result). Muse Spark W4A16 experts, expert "
+        "parallelism over the whole TP group, on one fully NVLinked node; helpers read the owners' weights in place, "
+        "so weights must not be updated while serving. Costs two staged experts per GPU (about 56 MB at Muse's "
+        "shapes). Off by default: it only helps when expert popularity is uneven within a call.",
+    ] = False
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

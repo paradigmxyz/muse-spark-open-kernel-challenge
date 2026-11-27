@@ -36,6 +36,10 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+# SM90: the one-CTA kernel split over an 8-CTA cluster (bit-identical), while rows x 8 CTAs
+# fit one CTA per SM. It pays from 4 vectors per one-CTA thread (H200: 2 loses, 4 gains).
+_EXACT_SPLIT = 8
+_EXACT_SPLIT_MIN_VECS = 4
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -116,6 +120,7 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    exact_split: bool = False,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,6 +128,7 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        exact_split,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -183,12 +189,18 @@ def fused_norm_residual(
         return output, new_stream_out, router_out
 
     auto_cluster = cluster_size is None
+    exact_split = False
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            if major >= 10 and not pre_norm_bf16
             else 1
+        )
+        exact_split = (
+            major == 9
+            and m * _EXACT_SPLIT
+            <= torch.cuda.get_device_properties(branch.device).multi_processor_count
         )
 
     assert cluster_size is not None
@@ -203,7 +215,17 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    if (
+        exact_split
+        and launch_config is None
+        and num_threads % (_EXACT_SPLIT * 32) == 0
+        and hidden_size >= _EXACT_SPLIT_MIN_VECS * num_threads * _VEC
+    ):
+        module = _jit_module(
+            hidden_size, num_threads, prefetch_weights, _EXACT_SPLIT, exact_split=True
+        )
+    else:
+        module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")

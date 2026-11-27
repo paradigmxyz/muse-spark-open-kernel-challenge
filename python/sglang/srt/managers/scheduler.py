@@ -4879,6 +4879,10 @@ class Scheduler(
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
+            # This forward consumed the batch's load-back. The batch object lives on as
+            # the running batch; its decode forwards must not wait on that slot again.
+            batch.hicache_consumer_index = -1
+
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
             # we can use the correct values in output processing.

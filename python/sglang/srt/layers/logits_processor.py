@@ -561,12 +561,23 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
-        hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
-            hidden_states=hidden_states,
-            hidden_states_before_norm=hidden_states_before_norm,
-            input_ids=input_ids,
-            forward_mode=logits_metadata.forward_mode,
+        last_index = self._sp_last_index_if_only_read(
+            input_ids,
+            hidden_states_before_norm,
+            aux_hidden_states,
+            logits_metadata,
+            scoring=token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None,
         )
+        if last_index is not None:
+            hidden_states = layernorm_sp.exit_gather_rows(hidden_states, last_index)
+        else:
+            hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
+                hidden_states=hidden_states,
+                hidden_states_before_norm=hidden_states_before_norm,
+                input_ids=input_ids,
+                forward_mode=logits_metadata.forward_mode,
+            )
 
         if self.expected_aux_hidden_states is not None:
             self._check_aux_hidden_states(
@@ -612,6 +623,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            last_index=last_index,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -664,13 +676,41 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def _sp_last_index_if_only_read(
+        self,
+        input_ids: Optional[torch.Tensor],
+        hidden_states_before_norm: Optional[torch.Tensor],
+        aux_hidden_states: Optional[AuxHiddenStates],
+        logits_metadata: LogitsMetadata,
+        *,
+        scoring: bool,
+    ) -> Optional[torch.Tensor]:
+        """Each request's last-token row index when this SP prefill's final hidden states are
+        read only there (pruning without input logprobs, no full capture of them); else None."""
+        capture = logits_metadata.capture_hidden_mode
+        if (
+            input_ids is None
+            or not layernorm_sp.runs_sp(logits_metadata.forward_mode)
+            or logits_metadata.extend_return_logprob
+            or scoring
+            or hidden_states_before_norm is not None
+            or (
+                capture.is_full()
+                and (aux_hidden_states is None or self.keep_last_hidden_states)
+            )
+        ):
+            return None
+        return torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+
     def _get_pruned_states(
         self,
         hidden_states: torch.Tensor,
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        last_index: Optional[torch.Tensor] = None,
     ):
+        """``last_index``: ``hidden_states`` holds only these rows (``_sp_last_index_if_only_read``)."""
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
         token_to_seq_idx = []
@@ -719,8 +759,11 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
+            if last_index is None:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+                pruned_states = hidden_states[last_index]
+            else:
+                pruned_states = hidden_states
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:

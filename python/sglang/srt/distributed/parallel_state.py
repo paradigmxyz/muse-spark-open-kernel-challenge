@@ -291,6 +291,8 @@ class GroupCoordinator:
     ca_comm: Optional[Any]  # Custom allreduce communicator
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
+    # Class default so instances built without __init__ (test stubs) skip the holds_input check.
+    _ca_input_buffers: bool = False
 
     def __init__(
         self,
@@ -476,6 +478,9 @@ class GroupCoordinator:
             )
 
         self.ca_comm: Optional[Any] = None
+        # Set once all_reduce_input_buffer hands out the custom all-reduce's workspace,
+        # reset by destroy(); it only gates the holds_input check in all_reduce.
+        self._ca_input_buffers = False
         self.qr_comm: Optional[QuickAllReduce] = None
 
         self.pcie_ipc_comm: Optional[Any] = None
@@ -687,6 +692,10 @@ class GroupCoordinator:
         where the method selection would guard on the symbolic shape; there we
         always emit the out-of-place op with method "auto" and resolve the
         method at runtime inside the op.
+
+        An input from ``all_reduce_input_buffer`` is reduced in the custom
+        all-reduce's workspace; the returned sum is valid only until the next
+        all-reduce on this group, and views inside that workspace are rejected.
         """
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
@@ -742,6 +751,11 @@ class GroupCoordinator:
                 outplace_all_reduce_method="auto",
             )
 
+        if self._ca_input_buffers and self.ca_comm.holds_input(input_):
+            # Produced in the custom all-reduce's workspace (all_reduce_input_buffer):
+            # the out-of-place custom op must not return an alias of its input.
+            return self.ca_comm.custom_all_reduce(input_)
+
         should_use_pymscclpp_allreduce = (
             self.pymscclpp_comm is not None
             and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
@@ -778,6 +792,38 @@ class GroupCoordinator:
         else:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
+
+    def all_reduce_input_buffer_off_reason(self) -> Optional[str]:
+        """Why ``all_reduce_input_buffer`` never hands out storage on this group, or None."""
+        # CA v2 imports this module.
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        if self.world_size == 1:
+            return "one rank"
+        # mscclpp and FlashInfer all-reduce come before the custom all-reduce in all_reduce.
+        if self.pymscclpp_comm is not None or self._fi_workspace_hint is not None:
+            return "mscclpp or FlashInfer all-reduce is set up"
+        if not isinstance(self.ca_comm, CustomAllReduceV2) or self.ca_comm.disabled:
+            return "no custom all-reduce v2"
+        if not self.ca_comm.pull_enabled:
+            return "the custom all-reduce has no pull workspace"
+        return None
+
+    def all_reduce_input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Storage for the next ``all_reduce`` input, or None: the custom all-reduce
+        (v2) workspace, valid only until the next all-reduce on this group (see
+        ``CustomAllReduceV2.input_buffer``).
+        """
+        if torch.compiler.is_compiling() or self.all_reduce_input_buffer_off_reason():
+            return None
+        buffer = self.ca_comm.input_buffer(shape, dtype)
+        if buffer is not None:
+            self._ca_input_buffers = True
+        return buffer
 
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
@@ -2105,6 +2151,7 @@ class GroupCoordinator:
             self.pymscclpp_comm.destroy()
         if self.ca_comm is not None:
             self.ca_comm = None
+            self._ca_input_buffers = False
         if self.mq_broadcaster is not None:
             self.mq_broadcaster = None
 
@@ -3263,10 +3310,22 @@ def get_moe_tensor_parallel_rank():
     return get_moe_tp_group().rank_in_group
 
 
+_MODEL_PARALLEL_TEARDOWN: List[Callable[[], None]] = []
+
+
+def register_model_parallel_teardown(fn: Callable[[], None]) -> None:
+    """Have ``destroy_model_parallel`` call ``fn`` (once) before it destroys the groups."""
+    if fn not in _MODEL_PARALLEL_TEARDOWN:
+        _MODEL_PARALLEL_TEARDOWN.append(fn)
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
 
+    # State that maps peer memory goes before its groups.
+    for teardown in _MODEL_PARALLEL_TEARDOWN:
+        teardown()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
     dwdp_mgr = get_global_dwdp_manager()

@@ -22,6 +22,17 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Write-back staging rounds of up to 8 MiB per tensor: with 1-token pages, fixed
+    # 64-page rounds queue enough operations per chunk-sized write to block the host.
+    (envs.SGLANG_HICACHE_WRITE_BACK_STAGING_BYTES, 8 << 20),
+    (envs.SGLANG_OPT_DFLASH_EXACT_SPLIT_FC, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_REDUCE_SCATTER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_MULTICAST_ALL_GATHER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_GATHERED_O_PROJ, True),
+    (envs.SGLANG_OPT_FA3_CONTIGUOUS_KV_EXTEND, True),
+    # Custom all-reduce up to 32 MiB: [2047, 8192] bf16 below the SP threshold (2,048
+    # tokens) takes its FP32-accumulating 2-shot pull instead of NCCL's ring.
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB, 32 << 10),
 )
 
 

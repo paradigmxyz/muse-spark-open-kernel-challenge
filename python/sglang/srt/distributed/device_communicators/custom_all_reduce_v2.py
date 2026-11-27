@@ -320,6 +320,7 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -452,6 +453,36 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as an all-reduce input of ``shape``: an input
+        produced here skips the copy-in, and the 2-shot pull returns the sum in it.
+
+        Lifetime: buffer and result are valid only until the next all-reduce on this
+        communicator, which reuses the workspace. None unless an all-reduce of this
+        size in the current (eager or capturing) context would be staged.
+        """
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if self.disabled or not self.pull_enabled or self.override_algo is not None:
+            return None
+        if nbytes == 0 or nbytes % 16 or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.algo.is_push() or config.use_graph:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
+
+    def holds_input(self, input: torch.Tensor) -> bool:
+        """Whether ``input`` was handed out by ``input_buffer``."""
+        return (
+            not self.disabled
+            and self.pull_enabled
+            and input.data_ptr() == self._pull_workspace.data_ptr()
+        )
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

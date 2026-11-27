@@ -159,13 +159,19 @@ class _MoeRunnerBackendPredicates:
     def is_cutlass(self):
         return self.value == MoeRunnerBackend.CUTLASS.value
 
+    def is_muse_spark_w4a16(self):
+        return self.value == MoeRunnerBackend.MUSE_SPARK_W4A16.value
+
     def is_marlin(self):
         # experimental_sgl_marlin shares the marlin weight repack, quant-method
         # selection, and base fused path; divergent sites (the LoRA MoE dispatch)
-        # check is_experimental_sgl_marlin() first.
+        # check is_experimental_sgl_marlin() first. muse_spark_w4a16 shares the
+        # quant-method selection and Marlin's surroundings; its experts check
+        # is_muse_spark_w4a16() first and fall back to Marlin where unsupported.
         return self.value in (
             MoeRunnerBackend.MARLIN.value,
             MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN.value,
+            MoeRunnerBackend.MUSE_SPARK_W4A16.value,
         )
 
     def is_experimental_sgl_marlin(self):
@@ -208,6 +214,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     MARLIN = "marlin"
     HUMMING = "humming"
     EXPERIMENTAL_SGL_MARLIN = "experimental_sgl_marlin"
+    MUSE_SPARK_W4A16 = "muse_spark_w4a16"
     LORA_CUTEDSL = "lora_cutedsl"
     LORA_TRITON = "lora_triton"
     LORA_MARLIN = "lora_marlin"
