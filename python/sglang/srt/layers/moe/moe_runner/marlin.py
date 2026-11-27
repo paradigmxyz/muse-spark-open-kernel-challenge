@@ -120,7 +120,9 @@ def fused_experts_none_to_marlin(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+    from sglang.srt.layers.quantization.marlin_utils import (
+        marlin_get_shared_workspace,
+    )
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
@@ -154,9 +156,10 @@ def fused_experts_none_to_marlin(
         not runner_config.no_combine or runner_config.no_combine_keep_router_weight
     ), "Marlin MoE supports no_combine only with no_combine_keep_router_weight"
 
-    # Use a per-call workspace so captured graphs cannot alias Marlin's
-    # inter-block reduction locks and deadlock during capture.
-    workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+    # Marlin leaves its inter-block reduction locks at zero, so one buffer
+    # per device is reused across layers instead of being rebuilt (and
+    # memset) on every expert GEMM. Capture falls back to a per-call buffer.
+    workspace = marlin_get_shared_workspace(hidden_states.device, max_blocks_per_sm=4)
 
     marlin_hidden_states = hidden_states
     # Avoid aliasing the MoE input buffer until Marlin output semantics are
