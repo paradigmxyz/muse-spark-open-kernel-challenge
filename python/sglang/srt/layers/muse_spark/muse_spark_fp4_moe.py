@@ -411,6 +411,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
+        # Bound smaller M tiles to mapped EP inputs with limited route count.
+        if (
+            is_cuda()
+            and expert_map is not None
+            and 0 < self.num_local_experts < 64
+            and 0 < num_tokens * topk
+            <= self.num_local_experts * _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
+            and block_size_m > 16
+        ):
+            block_size_m = 16
+
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -478,6 +489,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
+            allow_sorted_ep=True,
             has_inactive_prefix_count=expert_map is None,
         )
         silu_and_mul(
@@ -514,6 +526,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
+            allow_sorted_ep=True,
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
