@@ -1,8 +1,10 @@
 import logging
 import math
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.cache_locs import (
@@ -69,6 +71,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.dflash_fold import slice_sampling_info
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
     validate_domino_runtime,
@@ -117,6 +120,35 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+class _DraftBlock(msgspec.Struct, frozen=True, kw_only=True):
+    """One decode step's drafted block and the window it writes ([bs, block])."""
+
+    bs: int
+    block_size: int
+    draft_tokens: torch.Tensor
+    positions: torch.Tensor
+    prefix_lens: torch.Tensor
+    kv_loc_plan: KVLocPlan
+    verify_out_cache_loc: torch.Tensor
+    verify_out_cache_loc_2d: torch.Tensor
+
+
+class _Verified(msgspec.Struct, frozen=True, kw_only=True):
+    """The target verify of a drafted block, logits adjusted for accept."""
+
+    logits_output: object
+    target_predict: Optional[torch.Tensor]
+    can_run_cuda_graph: bool
+    sampling_info: object
+    seq_lens_pre_verify: Optional[torch.Tensor]
+    target_out: GenerationBatchResult
+
+
+# Fold forwards between FOLD_STATS log lines.
+_FOLD_STATS_EVERY = 256
+
 
 _FusedKVMaterializeHelper = None
 
@@ -399,6 +431,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        # Host-side fold counters (forwards, carried rows, prefill rows, tokens,
+        # prefill-graph forwards), logged every _FOLD_STATS_EVERY fold forwards.
+        self._fold_counts = (0, 0, 0, 0, 0)
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
@@ -2342,6 +2377,9 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
+        if batch.fold_rows and batch.forward_mode.is_extend():
+            return self._forward_fold(batch, on_publish)
+
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
@@ -2481,7 +2519,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.seq_lens.record_stream(
             torch.get_device_module(self.device).current_stream()
         )
+        blk = self._draft_block(batch, draft_input)
+        verified = self._verify_block(batch, draft_input, blk, grammar_barrier)
+        return self._accept_and_commit(batch, draft_input, blk, verified, on_publish)
 
+    def _draft_block(self, batch, draft_input: DFlashDraftInputV2) -> _DraftBlock:
+        """Draft one block per row, [bonus, MASK x 7], through the drafter.
+
+        `batch` is a decode batch, or the running rows a prefill forward carries
+        (`_forward_fold`); either way its rows sit at their committed lengths.
+        """
         bs = len(batch.seq_lens)
         device = self.device
 
@@ -2810,6 +2857,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        return _DraftBlock(
+            bs=bs,
+            block_size=block_size,
+            draft_tokens=draft_tokens,
+            positions=positions,
+            prefix_lens=prefix_lens,
+            kv_loc_plan=kv_loc_plan,
+            verify_out_cache_loc=verify_out_cache_loc,
+            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+        )
+
+    def _verify_block(
+        self, batch, draft_input: DFlashDraftInputV2, blk: _DraftBlock, grammar_barrier
+    ) -> _Verified:
+        """Target verify of a drafted block (decode graph), logits ready for accept."""
+        block_size, draft_tokens = blk.block_size, blk.draft_tokens
+        positions, kv_loc_plan = blk.positions, blk.kv_loc_plan
+        verify_out_cache_loc = blk.verify_out_cache_loc
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2917,6 +2982,40 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Constrain every chain position before accept picks from it.
         if grammar_mask is not None:
             grammar_mask.apply(logits_output.next_token_logits)
+        return _Verified(
+            logits_output=logits_output,
+            target_predict=target_predict,
+            can_run_cuda_graph=can_run_cuda_graph,
+            sampling_info=sampling_info,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            target_out=target_out,
+        )
+
+    def _accept_and_commit(
+        self,
+        batch,
+        draft_input: DFlashDraftInputV2,
+        blk: _DraftBlock,
+        verified: _Verified,
+        on_publish,
+    ) -> GenerationBatchResult:
+        """Accept, publish the committed lengths, write the committed draft KV."""
+        bs, block_size, draft_tokens = blk.bs, blk.block_size, blk.draft_tokens
+        positions, prefix_lens, kv_loc_plan = (
+            blk.positions,
+            blk.prefix_lens,
+            blk.kv_loc_plan,
+        )
+        verify_out_cache_loc_2d = blk.verify_out_cache_loc_2d
+        logits_output, target_predict = verified.logits_output, verified.target_predict
+        can_run_cuda_graph, sampling_info = (
+            verified.can_run_cuda_graph,
+            verified.sampling_info,
+        )
+        seq_lens_pre_verify, target_out = (
+            verified.seq_lens_pre_verify,
+            verified.target_out,
+        )
 
         candidates = draft_tokens
         (
@@ -3011,4 +3110,202 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
+        )
+
+    # -- Fold: the running requests' verify blocks inside a prefill forward ----
+
+    def _forward_fold(self, batch: ScheduleBatch, on_publish) -> GenerationBatchResult:
+        """A prefill batch that also carries the running requests' verify blocks.
+
+        Rows [0, P) are the prefill, rows [P, P + R) the running requests
+        (`batch.fold_running`), each a `block_size`-token extend at its
+        published committed length (see speculative/dflash_fold.py). One target
+        EXTEND forward serves both. The prefill rows sample as the extend branch
+        does; the running rows draft, accept, publish and write draft KV as the
+        decode branch does, so they leave in the state a decode step leaves.
+        """
+        run = batch.fold_running
+        num_fold = run.batch_size()
+        num_pre = batch.batch_size() - num_fold
+        width = int(self.block_size)
+        num_tokens = int(batch.extend_num_tokens)
+        num_pre_tokens = num_tokens - width * num_fold
+        run.sampling_info = slice_sampling_info(
+            batch.sampling_info, slice(num_pre, None), batch.reqs[num_pre:]
+        )
+        draft_input = run.spec_info
+        blk = self._draft_block(run, draft_input)
+        batch.input_ids = torch.cat(
+            [
+                batch.input_ids[:num_pre_tokens],
+                blk.draft_tokens.reshape(-1).to(batch.input_ids.dtype),
+            ]
+        )
+        self._wait_for_fused_hicache_load(batch)  # as the extend branch, before dispatch
+        forward_batch, target_out = self._fold_target_forward(batch)
+        logits_output = target_out.logits_output
+        logits = logits_output.next_token_logits
+        hidden = logits_output.hidden_states
+
+        pre_bonus = self._fold_sample_prefill(
+            batch=batch,
+            forward_batch=forward_batch,
+            logits=logits[:num_pre],
+            num_pre=num_pre,
+        )
+        fold_logits = logits[num_pre:]
+        apply_dflash_verify_logits_adjustments(
+            next_token_logits=fold_logits,
+            sampling_info=run.sampling_info,
+            draft_token_num=width,
+        )
+        accept_len, commit_lens, bonus, out_tokens, fold_seq_lens = self._accept_block(
+            candidates=blk.draft_tokens,
+            next_token_logits=fold_logits,
+            sampling_info=run.sampling_info,
+            draft_input=draft_input,
+            prefix_lens=blk.prefix_lens,
+            bs=num_fold,
+        )
+        if fold_seq_lens is None:
+            fold_seq_lens = blk.prefix_lens + commit_lens.to(blk.prefix_lens.dtype)
+
+        new_seq_lens = torch.cat(
+            [batch.seq_lens[:num_pre], fold_seq_lens.to(batch.seq_lens.dtype)]
+        )
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        self._fold_write_draft_kv(
+            batch=batch,
+            forward_batch=forward_batch,
+            blk=blk,
+            hidden=hidden,
+            commit_lens=commit_lens,
+            num_pre=num_pre,
+            num_pre_tokens=num_pre_tokens,
+        )
+        # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+        logits_output.hidden_states = None
+        self._count_fold_forward(
+            num_fold=num_fold,
+            num_pre=num_pre,
+            num_tokens=num_tokens,
+            graph=bool(target_out.can_run_cuda_graph),
+        )
+
+        pre_bonus = pre_bonus.to(torch.int64)
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=torch.cat(
+                [pre_bonus, out_tokens.reshape(-1).to(torch.int64)]
+            ),
+            accept_lens=commit_lens,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            next_draft_input=self._make_next_draft_input_decode(
+                bonus_tokens=torch.cat([pre_bonus, bonus.to(torch.int64)]),
+                new_seq_lens=new_seq_lens,
+            ),
+            speculative_num_draft_tokens=width,
+            new_seq_lens=new_seq_lens,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+            fold_rows=num_fold,
+        )
+
+    def _count_fold_forward(
+        self, *, num_fold: int, num_pre: int, num_tokens: int, graph: bool
+    ) -> None:
+        counts = tuple(
+            x + d
+            for x, d in zip(
+                self._fold_counts, (1, num_fold, num_pre, num_tokens, int(graph))
+            )
+        )
+        self._fold_counts = counts
+        if counts[0] % _FOLD_STATS_EVERY == 0 and get_parallel().tp_rank == 0:
+            logger.info(
+                "FOLD_STATS forwards=%d carried_rows=%d prefill_rows=%d tokens=%d "
+                "prefill_graph=%d",
+                *counts,
+            )
+
+    def _fold_target_forward(self, batch: ScheduleBatch):
+        """The fold batch's one target forward: EXTEND, FULL aux capture, no sampling."""
+        worker = self.target_worker
+        worker.set_hicache_consumer(batch.hicache_consumer_index)
+        forward_batch = ForwardBatch.init_new(
+            batch,
+            worker.model_runner,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            return_hidden_states_before_norm=False,
+        )
+        target_out = worker.forward_batch_generation(
+            batch=None, forward_batch=forward_batch, is_verify=True
+        )
+        return forward_batch, target_out
+
+    def _fold_sample_prefill(
+        self, *, batch: ScheduleBatch, forward_batch: ForwardBatch, logits, num_pre: int
+    ) -> torch.Tensor:
+        """Next tokens of the fold batch's prefill rows (the target sampler)."""
+        sampler_batch = SimpleNamespace(
+            sampling_info=slice_sampling_info(
+                batch.sampling_info, slice(0, num_pre), batch.reqs[:num_pre]
+            ),
+            return_logprob=False,
+            top_logprobs_nums=None,
+            token_ids_logprobs=None,
+            forward_mode=ForwardMode.EXTEND,
+            positions=None,
+            seq_lens=forward_batch.seq_lens[:num_pre],
+            req_pool_indices=forward_batch.req_pool_indices[:num_pre],
+            ngram_embedding_info=None,
+        )
+        bonus = self.target_worker.model_runner.sample(
+            LogitsProcessorOutput(next_token_logits=logits), sampler_batch
+        )
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, bonus)
+        return bonus
+
+    def _fold_write_draft_kv(
+        self,
+        *,
+        batch: ScheduleBatch,
+        forward_batch: ForwardBatch,
+        blk: _DraftBlock,
+        hidden: torch.Tensor,
+        commit_lens: torch.Tensor,
+        num_pre: int,
+        num_pre_tokens: int,
+    ) -> None:
+        """Draft KV from the fused forward: every prefill token, as the extend
+        branch writes it, and each running row's committed prefix, as decode does."""
+        if num_pre_tokens > 0:
+            device = self.device
+            ctx_lens = async_h2d(
+                batch.extend_lens[:num_pre], dtype=torch.int32, device=device
+            )
+            prefix_lens = async_h2d(
+                batch.prefix_lens[:num_pre], dtype=torch.int32, device=device
+            )
+            positions, _ = compute_position(
+                self.model_runner.prefill_attention_backend_str,
+                prefix_lens,
+                ctx_lens,
+                num_pre_tokens,
+            )
+            write_ids = self._draft_write_ids(forward_batch.kv_loc_plan)
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden[:num_pre_tokens],
+                cache_loc=write_ids[:num_pre_tokens],
+                positions=positions,
+                extend_lens=ctx_lens,
+            )
+        cache_loc = self._draft_write_ids(blk.kv_loc_plan)
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[num_pre_tokens : num_pre_tokens + cache_loc.numel()],
+            cache_loc=cache_loc,
+            cache_loc_2d=cache_loc.view(blk.verify_out_cache_loc_2d.shape),
+            positions=blk.positions,
+            commit_lens=commit_lens,
         )

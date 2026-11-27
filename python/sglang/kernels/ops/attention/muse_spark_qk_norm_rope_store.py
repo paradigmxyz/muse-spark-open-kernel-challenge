@@ -333,7 +333,11 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # BLOCK_M from the Q / K rows alone, so a KV-storing launch lays out each row's
+        # fp32 sum exactly as the plain launch does: same rstd bits, same Q / K.
+        block_m, num_warps = _triton_config(
+            tokens * (self._num_q_heads + self._num_kv_heads)
+        )
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

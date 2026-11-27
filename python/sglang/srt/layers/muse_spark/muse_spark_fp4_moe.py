@@ -195,6 +195,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+            from sglang.kernels.ops.moe import muse_nvfp4_sm90
+
+            # Compiles beside the weight load; process_weights_after_loading joins it.
+            muse_nvfp4_sm90.start_build()
+        self.sm90_moe = False
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -560,6 +565,47 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_sm90(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The Marlin path's math on SM90: moe_big per 512 rows, or grouped GEMMs above 512 (converted layers)."""
+        from sglang.kernels.ops.moe import muse_nvfp4_sm90
+
+        if post_expert_norm is None:
+            raise ValueError(
+                "The NVFP4 SM90 expert path requires moe_use_post_expert_norm=True: "
+                "like Marlin it carries one global scale per expert, so the gate/up "
+                "gain is cancelled only by the post-expert RMSNorm."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return muse_nvfp4_sm90.moe_forward(
+            self,
+            x=hidden_states,
+            topk_ids=topk_ids,
+            topk_scores=topk_scores,
+            norm_weight=self._post_expert_norm_weight,
+            out=out,
+        )
+
+    @torch.no_grad()
+    def precompile_sm90(self) -> None:
+        """Bind the post-expert norm weight and run each kernel instance once, before capture."""
+        from sglang.kernels.ops.moe import muse_nvfp4_sm90
+
+        if not self.sm90_moe:
+            return
+        self.set_post_expert_norm(self.post_expert_norm)
+        muse_nvfp4_sm90.warmup(self, norm_weight=self._post_expert_norm_weight)
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -644,7 +690,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.sm90_moe:
+            return self._forward_sm90(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+                out=out,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

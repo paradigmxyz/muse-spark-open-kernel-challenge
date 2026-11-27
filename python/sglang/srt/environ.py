@@ -1183,6 +1183,25 @@ class Envs:
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
+    # Muse Spark NVFP4 routed experts on SM90: moe_big kernels in place of Marlin
+    # (layers it cannot reproduce exactly, or a failed build, keep Marlin).
+    SGLANG_ENABLE_MUSE_NVFP4_SM90_MOE = EnvBool(True)
+    # Run-to-run identical expert outputs (no W2 K split); costs 1-3% of the expert time.
+    SGLANG_ENABLE_MUSE_NVFP4_SM90_MOE_DETERMINISTIC = EnvBool(False)
+    # Calls over 512 rows on the grouped GEMMs; off: moe_big on 512-row slices
+    SGLANG_ENABLE_MUSE_NVFP4_SM90_MOE_PREFILL_GEMM = EnvBool(True)
+    # Prefill EP balance on the grouped GEMMs: under-loaded ranks take hot experts' token tails,
+    # fetching those experts over NVLink into a 4-expert ring (108 MiB per rank).
+    SGLANG_ENABLE_MUSE_NVFP4_SM90_MOE_EP_BALANCE = EnvBool(True)
+    # Smallest call balanced: below it the fetch work a balanced call adds (~120 us, measured) outweighs
+    # the ~95 us it saves. 4096 is the hard floor, where a fetch still fits inside the call.
+    SGLANG_MUSE_NVFP4_SM90_MOE_EP_MIN_TOKENS = EnvInt(8192)
+    # Experts one owner hands out per call (0: no cap); bounds the owner's NVLink egress. 3 keeps 97% of
+    # the uncapped saving and cuts an owner's p90 egress from 100 to 78 GB/s (measured).
+    SGLANG_MUSE_NVFP4_SM90_MOE_EP_OWNER_CAP = EnvInt(3)
+    # W13 CTAs that fetch the slots before taking tiles. 16 fetch at 344 GB/s while the GEMM runs
+    # (8: 286 GB/s), at a 2.0% GEMM slowdown (8: 0.6%); chosen empirically.
+    SGLANG_MUSE_NVFP4_SM90_MOE_EP_FETCH_CTAS = EnvInt(16)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
@@ -1567,14 +1586,29 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH: the drafter's context fc runs row-sharded over TP from this many rows (0 = replicated).
+    # The row-sharded fc equals the replicated one bit for bit per row from 2563 rows; 4096 is above that.
+    SGLANG_DFLASH_FC_ROW_SHARD_MIN = EnvInt(4096)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
+    # DFLASH: context fc inputs of up to this many rows run each TP rank's slice of the output columns,
+    # all-gathered (0 = replicated). Each rank reads 1/TP of the weight and does 1/TP of the FLOPs, so the
+    # split is faster at any row count, but its GEMM tiling changes the summation order. The cap is a
+    # numerics bound, not a speed crossover. On H200 (40960x8192 bf16 fc, TP 8) the split's rel-L2 against
+    # the replicated fc, over all rows, was 2.5e-4 / 2.4e-4 / 3.3e-4 / 4.1e-4 at 8 / 32 / 128 / 256 rows,
+    # against 3.2e-4 for the replicated fc itself across those batch sizes. The four sizes were fixed
+    # before measuring; 32 is the largest that stayed within.
+    SGLANG_DFLASH_FC_COLS = EnvInt(32)
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
+    # Muse Spark + DFLASH: a prefill forward also carries each running request's
+    # verify block (drafted before it, accepted after it, as a decode step would),
+    # so the running requests advance during the prefill instead of waiting for it.
+    SGLANG_MUSE_FOLD = EnvBool(True)
     # Which speculative decisions rank 0 broadcasts to its TP group; narrowing
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
@@ -1676,6 +1710,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Token budget of the per-segment cache that lets a multi-turn chat request
+    # re-encode only its new messages (0 disables it).
+    SGLANG_CHAT_PROMPT_ENCODE_CACHE_TOKENS = EnvInt(4_000_000)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2023,12 +2060,34 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Token gates for Hopper Muse SP prefill. SP trades each layer's all-reduce
+    # for a reduce-scatter plus all-gather, and async TP splits the qkv / o GEMMs
+    # into per-rank pieces; both add a fixed cost per collective, so small
+    # batches run faster on the stock all-reduce path. Each value is where the
+    # measured forward times per batch cross on 8xH200 (SP off vs SP with plain
+    # collectives vs SP with async TP, 512 to 6,144 tokens): a property of the
+    # hardware and the model path, not of the requests. Prefill batches of at
+    # most SP_MIN_TOKENS tokens skip SP; SP batches of at most
+    # SP_ASYNC_TP_MIN_TOKENS skip async TP. Under a prefill CUDA graph the count
+    # is the graph's token bucket, so capture and replay decide alike. 0 = off.
+    # Measured crossings: ~1,026 and ~3,440 tokens; the defaults are the largest
+    # prefill graph buckets below them.
+    SGLANG_MUSE_SPARK_SP_MIN_TOKENS = EnvInt(1024)
+    SGLANG_MUSE_SPARK_SP_ASYNC_TP_MIN_TOKENS = EnvInt(3328)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Under LayerNorm SP prefill on Hopper, overlap the qkv / o_proj GEMMs with
+    # their all-gather / reduce-scatter through torch symmetric-memory fused ops
+    # (on by default; it falls back to the plain path where torch lacks them).
+    # Off: plain NCCL collectives around cuBLAS GEMMs.
+    SGLANG_ENABLE_MUSE_SPARK_SP_ASYNC_TP = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Muse Spark speculative verify on Hopper full-attention layers: one kernel for the QK norm, the FP8 K/V
+    # store, attention and the output norm-gate (layers/attention/muse_verify_attn.py); 0 = the stock path.
+    SGLANG_MUSE_VERIFY_ATTN = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

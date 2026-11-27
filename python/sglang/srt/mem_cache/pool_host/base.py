@@ -27,7 +27,11 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back launch. Each chunk costs one relayout launch and one copy per contiguous run per
+# tensor, queued on the device-to-host stream behind the forward in flight. At page size 1, 64-page chunks queue
+# about one command per 7 tokens written back, and past ~1,500 queued commands (measured on H200) the host blocked
+# in the copy loop. 256 pages queue a quarter as many; the staging buffer holds 256 pages of every layer's KV.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 256
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

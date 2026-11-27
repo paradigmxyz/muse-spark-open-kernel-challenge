@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -65,6 +66,8 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -475,7 +478,73 @@ class FlashAttentionBackend(AttentionBackend):
             and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
         )
 
+    def _verify_sched_in_graph(self) -> None:
+        """FA3 target verify: each attention window's scheduler metadata, computed once
+        per step inside the captured verify graph instead of once per layer call. The
+        inputs and heuristics are the ones the per-call prepare in flash_attn_with_kvcache
+        uses, so the kernels get the same schedule. forward_extend reads it only while
+        capturing, and every capture recomputes it first, so no stale one is ever read."""
+        md = self.forward_metadata
+        if (
+            self._get_scheduler_metadata is None
+            or self.use_mla
+            or self.topk > 1
+            or self._disable_scheduler_metadata_precompute
+            or self.local_attn_builder is not None
+            or md is None
+        ):
+            return
+        windows = [(-1, -1)]
+        if self.has_swa:
+            windows.append((self.sliding_window_size, 0))
+        md.verify_sched = {}
+        for window in windows:
+            page_table = md.page_table
+            if (
+                window[0] >= 0
+                and self.use_sliding_window_kv_pool
+                and md.swa_page_table is not None
+            ):
+                page_table = md.swa_page_table
+            md.verify_sched[window] = self._get_scheduler_metadata(
+                batch_size=md.cu_seqlens_q.shape[0] - 1,
+                max_seqlen_q=md.max_seq_len_q,
+                max_seqlen_k=page_table.shape[1] * self.page_size,
+                num_heads=self.num_attention_heads,
+                num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim,
+                cache_seqlens=md.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=md.cu_seqlens_q,
+                page_size=self.page_size,
+                causal=True,
+                window_size=window,
+                has_softcap=self.has_softcap,
+                num_splits=self.num_splits,
+            )
+        if not getattr(FlashAttentionBackend, "_verify_sched_logged", False):
+            FlashAttentionBackend._verify_sched_logged = True
+            logger.info(
+                "FA3 target verify: scheduler metadata computed once per step in the verify graph"
+            )
+
+    def _captured_verify_sched(
+        self, metadata, forward_batch, layer, window_size, local_or_cascade: bool
+    ):
+        # Only inside a captured target-verify graph, whose in-graph prep made it.
+        if (
+            local_or_cascade
+            or layer.is_cross_attention
+            or not forward_batch.forward_mode.is_target_verify()
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        sched = getattr(metadata, "verify_sched", None)
+        return None if sched is None else sched.get(tuple(window_size))
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if forward_batch.forward_mode.is_target_verify():
+            self._verify_sched_in_graph()
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -1803,6 +1872,13 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=self._captured_verify_sched(
+                        metadata,
+                        forward_batch,
+                        layer,
+                        window_size,
+                        use_local_attn or use_cascade_attn,
+                    ),
                     **kwargs,
                 )
 

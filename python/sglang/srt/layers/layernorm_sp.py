@@ -38,6 +38,8 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.runtime_context import (
     get_flags,
@@ -73,8 +75,10 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: int) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than ``set_sp_min_tokens`` tokens (``num_tokens``: the replicated count
+    before the entry scatter; under a prefill CUDA graph, its token bucket).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +86,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and num_tokens > _sp_state.min_tokens
+    )
 
 
 class _SPForwardState:
@@ -94,9 +102,15 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    # Prefill batches of at most this many tokens skip SP (set by the model).
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
+
+
+def set_sp_min_tokens(min_tokens: int) -> None:
+    _sp_state.min_tokens = max(0, min_tokens)
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -143,6 +157,128 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_gather_padded(shard: torch.Tensor) -> torch.Tensor:
+    """g without the narrow: all-gather the shards into the padded ``[M_pad, ...]``
+    sequence, so a later ``sp_reduce_scatter`` hands this rank back its rows."""
+    tp_size = get_parallel().tp_group.world_size
+    return sp_exit_gather(shard, num_tokens=shard.shape[0] * tp_size)
+
+
+# Exact reduce-scatter by pull: a caller that writes its padded partials into
+# sp_pull_buffer() (set up by sp_pull_setup) skips the all-to-all's received copy
+# and the separate sum.
+# After a barrier each rank loads its row block from every rank's buffer and adds
+# the blocks in FP32 in blocks.sum(0)'s own order (accumulators over ranks r mod 4,
+# then added in turn), rounding once: the all-to-all path's shard, bit for bit.
+_pull = {}
+
+
+@triton.jit
+def _pull_sum(ptrs, out, off, n, TP: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    a0 = tl.zeros([BLOCK], tl.float32)
+    a1 = tl.zeros([BLOCK], tl.float32)
+    a2 = tl.zeros([BLOCK], tl.float32)
+    a3 = tl.zeros([BLOCK], tl.float32)
+    for r in tl.static_range(TP):
+        p = tl.load(ptrs + r).to(tl.pointer_type(out.dtype.element_ty))
+        v = tl.load(p + off + i, mask=m).to(tl.float32)
+        if r % 4 == 0:
+            a0 += v
+        elif r % 4 == 1:
+            a1 += v
+        elif r % 4 == 2:
+            a2 += v
+        else:
+            a3 += v
+    s = a0 + a1
+    if TP > 2:
+        s = s + a2 + a3
+    tl.store(out + i, s.to(out.dtype.element_ty), mask=m)
+
+
+def _every_rank(ok: bool, group) -> bool:
+    t = torch.tensor([int(ok)])
+    torch.distributed.all_reduce(t, torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+    return bool(t.item())
+
+
+def sp_pull_setup(ok: bool, cols: int, device) -> bool:
+    """Collective over the TP group, once per model after loading (before graph
+    capture): True on every rank iff every rank is ``ok`` and has the shared buffer
+    of ``cols``-wide rows for the largest prefill bucket; else the all-to-all stays."""
+    group = get_parallel().tp_group
+    if group.world_size not in (2, 4, 8):
+        return False
+    import torch.distributed._symmetric_memory as symm_mem
+
+    buf = _pull[cols][0] if cols in _pull else None
+    if ok and buf is None:
+        try:
+            # 16384 rows: larger batches keep the all-to-all (sp_pull_buffer returns None)
+            buf = symm_mem.empty((16384, cols), dtype=torch.bfloat16, device=device)
+        except Exception:
+            buf = None
+    if not _every_rank(ok and buf is not None, group):
+        return False
+    if cols not in _pull:
+        try:
+            h = symm_mem.rendezvous(buf, group.device_group)
+        except Exception:
+            h = None
+        if not _every_rank(h is not None, group):
+            return False
+        _pull[cols] = (buf, h, torch.tensor(h.buffer_ptrs, dtype=torch.int64, device=device))
+    return True
+
+
+def sp_pull_buffer(rows: int, like: torch.Tensor) -> Optional[torch.Tensor]:
+    """The first ``rows`` rows of the pull buffer, to write the partials into, or None."""
+    pull = _pull.get(like.shape[-1])
+    if pull and rows <= pull[0].shape[0] and like.dtype == pull[0].dtype:
+        return pull[0][:rows]
+    return None
+
+
+def sp_reduce_scatter(full: torch.Tensor, exact: bool = False) -> torch.Tensor:
+    """g-bar: sum the padded ``[M_pad, ...]`` partials over the TP group and keep
+    this rank's ``[M_pad/tp, ...]`` shard.
+
+    ``exact`` sums in FP32 and rounds once, so the shard equals the same rows of
+    the non-SP all-reduce bit for bit: an all-to-all moves the partials unrounded
+    and each rank adds its tp_size row blocks itself. NCCL's ring reduce-scatter
+    rounds to the activation dtype at every hop instead. The bytes on the wire are
+    the same; the local sum reads the partials once more.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    full = full.contiguous()
+    rows = full.shape[0] // tp_size
+    pull = _pull.get(full.shape[-1])
+    if exact and pull and full.data_ptr() == pull[0].data_ptr():
+        out = full.new_empty((rows, *full.shape[1:]))
+        n = out.numel()
+        # Barriers trap (an error, not a hang) after 120 s: every rank's partial is
+        # written before the loads, and read before anyone writes the buffer again.
+        pull[1].barrier(channel=0, timeout_ms=120000)
+        _pull_sum[(triton.cdiv(n, 2048),)](
+            pull[2], out, tp_group.rank_in_group * n, n, TP=tp_size, BLOCK=2048, num_warps=8
+        )
+        pull[1].barrier(channel=0, timeout_ms=120000)
+        return out
+    if exact:
+        received = torch.empty_like(full)
+        tp_group.all_to_all_single(received.view(-1), full.view(-1))
+        blocks = received.view(tp_size, rows, *full.shape[1:])
+        return blocks.sum(0, dtype=torch.float32).to(full.dtype)
+    output = full.new_empty((rows, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +292,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -188,11 +324,16 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    path. Both require an unquantized, bias-free bf16/fp16 linear and more than
+    the layer's ``_sp_fused_min_tokens`` tokens in the forward. The decision
+    depends only on layer properties and the forward's token count, so it is
+    identical across TP ranks.
     """
+    min_tokens = getattr(linear, "_sp_fused_min_tokens", 0)
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or not getattr(linear, "_sp_fused_matmul", True)
+        or (min_tokens > 0 and sp_num_tokens() <= min_tokens)
         or linear.bias is not None
     ):
         return False
@@ -280,6 +421,6 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             group_name=group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return sp_reduce_scatter(
+        full, exact=getattr(linear, "_sp_exact_reduce_scatter", False)
+    )
