@@ -392,7 +392,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -411,6 +410,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
+        # Each EP rank sees all tokens but owns only some experts.
+        # Avoid wide padded tiles when expected local work is sparse.
+        if (
+            self.num_local_experts < self.global_num_experts
+            and num_tokens * topk / self.global_num_experts <= 16
+        ):
+            block_size_m = min(block_size_m, 16)
+
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -422,21 +429,21 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # IDs have already been mapped into the local expert bank.
+            align_num_experts = self.num_local_experts
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
+                ignore_invalid_expert=expert_map is not None,
                 return_inactive_prefix_count=expert_map is None,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Weight preparation already allocates a workspace for this layer.
+        # Marlin releases its locks before the next ordered layer call.
+        workspace = self.workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
