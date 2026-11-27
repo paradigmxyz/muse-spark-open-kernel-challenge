@@ -225,6 +225,7 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
     mamba_prefill_chunk_grid,
 )
+from sglang.kernels.ops.moe.nvfp4_w4moe import bad_id_poll as w4moe_bad_id_poll
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -1355,6 +1356,10 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._prefill_decode_interval_small_tokens = (
+            envs.SGLANG_PREFILL_DECODE_INTERVAL_SMALL_TOKENS.get()
+        )
+        self._prefill_chunk_in_flight = False
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1407,6 +1412,17 @@ class Scheduler(
             self._prefill_decode_interval_remaining = 0
             return False
 
+        if self._prefill_decode_interval_small_tokens > 0:
+            # Small-prefill mode: hold at most half as many decode rounds as there
+            # are requests decoding, so the wait stays in proportion to the work a
+            # prefill stalls.
+            self._prefill_decode_interval_remaining = min(
+                self._prefill_decode_interval_remaining,
+                running_batch.batch_size() // 2,
+            )
+            if self._prefill_decode_interval_remaining == 0:
+                return False
+
         self._prefill_decode_interval_remaining -= 1
         return True
 
@@ -1423,6 +1439,20 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
+            small_tokens = self._prefill_decode_interval_small_tokens
+            if small_tokens > 0:
+                # Small-prefill mode: a chunk of a chunked prefill, the batch that
+                # finishes one, and any large batch never arm the interval.
+                after_chunk = self._prefill_chunk_in_flight
+                self._prefill_chunk_in_flight = self.chunked_req is not None
+                num_tokens = batch.extend_num_tokens
+                if (
+                    after_chunk
+                    or self.chunked_req is not None
+                    or num_tokens is None
+                    or num_tokens > small_tokens
+                ):
+                    return
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
@@ -2118,6 +2148,7 @@ class Scheduler(
             if self.last_batch:
                 if not disable_overlap_for_batch:
                     pop_and_process()
+                w4moe_bad_id_poll()  # row 25: out-of-range routing ids, logged per rank, outside CUDA graphs
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()

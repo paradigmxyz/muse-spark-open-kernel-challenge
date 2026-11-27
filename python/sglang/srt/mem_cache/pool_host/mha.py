@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    _WRITE_BACK_STAGING_MIN_PAGE_BYTES,
     HostKVCache,
     host_memory_budget_bytes,
 )
@@ -371,6 +372,11 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not self.device_rows_packed
             or not current_platform.capabilities.hicache_device_kernels
         ):
+            return
+        # Staging pays off when each page leaves by one large copy (cudaMemcpyBatchAsync takes pages of 128 KiB and
+        # up). Smaller pages (page size 1: one token's row of all layers) fall back to a cudaMemcpyAsync per page and
+        # tensor, issued from the scheduler thread; the all-layer transfer kernel moves them in one launch instead.
+        if self.page_size * self.layout_dim < _WRITE_BACK_STAGING_MIN_PAGE_BYTES:
             return
         page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
         staging = prepare_mha_write_back_staging(

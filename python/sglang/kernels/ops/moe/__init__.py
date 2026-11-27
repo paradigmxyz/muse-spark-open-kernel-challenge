@@ -307,6 +307,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.nvfp4_w4moe_forward",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_w4moe:nvfp4_w4moe_forward",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.hash_topk",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:hash_topk",

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
+import msgspec
 import torch
 
+from sglang.kernels.ops.moe.nvfp4_w4moe import nvfp4_w4moe_prepare
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,6 +129,37 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_w4moe(self, layer):
+        scale_2 = layer.gate_up_proj_weight_scale_2
+        bank = nvfp4_w4moe_prepare(
+            w13=layer.gate_up_proj.data,
+            w13_scale=layer.gate_up_proj_weight_scale.data,
+            # One global scale per expert, as Marlin: the post-expert norm cancels the gain.
+            w13_global_scale=(scale_2[:, 0] if scale_2.dim() == 2 else scale_2).data,
+            w2=layer.down_proj.data,
+            w2_scale=layer.down_proj_weight_scale.data,
+            w2_global_scale=layer.down_proj_weight_scale_2.data,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        # The repack's temporaries and outputs split the cached segments the loader's copies are
+        # freed into, so those segments can't be released and every layer would strand memory the
+        # KV pool is later sized without. Stage the repacked weights on the host, release this
+        # layer's segments whole, and copy them back into fresh ones.
+        device = bank.w13.device
+        w13, w2 = bank.w13.cpu(), bank.w2.cpu()
+        bank = msgspec.structs.replace(bank, w13=w13, w2=w2)
+        torch.cuda.empty_cache()
+        layer.w4moe_bank = msgspec.structs.replace(
+            bank, w13=w13.to(device), w2=w2.to(device)
+        )
+        gib = 1 << 30
+        logger.info(
+            "w4moe repack: allocated %.2f GB, reserved %.2f GB",
+            torch.cuda.memory_allocated() / gib,
+            torch.cuda.memory_reserved() / gib,
+        )
+
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
@@ -142,6 +178,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_w4moe:
+                return self._process_weights_for_w4moe(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

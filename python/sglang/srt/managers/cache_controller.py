@@ -11,6 +11,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Changes: the kernel io backend uploads CPU host indices through pinned memory
+(``_upload_indices``), so the scheduler thread no longer waits for the running
+forward at every HiCache backup or load.
 """
 
 
@@ -47,6 +51,28 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
+
+
+def _upload_indices(cpu_indices: torch.Tensor, device) -> torch.Tensor:
+    """``cpu_indices`` on ``device``, without blocking the calling thread.
+
+    A ``.to(device, non_blocking=True)`` from pageable memory still returns only once
+    its stream reaches the copy; on the scheduler's stream, which waits for the running
+    forward, that holds the scheduler thread for the whole forward and the GPU then
+    idles while the next batch is scheduled and launched. A pinned copy is enqueued
+    and returns at once. Same values, same stream: every consumer runs on a transfer
+    stream that waits for an event recorded on this stream after the copy, as before.
+    PyTorch's pinned allocator keeps the staging block until the copy is done.
+    """
+    from sglang.srt.environ import envs
+
+    if (
+        envs.SGLANG_HICACHE_PINNED_INDEX_UPLOAD.get()
+        and torch.device(device).type == "cuda"
+        and torch.cuda.is_available()
+    ):
+        return cpu_indices.pin_memory().to(device, non_blocking=True)
+    return cpu_indices.to(device, non_blocking=True)
 
 device_module = get_device_module()
 
@@ -948,7 +974,7 @@ class HiCacheController:
         # move indices to GPU if using kernels, to host if using direct indexing
         if self.io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(self.device, non_blocking=True)
+                host_indices = _upload_indices(host_indices, self.device)
             return host_indices, device_indices
         elif self.io_backend == "direct":
             if self.mem_pool_host.layout == "layer_first":

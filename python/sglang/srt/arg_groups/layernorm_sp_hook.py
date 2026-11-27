@@ -98,7 +98,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -143,6 +143,14 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
                 f"got TP{tp_size}/EP{ep_size}."
             )
+        # Marlin (SM80-SM90) has no A2A expert entry point: its prefill
+        # all-gathers the sequence shards before the local experts and
+        # reduce-scatters their partial sums, the same volume as the all-reduce.
+        marlin_gather = (
+            not enable_megamoe_for_layernorm_sp
+            and moe_runner_backend == "marlin"
+            and moe_a2a_backend == "none"
+        )
         # MegaMoE shares TRT-LLM expert weights for both BF16 and NVFP4.
         # The standalone FlashInfer A2A path remains restricted to NVFP4.
         if quantization != "modelopt_fp4" and not (
@@ -159,15 +167,16 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and not marlin_gather:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or none with --moe-runner-backend marlin."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin_gather:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or marlin with "
+                "--moe-a2a-backend none."
             )
     if attn_dp_enabled:
         raise ValueError(

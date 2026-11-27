@@ -52,6 +52,13 @@ def gemm_local(
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
     n_local = weight.shape[0] // comm.world_size
+    # A weight replaced by its 12-bit code (ops/gemm/bf16_cw.py) keeps this rank's block as BF16.
+    rows = getattr(weight, "local_rows", None)
+    if rows is not None and rows[0] == comm.rank and rows[1] == comm.world_size:
+        return bf16_gemm_dispatch(x.contiguous(), rows[2], None)
+    from sglang.kernels.ops.gemm.bf16_cw import bf16_cw_unpack_weight
+
+    bf16_cw_unpack_weight(weight)
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
 
