@@ -21,6 +21,10 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS as GEMM_AG_MAX_TOKENS,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    column_parallel_projection_arch,
     gemm_ag_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
@@ -209,6 +213,40 @@ def _fused_norm_boundary(
     )
 
 
+def _column_parallel_projection_supported(
+    x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether a replicated projection above ``gemm_ag``'s range runs column-parallel.
+
+    Plain TP gives every rank the same rows. Each rank then computes its ``N / tp``
+    output columns, the same dot products as the replicated GEMM at ``1 / tp`` of
+    its work, and an NCCL all-gather assembles the full rows. This covers the TP
+    sizes and archs whose projections run column-parallel up to
+    ``GEMM_AG_MAX_TOKENS`` rows.
+    """
+    if x.dim() != 2 or x.shape[0] <= GEMM_AG_MAX_TOKENS or not is_cuda():
+        return False
+    parallel = get_parallel()
+    world_size = parallel.tp_group.world_size
+    return (
+        world_size in (4, 8)
+        and weight.shape[0] % world_size == 0
+        and not getattr(get_forward(), "sp_active", False)
+        and not parallel.attn_dp_enabled
+        and parallel.attn_cp_size == 1
+        and column_parallel_projection_arch(x.device)
+    )
+
+
+def _column_parallel_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T`` from this rank's row block of ``weight``, all-gathered."""
+    group = get_parallel().tp_group
+    n_local = weight.shape[0] // group.world_size
+    start = group.rank_in_group * n_local
+    local = bf16_gemm_dispatch(x, weight[start : start + n_local], None)
+    return group.all_gather(local, dim=-1)
+
+
 class MuseSpark1xRouter(nn.Module):
     """Router stored in HF linear layout: ``[experts, hidden]``."""
 
@@ -377,11 +415,7 @@ class MuseSpark1xAttention(nn.Module):
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
-            and self.attn.k_scale is None
+            self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
             # Prefill excluded: the fused store segfaults at breakable prefill replay.
@@ -392,9 +426,31 @@ class MuseSpark1xAttention(nn.Module):
             and not is_cp_active(forward_batch)
         ):
             return None
-        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
-        k_cache = pool.get_key_buffer(self.layer_idx)
-        v_cache = pool.get_value_buffer(self.layer_idx)
+        # Imported here: the FA3 module needs sgl_kernel, which this model's other
+        # import-time dependencies do not.
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        if isinstance(backend, FlashAttentionBackend):
+            # The fused op returns q in the cache dtype, the cast FA3 would make.
+            buffers = backend.get_fused_kv_write_buffers(
+                self.attn, forward_batch, casts_query=True
+            )
+            if buffers is None:
+                return None
+            k_cache, v_cache, cache_loc = buffers
+        elif (
+            isinstance(backend, TRTLLMHAAttnBackend)
+            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+            and pool.dtype == backend.data_type
+            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+        ):
+            cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
+            k_cache = pool.get_key_buffer(self.layer_idx)
+            v_cache = pool.get_value_buffer(self.layer_idx)
+        else:
+            return None
         return (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
@@ -547,7 +603,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and column_parallel_projection_arch()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -735,6 +791,10 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if _column_parallel_projection_supported(
+                output, self.post_expert_proj.weight
+            ):
+                return _column_parallel_projection(output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -811,10 +871,16 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and column_parallel_projection_arch(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif _column_parallel_projection_supported(
+                hidden_states, self.pre_expert_proj.weight
+            ):
+                expert_input = _column_parallel_projection(
+                    hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None

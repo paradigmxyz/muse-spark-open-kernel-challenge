@@ -325,7 +325,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kUsePDL                   // launched with programmatic dependent launch
     >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -409,11 +410,16 @@ __global__ void Marlin(
   const int b_bias_expert_stride = prob_n / 8;
 
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  // PDL: the routing tables, A, the topk weights and the locks may come from the previous kernel, and the
+  // weight addresses depend on expert_ids, so no global access comes before this wait. Each CTA passes it
+  // before any exit and there is no early trigger, so our dependents start after our predecessor completes.
+  PDLWaitPrimary<kUsePDL>();
   int num_tokens_past_padded;
   int inactive_prefix_blocks = 0;
   if constexpr (kHasInactivePrefixCount) {
-    // One aligned transaction publishes both quantities without a dependent head-ID load.
-    const int2 counts = __ldg(reinterpret_cast<const int2*>(num_tokens_past_padded_ptr));
+    // One aligned transaction publishes both quantities without a dependent head-ID load. A plain load, not
+    // __ldg, so that the PDL wait above orders it.
+    const int2 counts = *reinterpret_cast<const int2*>(num_tokens_past_padded_ptr);
     num_tokens_past_padded = counts.x;
     inactive_prefix_blocks = counts.y;
   } else {

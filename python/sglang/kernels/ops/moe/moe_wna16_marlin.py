@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 if TYPE_CHECKING:
@@ -31,6 +36,7 @@ def _jit_moe_wna16_marlin_module(
         expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count,
+        is_arch_support_pdl(),
     )
     return load_jit(
         "moe_wna16_marlin",

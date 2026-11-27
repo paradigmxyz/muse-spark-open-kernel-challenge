@@ -839,10 +839,41 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        rows_per_rank = self._fc_rows_per_rank()
+        if rows_per_rank:
+            projected = self._column_parallel_fc(target_hidden, rows_per_rank)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _fc_rows_per_rank(self) -> int:
+        """Output features each TP rank computes for ``fc``, or 0 to run it whole.
+
+        ``fc`` is replicated and its input (the target's residual-stream taps) is
+        identical on every rank of a plain TP group, so each rank can compute a
+        contiguous block of output features and all-gather the blocks. Every rank
+        then reads 1/tp of the weight instead of all of it.
+        """
+        if self.quantizable or _is_npu or not isinstance(self.fc, nn.Linear):
+            return 0
+        parallel = get_parallel()
+        if parallel.attn_dp_enabled or parallel.attn_cp_size != 1:
+            return 0
+        world_size = parallel.tp_group.world_size
+        out_features = int(self.fc.out_features)
+        if world_size <= 1 or out_features % world_size:
+            return 0
+        return out_features // world_size
+
+    def _column_parallel_fc(
+        self, target_hidden: torch.Tensor, rows_per_rank: int
+    ) -> torch.Tensor:
+        group = get_parallel().tp_group
+        start = group.rank_in_group * rows_per_rank
+        local = F.linear(target_hidden, self.fc.weight[start : start + rows_per_rank])
+        return group.all_gather(local, dim=-1)
 
     @torch.no_grad()
     def forward(

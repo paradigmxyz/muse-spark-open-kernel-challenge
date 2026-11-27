@@ -181,9 +181,8 @@ class FusedQKNorm(BaseFusedOp):
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
 
-        An FP8 cache also returns FP8 q, matching the TRT-LLM quantization the
-        attention backend would otherwise do in its own kernel. Cache scales
-        must be unity.
+        An FP8 cache also returns FP8 q, matching the query cast the attention
+        backend would otherwise do itself. Cache scales must be unity.
         """
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -333,7 +332,10 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # The tile sets the RMS reduction order. Pick it from the normed q/k rows
+        # so a KV-store launch rounds q and k exactly as the plain launch does.
+        normed_rows = tokens * (self._num_q_heads + self._num_kv_heads)
+        block_m, num_warps = _triton_config(normed_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
