@@ -187,6 +187,79 @@ class CacheAgnosticPolicy(Enum):
     ROUTING_KEY = "routing-key"  # prioritize by routing key frequency in running batch
 
 
+class PendingPrefixAdmission:
+    """Defer duplicated pending work, without making reservations consumable KV.
+
+    This index lives for one scheduler pass. Its producers are only requests
+    already admitted to that pass or EXTEND results not yet processed by the
+    ordinary result queue. It never changes a request's cache match or locks.
+    """
+
+    def __init__(self, page_size, pending_batches, admitted_reqs):
+        self.page_size = page_size
+        self.tree = RadixCache.create_simulated(page_size=page_size)
+        self.count = 0
+        for batch in pending_batches:
+            if batch.forward_mode.is_extend():
+                for req in batch.reqs:
+                    self.note_admitted(req)
+        for req in admitted_reqs:
+            self.note_admitted(req)
+
+    def _key(self, req, *, producer=False):
+        if (
+            req.finished()
+            or req.is_retracted
+            or req.skip_radix_cache_insert
+            or req.session is not None
+            or req.input_embeds is not None
+            or req.positional_embed_overrides is not None
+            or req.multimodal_inputs is not None
+        ):
+            return None
+        # Use the same full, position-zero token sequence and namespace as the
+        # stock cache. Respect its final-token/logprob cap and physical pages.
+        token_ids = req.full_untruncated_fill_ids
+        limit = req._compute_max_prefix_len(len(token_ids))
+        if producer:
+            limit = min(limit, req.extend_end)
+        limit = limit // self.page_size * self.page_size
+        if limit == 0:
+            return None
+        return RadixKey(
+            token_ids=token_ids,
+            extra_key=req.extra_key,
+            cache_salt=req.cache_salt,
+            limit=limit,
+        )
+
+    def note_admitted(self, req):
+        key = self._key(req, producer=True)
+        if key is not None and len(key) - req.prefix_len >= max(
+            self.page_size, IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        ):
+            self.tree.insert(
+                InsertParams(
+                    key=key,
+                    value=torch.empty(len(key), dtype=torch.bool),
+                )
+            )
+            self.count += 1
+
+    def should_defer(self, req):
+        if self.count == 0:
+            return False
+        key = self._key(req)
+        if key is None:
+            return False
+        match = self.tree.match_prefix(MatchPrefixParams(key=key))
+        newly_shared = match.device_prefix_len - req.prefix_len
+        # Reuse the stock generic small-prefix threshold; no workload constants.
+        return newly_shared >= max(
+            self.page_size, IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        )
+
+
 class SchedulePolicy:
     Policy = Union[CacheAwarePolicy, CacheAgnosticPolicy]
 
