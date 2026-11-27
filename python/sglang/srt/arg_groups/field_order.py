@@ -552,5 +552,10 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "speculative_dflash_prompt_lookup",
+    "speculative_dflash_prompt_lookup_min_match",
+    "enable_mixed_spec_verify",
+    "moe_expert_rebalance_tokens",
+    "nccl_ctas",
 )
 # fmt: on

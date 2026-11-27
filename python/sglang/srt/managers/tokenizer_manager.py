@@ -68,6 +68,10 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    chunked_prompt_call,
+    prepare_prompt_encode,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -659,6 +663,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         else:
             self.async_dynamic_batch_tokenizer = None
+        prepare_prompt_encode(self.tokenizer)
 
     def _validate_cuda_vmm_feature_transport_support(self) -> None:
         if get_mm().mm_feature_transport != "cuda_vmm":
@@ -1061,7 +1066,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            # A long prompt is often an earlier one plus a new turn: reuse the
+            # ids of the chunks already encoded.
+            prompt_ids = None
+            if input_format == InputFormat.SINGLE_STRING and not is_cross_encoder:
+                prompt_ids = chunked_prompt_call(self.tokenizer, tokenizer_input[0])
+            if prompt_ids is not None:
+                input_ids, token_type_ids = [prompt_ids], None
+            elif not is_cross_encoder and (
+                not getattr(self.tokenizer, "is_fast", False)
+            ):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:

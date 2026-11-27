@@ -291,6 +291,21 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            # A mixed step that verified its decoding rows returns one row of
+            # tokens per request (spec layout): a prefill row's sampled token,
+            # or a decoding row's accepted run.
+            verify_runs = None
+            if (
+                getattr(batch, "mix_spec_verify_block", 0)
+                and batch.forward_mode.is_mixed()
+            ):
+                stride = _get_speculative_output_stride(result)
+                accept_lens = result.accept_lens.tolist()
+                verify_runs = [
+                    next_token_ids[i * stride : i * stride + accept_lens[i]]
+                    for i in range(len(batch.reqs))
+                ]
+                next_token_ids = [run[0] for run in verify_runs]
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +375,12 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif (
+                        verify_runs is not None
+                        and batch.decoding_reqs
+                        and req in batch.decoding_reqs
+                    ):
+                        self._commit_mixed_verify_run(req, verify_runs[i])
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +392,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and verify_runs is None
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -766,6 +788,24 @@ class SchedulerBatchResultProcessor:
                 )
             logprob_pt += num_input_logprobs
         return logprob_pt
+
+    def _commit_mixed_verify_run(self, req: Req, run: List[int]) -> None:
+        """Commit a decoding row that a mixed step verified
+        (--enable-mixed-spec-verify) as a spec decode step commits one
+        (_resolve_spec_v2_tokens, process_batch_result_decode): its accepted
+        drafts plus the bonus token. Grammar, logprob and hidden-state requests
+        never take this path (the worker keeps them on the 1-token step)."""
+        num_correct_drafts = len(run) - 1
+        req.kv.kv_committed_len += len(run)
+        req.spec_verify_ct += 1
+        req.spec_num_correct_drafts += num_correct_drafts
+        req.update_spec_correct_drafts_histogram(num_correct_drafts)
+        self.metrics_reporter.update_spec_metrics(
+            1, num_correct_drafts, num_accept_tokens=len(run)
+        )
+        req.output_ids.extend(run)
+        self._maybe_update_reasoning_tokens(req, run)
+        req.update_finish_state(len(run))
 
     def _resolve_spec_v2_tokens(
         self,

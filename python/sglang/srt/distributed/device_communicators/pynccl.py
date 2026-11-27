@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 
 class PyNcclCommunicator:
+    # ncclConfig_t.graphUsageMode it was created with; None: NCCL's default.
+    graph_usage_mode: Optional[int] = None
+
     def __init__(
         self,
         group: Union[ProcessGroup, StatelessProcessGroup],
@@ -35,6 +38,7 @@ class PyNcclCommunicator:
         library_path: Optional[str] = None,
         is_symmetric_memory_enabled: bool = False,
         cta_policy: Optional[int] = None,
+        config: Optional[dict] = None,
     ):
         """
         Args:
@@ -48,6 +52,8 @@ class PyNcclCommunicator:
             cta_policy: ncclConfig_t.CTAPolicy for this communicator, e.g.
                 NCCL_CTA_POLICY_ZERO; None keeps the NCCL default.
                 The global NCCL_CTA_POLICY environment variable overrides it.
+            config: further ncclConfig_t fields for this communicator, by name
+                (e.g. graphUsageMode, maxCTAs).
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -114,16 +120,20 @@ class PyNcclCommunicator:
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
         with torch.cuda.device(device):
-            if is_symmetric_memory_enabled or cta_policy is not None:
-                config = ncclConfig_t.create()
+            if is_symmetric_memory_enabled or cta_policy is not None or config:
+                nccl_config = ncclConfig_t.create()
                 if is_symmetric_memory_enabled:
                     # When symmetric memory is enabled, disable internal
                     # NCCL cuda event synchronizations to improve performance.
-                    config.graphUsageMode = 1
+                    nccl_config.graphUsageMode = 1
                 if cta_policy is not None:
-                    config.CTAPolicy = cta_policy
+                    nccl_config.CTAPolicy = cta_policy
+                for name, value in (config or {}).items():
+                    setattr(nccl_config, name, value)
+                if nccl_config.graphUsageMode >= 0:
+                    self.graph_usage_mode = nccl_config.graphUsageMode
                 self.comm: ncclComm_t = self.nccl.ncclCommInitRankConfig(
-                    self.world_size, self.unique_id, self.rank, config
+                    self.world_size, self.unique_id, self.rank, nccl_config
                 )
             else:
                 self.comm: ncclComm_t = self.nccl.ncclCommInitRank(

@@ -157,6 +157,13 @@ class SpeculativeAlgorithm(Enum):
             SpeculativeAlgorithm.DSPARK,
         )
 
+    def supports_mixed_spec_verify(self) -> bool:
+        """Whether a mixed chunked-prefill step may carry each running request's
+        full verify block (--enable-mixed-spec-verify) instead of degrading it
+        to a 1-token decode: the worker drafts the block before the forward and
+        accepts it after."""
+        return self == SpeculativeAlgorithm.DFLASH
+
     def supports_ragged_verify(self) -> bool:
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify

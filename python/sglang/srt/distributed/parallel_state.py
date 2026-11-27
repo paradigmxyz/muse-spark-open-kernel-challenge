@@ -58,6 +58,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.platforms.device_mixin import _DEVICE_TO_DISTRIBUTED_BACKEND
 from sglang.srt.runtime_context import (
     derive_parallel_widths,
+    get_exec,
     get_flags,
     get_global_dwdp_manager,
     get_parallel,
@@ -249,6 +250,38 @@ def reg_all_to_all_single(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._all_to_all_single(output, input)
+
+
+def _pynccl_config() -> Optional[dict]:
+    """ncclConfig_t overrides of the groups' PyNccl communicators, or None for
+    the default communicator.
+
+    A launch with --enable-layernorm-sp captures collectives back to back and
+    overlaps some with GEMMs from a comm stream, so its communicators use
+    graphUsageMode 1: NCCL omits the event nodes that order a captured
+    collective against other graphs (graphs replay one at a time), and explicit
+    stream waits order the collectives. SGLANG_PYNCCL_GRAPH_USAGE_MODE
+    overrides the mode, with or without SP (0: NCCL's default). --nccl-ctas
+    pins the CTAs per kernel of a mode-1 communicator."""
+    sp, ctas = False, 0
+    try:
+        sp = bool(get_parallel().enable_layernorm_sp)
+        ctas = get_exec().comm.nccl_ctas
+    except ValueError:  # no published launch config
+        pass
+    env = envs.SGLANG_PYNCCL_GRAPH_USAGE_MODE
+    graph_mode = env.get() if sp or env.is_set() else 0
+    if ctas < 0 or (ctas and graph_mode != 1):
+        raise ValueError(
+            "--nccl-ctas takes a positive count and needs NCCL graph usage mode 1 "
+            "(--enable-layernorm-sp)"
+        )
+    if not graph_mode:
+        return None
+    config = {"graphUsageMode": graph_mode}
+    if ctas:
+        config["minCTAs"] = config["maxCTAs"] = ctas
+    return config
 
 
 class GroupCoordinator:
@@ -465,6 +498,7 @@ class GroupCoordinator:
                 group=self.cpu_group,
                 device=self.device,
                 is_symmetric_memory_enabled=self.is_symmetric_memory_enabled(),
+                config=_pynccl_config(),
             )
 
         self.pymscclpp_comm: Optional[PyMscclppCommunicator] = None

@@ -291,9 +291,16 @@ class ExecKernel(msgspec.Struct):
     bf16_gemm_backend: A[
         str,
         Arg(
-            help="Choose the backend for unquantized BF16 GEMM operations. Options: 'auto' (default; selects 'cutedsl' on SM10x GPUs, except deterministic inference selects 'torch'; otherwise uses cuBLAS via torch.nn.functional.linear), 'cutedsl' (SGLang JIT CuTe DSL TGV BF16 GEMM on SM10x; dispatches between the allowlisted low-M Split-K kernel, the CuTe DSL kernel, and cuBLAS; set SGLANG_ENABLE_BF16_SPLITK_GEMM=0 to disable Split-K), 'gemv', 'torch' (always uses cuBLAS via torch.nn.functional.linear).",
+            help="Choose the backend for unquantized BF16 GEMM operations. Options: 'auto' (default; selects 'cutedsl'"
+            " on SM10x GPUs, except deterministic inference selects 'torch'; otherwise uses cuBLAS via "
+            "torch.nn.functional.linear), 'cutedsl' (SGLang JIT CuTe DSL TGV BF16 GEMM on SM10x; dispatches "
+            "between the allowlisted low-M Split-K kernel, the CuTe DSL kernel, and cuBLAS; set "
+            "SGLANG_ENABLE_BF16_SPLITK_GEMM=0 to disable Split-K), 'gemv', 'torch' (always uses cuBLAS via "
+            "torch.nn.functional.linear), 'skinny' (SM90: a skinny tensor-core GEMM for the few-token shapes it "
+            "beats cuBLAS on, and pinned cuBLASLt plans from a per-device table for the larger decode token counts "
+            "it lists; FP32 accumulation and FP32 split-K partials only; every other shape uses cuBLAS).",
             cli_name="--bf16-gemm-backend",
-            choices=["auto", "cutedsl", "gemv", "torch"],
+            choices=["auto", "cutedsl", "gemv", "torch", "skinny"],
         ),
     ] = "auto"
     dsa_prefill_backend: A[
@@ -715,6 +722,14 @@ class ExecComm(msgspec.Struct):
     enable_nccl_nvls: A[
         bool, "Enable NCCL NVLS for prefill heavy requests when available."
     ] = False
+    nccl_ctas: A[
+        int,
+        "CTAs (channels) per kernel of the NCCL group communicators; 0 keeps "
+        "NCCL's own count. Needs NCCL graph usage mode 1, which "
+        "--enable-layernorm-sp selects. More channels can speed up large "
+        "all-gathers and reduce-scatters bound by the channel count, at the cost "
+        "of communicator memory per channel.",
+    ] = 0
     enable_symm_mem: A[
         bool,
         Arg(
@@ -940,6 +955,11 @@ class ExecMoe(msgspec.Struct):
         Optional[int],
         "Circular buffer size of expert distribution recorder. Set to -1 to denote infinite buffer.",
     ] = None
+    moe_expert_rebalance_tokens: A[
+        int,
+        "Muse NVFP4 Marlin experts under EP: every this many prefill tokens, swap experts between EP ranks to "
+        "balance counted routes (no replicas, no extra weight memory). 0 disables.",
+    ] = 0
     expert_balancedness_report_mode: A[
         Literal["off", "server_log", "prometheus", "both"],
         "Where to report expert balancedness. Options: off, server_log, prometheus, both.",

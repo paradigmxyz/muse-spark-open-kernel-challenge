@@ -2454,6 +2454,17 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # Fills `prompt` on first read through `prompt_text()`: decoding a long
+    # prompt takes tens of ms, and a request served by its ids never reads it.
+    # Only set along with the `prompt_ids` list it decodes.
+    prompt_decoder: Optional[Callable[[], str]] = None
+
+    def prompt_text(self) -> str:
+        """The rendered prompt as text."""
+        if self.prompt_decoder is not None:
+            self.prompt = self.prompt_decoder()
+            self.prompt_decoder = None
+        return self.prompt
 
 
 class ToolCallProcessingResult(NamedTuple):

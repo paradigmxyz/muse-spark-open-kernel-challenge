@@ -670,6 +670,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
+    # Token rows an extend forward computes logits for, in place of each
+    # request's last token (a mixed speculative step also needs every position
+    # of its verify rows). None keeps the last-token rows.
+    extend_logits_select_index: Optional[torch.Tensor] = None
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
