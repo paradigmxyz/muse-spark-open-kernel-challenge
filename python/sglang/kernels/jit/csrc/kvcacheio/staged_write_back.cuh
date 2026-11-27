@@ -81,12 +81,49 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for (int64_t page_offset = 0, run_pages = 0; page_offset < num_pages; page_offset += run_pages) {
+      const int64_t dst_first = dst_indices_ptr[page_offset * page_size];
+      run_pages = 1;
+#ifndef USE_ROCM
+      // Source pages are adjacent in page order, so pages whose destination rows
+      // are adjacent too move as one copy.
+      while (page_offset + run_pages < num_pages &&
+             dst_indices_ptr[(page_offset + run_pages) * page_size] == dst_first + run_pages * page_size) {
+        ++run_pages;
+      }
+#endif
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(dst_first * dst_stride0 * elem_size);
+      cudaError_t err = cudaSuccess;
+      bool page_by_page = true;
+#ifndef USE_ROCM
+      // Merged only while no error is pending, so the recovery below can clear only its own copy's error;
+      // with one pending, the run moves page by page and the error is left for its owner.
+      if (run_pages > 1 && cudaPeekAtLastError() == cudaSuccess) {
+        err = cudaMemcpyAsync(
+            dst_ptr, src_ptr, static_cast<size_t>(run_pages) * src_page_bytes, cudaMemcpyDeviceToHost, stream);
+        page_by_page = err == cudaErrorInvalidValue;
+        if (page_by_page) {
+          // The runtime can reject a run that spans two host registrations of the pool
+          // (cudaHostRegister chunks); that run moves page by page.
+          // Observed on the CUDA 13.0 runtime (H200 and RTX 3070): such a copy returns cudaErrorInvalidValue
+          // at once (RTX 3070: destination untouched). Only that code is recovered, and only after a clean
+          // peek before the copy, so cudaGetLastError clears just this copy's error; others are raised.
+          const auto pending = cudaGetLastError();
+          if (pending != cudaSuccess && pending != cudaErrorInvalidValue) {
+            RuntimeDeviceCheck(pending);
+          }
+          err = cudaSuccess;
+        }
+      }
+#endif
+      for (int64_t page = 0; page_by_page && page < run_pages && err == cudaSuccess; ++page) {
+        const size_t offset = static_cast<size_t>(page) * src_page_bytes;
+        err = cudaMemcpyAsync(dst_ptr + offset, src_ptr + offset, src_page_bytes, cudaMemcpyDeviceToHost, stream);
+      }
+      RuntimeDeviceCheck(err);
     }
   }
 }
