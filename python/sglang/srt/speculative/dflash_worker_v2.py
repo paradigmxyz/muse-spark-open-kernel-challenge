@@ -1,3 +1,4 @@
+import copy
 import logging
 import math
 import os
@@ -56,10 +57,18 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_lookup_ext import (
+    DFlashLookupExtension,
+    chain_row_index,
+    scatter_chain,
+)
 from sglang.srt.speculative.dflash_utils import (
+    DFLASH_CONTEXT_ROW_SPLIT_MIN_TOKENS,
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     apply_dflash_verify_logits_adjustments,
@@ -68,6 +77,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
+    project_dflash_context_rows_split,
 )
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
@@ -614,6 +624,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._lookup: Optional[DFlashLookupExtension] = None
+        if get_spec().speculative_dflash_lookup_extend:
+            self._lookup = DFlashLookupExtension(
+                block_size=self.block_size,
+                min_match=int(get_spec().speculative_dflash_lookup_min_match),
+                max_blocks=int(get_spec().speculative_dflash_lookup_max_blocks),
+                device=self.device,
+                log_enabled=get_parallel().tp_rank == 0,
+            )
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH lookup extension enabled (min_match=%d, extension=%d x "
+                    "up to %d blocks).",
+                    self._lookup.min_match,
+                    self.block_size,
+                    self._lookup.max_blocks,
+                )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1926,7 +1953,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2005,6 +2032,26 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_positions=positions,
                 ctx_cache_loc=cache_loc,
             )
+
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Draft context projection; long prefills split its rows across TP ranks."""
+        tp_group = get_parallel().tp_group
+        if (
+            tp_group.world_size == 1
+            or target_hidden.shape[0] < DFLASH_CONTEXT_ROW_SPLIT_MIN_TOKENS
+            or get_parallel().attn_dp_enabled
+            or get_parallel().attn_cp_size > 1
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            # Split only where every rank of the group holds the same rows.
+            return self.draft_model.project_target_hidden(target_hidden)
+        return project_dflash_context_rows_split(
+            self.draft_model.project_target_hidden,
+            target_hidden,
+            rank=tp_group.rank_in_group,
+            world_size=tp_group.world_size,
+            all_gather_into_tensor=tp_group.all_gather_into_tensor,
+        )
 
     def _append_target_hidden_sequential(
         self,
@@ -2333,6 +2380,301 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    # -- lookup extension (--speculative-dflash-lookup-extend) ---------------
+
+    def _lookup_supported(self) -> bool:
+        """Configurations the lookup extension serves at all; others run the
+        plain DFLASH step."""
+        return not (
+            get_parallel().attn_dp_enabled
+            or self._need_mamba_verify_commit
+            or self.use_compact_draft_cache
+            or SIMULATE_ACC_LEN > 0
+            or get_global_experts_capturer() is not None
+            or get_global_indexer_capturer() is not None
+        )
+
+    def _lookup_applies(self, batch: ScheduleBatch) -> bool:
+        """This decode batch is greedy with nothing that reads the verify's
+        logits or per-row outputs beyond the accepted tokens."""
+        return (
+            self._lookup_supported()
+            and self._target_logits_processor is not None
+            and self._can_skip_verify_logits(batch, batch.sampling_info)
+            and not batch.return_logprob
+        )
+
+    def _lookup_capacity(self, batch: ScheduleBatch) -> int:
+        """How many extension rows fit the captured verify graphs; 0 when this
+        step would not replay a graph or lacks host length bounds."""
+        runner = self.model_runner.decode_cuda_graph_runner
+        capture_bs = getattr(runner, "capture_bs", None)
+        if not capture_bs:
+            self._lookup.note_skip("target has no captured verify graphs")
+            return 0
+        if batch.seq_lens_cpu is None and batch.spec_info.nxt_kv_lens_cpu is None:
+            self._lookup.note_skip("no host length bounds")
+            return 0
+        return max(capture_bs) - len(batch.reqs)
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        lookup = self._lookup
+        if lookup is None:
+            return
+        # Correct drafts past the drafted block are accepted extension tokens.
+        drafted = int(self.block_size) - 1
+        for correct in num_correct_drafts_per_req:
+            if correct > drafted:
+                lookup.num_rows_ext_accepted += 1
+                lookup.num_ext_tokens_accepted += correct - drafted
+            if correct > drafted + int(self.block_size):
+                # Accepted tokens from a second or later extension block.
+                lookup.num_deep_tokens_accepted += correct - drafted - int(
+                    self.block_size
+                )
+
+    def _forward_lookup_extended_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        draft_tokens: torch.Tensor,
+        ext_rows: Tuple[List[int], List[int]],
+        prefix_lens: torch.Tensor,
+        positions_2d: torch.Tensor,
+        verify_out_cache_loc_2d: torch.Tensor,
+        on_publish,
+    ) -> GenerationBatchResult:
+        """Verify ``[anchor, drafts, extension rows]`` for the requests in
+        ``ext_rows = (request indices, k)``.
+
+        Extension row ``k`` of a request is an extra B-token pseudo row of the
+        verify batch on its ``req_to_token`` row at ``prefix + kB``; see
+        dflash_lookup_ext. Accept, commit and the draft-KV write run on the
+        ``[bs, (1 + max k) B]`` chain. Extension candidates of a lookup miss,
+        and chain columns without a row, are -1, so a miss commits what the
+        shorter chain would have.
+        """
+        bs = len(batch.reqs)
+        block = int(self.block_size)
+        device = self.device
+        ext_req_list, ext_k_list = ext_rows
+        n = len(ext_req_list)
+        num_blocks = max(ext_k_list)
+        width = block * (1 + num_blocks)
+        rows_per_req = [0] * bs
+        for i in ext_req_list:
+            rows_per_req[i] += 1
+        # One H2D: request indices, k, rows per request.
+        meta = async_h2d(
+            ext_req_list + ext_k_list + rows_per_req, dtype=torch.int64, device=device
+        )
+        ext_idx = meta[:n]
+        ext_k = meta[n : 2 * n]
+        ext_rows_per_req = meta[2 * n :].to(torch.int32)
+        ext_idx_cpu = torch.tensor(ext_req_list, dtype=torch.int64)
+        ext_k_cpu = torch.tensor(ext_k_list, dtype=torch.int64)
+
+        rows = batch.req_pool_indices
+        ext_req_rows = rows[ext_idx]
+        ext_start = prefix_lens[ext_idx].to(torch.int64) + ext_k * block
+        ext_pos = ext_start.unsqueeze(1) + self._block_pos_offsets.unsqueeze(0)
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        ext_loc = req_to_token[ext_req_rows.to(torch.int64).unsqueeze(1), ext_pos].to(
+            verify_out_cache_loc_2d.dtype
+        )
+        lookup_ext, lookup_hit = self._lookup.continuation(
+            rows=rows,
+            anchor_pos=prefix_lens,
+            block_tokens=draft_tokens,
+            num_blocks=num_blocks,
+        )
+        ext_hit = lookup_hit[ext_idx]
+        # Row k takes continuation tokens (k - 1) B .. k B - 1.
+        ext_cols = (ext_k - 1).unsqueeze(1) * block + self._block_pos_offsets
+        ext_tokens = lookup_ext[ext_idx.unsqueeze(1), ext_cols]
+        # Input ids must be real tokens; a miss's are never accepted (below).
+        ext_input = torch.where(
+            ext_hit.unsqueeze(1),
+            ext_tokens,
+            torch.full_like(ext_tokens, int(self._mask_token_id)),
+        )
+
+        verify_ids = torch.cat(
+            [draft_tokens.reshape(-1), ext_input.reshape(-1).to(draft_tokens.dtype)]
+        )
+        verify_positions = torch.cat(
+            [positions_2d.reshape(-1), ext_pos.reshape(-1).to(positions_2d.dtype)]
+        )
+        verify_loc = torch.cat(
+            [verify_out_cache_loc_2d.reshape(-1), ext_loc.reshape(-1)]
+        )
+        verify_rows = torch.cat([rows, ext_req_rows])
+        verify_seq_lens = torch.cat(
+            [prefix_lens, ext_start.to(prefix_lens.dtype)]
+        )
+
+        # Host bounds, as the plain step derives them, for the pseudo rows.
+        if batch.seq_lens_cpu is not None:
+            plan_lens_cpu = batch.seq_lens_cpu
+            verify_lens_cpu = batch.seq_lens_cpu + block
+            plan_lens_cpu = torch.cat(
+                [plan_lens_cpu, plan_lens_cpu[ext_idx_cpu] + ext_k_cpu * block]
+            )
+            verify_lens_cpu = torch.cat(
+                [verify_lens_cpu, verify_lens_cpu[ext_idx_cpu] + ext_k_cpu * block]
+            )
+        else:
+            # Reserved lengths cover two fully extended steps past the
+            # committed one.
+            plan_lens_cpu = draft_input.nxt_kv_lens_cpu
+            plan_lens_cpu = torch.cat([plan_lens_cpu, plan_lens_cpu[ext_idx_cpu]])
+            verify_lens_cpu = plan_lens_cpu
+
+        kv_loc_plan = self.target_worker.model_runner.kv_index_translator.plan(
+            req_pool_indices=verify_rows,
+            seq_lens=verify_seq_lens,
+            seq_lens_cpu=plan_lens_cpu,
+            write_virtual=verify_loc,
+            read_extent=block,
+        )
+        verify_input = DFlashVerifyInput(
+            draft_token=verify_ids,
+            positions=verify_positions,
+            draft_token_num=block,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            kv_loc_plan=kv_loc_plan,
+        )
+        batch.out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
+
+        # The verify batch: the requests, then one pseudo row per extension.
+        pseudo = copy.copy(batch)
+        pseudo.reqs = list(batch.reqs) + [batch.reqs[i] for i in ext_req_list]
+        pseudo.req_pool_indices = verify_rows
+        pseudo.seq_lens = verify_seq_lens
+        pseudo.seq_lens_cpu = verify_lens_cpu
+        pseudo.seq_lens_sum = int(verify_lens_cpu.sum())
+        pseudo.out_cache_loc = verify_loc
+        if batch.orig_seq_lens is not None and batch.orig_seq_lens.numel() == bs:
+            pseudo.orig_seq_lens = torch.cat(
+                [batch.orig_seq_lens, batch.orig_seq_lens[ext_idx]]
+            )
+        if batch.multimodal_inputs is not None:
+            pseudo.multimodal_inputs = list(batch.multimodal_inputs) + [
+                batch.multimodal_inputs[i] for i in ext_req_list
+            ]
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            pseudo, self.target_worker, defer_metadata_init=False
+        )
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=None if _is_npu else True,
+        )
+        logits_output = target_out.logits_output
+
+        logits = logits_output.next_token_logits
+        target_lp = self._target_logits_processor
+        if target_lp.is_deferred_shard(logits):
+            predict = target_lp.deferred_argmax(logits)
+        else:
+            predict = torch.argmax(logits, dim=-1)
+        logits_output.next_token_logits = None
+        predict = predict.view(-1).to(torch.int64)
+        target_predict = scatter_chain(
+            predict[: bs * block].view(bs, block),
+            ext_idx,
+            ext_k,
+            predict[bs * block : (bs + n) * block].view(n, block),
+            -1,
+            width,
+        )
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+        candidates = scatter_chain(
+            draft_tokens.to(torch.int64),
+            ext_idx,
+            ext_k,
+            torch.where(
+                ext_hit.unsqueeze(1), ext_tokens, torch.full_like(ext_tokens, -1)
+            ),
+            -1,
+            width,
+        )
+
+        accept_len = torch.empty((bs,), dtype=torch.int32, device=device)
+        commit_lens = torch.empty((bs,), dtype=torch.int32, device=device)
+        bonus = torch.empty((bs,), dtype=torch.int64, device=device)
+        out_tokens = torch.empty((bs, width), dtype=torch.int64, device=device)
+        new_seq_lens = torch.empty((bs,), dtype=torch.int64, device=device)
+        if self._use_triton_accept_bonus:
+            _compute_dflash_accept_bonus_triton_unchecked(
+                candidates=candidates,
+                target_top1=target_predict,
+                accept_lens_out=accept_len,
+                commit_lens_out=commit_lens,
+                bonus_ids_out=bonus,
+                out_tokens_out=out_tokens,
+                prefix_lens=prefix_lens,
+                new_seq_lens_out=new_seq_lens,
+            )
+        else:
+            accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                candidates=candidates, target_predict=target_predict
+            )
+            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+
+        # Draft KV for the committed tokens, on the [bs, width] chain.
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError(
+                "DFLASH verify requires target hidden states, but got None."
+            )
+        src = chain_row_index(bs, block, ext_idx, ext_k, width)
+        write_ids = self._draft_write_ids(kv_loc_plan)
+        cache_loc_2d = write_ids[src.view(-1)].view(bs, width)
+        chain_positions = prefix_lens.to(torch.int64).unsqueeze(1) + torch.arange(
+            width, device=device
+        ).unsqueeze(0)
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[src.view(-1)],
+            cache_loc=cache_loc_2d.reshape(-1),
+            cache_loc_2d=cache_loc_2d,
+            positions=chain_positions.reshape(-1),
+            commit_lens=commit_lens,
+        )
+        logits_output.hidden_states = None
+
+        spec_extend_hint = self._lookup.commit(
+            rows=rows,
+            prefix_lens=prefix_lens,
+            out_tokens=out_tokens,
+            commit_lens=commit_lens,
+            ext_rows=ext_rows_per_req,
+        )
+        next_draft_input = self._make_next_draft_input_decode(
+            bonus_tokens=bonus,
+            new_seq_lens=new_seq_lens,
+        )
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=out_tokens.reshape(-1),
+            accept_lens=commit_lens,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            next_draft_input=next_draft_input,
+            speculative_num_draft_tokens=width,
+            new_seq_lens=new_seq_lens,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+            spec_extend_hint=spec_extend_hint,
+        )
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2411,6 +2753,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+
+            if self._lookup is not None and self._lookup_supported():
+                self._lookup.record_extend(
+                    batch=batch,
+                    req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                    input_ids=batch.input_ids.to(device, non_blocking=True),
+                    positions=positions,
+                    extend_lens_dev=ctx_lens,
+                    num_extend_tokens=int(sum(batch.extend_lens)),
+                    sampled_ids=next_token_ids,
+                    seq_lens=new_seq_lens,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2816,6 +3170,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
         )
 
+        lookup_active = False
+        lookup_capacity = 0
+        if self._lookup is not None:
+            if self._lookup_applies(batch):
+                lookup_capacity = self._lookup_capacity(batch)
+            else:
+                self._lookup.note_skip("batch not eligible (non-greedy/logprob/grammar)")
+        if lookup_capacity > 0:
+            # Every step of a batch that could extend computes the hint for
+            # its next steps; only hinted requests extend this one.
+            self._lookup.scan(
+                rows=batch.req_pool_indices,
+                anchor_pos=prefix_lens,
+                block_tokens=draft_tokens,
+                max_anchor_pos=int(seq_lens_cpu.max()) + block_size,
+            )
+            lookup_active = True
+            ext_rows = self._lookup.choose_rows(batch.reqs, lookup_capacity)
+            self._lookup.note_step(
+                len(ext_rows[0]),
+                sum(1 for req in batch.reqs if req.spec_extend_hint),
+                bs,
+                sum(1 for k in ext_rows[1] if k >= 2),
+            )
+            if ext_rows[0]:
+                return self._forward_lookup_extended_verify(
+                    batch=batch,
+                    draft_input=draft_input,
+                    draft_tokens=draft_tokens,
+                    ext_rows=ext_rows,
+                    prefix_lens=prefix_lens,
+                    positions_2d=positions_2d,
+                    verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                    on_publish=on_publish,
+                )
+
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
@@ -2994,12 +3384,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
 
+        spec_extend_hint = None
+        if lookup_active:
+            spec_extend_hint = self._lookup.commit(
+                rows=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
+
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
         )
 
         return GenerationBatchResult(
+            spec_extend_hint=spec_extend_hint,
             logits_output=logits_output,
             next_token_ids=out_tokens.reshape(-1),
             accept_lens=commit_lens,

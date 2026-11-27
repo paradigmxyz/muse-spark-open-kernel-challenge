@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -378,6 +379,105 @@ class FlashAttentionBackend(AttentionBackend):
         # scheduler_metadata unset uses the existing per-layer metadata path.
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
+        )
+
+        # Hopper kernel for target-verify attention (8 tokens per request). It is
+        # deterministic run to run but its split plan depends on the batch, so
+        # batch-invariant (deterministic) inference keeps FA3.
+        self._verify_attn = None
+        if self._sm90_verify_kernel_applies(deterministic):
+            from sglang.kernels.ops.attention.verify_attention_sm90 import (
+                VerifyAttentionSM90,
+            )
+
+            self._verify_attn = VerifyAttentionSM90(
+                self.num_kv_heads,
+                min(model_runner.req_to_token_pool.size, 256),
+                self.device,
+            )
+
+    def _sm90_verify_kernel_applies(self, deterministic: bool) -> bool:
+        if not envs.SGLANG_FA3_SM90_VERIFY_ATTENTION.get():
+            return False
+        from sglang.kernels.ops.attention import verify_attention_sm90 as verify
+
+        return (
+            self.fa_impl_ver == 3
+            and not self.use_mla
+            and not deterministic
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == verify.Q_LEN
+            and verify.is_supported_device(self.device)
+            and verify.is_supported_layer(
+                self.num_attention_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.page_size,
+                self.kv_cache_dtype,
+            )
+        )
+
+    def _sm90_verify_attention(
+        self,
+        q,
+        key_cache,
+        value_cache,
+        page_table,
+        cache_seqlens,
+        layer,
+        forward_batch,
+        window_size,
+        causal,
+        out,
+    ) -> Optional[torch.Tensor]:
+        """Target-verify attention on the SM90 kernel, or None where FA3 must run."""
+        verify = self._verify_attn
+        batch_size = cache_seqlens.shape[0]
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or not causal
+            or layer.is_cross_attention
+            or self.forward_metadata.swa_spec_metadata is not None
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None) is not None
+            or q.dtype != torch.float8_e4m3fn
+            or layer.tp_k_head_num != verify.num_kv_heads
+            or layer.tp_q_head_num != 8 * layer.tp_k_head_num
+            or layer.head_dim != 64
+            or layer.logit_cap
+            or batch_size > verify.max_batch_size
+            or q.shape[0] != batch_size * 8
+            or window_size[1] not in (0, -1)
+        ):
+            return None
+        # Cache slots must sit at one stride: [pages, page_size, heads, dim] with
+        # contiguous heads and dims inside a slot.
+        rows = []
+        for cache in (key_cache, value_cache):
+            stride = cache.stride()
+            if (
+                stride[3] != 1
+                or stride[2] != layer.head_dim
+                or stride[0] != self.page_size * stride[1]
+            ):
+                return None
+            rows.append(
+                cache.as_strided(
+                    (cache.shape[0] * self.page_size, cache.shape[2] * cache.shape[3]),
+                    (stride[1], 1),
+                )
+            )
+        if rows[0].stride(0) != rows[1].stride(0):
+            return None
+        return verify(
+            q.view(-1, layer.tp_q_head_num, layer.head_dim),
+            rows[0],
+            rows[1],
+            page_table,
+            cache_seqlens,
+            page_size=self.page_size,
+            window_left=window_size[0],
+            softmax_scale=layer.scaling,
+            out=out,
         )
 
     def _maybe_init_local_attn_builder(
@@ -1423,12 +1523,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_q_to_kv_cache_dtype(layer, is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1533,27 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_q_to_kv_cache_dtype(self, layer, is_prefill: bool) -> bool:
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, allow_fp8=False):
+        # The fused writer also emits FP8 q, so FP8 needs a backend that takes
+        # q in the cache dtype for every forward mode (is_prefill=True is the
+        # strictest case).
+        fp8 = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_q_to_kv_cache_dtype(layer, is_prefill=True)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1469,7 +1582,11 @@ class FlashAttentionBackend(AttentionBackend):
             (layer.tp_v_head_num, layer.v_head_dim),
         )
         for buffer, shape in zip(buffers, shapes):
-            if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
+            if (
+                buffer.shape[1:] != shape
+                or buffer.stride()[-2:] != (shape[-1], 1)
+                or buffer.dtype != self.kv_cache_dtype
+            ):
                 return None
         return (*buffers, locations)
 
@@ -1786,25 +1903,42 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                result = None
+                if self._verify_attn is not None and not (
+                    kwargs or return_lse or use_local_attn or use_cascade_attn
+                ):
+                    result = self._sm90_verify_attention(
+                        q.contiguous(),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        layer,
+                        forward_batch,
+                        window_size,
+                        causal,
+                        _fa_out,
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2429,6 +2563,9 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        if self._verify_attn is not None:
+            # Build the kernel and its launch geometry before graph capture.
+            self._verify_attn.prepare()
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
 
         # This is being used by normal decode and draft decode when topk == 1

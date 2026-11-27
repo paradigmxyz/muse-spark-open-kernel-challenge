@@ -2456,6 +2456,26 @@ class MessageProcessingResult:
     uses_response_template: bool = False
 
 
+def _get_message_processing_prompt(self: MessageProcessingResult) -> str:
+    prompt = self.__dict__["_prompt"]
+    if callable(prompt):
+        prompt = self.__dict__["_prompt"] = prompt()
+    return prompt
+
+
+def _set_message_processing_prompt(
+    self: MessageProcessingResult, prompt: Union[str, Callable[[], str]]
+) -> None:
+    self.__dict__["_prompt"] = prompt
+
+
+# ``prompt`` may be given as a callable that builds it: decoding a long prompt
+# is costly, and callers that send the prompt ids never read the text.
+MessageProcessingResult.prompt = property(
+    _get_message_processing_prompt, _set_message_processing_prompt
+)
+
+
 class ToolCallProcessingResult(NamedTuple):
     """Result of processing tool calls in a response."""
 

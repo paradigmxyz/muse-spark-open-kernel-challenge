@@ -218,6 +218,13 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 cfg.speculative_algorithm,
             )
 
+    if cfg.speculative_dflash_lookup_extend and cfg.speculative_algorithm != "DFLASH":
+        logger.warning(
+            "--speculative-dflash-lookup-extend has no effect with "
+            "speculative_algorithm=%s (DFLASH only).",
+            cfg.speculative_algorithm,
+        )
+
     if cfg.speculative_draft_sink_size is not None:
         sink_size = int(cfg.speculative_draft_sink_size)
         if sink_size < 0:
@@ -431,6 +438,21 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "--speculative-draft-window-size must be >= "
                 "--speculative-num-draft-tokens (block_size). "
                 f"window_size={cfg.speculative_draft_window_size}, block_size={draft_tokens}."
+            )
+
+    if cfg.speculative_dflash_lookup_extend:
+        draft_tokens = int(cfg.speculative_num_draft_tokens)
+        if cfg.speculative_dflash_lookup_min_match < draft_tokens:
+            raise ValueError(
+                "--speculative-dflash-lookup-min-match must be >= "
+                "--speculative-num-draft-tokens (block_size) so the match covers "
+                f"the drafted block; got {cfg.speculative_dflash_lookup_min_match} "
+                f"< {draft_tokens}."
+            )
+        if cfg.speculative_dflash_lookup_max_blocks < 1:
+            raise ValueError(
+                "--speculative-dflash-lookup-max-blocks must be >= 1; got "
+                f"{cfg.speculative_dflash_lookup_max_blocks}."
             )
 
     _resolve_dflash_draft_attention_backend(server_args)

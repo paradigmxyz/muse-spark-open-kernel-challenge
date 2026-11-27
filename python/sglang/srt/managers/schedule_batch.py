@@ -1105,6 +1105,11 @@ class Req(ReqDllmMixin):
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
         self.dllm_initialized: bool = False
+        # DFlash lookup extension (--speculative-dflash-lookup-extend): how many
+        # extension blocks the last processed verify suggests for the next, and the
+        # req_to_token row whose token-table row holds this request's prefix.
+        self.spec_extend_hint: int = 0
+        self.spec_lookup_table_row: Optional[int] = None
 
         self.session = session
         # media added by this turn, excluding the session's borrowed history

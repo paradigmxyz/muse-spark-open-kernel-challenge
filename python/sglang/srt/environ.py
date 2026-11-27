@@ -1183,6 +1183,18 @@ class Envs:
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
+    # NVFP4 Marlin MoE on Hopper: after loading, re-pack the expert weights in
+    # place for the nvfp4_hopper_moe kernels (decode-friendly layout).
+    SGLANG_MOE_NVFP4_HOPPER_LAYOUT = EnvBool(True)
+    # Re-packed layers from 33 tokens (wgmma engine): below this many expected
+    # rows per expert (tokens * top_k / global experts), sum the even and the
+    # odd k16 steps in two FP32 chains (closer to Marlin; 32-token chunks); at or
+    # above it, one chain over K with 64-token chunks (faster for large
+    # batches). 0: always two chains; 1: always one.
+    SGLANG_MOE_NVFP4_HOPPER_SINGLE_CHAIN_MIN_ROWS_PER_EXPERT = EnvInt(16)
+    # Large EP prefills: lend up to MAX_MOVES experts per layer (layers/moe/expert_share.py).
+    SGLANG_MOE_EXPERT_SHARE = EnvBool(True)
+    SGLANG_MOE_EXPERT_SHARE_MAX_MOVES = EnvInt(4)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
@@ -1494,6 +1506,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 backend on Hopper: run 8-token target-verify attention on the dedicated
+    # SM90 kernel (sglang/kernels/ops/attention/verify_attention_sm90.py).
+    SGLANG_FA3_SM90_VERIFY_ATTENTION = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1575,11 +1590,12 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
-    # Which speculative decisions rank 0 broadcasts to its TP group; narrowing
-    # it under live traffic isolates where ranks actually diverge. Comma
+    # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # The default syncs only the startup memory probes: ranks compute every per-step
+    # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
+    SGLANG_SPEC_TP_SYNC = EnvStr("init")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -1676,6 +1692,12 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Cache the ids of the text between added tokens of long prompts, so a
+    # conversation that resends its history encodes only what changed.
+    SGLANG_PROMPT_SEGMENT_CACHE = EnvBool(True)
+    # Per tokenizer, in 8-byte units: one per cached token id plus one per 8
+    # characters of cached text (4M: about 32 MB plus the text's own overhead).
+    SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS = EnvInt(1 << 22)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2048,17 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Split the replicated pooler/unpooler by tokens across TP ranks (then
+    # all-gather) when a forward has at least this many tokens and the
+    # projection's input width is at least MIN_K: each gathered output element
+    # then carries at least MIN_K multiply-adds, about the break-even of an
+    # NVLink all-gather against a compute-bound BF16 GEMM.
+    SGLANG_MUSE_SPARK_TOKEN_SLICE_MIN_TOKENS = EnvInt(8192)
+    SGLANG_MUSE_SPARK_TOKEN_SLICE_MIN_K = EnvInt(4096)
+    # Reduce prefill attention/MoE outputs in place with multimem (not NCCL).
+    SGLANG_MUSE_SPARK_PREFILL_MULTIMEM_AR = EnvBool(True)
+    # Token-sliced residual stream in large prefills (needs the above).
+    SGLANG_MUSE_SPARK_PREFILL_TOKEN_SLICE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

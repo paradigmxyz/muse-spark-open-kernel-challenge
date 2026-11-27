@@ -88,6 +88,18 @@ def _expect_seq(v: Any, expected: str) -> List[Any]:
     raise _invalid_type(v, expected=expected)
 
 
+def _expect_int_list(v: Any, expected: str) -> List[int]:
+    seq = _expect_seq(v, expected="a sequence")
+    # A long token-id list is checked at C speed when every element is a plain
+    # int, which is what the element check below would return unchanged.
+    if set(map(type, seq)) <= _PLAIN_INT:
+        return list(seq)
+    return [_expect_int(e, expected=expected) for e in seq]
+
+
+_PLAIN_INT = frozenset((int,))
+
+
 def _expect_map(v: Any, expected: str) -> Dict[str, Any]:
     if isinstance(v, dict):
         return v
@@ -936,7 +948,7 @@ KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
 
 
 def decode_TokenIds(value: Any) -> TokenIds:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_list(value, expected="i64")
 
 
 def encode_TokenIds(v: TokenIds) -> List[Any]:
@@ -1019,7 +1031,7 @@ def encode_Int64OrList(v: Int64OrList) -> Any:
 
 
 def decode_Int64List(value: Any) -> Int64List:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_list(value, expected="i64")
 
 
 def encode_Int64List(v: Int64List) -> List[Any]:
@@ -1144,7 +1156,7 @@ def encode_Matched(v: Matched) -> Any:
 
 
 def decode_MatchedTokens(value: Any) -> MatchedTokens:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_list(value, expected="i64")
 
 
 def encode_MatchedTokens(v: MatchedTokens) -> List[Any]:

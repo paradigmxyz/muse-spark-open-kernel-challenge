@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
 import time
@@ -17,6 +18,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Union,
 )
 
 from sglang.srt.runtime_context import get_model, get_serving
@@ -2235,10 +2237,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 decoded_prompt = None
 
             if is_multimodal:
+                # Read only when the prompt goes out as text (media to expand).
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+                    else functools.partial(
+                        self.tokenizer_manager.tokenizer.decode, list(prompt_ids)
+                    )
                 )
 
         stop = request.stop
@@ -2265,7 +2270,10 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> tuple[List[int], Union[str, Callable[[], str], None]]:
+        """Render and encode the chat; with ``use_cache``, also the decoded
+        prompt: the cached text, or a callable that decodes it on first use (a
+        text-only prompt that is sent as ids never needs it)."""
         cache_key = None
         if use_cache:
             try:
@@ -2292,6 +2300,8 @@ class OpenAIServingChat(OpenAIServingBase):
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
                 prompt_ids, decoded_prompt = cached
+                if decoded_prompt is None:
+                    decoded_prompt = self._decode_prompt_on_demand(cache_key, prompt_ids)
                 return list(prompt_ids), decoded_prompt
 
         if self._prompt_text_round_trip_is_lossy:
@@ -2331,18 +2341,29 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids = parallel_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
-
+        decoded_prompt = None
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            cached_ids = tuple(prompt_ids)
+            self._chat_template_cache[cache_key] = (cached_ids, None)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
+            decoded_prompt = self._decode_prompt_on_demand(cache_key, cached_ids)
 
         return prompt_ids, decoded_prompt
+
+    def _decode_prompt_on_demand(
+        self, cache_key: bytes, prompt_ids: tuple[int, ...]
+    ) -> Callable[[], str]:
+        """Decode ``prompt_ids`` when called and keep the text in the cache."""
+
+        def decode() -> str:
+            text = self.tokenizer_manager.tokenizer.decode(list(prompt_ids))
+            entry = self._chat_template_cache.get(cache_key)
+            if entry is not None and entry[0] is prompt_ids:
+                self._chat_template_cache[cache_key] = (prompt_ids, text)
+            return text
+
+        return decode
 
     def _apply_conversation_template(
         self,

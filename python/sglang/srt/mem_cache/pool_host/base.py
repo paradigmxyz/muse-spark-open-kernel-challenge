@@ -28,6 +28,21 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Staged write-back moves at most one staging buffer per pass. For small pages
+# (e.g. page_size 1), 64 pages is a few hundred KB, so a long prefill takes
+# hundreds of passes; stage up to this many bytes per pass instead.
+_WRITE_BACK_STAGING_BYTES = 16 << 20
+
+
+def write_back_staging_page_chunk(page_bytes: int) -> int:
+    """Pages per staged write-back pass for pages of ``page_bytes`` (all layers).
+
+    Never fewer than ``_WRITE_BACK_STAGING_PAGE_CHUNK``; small pages get more,
+    up to ``_WRITE_BACK_STAGING_BYTES`` per pass.
+    """
+    return max(
+        _WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_BYTES // max(page_bytes, 1)
+    )
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

@@ -37,9 +37,9 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
-    _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
     host_memory_budget_bytes,
+    write_back_staging_page_chunk,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -93,12 +93,25 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def mha_write_back_staging_page_chunk(
+    buffer_info: MHABufferInfo, *, layer_num: int, page_size: int
+) -> int:
+    page_bytes = (
+        page_size
+        * layer_num
+        * buffer_info.head_num
+        * (buffer_info.head_dim + buffer_info.v_head_dim)
+        * buffer_info.dtype.itemsize
+    )
+    return write_back_staging_page_chunk(page_bytes)
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +124,12 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    page_chunk = mha_write_back_staging_page_chunk(
+        buffer_info, layer_num=layer_num, page_size=page_size
+    )
+    if page_capacity is not None:
+        page_chunk = min(page_chunk, page_capacity)
+    token_capacity = page_chunk * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +390,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            mha_write_back_staging_page_chunk(
+                buffer_info, layer_num=self.layer_num, page_size=self.page_size
+            ),
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
