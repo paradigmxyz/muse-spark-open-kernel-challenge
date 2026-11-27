@@ -12,6 +12,7 @@ pre-norm input/output are rounded when ``pre_norm_bf16`` is set.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -36,6 +37,8 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+_SM90_CLUSTER_NORM = os.environ.get("SGLANG_MUSE_SM90_CLUSTER_NORM", "1").lower() not in ("0", "false", "no")
+_SM90_CLUSTER_MAX_M = 32
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -184,12 +187,17 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        supports_clusters = major >= 10
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16
             else 1
         )
+        if major == 9 and not pre_norm_bf16 and _SM90_CLUSTER_NORM and m <= _SM90_CLUSTER_MAX_M:
+            cluster_size = 8
+            while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+                cluster_size //= 2
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

@@ -195,6 +195,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self.fast_moe = None
+        self.prefill_moe = None
+        self._prefill_moe_min_tokens = 1 << 30
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -517,6 +520,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    @torch.no_grad()
+    def build_fast_moe(self) -> bool:
+        """Repack the loaded NVFP4 experts for the SM90 fast MoE kernel.
+
+        Runs before the Marlin repack, from the registered (native) parameters. Returns
+        False (and changes nothing) when the kernel does not apply to this layer.
+        """
+        if not self.use_marlin:
+            return False
+        from sglang.srt.layers.moe import muse_fast_nvfp4_moe
+        fast = muse_fast_nvfp4_moe.build_from_layer(self)
+        if fast is None:
+            return False
+        self.fast_moe = fast
+        self._fast_moe_post_norm = getattr(self, "post_expert_norm", None)
+        from sglang.srt.layers.moe import muse_prefill_nvfp4_moe
+        self.prefill_moe = muse_prefill_nvfp4_moe.build_for(fast)
+        self._prefill_moe_min_tokens = muse_prefill_nvfp4_moe.min_tokens()
+        return True
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +560,20 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.fast_moe is not None:
+            if post_expert_norm is self._fast_moe_post_norm or not hasattr(
+                self, "w13_weight"
+            ):
+                if (
+                    self.prefill_moe is not None
+                    and hidden_states.shape[0] >= self._prefill_moe_min_tokens
+                ):
+                    return self.prefill_moe(
+                        hidden_states, topk_scores, topk_ids, post_expert_norm
+                    )
+                return self.fast_moe(
+                    hidden_states, topk_scores, topk_ids, post_expert_norm
+                )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

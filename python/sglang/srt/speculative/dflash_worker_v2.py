@@ -92,6 +92,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.dflash_lookup import DFlashLookup, lookup_enabled
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -614,6 +615,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._lookup_on = supports_gpu_triton and lookup_enabled()
+        self._lookup: Optional[DFlashLookup] = None
+    def _get_lookup(self) -> Optional[DFlashLookup]:
+        if not self._lookup_on:
+            return None
+        if self._lookup is None:
+            try:
+                self._lookup = DFlashLookup(
+                    self.model_runner.req_to_token_pool.req_to_token,
+                    int(self.block_size),
+                    self.device,
+                )
+            except Exception as e:
+                self._lookup_on = False
+                logger.warning("DFLASH lookup splice disabled: %s", e)
+        return self._lookup
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2415,6 +2432,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            lookup = self._get_lookup()
+            if lookup is not None:
+                lookup.record_prefill(batch.reqs)
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2811,6 +2831,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        lookup = self._get_lookup()
+        if (
+            lookup is not None
+            and self._selector_sample is None
+            and not batch.has_grammar
+        ):
+            lookup.splice(draft_tokens, batch.req_pool_indices, prefix_lens)
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2935,6 +2962,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
         )
 
+        if lookup is not None:
+            lookup.record_commit(
+                batch.req_pool_indices, prefix_lens, draft_tokens, out_tokens, commit_lens
+            )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=logits_output.next_token_logits,

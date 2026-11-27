@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import cast
 
 import torch
@@ -125,6 +126,29 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        build_fast = getattr(layer, "build_fast_moe", None)
+        if (
+            build_fast is not None
+            and os.environ.get("SGLANG_MUSE_FAST_MOE_LOAD_EMPTY_CACHE", "1") != "0"
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            torch.cuda.empty_cache()
+        if build_fast is not None and build_fast():
+            from sglang.srt.layers.moe.muse_fast_nvfp4_moe import env_keep_marlin
+            if not env_keep_marlin():
+                for _, native in self._MARLIN_PARAM_ALIASES:
+                    if native in layer._parameters:
+                        del layer._parameters[native]
+                    elif hasattr(layer, native):
+                        delattr(layer, native)
+                if (
+                    os.environ.get("SGLANG_MUSE_FAST_MOE_LOAD_EMPTY_CACHE", "1") != "0"
+                    and torch.cuda.is_available()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    torch.cuda.empty_cache()
+                return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
