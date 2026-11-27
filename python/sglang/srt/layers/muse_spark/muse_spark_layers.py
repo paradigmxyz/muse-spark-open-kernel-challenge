@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.muse_spark_rms_norm_exact import (
+    rms_norm_exact,
+    rms_norm_exact_supported,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -63,12 +67,14 @@ class MuseSpark1xRMSNorm(nn.Module):
         post_norm_gain_center_type: str = "one",
         output_norm_gain_center_type: str = "zero",
         residual_id: Optional[int] = None,
+        exact_cuda_kernel: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.eps = eps
         self.has_weight = has_weight
         self.zero_centered_gamma = zero_centered_gamma
+        self.exact_cuda_kernel = exact_cuda_kernel
         self.weight = nn.Parameter(torch.empty(hidden_size)) if has_weight else None
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
@@ -114,6 +120,10 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if self.exact_cuda_kernel and rms_norm_exact_supported(
+            x, weight, self.hidden_size
+        ):
+            return rms_norm_exact(x, weight, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

@@ -552,5 +552,10 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "enable_muse_spark_trackb_moe",
+    "enable_muse_spark_router_hoist",
+    "enable_muse_spark_fa3_decode_fusion",
+    "enable_muse_spark_dflash_fusion",
+    "enable_muse_spark_hopper_decode_shard",
 )
 # fmt: on

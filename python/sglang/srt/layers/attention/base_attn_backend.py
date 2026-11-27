@@ -96,6 +96,13 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def get_fused_qk_norm_kv_store(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """FP8 K/V buffers and write slots for the Muse Spark fused QK-norm, RoPE and
+        KV store, or None to keep the separate cache write."""
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

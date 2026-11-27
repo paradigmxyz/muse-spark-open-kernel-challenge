@@ -12,6 +12,9 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    hopper_decode_shard_enabled,
+)
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     norm_residual_launch_config,
 )
@@ -78,11 +81,13 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    use_clusters = _supports_clusters()
+    # SM90 runs the one-CTA row kernel only: it matches the unfused norm bit for bit.
+    if not use_clusters and not hopper_decode_shard_enabled():
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
+            hidden_size=hidden_size, num_tokens=num_tokens, use_clusters=use_clusters
         )
     except RuntimeError:
         return False
@@ -106,7 +111,11 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = norm_residual_launch_config(
+        hidden_size=hidden_size,
+        num_tokens=num_tokens,
+        use_clusters=_supports_clusters(),
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

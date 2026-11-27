@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -47,7 +48,10 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+    ragged_verify_compact_enabled,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -65,6 +69,9 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -112,6 +119,9 @@ class FlashAttentionMetadata:
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
     rel_bias_prep_cache: Optional[dict] = None
+    # FA3 scheduler metadata built by the first layer of each kind in a captured step and reused
+    # by the rest. Armed by init_forward_metadata_out_graph at capture; None means stock.
+    sched_meta_cache: Optional[dict] = None
 
     # Encoder metadata
     # Cumulative sequence lengths for encoder key
@@ -149,6 +159,9 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+
+    # Class default keeps backends built with __new__ (test stubs) on the stock path.
+    _sched_hoist: bool = False
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -379,6 +392,18 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._sched_hoist = (
+            get_exec().kernel.enable_muse_spark_fa3_decode_fusion
+            and device_capability[0] == 9
+            and self.fa_impl_ver == 3
+            and self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and not self._decode_uses_static_max_seqlen_k
+            and self.topk <= 1
+        )
+        if self._sched_hoist:
+            logger.info("FA3 scheduler metadata shared per step in decode/verify graphs")
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -405,6 +430,65 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _hoisted_scheduler_metadata(
+        self,
+        layer,
+        metadata,
+        q,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q,
+        window_size,
+        causal,
+        num_splits,
+    ):
+        """The step's shared scheduler metadata, or None to keep the in-call prepare.
+
+        Built from the call's own arguments (max_seqlen_k = page table width), inside the graph."""
+        cache = metadata.sched_meta_cache
+        if cache is None:
+            return None
+        key = (
+            window_size,
+            causal,
+            num_splits,
+            max_seqlen_q,
+            page_table.data_ptr(),
+            page_table.shape[1],
+            cache_seqlens.data_ptr(),
+            cache_seqlens.shape[0],
+            cu_seqlens_q.data_ptr(),
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.head_dim,
+            layer.v_head_dim,
+            layer.logit_cap > 0,
+            q.dtype,
+            torch.cuda.is_current_stream_capturing(),
+        )
+        sched_meta = cache.get(key)
+        if sched_meta is None:
+            sched_meta = self._get_scheduler_metadata(
+                batch_size=cache_seqlens.shape[0],
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=page_table.shape[1] * self.page_size,
+                num_heads=layer.tp_q_head_num,
+                num_heads_k=layer.tp_k_head_num,
+                headdim=layer.head_dim,
+                headdim_v=layer.v_head_dim,
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=q.dtype,
+                cu_seqlens_q=cu_seqlens_q,
+                page_size=self.page_size,
+                causal=causal,
+                window_size=window_size,
+                has_softcap=layer.logit_cap > 0,
+                num_splits=num_splits,
+            )
+            cache[key] = sched_meta
+        return sched_meta
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -575,6 +659,11 @@ class FlashAttentionBackend(AttentionBackend):
             self._init_full_cg_prefill_metadata(forward_batch, in_capture)
         else:
             self._init_full_cg_decode_metadata(forward_batch, in_capture)
+            if self._sched_hoist:
+                # Only a captured step may share a build; replay prep disarms the
+                # persistent metadata so an eager forward on it never reads a stale one.
+                armed = in_capture and not ragged_verify_compact_enabled()
+                self.forward_metadata.sched_meta_cache = {} if armed else None
 
     def _get_swa_write_locations(self, forward_batch: ForwardBatch):
         """This step's sliding-window write ids: the plan's, sliced per
@@ -1438,9 +1527,28 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_qk_norm_kv_store(self, layer, forward_batch):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.fa_impl_ver != 3
+            or self.kv_cache_is_mxfp8
+            or self.topk > 1
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.head_dim > 256
+        ):
+            return None
+        return self._fused_kv_write_buffers(
+            layer=layer, forward_batch=forward_batch, kv_dtype=torch.float8_e4m3fn
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        return self._fused_kv_write_buffers(
+            layer=layer, forward_batch=forward_batch, kv_dtype=torch.bfloat16
+        )
+
+    def _fused_kv_write_buffers(self, layer, forward_batch, kv_dtype):
+        if (
+            self.kv_cache_dtype != kv_dtype
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1472,6 +1580,20 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def _q_for_fa(self, q: torch.Tensor, layer) -> torch.Tensor:
+        # FA3 takes a row-strided q (unit last stride, 16 B aligned rows), so a layer
+        # that opts in skips the copy of a fused-qkv split view.
+        if (
+            layer.fa_strided_q
+            and self.fa_impl_ver == 3
+            and q.dim() == 2
+            and q.stride(1) == 1
+            and q.stride(0) % 8 == 0
+            and q.data_ptr() % 16 == 0
+        ):
+            return q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        return q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
 
     def forward_extend(
         self,
@@ -1770,7 +1892,7 @@ class FlashAttentionBackend(AttentionBackend):
                         metadata.fa_skip_cu_seqlens_q = cu_seqlens_q
                         metadata.fa_skip_max_seqlen_q = max_seqlen_q
                 result = self.flash_attn_varlen_func(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=self._q_for_fa(q, layer),
                     k=k.view(-1, layer.tp_k_head_num, layer.head_dim),
                     v=v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
                     cu_seqlens_q=metadata.fa_skip_cu_seqlens_q,
@@ -1786,8 +1908,29 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_fa = self._q_for_fa(q, layer)
+                sched_meta = None
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and kwargs.keys() <= {"k_descale", "v_descale"}
+                ):
+                    sched_meta = self._hoisted_scheduler_metadata(
+                        layer=layer,
+                        metadata=metadata,
+                        q=q_fa,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        window_size=window_size,
+                        causal=causal,
+                        num_splits=self.num_splits,
+                    )
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_fa,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1803,6 +1946,7 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
 
@@ -2280,6 +2424,28 @@ class FlashAttentionBackend(AttentionBackend):
                     and not pa_swa_active
                 ):
                     sched_meta = metadata.scheduler_metadata
+                decode_splits = (
+                    self.decode_num_splits
+                    if not is_swa_layer and not use_cascade_attn and not pa_swa_active
+                    else self.num_splits
+                )
+                if (
+                    sched_meta is None
+                    and not use_cascade_attn
+                    and kwargs.keys() <= {"k_descale", "v_descale"}
+                ):
+                    sched_meta = self._hoisted_scheduler_metadata(
+                        layer=layer,
+                        metadata=metadata,
+                        q=q_reshaped,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=metadata.cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        window_size=window_size,
+                        causal=causal,
+                        num_splits=decode_splits,
+                    )
                 if self._decode_uses_static_max_seqlen_k:
                     kwargs["max_seqlen_k"] = metadata.max_seq_len_k
                 result = flash_attn_with_kvcache(
@@ -2295,13 +2461,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=(
-                        self.decode_num_splits
-                        if not is_swa_layer
-                        and not use_cascade_attn
-                        and not pa_swa_active
-                        else self.num_splits
-                    ),
+                    num_splits=decode_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     scheduler_metadata=sched_meta,

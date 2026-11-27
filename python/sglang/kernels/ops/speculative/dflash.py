@@ -399,3 +399,94 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _grouped_conv2_kernel(
+    x_ptr,
+    base_ptr,
+    delta_ptr,
+    out_ptr,
+    delta_row_stride,
+    block_mask,
+    HIDDEN: tl.constexpr,
+    GROUP: tl.constexpr,
+    XBLOCK: tl.constexpr,
+):
+    # Same fp32 arithmetic order as the inductor kernel of `_grouped_conv`, with the
+    # block-boundary mask folded in and the dead padded copy of x dropped.
+    groups: tl.constexpr = HIDDEN // GROUP
+    idx = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+    row = idx // HIDDEN
+    col = idx % HIDDEN
+    grp = (idx // GROUP) % groups
+    b0 = tl.load(base_ptr + col).to(tl.float32)
+    d0 = tl.load(delta_ptr + (grp + delta_row_stride * row)).to(tl.float32)
+    b1 = tl.load(base_ptr + (HIDDEN + col)).to(tl.float32)
+    d1 = tl.load(delta_ptr + (groups + grp + delta_row_stride * row)).to(tl.float32)
+    xv = tl.load(x_ptr + idx).to(tl.float32)
+    keep = (row >= 1) & ((row & block_mask) >= 1)
+    prev = tl.load(x_ptr + (idx - HIDDEN), keep, other=0.0).to(tl.float32)
+    shifted = tl.where(keep, prev, 0.0)
+    tl.store(out_ptr + idx, (b0 + d0) * xv + (b1 + d1) * shifted)
+
+
+def grouped_conv2_triton(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    group_size: int,
+    xblock: int = 1024,
+    num_warps: int = 4,
+) -> torch.Tensor:
+    """Fused 2-tap grouped conv for `DFlashGroupedConv`; callers check `grouped_conv2_supported`."""
+    out = torch.empty_like(hidden_states)
+    _grouped_conv2_kernel[(hidden_states.numel() // xblock,)](
+        hidden_states,
+        base,
+        delta,
+        out,
+        delta.stride(0),
+        block_size - 1,
+        HIDDEN=hidden_states.shape[-1],
+        GROUP=group_size,
+        XBLOCK=xblock,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def grouped_conv2_supported(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    group_size: int,
+    taps: int,
+    xblock: int = 1024,
+) -> bool:
+    if taps != 2 or block_size < 1 or block_size & (block_size - 1):
+        return False
+    if hidden_states.dim() != 2 or not hidden_states.is_cuda:
+        return False
+    if not hidden_states.numel():
+        return False
+    hidden = hidden_states.shape[1]
+    if hidden % group_size or hidden_states.numel() % xblock:
+        return False
+    if hidden_states.numel() >= 2**31:
+        return False
+    groups = hidden // group_size
+    return (
+        hidden_states.dtype == torch.bfloat16
+        and base.dtype == torch.bfloat16
+        and delta.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and base.is_contiguous()
+        and tuple(base.shape) == (taps, hidden)
+        and tuple(delta.shape[1:]) == (taps, groups)
+        and delta.shape[0] == hidden_states.shape[0]
+        and delta.stride(1) == groups
+        and delta.stride(2) == 1
+    )
