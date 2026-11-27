@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,7 +127,41 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_grouped(self, layer) -> bool:
+        """Build the grouped wgmma experts from the native tensors; False keeps Marlin."""
+        from sglang.srt.layers.muse_spark.muse_spark_grouped_moe import LOCAL_EXPERTS, TOP_K, GroupedExpertWeights
+
+        if layer.num_local_experts != LOCAL_EXPERTS or layer.top_k != TOP_K:
+            return False
+        try:
+            # One global scale per expert from the gate column, exactly as Marlin collapses it.
+            layer.grouped_experts = GroupedExpertWeights(
+                w13=layer.gate_up_proj.data,
+                w13_sf=layer.gate_up_proj_weight_scale.data,
+                w13_gs=layer.gate_up_proj_weight_scale_2.data[:, 0],
+                w2=layer.down_proj.data,
+                w2_sf=layer.down_proj_weight_scale.data,
+                w2_gs=layer.down_proj_weight_scale_2.data,
+            )
+        except Exception:
+            logger.exception("Muse grouped experts unavailable; using Marlin")
+            layer.grouped_experts = None
+            return False
+        device = layer.gate_up_proj.device
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+        # Empty stand-in: set_post_expert_norm reads gate_up_proj.device.
+        layer.gate_up_proj = torch.nn.Parameter(
+            torch.empty(0, dtype=torch.uint8, device=device), requires_grad=False
+        )
+        # The KV pool is sized from free memory after load; return the repack's temporaries.
+        torch.cuda.empty_cache()
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if self._process_weights_for_grouped(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

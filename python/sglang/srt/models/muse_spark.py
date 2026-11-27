@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -251,6 +252,24 @@ class MuseSpark1xRouter(nn.Module):
         return F.linear(hidden_states, self.weight)
 
 
+@functools.lru_cache(maxsize=None)
+def _verify_attention_available() -> bool:
+    """Whether this process can run the fused target-verify attention kernel."""
+    # The kernel is built for sm_90a only.
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 9:
+        return False
+    try:
+        from sglang.srt.layers.muse_spark.muse_spark_verify_attention import (
+            load_verify_attention,
+        )
+
+        load_verify_attention()
+    except Exception:
+        logger.exception("Muse fused verify attention unavailable; using FA3")
+        return False
+    return True
+
+
 class MuseSpark1xAttention(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
@@ -366,6 +385,116 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # Keys a query sees, itself included; 0 attends to the whole context.
+        self._verify_window = 0 if sliding_window is None else sliding_window + 1
+        self._verify_rope_theta = (
+            float(config.layer_rope_theta[layer_idx]) if self.use_rope else 0.0
+        )
+        self._verify_attention_ready = (
+            self.use_qk_norm
+            and self.use_o_norm
+            and self.use_o_gate
+            and _verify_attention_available()
+        )
+
+    def _fused_verify_attention(
+        self, qkv: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """QK-norm, RoPE, the cache write, attention and the gated norm in one kernel.
+
+        Returns None wherever the FA3 path's inputs are not the plain paged E4M3
+        cache with fixed-width verify blocks that the kernel reads.
+        """
+        if not (
+            self._verify_attention_ready
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            return None
+        backend = get_attn_backend()
+        layer = self.attn
+        if not (
+            type(backend) is FlashAttentionBackend
+            and backend.fa_impl_ver == 3
+            and not backend.use_mla
+            and not backend.is_draft_runner
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and not backend.kv_cache_is_mxfp8
+            and backend.topk <= 1
+            and backend.local_attn_builder is None
+            and not backend.is_prefill_aware_swa
+            and not backend.fa_skip_kv_cache
+            and not backend.kv_index_translator.is_translating
+            and backend._kv_shard_pool is None
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and layer.logit_cap == 0
+            and not layer.is_cross_attention
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        from sglang.srt.layers.muse_spark.muse_spark_verify_attention import (
+            fused_verify_attention,
+            verify_attention_supported,
+        )
+
+        metadata = backend.forward_metadata
+        q_len = metadata.max_seq_len_q
+        cache_seqlens = metadata.cache_seqlens_int32
+        is_swa_layer = self._verify_window > 0
+        uses_swa_pool = is_swa_layer and backend.use_sliding_window_kv_pool
+        page_table = metadata.swa_page_table if uses_swa_pool else metadata.page_table
+        cache_loc = (
+            metadata.swa_out_cache_loc if uses_swa_pool else forward_batch.out_cache_loc
+        )
+        if (
+            page_table is None
+            or cache_loc is None
+            or cache_seqlens is None
+            or (is_swa_layer and metadata.swa_spec_metadata is not None)
+            or not verify_attention_supported(
+                q_len=q_len,
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                page_size=backend.page_size,
+                eps=self.norm_eps,
+            )
+        ):
+            return None
+        num_tokens = cache_seqlens.shape[0] * q_len
+        k_cache, v_cache = backend.get_paged_mha_kv_cache(layer)
+        if not (
+            qkv.shape[0] == num_tokens
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and cache_loc.shape[0] == num_tokens
+            and cache_loc.dtype == torch.int64
+            and cache_loc.is_contiguous()
+            and cache_seqlens.dtype == torch.int32
+            and page_table.dtype == torch.int32
+            and page_table.is_contiguous()
+            and page_table.shape[0] == cache_seqlens.shape[0]
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
+        return fused_verify_attention(
+            qkv=qkv,
+            # FA3's cache lengths count the block; the kernel takes its first position.
+            block_starts=cache_seqlens - q_len,
+            cache_loc=cache_loc,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            q_len=q_len,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            page_size=backend.page_size,
+            window=self._verify_window,
+            rope_theta=self._verify_rope_theta,
+            softmax_scale=self.scaling,
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +539,10 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output = self._fused_verify_attention(qkv, forward_batch)
+        if output is not None:
+            output, _ = self.o_proj(output)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
