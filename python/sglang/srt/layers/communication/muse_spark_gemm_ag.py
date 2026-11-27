@@ -42,7 +42,8 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        # A phase half holds world_size slots and the gather fills it densely.
+        comm.reserve_push_capacity(MAX_TOKENS * n * 2 // comm.world_size)
 
 
 def gemm_local(
