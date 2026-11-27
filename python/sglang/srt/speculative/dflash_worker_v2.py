@@ -1,7 +1,7 @@
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -119,6 +119,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FusedKVMaterializeHelper = None
+
+# Fewest prompt rows whose draft projection is split across the TP ranks. Picked, not tuned:
+# the replicated projection costs ~0.87 us a row on 8xH200 (14.3 ms for 16,384 rows).
+_ROW_SPLIT_PROJECTION_MIN_TOKENS = 1024
+
+
+def _project_rows_split_across_ranks(
+    *,
+    target_hidden: torch.Tensor,
+    project: Callable[[torch.Tensor], torch.Tensor],
+    tp_group,
+) -> torch.Tensor:
+    """Project one equal row slice of the replicated context features per TP rank,
+    then all-gather the projected rows back into token order."""
+    num_tokens = int(target_hidden.shape[0])
+    tp_size = tp_group.world_size
+    rows_per_rank = -(-num_tokens // tp_size)
+    start = tp_group.rank_in_group * rows_per_rank
+    projected = project(target_hidden[start : start + rows_per_rank])
+    if projected.shape[0] < rows_per_rank:
+        # The last ranks' slices are short or empty; the gather needs equal shards.
+        projected = torch.nn.functional.pad(
+            projected, (0, 0, 0, rows_per_rank - projected.shape[0])
+        )
+    gathered = projected.new_empty((rows_per_rank * tp_size, projected.shape[1]))
+    tp_group.all_gather_into_tensor(gathered, projected.contiguous())
+    return gathered[:num_tokens]
 
 
 def _get_fused_kv_materialize_helper():
@@ -1818,6 +1845,28 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _project_prompt_rows_split(
+        self, target_hidden: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Draft context features of a long prompt, each TP rank projecting 1/tp of the rows;
+        None when the caller projects the replicated features itself."""
+        tp_group = get_parallel().tp_group
+        if (
+            tp_group.world_size == 1
+            or target_hidden.shape[0] < _ROW_SPLIT_PROJECTION_MIN_TOKENS
+        ):
+            return None
+
+        def project(rows: torch.Tensor) -> torch.Tensor:
+            with draft_tp_context(self.draft_parallel_layout):
+                return self.draft_model.project_target_hidden(rows)
+
+        # The gather runs on the target's TP group, outside the draft's placement.
+        with torch.inference_mode():
+            return _project_rows_split_across_ranks(
+                target_hidden=target_hidden, project=project, tp_group=tp_group
+            )
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1827,6 +1876,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -1926,7 +1976,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            # `projected`: target_hidden already holds the draft's context features.
+            ctx_hidden = (
+                target_hidden
+                if projected
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2404,12 +2459,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            ctx_hidden = self._project_prompt_rows_split(logits_output.hidden_states)
             # The draft KV goes to the slots the target prefill just wrote.
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=(
+                    logits_output.hidden_states if ctx_hidden is None else ctx_hidden
+                ),
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=ctx_hidden is not None,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.

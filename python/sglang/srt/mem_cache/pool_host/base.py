@@ -29,6 +29,14 @@ HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
+# Fewest tokens per staged MHA write-back round (64 pages of 64). At page_size 1,
+# 64-token rounds made a 16K-token backup 2,304 stream ops and blocked the scheduler.
+_WRITE_BACK_STAGING_TOKENS = 4096
+
+
+def write_back_staging_page_capacity(page_size: int) -> int:
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_TOKENS // page_size)
+
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(
     "hicache_host_memory_budget", default=None

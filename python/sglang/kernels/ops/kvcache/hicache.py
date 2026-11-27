@@ -63,6 +63,8 @@ def _jit_hicache_staged_module(
         unroll,
         block_quota,
         1024,  # num_threads, kept for template compatibility
+        # Coalesced write-back copies stop at the host pool's registration ranges.
+        max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3,
     )
     return load_jit(
         "hicache_staged",

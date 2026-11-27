@@ -2,6 +2,8 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#include <algorithm>
+#include <cstddef>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -61,13 +63,16 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+/// \param registration_chunk_bytes Size limit of one cudaHostRegister range of the destination pools
+///        (srt/mem_cache/pool_host/common.py); 0 copies page by page.
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    size_t registration_chunk_bytes = 0) {
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
@@ -81,12 +86,34 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
+    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
+    // One copy per run of consecutive ascending host pages; the staged source pages always are.
+    // At page_size 1 a per-page copy is one driver call per token on the scheduler thread.
+    // The destinations are parts of one host allocation, registered from its start in ranges of
+    // whole pages (init_kv_buffer, _cuda_host_register); a copy must stay inside one range.
+    const ptrdiff_t base_offset = dst_base - static_cast<const char*>(dst_ptrs[0].data_ptr());
+    const bool page_aligned = base_offset >= 0 && static_cast<size_t>(base_offset) % dst_page_bytes == 0;
+    const int64_t pages_per_range =
+        registration_chunk_bytes == 0 || !page_aligned
+            ? 1
+            : std::max<int64_t>(1, static_cast<int64_t>(registration_chunk_bytes / dst_page_bytes));
+    const int64_t base_page = page_aligned ? static_cast<int64_t>(base_offset / dst_page_bytes) : 0;
+    int64_t run_begin = 0;
+    while (run_begin < num_pages) {
+      const int64_t first_slot = dst_indices_ptr[run_begin * page_size];
+      const int64_t first_page = base_page + first_slot / page_size;
+      const int64_t max_run_pages = pages_per_range - first_page % pages_per_range;
+      int64_t run_end = run_begin + 1;
+      while (run_end < num_pages && run_end - run_begin < max_run_pages &&
+             dst_indices_ptr[run_end * page_size] == first_slot + (run_end - run_begin) * page_size) {
+        ++run_end;
+      }
+      const char* src_ptr = src_base + static_cast<size_t>(run_begin * page_size * src_stride0 * elem_size);
+      char* dst_ptr = dst_base + static_cast<size_t>(first_slot * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run_end - run_begin), cudaMemcpyDeviceToHost, stream));
+      run_begin = run_end;
     }
   }
 }
@@ -183,7 +210,12 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
-template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+template <
+    int64_t kElementSize,
+    uint32_t kUnroll,
+    uint32_t kBlockQuota,
+    uint32_t kBlockSize,
+    int64_t kHostRegisterChunkBytes>
 struct HiCacheStagedWriteBackKernel {
  private:
   template <bool kIsMLA>
@@ -273,7 +305,8 @@ struct HiCacheStagedWriteBackKernel {
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
               {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
-        copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+        copy_page_first_pages_fallback(
+            {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream, kHostRegisterChunkBytes);
       }
     } else {
       if (!try_copy_page_first_pages_batch(
@@ -285,7 +318,13 @@ struct HiCacheStagedWriteBackKernel {
               device.device_id,
               stream)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            stream,
+            kHostRegisterChunkBytes);
       }
     }
   }

@@ -73,6 +73,9 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  // nullptr => none; else the logits are gating_output + gating_lo (same row stride),
+  // the low half of the split-bf16 router, added as the separate fp32 add would.
+  const float* __restrict__ gating_lo;
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
@@ -124,7 +127,9 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
   PDLWaitPrimary<kUsePDL>();
 
-  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+  const int64_t row_off = static_cast<int64_t>(token) * params.stride_gm;
+  const float* __restrict__ row = params.gating_output + row_off;
+  const float* __restrict__ row_lo = params.gating_lo == nullptr ? nullptr : params.gating_lo + row_off;
   float score[kEPL];
   int expert[kEPL];
 
@@ -132,7 +137,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (row_lo != nullptr) {
+        const float4 l = *reinterpret_cast<const float4*>(row_lo + base);
+        g = make_float4(g.x + l.x, g.y + l.y, g.z + l.z, g.w + l.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -276,7 +287,8 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
 void fused_muse_spark_routing(
-    tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+    tvm::ffi::TensorView gating_output,                        // [T, E] fp32, rows 16B aligned
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_lo,        // [T, E] fp32, same strides; added to it
     tvm::ffi::TensorView bias,                                 // [E] fp32
     tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
     tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
@@ -292,10 +304,14 @@ void fused_muse_spark_routing(
   SymbolicSize T{"num_tokens"};
   SymbolicSize E{"num_experts"};
   SymbolicSize K{"topk"};
+  SymbolicSize SG{"gating_row_stride"};
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, E}).with_strides({SG, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  if (gating_lo.has_value()) {
+    TensorMatcher({T, E}).with_strides({SG, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_lo.value());
+  }
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -308,12 +324,16 @@ void fused_muse_spark_routing(
   RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
   // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
   RuntimeCheck(num_experts % 4 == 0, "num_experts must be a multiple of 4, got ", num_experts);
-  RuntimeCheck(gating_output.stride(0) % 4 == 0, "gating_output row stride must be a multiple of 4");
-  RuntimeCheck(gating_output.stride(1) == 1 && bias.stride(0) == 1, "gating_output / bias must be row-contiguous");
+  RuntimeCheck(
+      SG.unwrap() % 4 == 0 && std::bit_cast<uintptr_t>(gating_output.data_ptr()) % 16 == 0 &&
+          (!gating_lo.has_value() || std::bit_cast<uintptr_t>(gating_lo.value().data_ptr()) % 16 == 0),
+      "gating rows must be 16B aligned");
+  RuntimeCheck(bias.stride(0) == 1, "bias must be contiguous");
   RuntimeCheck(topk_weights.stride(1) == 1 && topk_ids.stride(1) == 1, "topk outputs must be row-contiguous");
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_lo = gating_lo.has_value() ? static_cast<const float*>(gating_lo.value().data_ptr()) : nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -322,7 +342,7 @@ void fused_muse_spark_routing(
       .num_valid_tokens = nullptr,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
-      .stride_gm = gating_output.stride(0),
+      .stride_gm = SG.unwrap(),
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
       .stride_pm = 0,

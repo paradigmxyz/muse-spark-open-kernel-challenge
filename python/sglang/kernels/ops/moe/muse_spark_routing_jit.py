@@ -70,8 +70,10 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    gating_lo: Optional[torch.Tensor] = None,  # like gating_output; logits = sum
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
+    # Row-contiguous with 16B-aligned rows (checked by the kernel), e.g. column blocks of one GEMM output.
+    assert gating_output.dim() == 2 and gating_output.stride(1) == 1
     assert gating_output.dtype == torch.float32
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts and bias.is_contiguous()
@@ -101,6 +103,7 @@ def fused_muse_spark_routing_jit(
     )
     module.fused_muse_spark_routing(
         gating_output,
+        gating_lo,
         bias_f32,
         topk_weights_view,
         topk_ids_view,

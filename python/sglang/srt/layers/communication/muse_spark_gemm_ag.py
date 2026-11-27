@@ -25,7 +25,9 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], n: int, *, max_tokens: int = MAX_TOKENS
+) -> None:
     """Reserve shared push storage during model construction, before capture.
 
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
@@ -42,7 +44,7 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(min(max_tokens, MAX_TOKENS) * n * 2)
 
 
 def gemm_local(

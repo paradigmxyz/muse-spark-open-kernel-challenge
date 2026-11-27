@@ -1494,6 +1494,13 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 target verify: one tile schedule per window kind and forward, shared by its layers.
+    SGLANG_OPT_FA3_SHARED_VERIFY_SCHEDULE = EnvBool(True)
+    # FA3 target verify on a page-size-1 cache: the Triton split-KV GQA kernel where
+    # the device's table has an entry (kernels/ops/attention/gqa_verify_attention.py).
+    SGLANG_OPT_GQA_VERIFY_ATTENTION = EnvBool(True)
+    # A gqa_verify_bench.py JSON whose table replaces the built-in configs (tuning).
+    SGLANG_TEST_GQA_VERIFY_CONFIGS = EnvStr(None)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -2026,6 +2033,44 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Extends of at least this many tokens run Hopper LayerNorm SP. Measured on 8xH200:
+    # sharded costs the same at 512-768 tokens and 6-18% less from 1K to 3K tokens.
+    SGLANG_MUSE_SPARK_SP_MIN_TOKENS = EnvInt(1024)
+    # Hopper LayerNorm SP: qkv_proj / o_proj overlap their all-gather / reduce-scatter with
+    # the GEMM through torch symmetric memory; off runs NCCL around the GEMM.
+    SGLANG_ENABLE_MUSE_SPARK_SP_FUSED_MATMUL = EnvBool(True)
+    # Hopper: routed NVFP4 experts on the packed fused kernels instead of Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_MOE = EnvBool(True)
+    # Largest batch on the route + two-GEMM decode chain; measured crossover with
+    # the persistent kernel on H200. 0 sends every batch to the persistent kernel.
+    SGLANG_MUSE_SPARK_FUSED_MOE_DECODE_MAX_TOKENS = EnvInt(64)
+    # The first N packed layers also keep Marlin, serve its output and log the difference.
+    SGLANG_DEBUG_MUSE_SPARK_FUSED_MOE_LAYERS = EnvInt(0)
+    # LayerNorm SP's gathered experts: the most loaded ranks lend runs of their routes to the least
+    # loaded ones, which read the lent experts' weights over NVLink (torch symmetric memory).
+    SGLANG_ENABLE_MUSE_SPARK_MOE_LEND = EnvBool(True)
+    # Arbitrary; smaller extends keep every route on its expert's owner.
+    SGLANG_MUSE_SPARK_MOE_LEND_MIN_TOKENS = EnvInt(4096)
+    # Hopper TP4/8: batches of up to this many tokens run the pooler (and, above 8 tokens, the
+    # unpooler) on a 1/TP row block plus a multicast all-gather, as B300 does; 0 is stock.
+    # Measured on 8xH200 per layer: the pooler gains at every size up to the gather's 512-token
+    # limit, the unpooler at 16-64 tokens only (it loses 1-5 us at 128-256).
+    SGLANG_MUSE_SPARK_HOPPER_POOLER_GATHER_MAX_TOKENS = EnvInt(512)
+    SGLANG_MUSE_SPARK_HOPPER_UNPOOLER_GATHER_MAX_TOKENS = EnvInt(64)
+    # Hopper: router logits of 2-8 tokens on the split-K FP32 router GEMM, not cuBLAS TF32.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_ROUTER_GEMM = EnvBool(True)
+    # Hopper: bf16 projections of 1-32 tokens on the swap-AB split-K Triton kernel
+    # (layers/muse_spark/skinny_gemm.py) for the shapes it has a measured config for.
+    SGLANG_OPT_MUSE_SPARK_SKINNY_GEMM = EnvBool(True)
+    # The router's split-pair logits (1-32 tokens) on the same kernel; needs the switch above.
+    SGLANG_OPT_MUSE_SPARK_SKINNY_ROUTER_GEMM = EnvBool(True)
+    SGLANG_TEST_MUSE_SPARK_SKINNY_GEMM_ANY_SHAPE = EnvBool(False)
+    # Test hook: a skinny_gemm_bench.py JSON whose table replaces the built-in configs.
+    SGLANG_TEST_MUSE_SPARK_SKINNY_GEMM_CONFIGS = EnvStr(None)
+    # Hopper: the smallest batch whose router logits come from the split-bf16 pair (one GEMM over
+    # [hi | lo], halves summed in the routing kernel); 9 is v0.5.23's start. Smaller batches use
+    # the FP32 router GEMM above. On 8xH200 the FP32 GEMM's 128 CTAs delay the pooler at 8 tokens.
+    SGLANG_MUSE_SPARK_HOPPER_SPLIT_ROUTER_MIN_TOKENS = EnvInt(2)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
