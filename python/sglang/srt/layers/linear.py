@@ -268,6 +268,9 @@ class LinearBase(torch.nn.Module):
         # A model sets this before weights load to ask for the DeepGEMM-packed
         # MXFP8 input path; Fp8LinearMethod keeps it True only once prepared.
         self.deepgemm_mxfp8_input = False
+        # SP collective matmul for a sequence-parallel participant linear, set once by layernorm_sp.set_sp_matmul;
+        # None keeps the default path.
+        self._sp_matmul = None
         if quant_config is None:
             from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -1593,9 +1596,13 @@ class RowParallelLinear(LinearBase):
         use_presharded_weights: bool = False,
         use_dp_attention_reduce: bool = False,
         parallel_group: Optional[LinearParallelGroup] = None,
+        reduce_results_read_once: bool = False,
     ):
         self.tp_group = _resolve_linear_group(parallel_group)
         self.parallel_group = parallel_group
+        # The caller consumes the reduced output before the group's next all-reduce (GroupCoordinator
+        # all_reduce_read_once), so the reduce may hand back a view of the communicator's workspace.
+        self.reduce_results_read_once = reduce_results_read_once
         quant_config = None if _disable_hip_linear_quant else quant_config
         super().__init__(
             input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
@@ -1806,7 +1813,12 @@ class RowParallelLinear(LinearBase):
             and not should_skip_mlp_all_reduce()
         ):
             if self.use_dp_attention_reduce:
-                output = get_parallel().attn_tp_group.all_reduce(output_parallel)
+                group = get_parallel().attn_tp_group
+                output = (
+                    group.all_reduce_read_once(output_parallel)
+                    if self.reduce_results_read_once
+                    else group.all_reduce(output_parallel)
+                )
             else:
                 quantize_communications = (
                     (
@@ -1818,8 +1830,13 @@ class RowParallelLinear(LinearBase):
                 )
                 if quantize_communications:
                     output = tensor_model_parallel_quant_all_reduce(output_parallel)
-                elif self.parallel_group == "tp":
-                    output = get_parallel().tp_group.all_reduce(output_parallel)
+                elif self.parallel_group == "tp" or self.reduce_results_read_once:
+                    group = get_parallel().tp_group
+                    output = (
+                        group.all_reduce_read_once(output_parallel)
+                        if self.reduce_results_read_once
+                        else group.all_reduce(output_parallel)
+                    )
                 else:
                     output = tensor_model_parallel_all_reduce(output_parallel)
         else:

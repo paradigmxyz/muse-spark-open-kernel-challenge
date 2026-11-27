@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import (
+    is_supported_jit_rmsnorm_hidden_size,
+    rmsnorm,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -114,6 +118,21 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        # v0.5.23's JIT rmsnorm takes about half of F.rms_norm's time at decode sizes (4.4 vs 9.4 us at [32, 4096]).
+        # It accumulates in FP32 in another order, so a few elements per million differ from stock in the last bit
+        # (RULES-SERVING.md: different summation order at the same precision). Other inputs keep F.rms_norm.
+        if (
+            x.is_cuda
+            and x.dim() == 2
+            and x.is_contiguous()
+            and x.dtype == torch.bfloat16
+            and weight is not None
+            and weight.dtype == x.dtype
+            and is_supported_jit_rmsnorm_hidden_size(self.hidden_size)
+        ):
+            output = torch.empty_like(x)
+            rmsnorm(x, weight, output, self.eps)
+            return output
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

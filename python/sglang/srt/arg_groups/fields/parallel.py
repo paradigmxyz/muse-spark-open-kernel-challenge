@@ -259,6 +259,20 @@ class Parallel(msgspec.Struct):
         "and NVLink/NVSwitch. "
         "No FlashInfer A2A backend is required when enabled.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        Optional[int],
+        "With --enable-layernorm-sp, run a pass sequence-parallel only above this "
+        "token count; smaller passes take the replicated path. 0 runs every "
+        "extend sequence-parallel. Unset resolves to 0, except for Muse Spark "
+        "with the Marlin MoE runner, where it resolves to the largest captured "
+        "prefill bucket of at most 1024 tokens. The SP collectives cost "
+        "the same per layer whatever the pass size, so small extends -- short "
+        "follow-up turns, small chunks, prefix-cache hits -- can be slower "
+        "sequence-parallel than replicated while large chunks are faster. The "
+        "crossover is deployment-specific: measure extend passes of a few sizes "
+        "on both paths. Must be a captured prefill CUDA graph bucket, or at or "
+        "above the largest one.",
+    ] = None
     disable_attn_tp_gather: A[
         bool,
         "Disable scheduler-side attn_tp_gather (the upstream SP path "

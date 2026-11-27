@@ -496,6 +496,7 @@ if HAS_CUTEDSL:
             ar_world_size: int = 0,
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
+            slot_major: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
@@ -511,6 +512,9 @@ if HAS_CUTEDSL:
             self.weight_first = bool(weight_first)
             self.ar_world_size = ar_world_size
             self.ar_multicast = ar_multicast
+            # The index tensor holds per-slot expert ids (-1 = skip) and the
+            # GEMM2 rows are slot-major: slot (t, k) is row t * topk + k.
+            self.slot_major = bool(slot_major)
             self.num_tokens = num_tokens
             self.is_persistent = (
                 ar_world_size > 0 and num_tokens * cluster_size > ar_controller_count
@@ -702,6 +706,9 @@ if HAS_CUTEDSL:
                 if cutlass.const_expr(topk <= min(32, threads_per_row)):
                     if lane < topk:
                         lane_row = mIdx[token_idx * topk + lane]
+                        if cutlass.const_expr(self.slot_major):
+                            if lane_row >= 0:
+                                lane_row = token_idx * topk + lane
                         lane_weight = Float32(mExpW[token_idx * topk + lane])
                     remaining = cute.arch.vote_ballot_sync(lane_row >= 0)
                 next_expert = Int32(0)
@@ -727,6 +734,9 @@ if HAS_CUTEDSL:
                             searching = True
                             while next_expert < topk and searching:
                                 candidate = mIdx[token_idx * topk + next_expert]
+                                if cutlass.const_expr(self.slot_major):
+                                    if candidate >= 0:
+                                        candidate = token_idx * topk + next_expert
                                 if candidate >= 0:
                                     row = candidate
                                     route = Float32(
@@ -913,6 +923,7 @@ if HAS_CUTEDSL:
         ar_world_size: int = 0,
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
+        slot_major: bool = False,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
@@ -934,6 +945,7 @@ if HAS_CUTEDSL:
             ar_controller_count,
             num_tokens,
             ar_multicast,
+            slot_major,
         )
         if key not in _compile_cache:
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
@@ -954,6 +966,7 @@ if HAS_CUTEDSL:
                 ar_world_size=ar_world_size,
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
+                slot_major=slot_major,
             )
             compiled = cute.compile(
                 kernel_obj,

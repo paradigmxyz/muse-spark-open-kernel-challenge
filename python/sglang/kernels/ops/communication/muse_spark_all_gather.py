@@ -32,6 +32,13 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Rows by output width where the slice GEMM + gather beats the replicated projection on SM90; upstream's
+# measurements on TP8 (sgl-project/sglang#45015), not re-tuned for TP4.
+_SM90_MAX_TOKENS = {4096: MAX_TOKENS, 8192: 64}
+# The split saves K x N weight bytes against an M x N gather, so on SM90 a weight at least this many times deeper
+# than wide keeps it to MAX_TOKENS whatever its width. Both upstream crossovers fit (pooler K = 2N: 512 rows,
+# unpooler K = N / 2: 64); the DFlash fc (K = 5N) measured 147 / 208 us saved per call at 128 / 256 rows on TP8.
+_SM90_DEEP_WEIGHT_RATIO = 2
 _VEC = 8
 
 
@@ -45,6 +52,20 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def projection_max_tokens(
+    world_size: int, n: int, device: torch.device, *, k: Optional[int] = None
+) -> int:
+    if world_size in (4, 8) and n in (4096, 8192):
+        capability = torch.cuda.get_device_capability(device)
+        if capability == (10, 3):
+            return MAX_TOKENS
+        if capability == (9, 0):
+            if k is not None and k >= _SM90_DEEP_WEIGHT_RATIO * n:
+                return MAX_TOKENS
+            return _SM90_MAX_TOKENS[n]
+    return SMALL_PROJECTION_MAX_TOKENS
 
 
 def gemm_ag_supported(
@@ -69,11 +90,7 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
+            or m <= projection_max_tokens(comm.world_size, n, x.device, k=k)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

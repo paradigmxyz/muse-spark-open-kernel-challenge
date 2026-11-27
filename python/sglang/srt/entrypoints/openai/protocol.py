@@ -2454,6 +2454,18 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # A multimodal model's prompt text as a deferred decode of prompt_ids; None when `prompt` is already the text.
+    prompt_decoder: Optional[Callable[[], str]] = None
+
+    def resolve_prompt(self) -> str:
+        """The prompt text, decoding it on the first call when it was deferred.
+
+        Text-only requests that send input_ids never call this, so they never pay for the decode.
+        """
+        if self.prompt_decoder is not None:
+            self.prompt = self.prompt_decoder()
+            self.prompt_decoder = None
+        return self.prompt
 
 
 class ToolCallProcessingResult(NamedTuple):

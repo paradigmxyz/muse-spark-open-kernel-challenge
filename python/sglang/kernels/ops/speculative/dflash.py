@@ -35,16 +35,25 @@ def _dflash_accept_bonus_contig_kernel(
     target_row_ptr = target_top1_ptr + row * target_row_stride
     candidate_tail = tl.load(candidate_row_ptr + cols + 1, mask=draft_mask, other=0)
 
-    accept_len = tl.full((), 0, tl.int32)
-    prefix_live = tl.full((), 1, tl.int32)
-    for col in range(BLOCK_SIZE - 1):
-        in_range = col < (block_size - 1)
-        candidate_id = tl.load(candidate_row_ptr + (col + 1), mask=in_range, other=0)
-        target_id = tl.load(target_row_ptr + col, mask=in_range, other=0)
-        match_i32 = (candidate_id == target_id).to(tl.int32)
-        keep = in_range & (prefix_live != 0) & (match_i32 != 0)
-        accept_len += keep.to(tl.int32)
-        prefix_live = tl.where(in_range, prefix_live & match_i32, prefix_live)
+    if BLOCK_SIZE <= 8:
+        # Keep the short-block kernel: its unrolled prefix already fits cheaply.
+        accept_len = tl.full((), 0, tl.int32)
+        prefix_live = tl.full((), 1, tl.int32)
+        for col in range(BLOCK_SIZE - 1):
+            in_range = col < (block_size - 1)
+            candidate_id = tl.load(candidate_row_ptr + (col + 1), mask=in_range, other=0)
+            target_id = tl.load(target_row_ptr + col, mask=in_range, other=0)
+            match_i32 = (candidate_id == target_id).to(tl.int32)
+            keep = in_range & (prefix_live != 0) & (match_i32 != 0)
+            accept_len += keep.to(tl.int32)
+            prefix_live = tl.where(in_range, prefix_live & match_i32, prefix_live)
+    else:
+        target_ids = tl.load(target_row_ptr + cols, mask=draft_mask, other=0)
+        # Longer blocks reuse the loaded drafts and reduce to the first mismatch.
+        accept_len = tl.min(
+            tl.where(draft_mask & (candidate_tail != target_ids), cols, block_size - 1),
+            axis=0,
+        )
 
     commit_len = accept_len + 1
     bonus_id = tl.load(target_row_ptr + accept_len.to(tl.int64))

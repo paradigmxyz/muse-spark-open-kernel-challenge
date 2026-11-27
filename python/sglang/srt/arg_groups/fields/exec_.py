@@ -922,8 +922,10 @@ class ExecMoe(msgspec.Struct):
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
-        int, "Number of iterations to automatically trigger a EPLB re-balance."
-    ] = 1000
+        Optional[int],
+        "Number of iterations to automatically trigger a EPLB re-balance. Unset: the model's eplb_rebalance_policy() "
+        "if it defines one, otherwise every 1000 iterations.",
+    ] = None
     eplb_rebalance_layers_per_chunk: A[
         Optional[int],
         "Number of layers to rebalance per forward pass.",

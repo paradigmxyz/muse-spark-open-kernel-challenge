@@ -546,6 +546,7 @@ POSITIONAL_FIELD_ORDER = (
     "paged_experts_num_resident",
     "enable_nvidia_megakernel",
     "enable_megamoe_for_layernorm_sp",
+    "layernorm_sp_min_tokens",
     "enable_http_worker_reuseport",
     "prefill_decode_interval_min_bs",
     "unified_cache_external_linker_config",

@@ -28,7 +28,8 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    # Thread-block clusters, DSMEM and multimem stores are all SM90 features.
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once

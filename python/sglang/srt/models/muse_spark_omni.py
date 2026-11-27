@@ -147,6 +147,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         preprocess_off_event_loop=True, audio_sample_rate=24_000
     )
 
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        return super().get_model_config_for_expert_location(config.text_config)
+
     def __init__(
         self,
         config,

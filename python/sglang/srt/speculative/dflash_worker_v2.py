@@ -14,6 +14,13 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
 )
+from sglang.kernels.ops.speculative.dflash_tree import (
+    tree_accept,
+    tree_build,
+    tree_move_kv,
+    tree_unpack,
+    tree_warm_up,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
@@ -30,9 +37,10 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
+from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind, KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
@@ -47,14 +55,24 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_parallel,
     get_schedule,
     get_spec,
     mamba_track_grid,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.adaptive_runtime_state import (
+    AdaptiveController,
+    SpecRuntimeState,
+)
+from sglang.srt.speculative.adaptive_spec_params import (
+    AdaptiveSpeculativeParams,
+    dflash_adaptive_config,
+)
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -108,7 +126,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu, print_info_once
 
 _is_npu = is_npu()
 
@@ -257,10 +275,14 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool, tree: bool
     ):
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
+        # Tree verify: the best-first tree over the same lattice, built in the same graph (_TreeVerifyState).
+        self.tree_packed = (
+            torch.empty((max_bs, block_size), dtype=torch.int64, device=device) if tree else None
+        )
         self.block_size = int(block_size)
         self.sampling_enabled = sampling_enabled
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
@@ -311,6 +333,25 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.tree_packed is not None:
+            tree_build(candidate_ids, scores, block_ids[:, 0].contiguous(), self.tree_packed[:bs])
+
+
+class _TreeVerifyState:
+    """One tree verify pass: the draft graph's tree plus the verify-side buffers."""
+
+    def __init__(self, *, sampler, bs, buffers):
+        self.packed = sampler.tree_packed[:bs]
+        self.positions, self.depth, self.ancestors, self.path_rows = (buf[:bs] for buf in buffers)
+
+
+def _tree_kv_table(pool):
+    """Every K and V buffer of the target pool, full-attention layers first, for tree_move_kv."""
+    full, swa = (pool.full_kv_pool, pool.swa_kv_pool) if isinstance(pool, SWAKVPool) else (pool, None)
+    strides = torch.cat([full.data_strides] + ([swa.data_strides] if swa else []))
+    assert bool((strides == strides[0]).all()), "tree_move_kv needs one K/V row stride"
+    ptrs = torch.cat([full.data_ptrs] + ([swa.data_ptrs] if swa else []))
+    return ptrs, full.data_ptrs.numel(), full.k_buffer[0][0].nbytes, int(strides[0])
 
 
 class _DominoDraftSampler:
@@ -439,6 +480,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self.draft_model.enable_split_fc()
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -540,6 +582,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
+        self._target_projects_context = self.draft_model.num_context_features > 1 and hasattr(
+            target_model, "set_dflash_context_projection"
+        )
+        if self._target_projects_context:
+            target_model.set_dflash_context_projection(self._project_target_hidden)
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
@@ -602,6 +649,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
+        # Set in init_attention_backends, once the target's backend has declared its tree widths.
+        self._tree_widths = ()
+        self._tree_states = {}
+        self._tree_kv = None
         # The legacy compact-rebuild path host-syncs twice per step (masked
         # gather's implicit nonzero D2H + lengths.max().item()); keep it only
         # for platforms without GPU triton.
@@ -614,6 +665,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._parked_block_states: dict[int, dict] = {}
+        self.adaptive_controller: Optional[AdaptiveController] = None
+        if get_spec().speculative_adaptive:
+            self.adaptive_controller = AdaptiveController(
+                self,
+                AdaptiveSpeculativeParams(
+                    initial_steps=self.speculative_num_steps,
+                    cfg_path=get_spec().speculative_adaptive_config,
+                    default_config=dflash_adaptive_config(block_size=self.block_size),
+                ),
+            )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -688,12 +750,26 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
+        self._init_tree_verify()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+
+    def _init_tree_verify(self):
+        # Greedy passes verify a best-first tree at every block width whose tree mask the target's verify
+        # attention applies on every layer (it declares them); other widths keep the chain. The scheduler builds
+        # the target's attention backends before this worker's, and both before graph capture.
+        if not (self._use_triton_accept_bonus and self.selector is not None):
+            return
+        self._tree_widths = self._target_worker.model_runner.attn_backend.dflash_tree_verify_widths
+        if self._tree_widths:
+            self._tree_kv = _tree_kv_table(self._target_worker.model_runner.token_to_kv_pool)
+            for width in self._tree_widths:
+                tree_warm_up(width=width, gamma=width - 1, top_k=self.selector.top_k, row_bytes=self._tree_kv[2],
+                             device=self.device)
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
@@ -750,6 +826,208 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        if self.adaptive_controller is not None:
+            self._init_adaptive_runtime_states()
+
+    # Attributes that depend on the block size; adaptive spec keeps one set per block size and swaps them whole.
+    _BLOCK_STATE_FIELDS = (
+        "block_size",
+        "speculative_num_draft_tokens",
+        "_block_pos_offsets",
+        "_draft_block_spec_info",
+        "_draft_block_ids_buf",
+        "_draft_block_positions_buf",
+        "_draft_block_tokens_buf",
+        "_draft_verify_out_cache_loc_buf",
+        "_draft_block_end_buf",
+        "_draft_seq_lens_cpu_buf",
+        "_accept_bonus_buffer_cap",
+        "_accept_bonus_buffer_slot",
+        "_accept_len_buf",
+        "_commit_lens_bufs",
+        "_bonus_id_bufs",
+        "_out_tokens_bufs",
+        "_new_seq_lens_bufs",
+        "_draft_sampler",
+        "_draft_probs_buf",
+    )
+
+    @property
+    def speculative_num_steps(self) -> int:
+        return int(self.block_size) - 1
+
+    def _snapshot_block_state(self) -> dict:
+        return {name: getattr(self, name) for name in self._BLOCK_STATE_FIELDS}
+
+    def _restore_block_state(self, block_state: dict) -> None:
+        for name, value in block_state.items():
+            setattr(self, name, value)
+        self.draft_model.set_block_size(self.block_size)
+
+    def _fresh_block_state(self, block_size: int) -> dict:
+        block_state = dict.fromkeys(self._BLOCK_STATE_FIELDS)
+        block_state.update(
+            block_size=block_size,
+            speculative_num_draft_tokens=block_size,
+            _block_pos_offsets=build_block_pos_offsets(
+                length=block_size, device=self.device
+            ),
+            _draft_block_spec_info=make_draft_block_spec_info(
+                draft_token_num=block_size, device=self.device
+            ),
+            _accept_bonus_buffer_cap=0,
+            _accept_bonus_buffer_slot=0,
+            _commit_lens_bufs=[],
+            _bonus_id_bufs=[],
+            _out_tokens_bufs=[],
+            _new_seq_lens_bufs=[],
+        )
+        return block_state
+
+    def _init_adaptive_runtime_states(self) -> None:
+        target_runner = self._target_worker.model_runner
+        draft_runner = self.draft_model_runner
+        self.adaptive_controller.register(
+            SpecRuntimeState(
+                speculative_num_steps=self.speculative_num_steps,
+                speculative_num_draft_tokens=int(self.block_size),
+                draft_attn_backend=draft_runner.attn_backend,
+                cuda_graph_runner=draft_runner.decode_cuda_graph_runner,
+                target_attn_backend=target_runner.attn_backend,
+                target_graph_runner=target_runner.decode_cuda_graph_runner,
+                draft_extend_attn_backend=None,
+                cuda_graph_runner_for_draft_extend=None,
+            )
+        )
+        target_graph_runner = target_runner.decode_cuda_graph_runner
+        self.adaptive_controller.init_states(
+            cuda_graph_bs=(
+                None
+                if target_graph_runner is None
+                else list(target_graph_runner.capture_bs)
+            ),
+        )
+
+    def build_adaptive_runtime_state(
+        self,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        cuda_graph_bs: Optional[List[int]] = None,
+    ) -> SpecRuntimeState:
+        block_size = int(speculative_num_draft_tokens)
+        target_runner = self._target_worker.model_runner
+        draft_runner = self.draft_model_runner
+        active_block_state = self._snapshot_block_state()
+        active_runtime = (
+            draft_runner.attn_backend,
+            draft_runner.decode_cuda_graph_runner,
+            list(draft_runner.capture_tail_hooks),
+            target_runner.init_new_workspace,
+            get_spec().speculative_num_draft_tokens,
+            get_exec().graph.cuda_graph_config,
+        )
+        capture_draft_graph = draft_runner.decode_cuda_graph_runner is not None and (
+            cuda_graph_bs is None or len(cuda_graph_bs) > 0
+        )
+        capture_target_graph = target_runner.decode_cuda_graph_runner is not None and (
+            cuda_graph_bs is None or len(cuda_graph_bs) > 0
+        )
+        get_context().override(
+            "adaptive_spec.capture_override",
+            speculative_num_draft_tokens=block_size,
+            **(
+                {
+                    "cuda_graph_config": with_phase(
+                        get_exec().graph.cuda_graph_config,
+                        Phase.DECODE,
+                        bs=list(cuda_graph_bs),
+                    )
+                }
+                if cuda_graph_bs
+                else {}
+            ),
+        )
+        try:
+            self._restore_block_state(self._fresh_block_state(block_size))
+            with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
+                draft_runner.attn_backend = draft_runner._get_attention_backend(
+                    init_new_workspace=True
+                )
+                draft_runner.decode_cuda_graph_runner = None
+                if capture_draft_graph:
+                    self._draft_sampler = self._maybe_build_draft_sampler()
+                    draft_runner.capture_tail_hooks = (
+                        [make_draft_sampler_capture_hook(self._draft_sampler)]
+                        if self._draft_sampler is not None
+                        else []
+                    )
+                    draft_runner.init_decode_cuda_graph()
+            target_attn_backend = target_runner._get_attention_backend(
+                init_new_workspace=True
+            )
+            target_graph_runner = None
+            if capture_target_graph:
+                target_graph_runner = type(target_runner.decode_cuda_graph_runner)(
+                    target_runner,
+                    attn_backend=target_attn_backend,
+                    speculative_num_steps=speculative_num_steps,
+                    speculative_num_draft_tokens=block_size,
+                )
+            state = SpecRuntimeState(
+                speculative_num_steps=speculative_num_steps,
+                speculative_num_draft_tokens=block_size,
+                draft_attn_backend=draft_runner.attn_backend,
+                cuda_graph_runner=draft_runner.decode_cuda_graph_runner,
+                target_attn_backend=target_attn_backend,
+                target_graph_runner=target_graph_runner,
+                draft_extend_attn_backend=None,
+                cuda_graph_runner_for_draft_extend=None,
+            )
+            self._parked_block_states[block_size] = self._snapshot_block_state()
+        finally:
+            (
+                draft_runner.attn_backend,
+                draft_runner.decode_cuda_graph_runner,
+                draft_runner.capture_tail_hooks,
+                target_runner.init_new_workspace,
+                active_num_draft_tokens,
+                active_cuda_graph_config,
+            ) = active_runtime
+            self._restore_block_state(active_block_state)
+            get_context().override(
+                "adaptive_spec.capture_override",
+                speculative_num_draft_tokens=active_num_draft_tokens,
+                cuda_graph_config=active_cuda_graph_config,
+            )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "Built DFLASH runtime state: block_size=%s, graph batch sizes=%s",
+                block_size,
+                cuda_graph_bs,
+            )
+        return state
+
+    def apply_runtime_state(self, state: SpecRuntimeState) -> None:
+        block_size = int(state.speculative_num_draft_tokens)
+        if block_size == int(self.block_size):
+            return
+        if self._target_tp_rank == 0:
+            logger.info(
+                "Switch DFLASH runtime state: block_size %s -> %s",
+                self.block_size,
+                block_size,
+            )
+        self._parked_block_states[int(self.block_size)] = self._snapshot_block_state()
+        self._restore_block_state(self._parked_block_states.pop(block_size))
+        draft_runner = self.draft_model_runner
+        draft_runner.attn_backend = state.draft_attn_backend
+        draft_runner.decode_cuda_graph_runner = state.cuda_graph_runner
+        target_runner = self._target_worker.model_runner
+        target_runner.attn_backend = state.target_attn_backend
+        target_runner.decode_cuda_graph_runner = state.target_graph_runner
+        get_context().override(
+            "adaptive_spec.restore", speculative_num_draft_tokens=block_size
+        )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -921,6 +1199,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                tree=(
+                    self.block_size in self._tree_widths
+                    and min(max(get_exec().graph.cuda_graph_config.decode.bs), self._target_worker.model_runner.req_to_token_pool.size)
+                    <= self._target_worker.model_runner.attn_backend.dflash_tree_verify_max_bs.get(self.block_size, 0)
+                ),
             )
         if self.lilicorr is not None:
             if not head_supported:
@@ -1072,7 +1355,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 head_dim=first_attn.head_dim,
                 device=self.device,
                 max_position_hint=self.target_worker.model_runner.model_config.context_len
-                + int(self.block_size),
+                + int(max_speculative_num_draft_tokens() or self.block_size),
             )
             if get_parallel().tp_rank == 0:
                 logger.info(
@@ -1818,6 +2101,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        with (
+            torch.inference_mode(),
+            draft_tp_context(self.draft_parallel_layout),
+        ):
+            return self.draft_model.project_target_hidden(target_hidden)
+
+    def _is_projected_context(self, target_hidden: torch.Tensor) -> bool:
+        return self._target_projects_context and int(target_hidden.shape[-1]) == int(
+            self.draft_model.config.hidden_size
+        )
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1926,7 +2221,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if self._is_projected_context(target_hidden):
+                ctx_hidden = target_hidden
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2194,6 +2492,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        target_predict_is_synced: bool = False,
+        tree: Optional[_TreeVerifyState] = None,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
@@ -2225,9 +2525,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         else:
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
+                target_predict_is_synced = False
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
-            if self._use_triton_accept_bonus:
+            if not target_predict_is_synced:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if tree is not None:
+                accept_len, commit_lens, bonus, out_tokens, new_seq_lens = self._next_accept_bonus_buffers(bs)
+                tree_accept(tree.packed, target_predict, prefix_lens, accept_len, commit_lens, bonus, out_tokens,
+                            new_seq_lens, tree.path_rows)
+            elif self._use_triton_accept_bonus:
                 try:
                     (
                         accept_len,
@@ -2283,6 +2589,49 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = None
 
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
+
+    def _tree_for_pass(self, *, batch, can_run_graph, bs, prefix_lens, draft_tokens):
+        """This pass's tree verify state, or None to verify the chain. A tree pass needs the draft graph's tree and
+        an all-greedy batch without grammar or logprobs; every input is rank-identical, the lattice included."""
+        sampler = self._draft_sampler
+        target_graph = self._target_worker.model_runner.decode_cuda_graph_runner
+        if not (
+            can_run_graph
+            and target_graph is not None
+            and getattr(target_graph, "tree_metadata", None) is not None
+            and target_graph.captured_req_width == int(self.block_size)
+            and bs > 0
+            and not any(mm is not None for mm in (batch.multimodal_inputs or ()))
+            and isinstance(sampler, _SelectorDraftSampler)
+            and sampler.tree_packed is not None
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+            and not batch.return_logprob
+            and not get_parallel().attn_dp_enabled
+        ):
+            return None
+        shape = sampler.tree_packed.shape
+        if shape not in self._tree_states:
+            self._tree_states[shape] = tuple(
+                torch.empty(shape, dtype=dtype, device=self.device)
+                for dtype in (torch.int64, torch.int32, torch.int32, torch.int64)
+            )
+        tree = _TreeVerifyState(sampler=sampler, bs=bs, buffers=self._tree_states[shape])
+        # The tree's shape is a float comparison, so every rank verifies rank 0's tree.
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_TREE, tree.packed)
+        tree_unpack(tree.packed, prefix_lens, draft_tokens, tree.positions, tree.depth, tree.ancestors)
+        print_info_once(f"DFLASH tree verify active: {shape[1]}-node trees.")
+        return tree
+
+    def _tree_move_accepted_kv(self, *, tree, kv_loc_plan):
+        """Copy the accepted branch's target K/V from its nodes' window slots to its depths' slots."""
+        runner = self.target_worker.model_runner
+        if self._tree_kv is None:
+            self._tree_kv = _tree_kv_table(runner.token_to_kv_pool)
+        ptrs, n_full, row_bytes, stride_bytes = self._tree_kv
+        full = kv_loc_plan.write_ids(runner.kv_index_translator, kind=IdSpaceKind.FULL)
+        swa = kv_loc_plan.write_ids(runner.kv_index_translator, kind=IdSpaceKind.SLIDING_WINDOW)
+        tree_move_kv(ptrs, n_full, full, full if swa is None else swa, tree.path_rows, row_bytes, stride_bytes)
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
@@ -2484,6 +2833,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         bs = len(batch.seq_lens)
         device = self.device
+        if self.adaptive_controller is not None:
+            self.adaptive_controller.activate_step_by_batch(bs)
 
         # --- 1) Draft a fixed block with the draft model.
         target_model = self.target_worker.model_runner.model
@@ -2810,6 +3161,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        tree = self._tree_for_pass(batch=batch, can_run_graph=draft_out.can_run_graph, bs=bs,
+                                   prefix_lens=prefix_lens, draft_tokens=draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2823,11 +3176,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         verify_input_ids = draft_tokens.reshape(-1)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=positions if tree is None else tree.positions.view(-1),
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
             kv_loc_plan=kv_loc_plan,
+            tree_ancestors=None if tree is None else tree.ancestors,
+            tree_depth=None if tree is None else tree.depth,
         )
 
         batch.out_cache_loc = verify_out_cache_loc
@@ -2883,13 +3238,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
+        target_predict_is_synced = False
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
         ):
             if self._can_skip_verify_logits(batch, sampling_info):
-                target_predict = target_lp.deferred_argmax(
-                    logits_output.next_token_logits
+                deferred_argmax = target_lp.deferred_argmax
+                target_predict = deferred_argmax(logits_output.next_token_logits)
+                # The original method all-gathers row maxima and chooses the same
+                # lowest-index winner on every member of this exact TP group.
+                # Other group layouts and custom processors retain the broadcast.
+                target_predict_is_synced = (
+                    getattr(deferred_argmax, "__func__", None)
+                    is LogitsProcessor.deferred_argmax
+                    and self._tp_sync._tp_group is get_parallel().tp_group
                 )
                 logits_output.next_token_logits = None
             else:
@@ -2933,6 +3296,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            target_predict_is_synced=target_predict_is_synced,
+            tree=tree,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
@@ -2979,6 +3344,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH verify requires target hidden states, but got None."
             )
         hidden = hidden.view(bs, int(self.block_size), -1)
+        if tree is not None:
+            self._tree_move_accepted_kv(tree=tree, kv_loc_plan=kv_loc_plan)
+            # The drafter's rows for the committed tokens are the verify rows along the accepted path.
+            hidden = hidden.reshape(-1, hidden.shape[-1]).index_select(0, tree.path_rows.view(-1))
+            hidden = hidden.view(bs, int(self.block_size), -1)
 
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).

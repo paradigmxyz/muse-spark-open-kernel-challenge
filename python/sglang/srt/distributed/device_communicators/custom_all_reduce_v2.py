@@ -320,11 +320,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -463,7 +466,7 @@ class CustomAllReduceV2:
             plan = self._eager_plan(nbytes, input.dtype)
             assert plan is not None, f"No config for {nbytes = }"
             module, algo_name, use_multicast = plan
-            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
+            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast, False)
             return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
         if self.override_algo is not None:
             # TODO: enhance this override pattern
@@ -482,6 +485,24 @@ class CustomAllReduceV2:
             graph_params=graph_params,
             use_multicast=use_multicast,
         )
+
+    def custom_all_reduce_read_once(self, input: torch.Tensor) -> torch.Tensor:
+        """custom_all_reduce for a caller that reads the result before this communicator's next pull all-reduce.
+
+        On the multicast 2-shot path the result is returned as a view of the local pull workspace, which saves the
+        copy out (about 6-9 us per call at 2-4 MB on H200x8). The view is overwritten by the next pull all-reduce.
+        Other paths behave as custom_all_reduce."""
+        if self.override_algo is not None or not self._graph_mode_allowed:
+            return self.custom_all_reduce(input)
+        nbytes = input.numel() * input.element_size()
+        config = self._pick_config(nbytes, self._can_use_graph())
+        assert config is not None, f"No config for {nbytes = }"
+        if not config.use_multicast:
+            return self.custom_all_reduce(input)
+        custom_all_reduce(
+            self.obj, input, algo=config.algo, graph_params=None, use_multicast=True, keep_in_workspace=True
+        )
+        return self._pull_workspace[:nbytes].view(input.dtype).view(input.shape)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._graph_counter + len(self._graph_inputs)

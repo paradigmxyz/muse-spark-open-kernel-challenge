@@ -54,7 +54,7 @@ _SWIGLU = 3
 _ROUTING_METHOD_UNUSED = 1
 
 
-def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
+def trtllm_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
     # The TRT-LLM Gen BF16 MoE cubins are SM10x-only.
@@ -126,6 +126,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        # TRT-LLM is the only BF16 expert path that fuses the finalize with the all-reduce.
+        self.fuses_finalize_ar = False
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -188,7 +190,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         """
         if self.use_trtllm or self.use_triton:
             return
-        if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
+        if not trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
@@ -208,6 +210,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             bind_megamoe_shared_weights(self, "bf16xbf16")
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
+        self.fuses_finalize_ar = True
 
     def _build_triton_runner_config(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig

@@ -58,7 +58,8 @@ class FinalizePushWorkspace:
             )
         self.max_tokens = min(384, self.slot_bytes // (hidden_dim * 2))
         self.fallback_logged = False
-        self.fusion_logged = False
+        # Token counts whose fused launch was logged: one line per CUDA-graph size.
+        self.logged_token_counts: set[int] = set()
 
     def uses_one_shot_push(self, num_tokens: int) -> bool:
         return self.communicator.uses_one_shot_push(num_tokens * self.hidden_dim * 2)

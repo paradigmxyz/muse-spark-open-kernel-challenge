@@ -104,6 +104,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             if False, implements standard ``rms_norm(x) * weight``.
         cluster_size: Optional explicit CTA cluster size. By default, select
             from token count for H=4096; other shapes use a single CTA.
+        slot_major: If True, ``gemm2_output`` holds one row per (token, slot),
+            row ``t * topk + k``, and ``expanded_idx_to_permuted_idx`` holds the
+            slot's expert id, ``-1`` for a slot to skip (the SM90 W4A16 slot layout).
     """
 
     op = "communication.muse_spark_moe_finalize_all_reduce"
@@ -120,6 +123,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         eps: float = 1e-8,
         weight_first: bool = True,
         cluster_size: int | None = None,
+        slot_major: bool = False,
     ):
         super().__init__()
         self.topk = topk
@@ -127,12 +131,13 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self.eps = float(eps)
         self.weight_first = bool(weight_first)
         self.cluster_size = cluster_size
+        self.slot_major = bool(slot_major)
 
     def backend_eligible(self, backend, *args, **kwargs) -> bool:
         if not super().backend_eligible(backend, *args, **kwargs):
             return False
         if backend is KernelBackend.HELION:
-            return self._helion_eligible(*args, **kwargs)
+            return not self.slot_major and self._helion_eligible(*args, **kwargs)
         if backend is not KernelBackend.CUTE_DSL:
             return True
         if not muse_spark_moe_finalize_all_reduce_cutedsl.HAS_CUTEDSL:
@@ -176,6 +181,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output.zero_()
         for k in range(topk):
             perm_idx = idx_2d[:, k]  # [num_tokens]
+            if self.slot_major:
+                slot_rows = torch.arange(num_tokens, device=perm_idx.device) * topk + k
+                perm_idx = torch.where(perm_idx >= 0, slot_rows, -1)
             # No .any() early-out: a host sync here breaks CUDA graph capture;
             # the `valid` mask below already zeroes skipped experts.
             valid = perm_idx >= 0
@@ -278,16 +286,17 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
                 self.hidden_dim,
             )
             ar_workspace.validate(output, cluster_size)
-            if not ar_workspace.fusion_logged:
+            if num_tokens not in ar_workspace.logged_token_counts:
                 logger.info(
                     "Using fused MoE finalize + all-reduce: tokens=%s, capacity=%s, "
-                    "hidden_dim=%s, cluster_size=%s",
+                    "hidden_dim=%s, cluster_size=%s, multicast=%s",
                     num_tokens,
                     ar_workspace.max_tokens,
                     self.hidden_dim,
                     cluster_size,
+                    ar_workspace.multicast,
                 )
-                ar_workspace.fusion_logged = True
+                ar_workspace.logged_token_counts.add(num_tokens)
 
         assert expert_weights.dtype in (torch.bfloat16, torch.float32), (
             f"expert_weights must be BF16 or FP32, got {expert_weights.dtype}"
@@ -328,6 +337,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            slot_major=self.slot_major,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())

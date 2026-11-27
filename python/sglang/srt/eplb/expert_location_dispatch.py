@@ -128,6 +128,12 @@ def _topk_ids_logical_to_physical_dynamic(
     Row indexing leaves replicas unused for a single-row batch, where there is no
     imbalance to fix anyway.
     """
+    if info.num_physical_experts == info.partial_logical_to_all_physical_map.shape[0]:
+        # Without redundant experts each logical expert has one replica, so the
+        # pick is a lookup; a decode step pays for every extra kernel per layer.
+        physical = info.partial_logical_to_all_physical_map[:, 0][topk_ids]
+        return physical.to(topk_ids.dtype)
+
     topk_ids_original_shape = topk_ids.shape
     original_dtype = topk_ids.dtype
     device = topk_ids.device

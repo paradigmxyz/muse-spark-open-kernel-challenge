@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The schedule when --eplb-rebalance-num-iterations is unset and the model has no eplb_rebalance_policy();
+# the same value sizes the recorder's window (arg_groups/parallel_hook.py).
+_DEFAULT_REBALANCE_NUM_ITERATIONS = 1000
+
 
 class EPLBManager:
     def __init__(
@@ -49,12 +53,19 @@ class EPLBManager:
             get_exec().moe.eplb_rebalance_layers_per_chunk
         )
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
+        if self._rebalance_num_iterations is not None and self._rebalance_num_iterations <= 0:
+            # range() of a value <= 0 is empty, so every forward pass would rebalance.
+            raise ValueError(
+                f"--eplb-rebalance-num-iterations must be positive (got {self._rebalance_num_iterations}); "
+                "unset the flag for the model's one-shot policy"
+            )
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
-            get_exec().moe.eplb_rebalance_num_iterations
+            self._rebalance_num_iterations is None
+            or self._rebalance_num_iterations
             >= get_exec().moe.expert_distribution_recorder_buffer_size
         ), (
             "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
@@ -63,9 +74,11 @@ class EPLBManager:
         if not get_global_expert_distribution_recorder().recording:
             get_global_expert_distribution_recorder().start_record()
 
-        logger.info(
-            f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
-        )
+        # With the flag unset, _entrypoint logs the schedule it picks once the model is loaded.
+        if self._rebalance_num_iterations is not None:
+            logger.info(
+                f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
+            )
 
         self._main_generator = self._entrypoint()
 
@@ -87,11 +100,51 @@ class EPLBManager:
 
     # can be more complex if needed
     def _entrypoint(self):
+        num_iterations = self._rebalance_num_iterations
+        if num_iterations is None:
+            # Read here, not in __init__: the model is loaded after this manager is built.
+            policy = getattr(self._get_model(), "eplb_rebalance_policy", None)
+            once_after_tokens = policy() if callable(policy) else None
+            if once_after_tokens is not None:
+                logger.info("[EPLBManager] model policy: rebalance once after %d recorded tokens", once_after_tokens)
+                yield from self._rebalance_once(once_after_tokens)
+                return
+            num_iterations = _DEFAULT_REBALANCE_NUM_ITERATIONS
+            logger.info(f"[EPLBManager] will rebalance per {num_iterations} iterations.")
         while True:
-            for _ in range(self._rebalance_num_iterations):
+            for _ in range(num_iterations):
                 yield
 
             yield from self.rebalance()
+
+    # Checked every this many passes: one small device-to-host read and one all-reduce. Arbitrary.
+    _ONCE_CHECK_PASSES = 32
+
+    def _rebalance_once(self, tokens: int):
+        """One rebalance, once the recorded routes summed over ranks cover `tokens` tokens; none after it.
+
+        Every rank calls this at every pass end in the same order so the all-reduces line up.
+
+        """
+        layers = self._model_config.num_hidden_layers
+        top_k = self._model_config.hf_text_config.num_experts_per_tok
+        passes = 0
+        while True:
+            yield
+            passes += 1
+            if passes % self._ONCE_CHECK_PASSES:
+                continue
+            total = get_global_expert_distribution_recorder().buffered_route_total()
+            if total is None:
+                continue
+            total = total.to(torch.int64).reshape(1)
+            dist.all_reduce(total)
+            if int(total.item()) >= tokens * top_k * layers:
+                break
+        logger.info("[EPLBManager] one rebalance after %d recorded tokens; none after it", tokens)
+        yield from self.rebalance()
+        while True:
+            yield
 
     def rebalance(self):
         if self._rebalance_disabled_reason is not None:
@@ -131,7 +184,14 @@ class EPLBManager:
         # Check whether rebalancing is needed
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
+        if not bool(logical_count.any()):
+            # A window without recorded routes says nothing about the load.
+            logger.info("[EPLBManager] Skipped ep rebalancing: no routes recorded")
+            return
 
+        old_physical_to_logical = (
+            get_global_expert_location_metadata().physical_to_logical_map.cpu().clone()
+        )
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
@@ -176,8 +236,12 @@ class EPLBManager:
                 dist.barrier()
 
         self._log_rebalance_layout_after_update(update_layer_ids=all_update_layer_ids)
+        moved = (
+            old_physical_to_logical[all_update_layer_ids]
+            != expert_location_metadata.physical_to_logical_map.cpu()[all_update_layer_ids]
+        ).float().mean()
 
-        msg = f"[EPLBManager] rebalance end"
+        msg = f"[EPLBManager] rebalance end moved_fraction={float(moved):.3f}"
         if enable_timing:
             torch.get_device_module().synchronize()
             time_end = time.time()
@@ -316,6 +380,10 @@ def update_expert_location_with_recovery(
         rank=tp_rank,
         use_flat_topology=use_flat_topology,
     )
+
+    # Optional: a model that folds the placement into its own expert id maps.
+    if callable(getattr(model, "on_expert_location_updated", None)):
+        model.on_expert_location_updated(update_layer_ids=update_layer_ids)
 
     if len(p2p_missing_logical_experts) > 0:
         # Load the missing expert weights from disk

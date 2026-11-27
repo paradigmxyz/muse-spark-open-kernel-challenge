@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -44,7 +45,9 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, print_info_once
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -73,8 +76,14 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+
+    ``num_tokens`` is the pass's token count before the entry scatter; the entry and exit gathers must all
+    pass it so they decide alike. In a captured prefill graph the entry sees the bucket size and the exit the
+    real count; they agree because the threshold is a captured bucket (checked in ``handle_layernorm_sp``).
+    Decode / verify callers may omit it (they never run SP); an extend pass without it raises.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +91,15 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None:
+        raise ValueError(
+            "runs_sp needs num_tokens (the pass's token count) for an extend pass: "
+            "without it the caller skips --layernorm-sp-min-tokens and, on a pass "
+            "at or under the threshold, disagrees with the entry and exit gathers."
+        )
+    return num_tokens > get_parallel().layernorm_sp_min_tokens
 
 
 class _SPForwardState:
@@ -143,6 +160,160 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+class SideStreamExitGathers:
+    """``sp_exit_gather`` calls on a side stream, overlapping independent work.
+
+    ``start`` orders a gather after the current stream's queued work; ``join`` makes the current stream wait
+    before any result is read. One stream keeps every rank's NCCL order. Buffers are held until ``join`` so the
+    allocator cannot reuse them mid-gather (record_stream would defer frees to the end of graph capture).
+    """
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.stream = stream
+        self._buffers: list[torch.Tensor] = []
+
+    def start(self, hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        tp_group = get_parallel().tp_group
+        hidden_states = hidden_states.contiguous()
+        output = hidden_states.new_empty(
+            (hidden_states.shape[0] * tp_group.world_size, *hidden_states.shape[1:])
+        )
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            tp_group.all_gather_into_tensor(output, hidden_states)
+        self._buffers += (hidden_states, output)
+        return output[:num_tokens]
+
+    def join(self) -> None:
+        torch.cuda.current_stream().wait_stream(self.stream)
+        self._buffers.clear()
+
+
+class OProjWeightGather:
+    """Pull mapped o_proj shards with copy engines, overlapping the experts.
+
+    prepare replaces existing shard storage at load and retains peer mappings.
+    start fills one row-major full weight in cyclic source order; wait rejoins
+    before its consumer. Callers must issue that consumer before the next start.
+    """
+
+    def __init__(self, tp_group):
+        self.group = tp_group
+        self.world_size = tp_group.world_size
+        self.rank = tp_group.rank_in_group
+        self.stream = torch.cuda.Stream()
+        self._done = torch.cuda.Event()
+        self._peers = {}
+        self._keep = []
+
+    def _all_ok(self, ok: bool) -> bool:
+        import torch.distributed as dist
+
+        flag = torch.tensor([int(ok)], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        return bool(flag.item())
+
+    def prepare(self, shards) -> bool:
+        """Collective load-time replacement. On any failure, every rank falls back.
+
+        Parameter identity survives the storage rebind: load_weights can retain
+        its parameter dictionary without keeping another full set of old shards.
+        """
+        module = None
+        try:
+            import torch.distributed._symmetric_memory as symm
+            from sglang.kernels.ops.communication.muse_spark_o_proj_copy import jit_module
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import rendezvous_without_multicast
+
+            shape = shards[0].shape
+            valid = self.world_size > 1 and len(shape) == 2 and all(size > 0 for size in shape) and all(
+                shard.dtype == torch.bfloat16 and shard.is_contiguous()
+                and shard.shape == shape and shard.device == shards[0].device
+                for shard in shards
+            )
+            api_available = hasattr(torch.ops.aten.mm, "dtype")
+            if (valid and api_available and torch.version.hip is None
+                    and torch.cuda.get_device_capability(shards[0].device) == (9, 0)):
+                module = jit_module()
+        except Exception:
+            pass
+        if not self._all_ok(module is not None):
+            return False
+        self._module = module
+        for shard in shards:
+            mapped = None
+            try:
+                mapped = symm.empty(shard.shape, dtype=shard.dtype, device=shard.device)
+                mapped.copy_(shard)
+                torch.cuda.current_stream(shard.device).synchronize()
+            except Exception:
+                mapped = None
+            if not self._all_ok(mapped is not None):
+                return False
+            handle = peers = None
+            try:
+                handle = rendezvous_without_multicast(mapped, self.group.device_group.group_name)
+                peers = [handle.get_buffer(rank, shard.shape, shard.dtype) for rank in range(self.world_size)]
+            except Exception:
+                pass
+            if not self._all_ok(peers is not None):
+                return False
+            shard.data = mapped
+            # Retain the mapping even if a later shard forces schedule fallback.
+            shard._o_proj_symm_keep = (mapped, handle, peers)
+            self._peers[shard.data_ptr()] = [peer.data_ptr() for peer in peers]
+            self._keep.append((mapped, handle, peers))
+        return True
+
+    def start(self, shard: torch.Tensor, w_full: torch.Tensor) -> None:
+        hidden, k_shard = shard.shape
+        if w_full.shape != (hidden, self.world_size * k_shard) or w_full.dtype != shard.dtype:
+            raise ValueError("full o_proj weight does not match the shard")
+        peers = self._peers[shard.data_ptr()]
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            self._module.run(peers, w_full, self.rank)
+            self._done.record()
+
+    def wait(self) -> None:
+        torch.cuda.current_stream().wait_event(self._done)
+
+
+def af_o_proj(x: torch.Tensor, w_full: torch.Tensor) -> torch.Tensor:
+    """``reduce_scatter(x @ w_shard.T)`` along dim 0 from the unsharded weight.
+
+    ``x`` is this rank's ``[M, k_shard]`` attention output for all M tokens (M a
+    multiple of tp_size); an all-to-all gives each rank its own ``M / tp`` rows
+    with every rank's heads, then one GEMM accumulates the full K in FP32,
+    where the reduce-scatter path sums tp BF16 partials. Returns ``[M / tp, hidden]``.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    rows, k_shard = x.shape[0] // tp_size, x.shape[1]
+    recv = torch.empty_like(x)
+    # PyNCCL splits by element count but narrows dimension zero; flatten both
+    # buffers so eager Torch and captured PyNCCL share the same chunk layout.
+    tp_group.all_to_all_single(recv.view(-1), x.contiguous().view(-1))
+    full = recv.view(tp_size, rows, k_shard).transpose(0, 1).reshape(rows, tp_size * k_shard)
+    # FP32 output also keeps split-K partial storage in FP32. A final cast
+    # restores the BF16 interface without changing process-wide matmul flags.
+    return torch.mm(full, w_full.t(), out_dtype=torch.float32).to(full.dtype)
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    num_tokens = full.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_tokens))
+    output = full.new_empty((padded // tp_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full.contiguous())
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +327,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,6 +355,39 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
+# A model picks each participant linear's SP matmul once with set_sp_matmul:
+#   "cutlass"   CUTLASS AG-matmul / matmul-RS (Blackwell)
+#   "per_shard" cuBLAS GEMM per gathered shard as its peer copy lands (Hopper qkv_proj)
+#   "p2p_rs"    point-to-point matmul + reduce-scatter from _SP_P2P_RS_MIN_ROWS rows (Hopper o_proj)
+#   "unfused"   gather + apply, apply + reduce-scatter
+# None keeps torch's symmetric-memory fused ops where available. Anything else falls back to gather/apply + RS.
+_SP_MATMULS = (None, "cutlass", "per_shard", "p2p_rs", "unfused")
+# Padded tokens per pass from which o_proj's point-to-point matmul + reduce-scatter replaces GEMM + NCCL
+# reduce-scatter (measured on 4xH200 in CUDA graphs for torch's fused op; not yet re-measured on 8xH200).
+_SP_P2P_RS_MIN_ROWS = 4096
+
+
+def _unquantized_without_bias(linear) -> bool:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    return linear.bias is None and isinstance(linear.quant_method, UnquantizedLinearMethod)
+
+
+def set_sp_matmul(linear, mode) -> None:
+    """Choose a participant linear's SP matmul at model setup. The static requirements of "per_shard" and
+    "p2p_rs" are checked here once; a linear that misses them runs gather/apply + RS ("unfused")."""
+    assert mode in _SP_MATMULS, f"unknown SP matmul {mode!r}"
+    if mode == "per_shard" and not (
+        _unquantized_without_bias(linear) and linear.weight.shape[1] % 8 == 0 and linear.weight.shape[0] % 128 == 0
+    ):
+        mode = "unfused"
+    if mode == "p2p_rs" and not (
+        _HAS_TORCH_SYMM_MEM_FUSED and _unquantized_without_bias(linear) and linear.weight.dtype == torch.bfloat16
+    ):
+        mode = "unfused"
+    linear._sp_matmul = mode
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
@@ -191,8 +395,9 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    choice = linear._sp_matmul
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        not (choice == "cutlass" or (choice is None and _HAS_TORCH_SYMM_MEM_FUSED))
         or linear.bias is not None
     ):
         return False
@@ -201,6 +406,14 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+def _sp_per_shard_gemm_applies(linear, input_parallel: torch.Tensor) -> bool:
+    if linear._sp_matmul != "per_shard" or linear.weight.dtype != input_parallel.dtype:
+        return False
+    from sglang.kernels.ops.communication.sp_collective_gemm import _use_ag_cublas
+
+    return _use_ag_cublas(input_parallel, get_parallel().tp_group.world_size)
 
 
 def column_parallel_g_matmul(
@@ -214,8 +427,23 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    if _sp_per_shard_gemm_applies(linear, input_parallel):
+        from sglang.kernels.ops.communication.sp_collective_gemm import (
+            all_gather_matmul,
+        )
+        from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+            sp_collective_gemm_workspace,
+        )
+
+        return all_gather_matmul(
+            input_parallel.contiguous(),
+            linear.weight,
+            get_parallel().tp_group.device_group,
+            workspace=sp_collective_gemm_workspace,
+            backend="cublas",
+        )[:num_tokens]
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if linear._sp_matmul == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
             )
@@ -241,6 +469,27 @@ def column_parallel_g_matmul(
     return linear.quant_method.apply(linear, gathered, bias)
 
 
+def _sp_p2p_rs_applies(linear, x: torch.Tensor) -> bool:
+    """Whether g-bar runs as the point-to-point matmul + reduce-scatter; the layer's choice and the padded pass
+    size decide it, so every TP rank takes the same path."""
+
+    return linear._sp_matmul == "p2p_rs" and x.shape[0] >= _SP_P2P_RS_MIN_ROWS and x.dtype == torch.bfloat16
+
+
+def _sp_rs_slots(linear, x: torch.Tensor):
+    """Point-to-point reduce-scatter slots for this layer's output width (None: the stock path)."""
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+        sp_reduce_scatter_slots,
+    )
+    from sglang.srt.runtime_context import get_schedule
+
+    tp_group = get_parallel().tp_group
+    max_tokens = get_schedule().chunked_prefill_size or x.shape[0]
+    return sp_reduce_scatter_slots(
+        tp_group.device_group, tp_group.cpu_group, x, linear.weight.shape[0], max_tokens
+    )
+
+
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
     """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
 
@@ -256,8 +505,16 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    slots = _sp_rs_slots(linear, x) if _sp_p2p_rs_applies(linear, x) else None
+    if slots is not None and x.shape[0] // tp_size <= slots.rows:
+        from sglang.kernels.ops.communication.sp_collective_gemm import (
+            matmul_reduce_scatter_p2p,
+        )
+
+        print_info_once(f"SP p2p reduce-scatter in use (from {_SP_P2P_RS_MIN_ROWS} rows)")
+        return matmul_reduce_scatter_p2p(x, linear.weight, slots)
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if linear._sp_matmul == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
             )
