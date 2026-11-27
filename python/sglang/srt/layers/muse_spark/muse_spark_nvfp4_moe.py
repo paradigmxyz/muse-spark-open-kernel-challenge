@@ -138,10 +138,37 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    # The serialized expert tensors the Hopper VJ kernel replaces with its own
+    # repacked copy (the per-expert global and input scales are kept).
+    _VJ_REPLACED_PARAMS = (
+        "gate_up_proj",
+        "down_proj",
+        "gate_up_proj_weight_scale",
+        "down_proj_weight_scale",
+    )
+
+    def _process_weights_for_vj(self, layer) -> bool:
+        """Repack for the fused Hopper expert kernel; False keeps Marlin."""
+        if not hasattr(layer, "post_expert_norm"):
+            return False
+        from sglang.srt.layers.muse_spark.muse_spark_vj_moe import prepare_vj_experts
+
+        state = prepare_vj_experts(layer)
+        if state is None:
+            return False
+        layer._vj_state = state
+        for name in self._VJ_REPLACED_PARAMS:
+            if name in layer._parameters:
+                del layer._parameters[name]
+        torch.cuda.empty_cache()
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._process_weights_for_vj(layer):
+                return
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
