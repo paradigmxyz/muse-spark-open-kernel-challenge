@@ -125,6 +125,29 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.kernels.ops.moe import okc_persistent_moe
+        if getattr(layer, "_expert_map", None) is not None and okc_persistent_moe.supports(
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            num_local_experts=layer.num_local_experts,
+            top_k=layer.top_k,
+        ):
+            layer.okc_moe_packed = okc_persistent_moe.pack_layer(
+                layer.gate_up_proj.data,
+                layer.gate_up_proj_weight_scale.data,
+                layer.gate_up_proj_weight_scale_2.data[:, 0].contiguous(),
+                layer.down_proj.data,
+                layer.down_proj_weight_scale.data,
+                layer.down_proj_weight_scale_2.data,
+            )
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            torch.cuda.empty_cache()
+            okc_persistent_moe._ext()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

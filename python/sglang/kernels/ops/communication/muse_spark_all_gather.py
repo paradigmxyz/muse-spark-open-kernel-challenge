@@ -12,6 +12,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -33,6 +34,25 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+
+
+def _okc_gemm_ag_enabled() -> bool:
+    return os.environ.get("SGLANG_OKC_GEMM_AG", "1") != "0"
+
+
+def large_gemm_ag_enabled() -> bool:
+    return os.environ.get("SGLANG_OKC_GEMM_AG_LARGE", "1") != "0"
+
+
+def gemm_ag_arch_ok(device=None) -> bool:
+    """Arch gate for the large-M (m>8) row-shard + multicast-gather path.
+
+    The push-plane multicast gather is arch-neutral (NVLS multimem works on
+    sm90 NVSwitch too), so Hopper (9,0) is enabled alongside Blackwell (10,3)
+    behind SGLANG_OKC_GEMM_AG (default on; 0 restores the Blackwell-only gate).
+    """
+    cap = torch.cuda.get_device_capability(device)
+    return cap == (10, 3) or (cap == (9, 0) and _okc_gemm_ag_enabled())
 
 
 @cache_once
@@ -66,18 +86,19 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m
+        and (m <= MAX_TOKENS or large_gemm_ag_enabled())
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and gemm_ag_arch_ok(x.device)
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and min(m, MAX_TOKENS) * n * 2 <= comm.max_push_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

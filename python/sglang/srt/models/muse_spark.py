@@ -21,6 +21,8 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS as GEMM_AG_MAX_TOKENS,
+    gemm_ag_arch_ok,
     gemm_ag_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
@@ -29,6 +31,10 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather_rms_norm import (
+    all_gather_rms_norm,
+    all_gather_rms_norm_supported,
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
@@ -41,6 +47,8 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
+from sglang.kernels.ops.attention import okc_gated_attention, okc_prefill_attention
+from sglang.kernels.ops.moe import okc_router
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -48,6 +56,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -89,13 +98,22 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -209,6 +227,81 @@ def _fused_norm_boundary(
     )
 
 
+def _okc_window_prefill_shape(ext) -> bool:
+    if not ext:
+        return False
+    lo, hi = min(ext), max(ext)
+    return lo >= 256 and hi <= 2 * lo and (len(ext) >= 4 or hi == lo)
+def _okc_prefill_run(q, k, v, gate, out, layer, forward_batch, norm_gate, n):
+    if n == 0:
+        out.zero_()
+        return
+    backend, pool = get_attn_backend(), get_token_to_kv_pool()
+    md = backend.forward_metadata
+    q, gate = q[:n], gate[:n]
+    k = k.reshape(-1, layer.tp_k_head_num, layer.qk_head_dim)[:n]
+    v = v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim)[:n]
+    ext, pre = forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu
+    k_cache, v_cache = pool.get_key_buffer(layer.layer_id), pool.get_value_buffer(layer.layer_id)
+    sliding = getattr(layer, "sliding_window_size", -1) or -1
+    window = sliding + 1 if sliding > 0 else 0
+    swa_pool = bool(window and backend.use_sliding_window_kv_pool)
+    page_table = md.swa_page_table if swa_pool else md.page_table
+    shape_ok = not window or _okc_window_prefill_shape(ext)
+    ragged = bool(window and ext and any(length != ext[0] for length in ext))
+    device_meta_ok = not ragged or all(
+        t is not None and t.dtype == torch.int32 and t.is_contiguous() and t.shape == (len(ext),)
+        for t in (
+            forward_batch.extend_start_loc,
+            forward_batch.extend_prefix_lens,
+            forward_batch.extend_seq_lens,
+        )
+    )
+    supported = (
+        forward_batch.forward_mode == ForwardMode.EXTEND
+        and ext is not None
+        and pre is not None
+        and len(ext) == len(pre)
+        and sum(ext) == n
+        and shape_ok
+        and device_meta_ok
+        and page_table is not None
+        and page_table.dtype == torch.int32
+        and page_table.shape[0] == len(ext)
+        and md.cache_seqlens_int32 is not None
+        and (not swa_pool or md.swa_out_cache_loc is not None)
+        and okc_prefill_attention.supported(k_cache, v_cache)
+    )
+    loc, pos, attn_out = forward_batch.out_cache_loc, forward_batch.positions, getattr(forward_batch, "_attn_output", None)
+    forward_batch.out_cache_loc = loc[:n]
+    if pos is not None:
+        forward_batch.positions = pos[:n]
+    forward_batch._attn_output = None
+    try:
+        if supported:
+            write_loc = KVWriteLoc.for_layer(forward_batch, layer, swa_loc=md.swa_out_cache_loc)
+            pool.set_kv_buffer(layer, write_loc, k, v, layer.k_scale, layer.v_scale)
+            okc_prefill_attention.prefill_attention(
+                q=q, gate=gate, k_cache=k_cache, v_cache=v_cache, page_table=page_table,
+                kv_lens=md.cache_seqlens_int32, prefix_lens=pre, extend_lens=ext, scale=layer.scaling, out=out,
+                window=window, extend_start_loc=forward_batch.extend_start_loc,
+                extend_prefix_lens_device=forward_batch.extend_prefix_lens,
+                extend_seq_lens_device=forward_batch.extend_seq_lens,
+            )
+        else:
+            o = backend.forward(q, k, v, layer, forward_batch, True)
+            out[:n].copy_(norm_gate(o.reshape(n, -1), gate))
+    finally:
+        forward_batch.out_cache_loc, forward_batch.positions = loc, pos
+        forward_batch._attn_output = attn_out
+    if n < out.shape[0]:
+        out[n:].zero_()
+def _okc_prefill_break_impl(q, k, v, gate, out, layer_id: int, norm_gate) -> None:
+    context = get_tc_piecewise_forward_context()
+    forward_batch = context.forward_batch
+    _okc_prefill_run(q, k, v, gate, out, context.attention_layers[layer_id], forward_batch, norm_gate,
+                     forward_batch.global_num_token_non_padded_cpu)
+_okc_prefill_break = eager_on_graph(True)(_okc_prefill_break_impl)
 class MuseSpark1xRouter(nn.Module):
     """Router stored in HF linear layout: ``[experts, hidden]``."""
 
@@ -224,6 +317,10 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._okc = okc_router.enabled()
+        self._okc_ok = None
+        self._okc_hi = None
+        self._okc_lo = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -233,10 +330,28 @@ class MuseSpark1xRouter(nn.Module):
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        if self._okc:
+            self._okc_hi, self._okc_lo = hi.contiguous(), lo.contiguous()
+            self._split2_hi, self._split2_lo = self._okc_hi.t(), self._okc_lo.t()
+        else:
+            self._split2_hi = hi.t().contiguous()
+            self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
+    def forward_okc(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        if not self._okc:
+            return None
+        if self._okc_ok is None:
+            self._okc_ok = okc_router.supported(self.weight)
+        if not self._okc_ok or hidden_states.shape[0] > okc_router.MAX_TOKENS:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            if self._split2_key is None or okc_router._MOD is None:
+                return None
+        else:
+            okc_router.warm_up()
+            self._build_split2()
+        return okc_router.router_logits(hidden_states, self.weight, self._okc_hi, self._okc_lo)
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
@@ -345,6 +460,27 @@ class MuseSpark1xAttention(nn.Module):
             sliding_window_size=sliding_window or -1,
         )
         self.norm_eps = config.rms_norm_eps
+        self._okc_window = config.sliding_window if sliding_window is not None else 0
+        self._okc_rope_theta = float(config.layer_rope_theta[layer_idx]) if self.use_rope else 0.0
+        self._okc_attention = (
+            okc_gated_attention.enabled()
+            and self.use_o_gate
+            and self.use_qk_norm
+            and self.use_o_norm
+            and self.head_dim == okc_gated_attention.HEAD_DIM
+            and self.norm_eps == 1e-5
+        )
+        self._okc_prefill = (
+            okc_prefill_attention.enabled()
+            and (sliding_window is None or okc_prefill_attention.SWA)
+            and self.use_o_gate
+            and self.use_qk_norm
+            and self.use_o_norm
+            and self.head_dim == okc_prefill_attention.HEAD_DIM
+            and self.num_heads == okc_prefill_attention.NUM_Q_HEADS
+            and self.num_kv_heads == okc_prefill_attention.NUM_KV_HEADS
+            and self.norm_eps == 1e-5
+        )
         # The output norm and the sigmoid gate are one fused kernel. The norm is
         # weightless here, so this module carries no parameters -- it exists to
         # hand the op its eps.
@@ -410,6 +546,20 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
+        output = self._okc_verify_attention(qkv, forward_batch)
+        if output is not None:
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -431,11 +581,92 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
+        if self._okc_prefill and kv_store is None and forward_batch.forward_mode == ForwardMode.EXTEND:
+            output = self._okc_prefill_attention(q, k, v, o_gate, forward_batch)
+            if output is not None:
+                return output
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
+    def _okc_prefill_attention(self, q, k, v, o_gate, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
+        backend = get_attn_backend()
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.page_size == 1
+            and not backend.kv_index_translator.is_translating
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and get_token_to_kv_pool().dtype == torch.float8_e4m3fn
+            and o_gate is not None
+        ):
+            return None
+        cpu_ext = forward_batch.extend_seq_lens_cpu
+        shape_ok = not self._okc_window or _okc_window_prefill_shape(cpu_ext)
+        if not shape_ok:
+            return None
+        context = get_tc_piecewise_forward_context()
+        if context is not None and not is_in_breakable_cuda_graph():
+            return None
+        out = q.new_empty((q.shape[0], self.q_size))
+        if context is not None:
+            _okc_prefill_break(q, k, v, o_gate, out, self.attn.layer_id, self._fused_o_norm_gate)
+        else:
+            _okc_prefill_run(q, k, v, o_gate, out, self.attn, forward_batch, self._fused_o_norm_gate, q.shape[0])
+        return out
+    def _okc_verify_attention(
+        self, qkv: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        if not self._okc_attention or not forward_batch.forward_mode.is_target_verify():
+            return None
+        backend = get_attn_backend()
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.topk <= 1
+            and backend.page_size == 1
+            and not backend.kv_index_translator.is_translating
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and resolve_ragged_verify_layout(forward_batch) is None
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+        ):
+            return None
+        q_len = backend.speculative_num_draft_tokens
+        pool = get_token_to_kv_pool()
+        metadata = backend.forward_metadata
+        if (
+            not q_len
+            or qkv.shape[0] != forward_batch.batch_size * q_len
+            or pool.dtype != torch.float8_e4m3fn
+            or metadata.cache_seqlens_int32 is None
+        ):
+            return None
+        if self._okc_window and backend.use_sliding_window_kv_pool:
+            page_table, cache_loc = metadata.swa_page_table, metadata.swa_out_cache_loc
+        else:
+            page_table, cache_loc = metadata.page_table, forward_batch.out_cache_loc
+        if page_table is None or cache_loc is None:
+            return None
+        if torch.cuda.is_current_stream_capturing() and okc_gated_attention._MOD is None:
+            return None
+        okc_gated_attention.warm_up(qkv.device)
+        return okc_gated_attention.verify_attention(
+            qkv=qkv,
+            seq_lens=metadata.cache_seqlens_int32 - q_len,
+            cache_loc=cache_loc.to(torch.int64),
+            k_cache=pool.get_key_buffer(self.attn.layer_id),
+            v_cache=pool.get_value_buffer(self.attn.layer_id),
+            page_table=page_table.contiguous(),
+            q_len=q_len,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            window=self._okc_window,
+            rope_theta=self._okc_rope_theta,
+            qk_scale_factor=self.scale_query_by,
+            sm_scale=self.head_dim**-0.5,
+        )
 
 class MuseSpark1xMLP(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, prefix: str):
@@ -547,7 +778,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and gemm_ag_arch_ok()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -741,7 +972,8 @@ class MuseSpark1xMoE(nn.Module):
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
         return (
-            boundary is not None
+            num_tokens <= GEMM_AG_MAX_TOKENS
+            and boundary is not None
             and boundary.jit_selected()
             and all_gather_norm_residual_supported(
                 comm=comm, num_tokens=num_tokens, hidden_size=self.hidden_size
@@ -796,6 +1028,13 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        pooler_ag_comm = None
+        expert_pre_norm = self.pre_expert_norm
+        expert_pre_norm_weight = (
+            expert_pre_norm._get_effective_weight()
+            if expert_pre_norm is not None
+            else None
+        )
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
@@ -811,28 +1050,54 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and gemm_ag_arch_ok(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
-                expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+                if (
+                    self.nvfp4_checkpoint
+                    and expert_pre_norm is not None
+                    and expert_pre_norm_weight is not None
+                    and expert_pre_norm_weight.dtype == torch.bfloat16
+                    and all_gather_rms_norm_supported(
+                        comm, hidden_states.shape[0], self.expert_hidden_size
+                    )
+                ):
+                    expert_input = gemm_local(
+                        comm, hidden_states, self.pre_expert_proj.weight
+                    )
+                    pooler_ag_comm = comm
+                else:
+                    expert_input = gemm_ag(
+                        comm, hidden_states, self.pre_expert_proj.weight
+                    )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
                 )
+        if pooler_ag_comm is not None:
+            expert_input = all_gather_rms_norm(
+                pooler_ag_comm,
+                expert_input,
+                expert_pre_norm_weight,
+                expert_pre_norm.eps,
+            )
+            expert_pre_norm = None
         if prepare_early:
             prepared_input = self.experts.prepare_input(
-                expert_input, self.pre_expert_norm
+                expert_input, expert_pre_norm
             )
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
             else contextlib.nullcontext()
         ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
+            router_logits = self.gate.forward_okc(hidden_states)
+            if router_logits is None:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
@@ -867,7 +1132,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=expert_pre_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
@@ -1636,6 +1901,12 @@ class MuseSparkTextForCausalLM(nn.Module):
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
 
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.quantization.unquant import (
+            precompile_okc_warp_splitk_tactics,
+        )
+        if precompile_okc_warp_splitk_tactics():
+            logger.info("Precompiled sm90 warp-split-K BF16 GEMM tactics for MuseSpark")
 
 __all__ = [
     "MuseSparkTextForCausalLM",

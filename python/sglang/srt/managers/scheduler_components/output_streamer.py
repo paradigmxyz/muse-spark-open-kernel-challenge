@@ -36,6 +36,7 @@ from sglang.srt.runtime_context import get_observability, get_parallel, get_serv
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.common import get_int_env_var
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
@@ -186,7 +187,11 @@ class SchedulerOutputStreamer:
             return_sampling_mask=return_sampling_mask,
             spec_algorithm=self.spec_algorithm,
             disaggregation_mode=self.disaggregation_mode,
-            default_stream_interval=get_serving().stream_interval,
+            default_stream_interval=(
+                get_int_env_var("SGLANG_OKC_STREAM_INTERVAL", 16)
+                if self.spec_algorithm.is_dflash()
+                else get_serving().stream_interval
+            ),
             default_force_stream_interval=DEFAULT_FORCE_STREAM_INTERVAL,
             get_cached_tokens_details=self.get_cached_tokens_details,
             is_request_level_customized_info_key=(

@@ -134,6 +134,40 @@ struct MultiCastImpl {
   V* m_multicast_ptr;
 };
 
+// Graph inputs also serve as in-place outputs. The input is still staged in
+// multicast memory, but the reduced shard goes straight to every rank's output,
+// avoiding a full-tensor workspace-to-output copy after the reduction.
+template <typename V, uint32_t kWorldSize>
+struct MultiCastGraphImpl {
+ public:
+  static constexpr uint32_t size() {
+    return kWorldSize;
+  }
+
+  SGL_DEVICE MultiCastGraphImpl(const AllReducePullParams<kWorldSize>& params, uint32_t vec_offset = 0)
+      : m_multicast_ptr(reinterpret_cast<V*>(params.ws.mc_workspace) + vec_offset) {
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      m_outputs[i] = reinterpret_cast<V*>(params.graph_params[i]) + vec_offset;
+    }
+  }
+
+  SGL_DEVICE void load_reduce(V& vec, uint32_t vid) const {
+    device::ptx::ld_multimem_16B(vec, m_multicast_ptr, vid);
+  }
+
+  SGL_DEVICE void store_multi(const V& val, uint32_t vid) const {
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      val.store(m_outputs[i], vid);
+    }
+  }
+
+ private:
+  V* m_multicast_ptr;
+  V* m_outputs[kWorldSize];
+};
+
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
 template <typename T, uint32_t kWorldSize, bool kUsePDL>
@@ -504,6 +538,7 @@ struct AllReduceKernel {
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
     using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    using MC_GRAPH = MultiCastGraphImpl<vec_t, kWorldSize>;
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
@@ -515,13 +550,14 @@ struct AllReduceKernel {
           .enable_pdl(kUsePDL)(kernel, params);
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
-      // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      // Multicast reads its workspace even in graph mode; non-multicast graph
+      // reductions read the registered inputs directly.
+      if (!use_graph || use_multicast) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
-        CHECK_HOST(!use_graph);
-        const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
+        const auto kernel = use_graph ? all_reduce_2shot_pull_kernel<MC_GRAPH, T, kWorldSize, kUsePDL>
+                                      : all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
         // NOTE: too much traffic will degrade performance in multicast impl
         constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();

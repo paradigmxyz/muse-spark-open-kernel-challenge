@@ -137,6 +137,11 @@ class DFlashDraftInputV2(SpecInput):
         batch_seq_lens_cpu_t = self._prepare_batch_seq_lens_cpu_buf[:bs]
         cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
         nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
+        # Avoid three scalar PyTorch dispatch calls per request. These writable
+        # views update the same CPU/pinned storage without replacing the tensors.
+        batch_seq_lens_cpu = batch_seq_lens_cpu_t.numpy()
+        cur_kv_lens_cpu = cur_kv_lens_cpu_t.numpy()
+        nxt_kv_lens_cpu = nxt_kv_lens_cpu_t.numpy()
 
         # For DFLASH, each decode step needs a fixed-size verify block.
         block_size = int(get_spec().speculative_num_draft_tokens)
@@ -163,9 +168,9 @@ class DFlashDraftInputV2(SpecInput):
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
+            batch_seq_lens_cpu[i] = committed_len
+            cur_kv_lens_cpu[i] = cur
+            nxt_kv_lens_cpu[i] = nxt
 
             nxt_kv_lens_sum += nxt
             if top_k > max_top_k:
