@@ -64,6 +64,66 @@ def _post_expert_norm_weighted_sum_kernel(
     tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _post_expert_norm_active_slots_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    ids_ptr,
+    TOPK: tl.constexpr,
+    H: tl.constexpr,
+    eps,
+    APPLY_NORM: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    WEIGHT_FIRST: tl.constexpr,
+    HAS_IDS: tl.constexpr,
+    ROUND_PRODUCT: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+
+    # Keep the original weight-load placement and unrolled arithmetic.
+    slots = tl.arange(0, TOPK)
+    ids = tl.load(ids_ptr + tok * TOPK + slots)
+    active = tl.sum(tl.where(ids >= 0, 1 << slots, 0), axis=0).to(tl.uint32)
+
+    for k in tl.static_range(TOPK):
+        base = (tok * TOPK + k) * H
+        live = (active & (1 << k)) != 0
+        if live:
+            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+
+            if APPLY_NORM:
+                if HAS_WEIGHT and WEIGHT_FIRST:
+                    y = x * w
+                    var = tl.sum(y * y, axis=0) / H
+                    y = y * tl.rsqrt(var + eps)
+                elif HAS_WEIGHT:
+                    var = tl.sum(x * x, axis=0) / H
+                    y = x * tl.rsqrt(var + eps) * w
+                else:
+                    var = tl.sum(x * x, axis=0) / H
+                    y = x * tl.rsqrt(var + eps)
+            else:
+                y = x
+
+            s = tl.load(s_ptr + tok * TOPK + k).to(tl.float32)
+            product = y * s
+            if ROUND_PRODUCT:
+                product = product.to(x_ptr.dtype.element_ty).to(tl.float32)
+            acc += product
+
+    tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
 def fused_post_expert_norm_weighted_sum(
     expert_output: torch.Tensor,
     topk_scores: torch.Tensor,
@@ -103,7 +163,10 @@ def fused_post_expert_norm_weighted_sum(
         return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
-    _post_expert_norm_weighted_sum_kernel[(tokens,)](
+    kernel = _post_expert_norm_weighted_sum_kernel
+    if slot_expert_ids is not None and topk == 8 and tokens <= 256:
+        kernel = _post_expert_norm_active_slots_kernel
+    kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
         topk_scores.contiguous(),
