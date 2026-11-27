@@ -318,6 +318,27 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if (
+        is_attention_backend_not_set(cfg)
+        and get_platform().is_sm90
+        and envs.SGLANG_MUSE_SPARK_FORCE_TRTLLM_MHA.get()
+    ):
+        # C2: the fused KV store in MuseSpark1xAttention._fused_kv_store only
+        # fires under TRTLLM MHA, but the Hopper default backend is fa3, so
+        # decode silently falls back to a separate KV write per layer. Force
+        # trtllm_mha here so the fused path can engage. Only applies when no
+        # backend was explicitly requested. Kill-switch:
+        # SGLANG_MUSE_SPARK_FORCE_TRTLLM_MHA=0.
+        # NOTE: the fused store additionally requires bf16 KV cache on SM90
+        # (fp8 KV is excluded when the backend uses XQA); the model default
+        # just above is fp8, so unless the harness sets bf16 KV explicitly
+        # the fused store still will not fire and the gain is only the
+        # backend switch itself (trtllm_mha vs fa3).
+        logger.info(
+            "Force trtllm_mha attention backend for Muse Spark on Hopper "
+            "(fused KV store requires TRTLLM MHA)"
+        )
+        overrides["attention_backend"] = "trtllm_mha"
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.

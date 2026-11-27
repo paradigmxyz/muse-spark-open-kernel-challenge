@@ -1349,6 +1349,16 @@ class Envs:
     # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
     # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
+    # Load the shipped m==1 Hopper BF16 GEMV for the default AUTO backend on
+    # SM90 (v6b wiring, UNTESTED draft). The GEMV otherwise only loads under
+    # an explicit --bf16-gemm-backend gemv. Set to 0 to keep AUTO on cuBLAS.
+    SGLANG_ENABLE_HOPPER_BF16_GEMV_AUTO = EnvBool(True)
+    # Force the TRT-LLM MHA attention backend for Muse Spark on SM90 (Hopper)
+    # when no attention backend was explicitly requested (C2). The fused KV
+    # store in MuseSpark1xAttention only fires under TRTLLM MHA; the Hopper
+    # default is fa3, so without this decode silently falls back to a
+    # separate KV write per layer. Set to 0 to keep the stock backend default.
+    SGLANG_MUSE_SPARK_FORCE_TRTLLM_MHA = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -2026,6 +2036,12 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Fuse the dense-MLP SwiGLU (silu(gate) * up) into the existing
+    # SiluAndMul fused op (one kernel instead of silu + mul, and no
+    # intermediate silu(gate) tensor). Only dense (non-MoE) layers use this
+    # path; MoE layers already fuse the activation in the expert-GEMM
+    # epilogue. Set to 0 to keep the stock F.silu(gate) * up.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_SWIGLU = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

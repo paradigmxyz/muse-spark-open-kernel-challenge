@@ -317,6 +317,14 @@ def initialize_bf16_gemm_config() -> None:
     backend = Bf16GemmBackend(backend_str)
 
     if backend.is_gemv():
+        # sgl-project/sglang#42124: gemv serves only M == 1, so a request's
+        # outputs would depend on whether it was decoded alone; reject it
+        # under --enable-deterministic-inference, like cutedsl.
+        if get_exec().deterministic.enable_deterministic_inference:
+            raise ValueError(
+                "--bf16-gemm-backend gemv is batch-size dependent and cannot "
+                "be combined with --enable-deterministic-inference"
+            )
         if torch.cuda.get_device_capability()[0] not in (9, 12):
             raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper) or SM12x")
 
@@ -346,6 +354,34 @@ def initialize_bf16_gemm_config() -> None:
 
         _cutedsl_bf16_gemm = cutedsl_bf16_gemm
         _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
+
+    # v6b wiring (UNTESTED draft, v2): the shipped m==1 Hopper GEMV above is
+    # dead code under the default AUTO backend on SM90 — it only loads under
+    # an explicit --bf16-gemm-backend gemv. Load it here too, so the existing
+    # dispatch branch fires for m==1 by default. No new kernel and no new
+    # shape gate: use_hopper_bf16_gemv still decides shape by shape.
+    # Kill-switch: SGLANG_ENABLE_HOPPER_BF16_GEMV_AUTO=0.
+    # (The global declarations for _hopper_bf16_gemv / _use_hopper_bf16_gemv
+    # live in the is_gemv() branch above; global scope is function-wide.)
+    # Deterministic guard (pattern from sgl-project/sglang#42124, which
+    # rejects explicit gemv under --enable-deterministic-inference): the
+    # kernel serves only M == 1, so a request's outputs would depend on
+    # whether it was decoded alone. Under AUTO we skip the load instead of
+    # raising, so a default launch keeps working.
+    if (
+        backend.is_auto()
+        and _use_hopper_bf16_gemv is None
+        and envs.SGLANG_ENABLE_HOPPER_BF16_GEMV_AUTO.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and torch.cuda.get_device_capability()[0] == 9
+    ):
+        from sglang.kernels.ops.gemm.hopper_bf16_gemv import (
+            hopper_bf16_gemv,
+            use_hopper_bf16_gemv,
+        )
+
+        _hopper_bf16_gemv = hopper_bf16_gemv
+        _use_hopper_bf16_gemv = use_hopper_bf16_gemv
 
     _enable_bf16_splitk_gemm = False
     if should_enable_bf16_splitk_gemm(backend):
@@ -595,7 +631,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            # sgl-project/sglang#42124 (already merged upstream in 297e54fd
+            # for the explicit --bf16-gemm-backend gemv case): apply must
+            # also consult the dispatcher for the AUTO-loaded GEMV, whose
+            # only marker is _use_hopper_bf16_gemv being set by the wiring
+            # block above. The dispatcher's own predicates (M == 1,
+            # bias is None) still provide the cuBLAS fallbacks.
+            (get_bf16_gemm_backend().is_cutedsl()
+             or get_bf16_gemm_backend().is_gemv()
+             or _use_hopper_bf16_gemv is not None)
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
