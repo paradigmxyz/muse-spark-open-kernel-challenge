@@ -45,7 +45,11 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
@@ -106,6 +110,11 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+
+# Arbitrary; above this many tokens the replicated projections are compute-bound,
+# so 1/tp of the rows plus an all-gather beats the full GEMM on every rank.
+_SHARDED_PROJECTION_MIN_TOKENS = 1024
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -735,8 +744,26 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if self._uses_sharded_projection(output, self.post_expert_proj.weight):
+                return self._sharded_projection(output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
+
+    def _uses_sharded_projection(self, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        return (
+            self.tp_size > 1
+            and x.shape[0] >= _SHARDED_PROJECTION_MIN_TOKENS
+            and x.shape[0] % self.tp_size == 0
+            and not get_forward().sp_active
+        )
+
+    def _sharded_projection(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        # x is replicated across TP ranks; each rank projects its slice of the tokens,
+        # and the dim-0 gather lands rank-ordered rows without a reorder copy.
+        rows = x.shape[0] // self.tp_size
+        local_x = x.narrow(0, get_tp_group().rank_in_group * rows, rows)
+        local = bf16_gemm_dispatch(local_x, weight, None)
+        return tensor_model_parallel_all_gather(local, dim=0)
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -815,6 +842,12 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif self._uses_sharded_projection(
+                hidden_states, self.pre_expert_proj.weight
+            ):
+                expert_input = self._sharded_projection(
+                    hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None

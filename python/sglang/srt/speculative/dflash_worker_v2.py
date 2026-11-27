@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -606,6 +607,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         # gather's implicit nonzero D2H + lengths.max().item()); keep it only
         # for platforms without GPU triton.
         self._use_triton_compact_rebuild = supports_gpu_triton
+        # DP attention gathers drafts across replicas; lookup stays per-rank only.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = (
+            DFlashPromptLookup(block_size=int(self.block_size), device=self.device)
+            if envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP.get()
+            and is_cuda()
+            and not get_parallel().attn_dp_enabled
+            else None
+        )
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._accept_len_buf: Optional[torch.Tensor] = None
@@ -2415,6 +2424,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.record_prompts(
+                    reqs=batch.reqs,
+                    num_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2825,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # A sampled selector head hands verify its own q, which a copied block would break.
+        if self._prompt_lookup is not None and self._selector_sample is None:
+            self._prompt_lookup.propose(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2956,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.record_block(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                block_tokens=candidates,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
