@@ -72,7 +72,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in ((10, 3),) + (((9, 0),) if __import__("os").environ.get("SGLANG_OKC_SHARD_PROJ", "1") == "1" else ())
             )
         )
         and weight.shape[1] == k

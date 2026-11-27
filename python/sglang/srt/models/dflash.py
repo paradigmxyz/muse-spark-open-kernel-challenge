@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 from typing import Iterable, Optional, Tuple
 
@@ -17,6 +18,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -104,6 +106,61 @@ def _project_candidate_logits(
     return logits
 
 
+_OKC_SHARD_FC = os.environ.get("SGLANG_OKC_DFLASH_SHARD_FC", "1") == "1"
+_OKC_FC_MC = os.environ.get("SGLANG_OKC_DFLASH_FC_MC", "1") == "1"
+_OKC_PACK = os.environ.get("SGLANG_OKC_DFLASH_PACK", "1") == "1"
+
+
+def _okc_sharded_fc(fc: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+    """Replicated FC by output rows: this rank's row slice, then all-gather the slices."""
+    if not _OKC_SHARD_FC or type(fc) is not nn.Linear or fc.bias is not None:
+        return None
+    group = get_tp_group()
+    tp, n = group.world_size, fc.out_features
+    if tp == 1 or n % tp or x.ndim != 2 or not x.is_cuda or x.shape[0] == 0:
+        return None
+    if _okc_multicast_ok(getattr(group, "ca_comm", None), x, fc.weight):
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+        return gemm_ag(group.ca_comm, x, fc.weight)
+    w = fc.weight.narrow(0, group.rank_in_group * (n // tp), n // tp)
+    return group.all_gather(F.linear(x, w), dim=-1)
+
+
+def _okc_multicast_ok(comm, x: torch.Tensor, w: torch.Tensor) -> bool:
+    """gemm_ag_supported's checks for M <= 8 (stock's rule on every arch), without its
+    cache_once, which would pin every eager input tensor."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    m, n = x.shape[0], w.shape[0]
+    return (
+        _OKC_FC_MC
+        and isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and m <= 8
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and w.is_contiguous()
+        and n % (comm.world_size * 8) == 0
+        and m * n * 2 <= comm.max_push_size
+        and comm.config.num_push_blocks >= 2
+    )
+
+
+def _okc_packed_gather(vals: torch.Tensor, global_ids: torch.Tensor):
+    """One gather of (fp32 score bits, int32 id) int64 slots -> the two stock gathers' tensors."""
+    packed = torch.stack(
+        (vals.float().view(torch.int32), global_ids.to(torch.int32)), dim=-1
+    ).view(torch.int64).squeeze(-1)
+    both = tensor_model_parallel_all_gather(packed, dim=-1).view(torch.int32)
+    both = both.unflatten(-1, (-1, 2))
+    return both[..., 0].contiguous().view(torch.float32), both[..., 1].long()
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -144,8 +201,11 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if _OKC_PACK and int(lm_head.shard_indices.org_vocab_end_index) < 2**31:
+        gathered_vals, gathered_ids = _okc_packed_gather(vals, global_ids)
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -839,9 +899,11 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = None if self.quantizable else _okc_sharded_fc(self.fc, target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

@@ -1550,7 +1550,7 @@ class Envs:
     # ===================================================================
     # Speculative decoding
     # ===================================================================
-    SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(__import__("os").environ.get("SGLANG_OKC_PLAN_STREAM", "1") == "1")
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).

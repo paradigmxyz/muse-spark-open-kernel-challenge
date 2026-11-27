@@ -15,7 +15,11 @@ import functools
 import logging
 from typing import Iterable, List, Optional, Tuple
 
+import os
+
 import torch
+
+from sglang.srt.layers import okc_router
 import torch.nn.functional as F
 from torch import nn
 
@@ -89,6 +93,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.layers.attention import okc_attn
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -103,6 +108,43 @@ from sglang.srt.utils.common import get_device_capability, is_cuda
 _is_cpu = is_cpu()
 
 logger = logging.getLogger(__name__)
+
+
+def _okc_hopper_sp(layers) -> bool:
+    """Run Muse's sequence-parallel prefill on Hopper with Marlin experts (see _okc_sp_experts). The NVFP4
+    checkpoint keeps layers 0 and 61 unquantized (exclude_modules), so those two MoE layers hold BF16 experts: their
+    forward also returns this rank's partial sum without a collective, so the same all-gather / reduce-scatter wraps them."""
+    if os.environ.get("SGLANG_OKC_SP", "1") != "1" or layernorm_sp.layernorm_sp_enabled():
+        return False
+    try:
+        par = get_parallel()
+        tp = get_parallel().tp_group.world_size
+        moe = [layer.mlp for layer in layers if getattr(layer, "is_moe_layer", False)]
+        ok = (
+            tp in (4, 8)
+            and getattr(par, "attn_dp_size", 1) == 1
+            and getattr(par, "attn_cp_size", 1) == 1
+            and getattr(par, "pp_size", 1) == 1
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 9
+            and bool(moe)
+            and all(
+                (getattr(m.experts, "use_marlin", False) or isinstance(m.experts, MuseSpark1xBf16Experts))
+                and m.moe_tp_size == 1
+                and not m.use_megamoe
+                and m.post_expert_proj is not None
+                for m in moe
+            )
+        )
+    except Exception as e:
+        logger.warning("okc: sequence-parallel prefill off (%r)", e)
+        return False
+    if ok:
+        from sglang.srt.runtime_context import get_flags
+
+        get_flags().sp.enabled = True
+        logger.warning("okc: sequence-parallel prefill on (Hopper, Marlin + BF16 experts, TP%d)", tp)
+    return ok
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
@@ -209,6 +251,44 @@ def _fused_norm_boundary(
     )
 
 
+_OKC_SHARD_PF = os.environ.get("SGLANG_OKC_SHARD_PREFILL", "1") == "1"
+_OKC_SHARD_MIN = int(os.environ.get("SGLANG_OKC_SHARD_PREFILL_MIN", "512"))
+# H200 per layer (pooler + unpooler), full -> 1/8 slice: 1024 tok 183 -> 41 us, 4096 695 -> 96, 16384 2823 -> 356 us;
+# the all-gather moves 7/8 of a [T, 12288] BF16 output per rank (~350 GB/s NVLink): break-even near 512 tokens
+
+
+def _okc_bcg_capturing():
+    """Breakable prefill CUDA-graph capture: prefill chunks replay these graphs, and their collectives are captured
+    through pynccl like stock's all-reduce, so the sharded path is captured too (never decode / verify graphs)."""
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+            _current_capture_var,
+        )
+
+        return _current_capture_var.get() is not None
+    except Exception:
+        return False
+
+
+def _okc_tp_proj(x, weight, tp_size):
+    """x @ weight.T for a replicated projection: large batches compute this rank's output rows and all-gather."""
+    n = weight.shape[0]
+    if (
+        _OKC_SHARD_PF
+        and tp_size in (4, 8)
+        and x.shape[0] >= _OKC_SHARD_MIN
+        and n % tp_size == 0
+        and not getattr(get_forward(), "sp_active", False)
+        and (not torch.cuda.is_current_stream_capturing() or _okc_bcg_capturing())
+    ):
+        tp = get_parallel().tp_group
+        rows = n // tp_size
+        r = tp.rank_in_group
+        local = bf16_gemm_dispatch(x, weight[r * rows:(r + 1) * rows], None)
+        return tp.all_gather(local, dim=-1)
+    return bf16_gemm_dispatch(x, weight, None)
+
+
 class MuseSpark1xRouter(nn.Module):
     """Router stored in HF linear layout: ``[experts, hidden]``."""
 
@@ -224,6 +304,8 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        if dtype == torch.float32 and os.environ.get("SGLANG_OKC_ROUTER_SMALL", "1") == "1":
+            okc_router.prepare()  # compile now, not inside a CUDA-graph capture
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -238,6 +320,20 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if os.environ.get("SGLANG_OKC_ROUTER1", "1") == "1":
+            w = self.weight.data
+            key = (w.data_ptr(), w.shape, w._version)
+            if getattr(self, "_okc_cat_key", None) != key and torch.cuda.is_current_stream_capturing():
+                pass  # never build inside a capture (the copies would not run there): stock this time
+            elif getattr(self, "_okc_cat_key", None) != key:
+                hi = w.to(torch.bfloat16)
+                lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
+                self._okc_cat = torch.cat([hi.t(), lo.t()], dim=1).contiguous()  # [hidden, 2 * experts]
+                self._okc_cat_key = key
+            if getattr(self, "_okc_cat_key", None) == key:
+                o = torch.mm(hidden_states.to(torch.bfloat16), self._okc_cat, out_dtype=torch.float32)
+                n = o.shape[1] // 2
+                return o[:, :n] + o[:, n:]
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -248,6 +344,10 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        if os.environ.get("SGLANG_OKC_ROUTER_SMALL", "1") == "1" and okc_router.ok(hidden_states, self.weight):
+            o = okc_router.run(hidden_states, self.weight)  # FP32 GEMV kernel; None -> stock
+            if o is not None:
+                return o
         return F.linear(hidden_states, self.weight)
 
 
@@ -367,6 +467,10 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+        # verify steps: okc_attn's fused kernel (built here, before any CUDA-graph capture)
+        self._okc_theta = float(config.layer_rope_theta[layer_idx]) if self.use_rope else 0.0
+        okc_attn.prepare(self._okc_theta)
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -410,6 +514,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        # (unified pools interleave layers in each token row: stock path, as _fused_kv_store)
+        okc_out = None if get_memory().enable_unified_memory else okc_attn.serve(self, qkv, forward_batch)
+        if okc_out is not None:
+            output, _ = self.o_proj(okc_out)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -547,7 +656,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((10, 3),) + (((9, 0),) if __import__("os").environ.get("SGLANG_OKC_SHARD_PROJ", "1") == "1" else ())
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -735,7 +844,7 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = _okc_tp_proj(output, self.post_expert_proj.weight, self.tp_size)
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -811,18 +920,28 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device) in ((10, 3),) + (((9, 0),) if __import__("os").environ.get("SGLANG_OKC_SHARD_PROJ", "1") == "1" else ())
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = _okc_tp_proj(
+                    hidden_states, self.pre_expert_proj.weight, self.tp_size
                 )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        # Marlin / BF16 experts: the pre-expert norm also runs here, under the side-stream router.
+        early_norm = (
+            not prepare_early
+            and not sp_active
+            and self.pre_expert_norm is not None
+            and (getattr(self.experts, "use_marlin", False) or not self.nvfp4_checkpoint)
+            and os.environ.get("SGLANG_OKC_EARLY_NORM", "1") == "1"
+        )
+        if early_norm:
+            expert_input = self.pre_expert_norm(expert_input)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -867,13 +986,13 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if early_norm else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
         else:
-            if self.pre_expert_norm is not None:
+            if self.pre_expert_norm is not None and not early_norm:
                 expert_input = self.pre_expert_norm(expert_input)
             output = self.experts(
                 expert_input,
@@ -895,6 +1014,8 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
+        if getattr(self, "_okc_sp", False):
+            return self._okc_sp_experts(expert_input, topk_scores, topk_ids)
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
@@ -916,6 +1037,34 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+
+    def _okc_sp_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """H200 SP: all-gather the shards' normed expert inputs and routing, run this rank's experts on every
+        token as non-SP prefill does, and reduce-scatter the partial sums back to this rank's shard."""
+        group = get_parallel().tp_group
+        world = group.world_size
+        rows = expert_input.shape[0]
+        x = expert_input.contiguous()
+        full_x = x.new_empty((rows * world, x.shape[1]))
+        group.all_gather_into_tensor(full_x, x)
+        k = topk_ids.shape[1]
+        route = torch.cat(
+            (topk_ids.to(torch.int32), topk_scores.float().view(torch.int32)), dim=1
+        ).contiguous()
+        full_route = route.new_empty((rows * world, 2 * k))
+        group.all_gather_into_tensor(full_route, route)
+        full_ids = full_route[:, :k].contiguous()
+        full_scores = full_route[:, k:].contiguous().view(torch.float32)
+        out = self.experts(full_x, full_scores, full_ids, self.experts.post_expert_norm)
+        local = out.new_empty((rows, out.shape[1]))
+        group.reduce_scatter_tensor(local, out.contiguous())
+        return local
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1158,7 +1307,34 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
-        if layernorm_sp.layernorm_sp_enabled():
+        self._okc_sp = _okc_hopper_sp(self.layers)
+        if self._okc_sp:
+            # H200: unfused all-gather / reduce-scatter around the participant
+            # linears, all-gather / reduce-scatter around the Marlin experts.
+            fused_ag = fused_rs = False
+            try:
+                from sglang.srt.layers import okc_comm
+
+                first = self.layers[0]
+                fused_ag, fused_rs = okc_comm.decide(
+                    get_parallel().tp_group,
+                    tuple(first.self_attn.qkv_proj.weight.shape),
+                    tuple(first.self_attn.o_proj.weight.shape),
+                )
+            except Exception as e:
+                logger.warning("okc: fused SP collectives off (%r)", e)
+            for layer in self.layers:
+                linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
+                if not layer.is_moe_layer:
+                    linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
+                else:
+                    layer.mlp._okc_sp = True
+                cols = {id(layer.self_attn.qkv_proj)}
+                if not layer.is_moe_layer:
+                    cols.add(id(layer.mlp.gate_up_proj))
+                for linear in linears:
+                    linear._okc_sp_unfused = not (fused_ag if id(linear) in cols else fused_rs)
+        elif layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
