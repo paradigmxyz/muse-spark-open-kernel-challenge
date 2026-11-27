@@ -129,6 +129,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
         if self._shared_output_buffer is None:
+            # The shared output buffer outlives capture: drop the warmups' cached
+            # blocks first so it does not pin them.
+            if self._device_module is torch.cuda:
+                self._device_module.empty_cache()
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
@@ -186,6 +190,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             rows = [t.shape[0] for t in output.tensors.values()]
             return min([cap, *rows])
         if isinstance(output, (list, tuple)) and output:
+            from sglang.srt.layers.muse_sm90.common import stock_path
+
+            if not stock_path("taplocal"):  # one count per tensor: token-sharded DFlash taps keep their own rows
+                return type(output)(self._output_rows(o, cap) for o in output)
             return min(self._output_rows(o, cap) for o in output if o is not None)
         return cap
 
@@ -215,10 +223,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             return output[:num_tokens]
         if isinstance(output, PPProxyTensors):
             return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
-        if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
+        if isinstance(output, (list, tuple)):
+            return type(output)(self._slice_output(o, num_tokens[i] if isinstance(num_tokens, (list, tuple)) else num_tokens) for i, o in enumerate(output))
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
@@ -255,8 +261,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                     "BCG output sequence structure changed between capture sizes: "
                     f"{len(output)} != {len(output_buffer)}"
                 )
-            for item, buffer in zip(output, output_buffer):
-                self._copy_output_to_buffer(item, buffer, num_tokens)
+            for i, (item, buffer) in enumerate(zip(output, output_buffer)):
+                self._copy_output_to_buffer(item, buffer, num_tokens[i] if isinstance(num_tokens, (list, tuple)) else num_tokens)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "

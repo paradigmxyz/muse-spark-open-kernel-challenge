@@ -192,6 +192,13 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                # Prepare the SM90 backend on checkpoint-layout BF16 weights before capture.
+                from sglang.kernels.jit.utils.nvrtc import nvrtc_supported
+
+                if nvrtc_supported():
+                    from sglang.srt.layers.muse_sm90.experts_bf16 import muse_bf16_prepare
+
+                    muse_bf16_prepare(self)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,6 +517,36 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
+        state = getattr(self, "muse_bf16", None)
+        if state is not None and 0 < hidden_states.shape[0] <= state["max_tokens"]:
+            from sglang.srt.layers.muse_sm90.experts_bf16 import muse_bf16_expert_outputs, stock_path
+
+            T, n = hidden_states.shape[0], 2048
+            if T > n and not (stock_path("lastchunk") or torch.cuda.is_current_stream_capturing()):
+                # n-row slices reuse one scratch set (no per-T segment); per-row math as unsliced.
+                # xs, inter and y scratch (n rows x top-8 x 4096 each), reused by every slice
+                ws = [hidden_states.new_empty(n * 8 * 4096, dtype=torch.bfloat16) for _ in "xiy"]
+                out, f = hidden_states.new_empty((T, 4096), dtype=torch.bfloat16), self._finalize_norm_params(post_expert_norm)
+                for s in range(0, T, n):
+                    y, ids = muse_bf16_expert_outputs(state, hidden_states[s:s + n], topk_ids[s:s + n], M=T, ws=ws)
+                    fused_post_expert_norm_weighted_sum(y, topk_scores[s:s + n], *f, post_expert_norm is not None, ids,
+                                                        out=out[s:s + n])
+                return out.to(hidden_states.dtype)
+            expert_output, slot_ids = muse_bf16_expert_outputs(state, hidden_states, topk_ids)
+            weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+            # Stock passes no ids here (its inactive slots are zero), so below the fused threshold it combines
+            # unfused: unfused_ids keeps that, with unwritten inactive slots masked.
+            return fused_post_expert_norm_weighted_sum(
+                expert_output,
+                topk_scores,
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=slot_ids,
+                unfused_ids=True,
+            ).to(hidden_states.dtype)
+
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 

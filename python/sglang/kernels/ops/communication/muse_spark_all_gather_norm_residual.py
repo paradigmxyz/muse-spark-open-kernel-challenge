@@ -14,7 +14,9 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     norm_residual_launch_config,
+    sm90_ag_norm,
 )
+from sglang.srt.layers.muse_sm90.common import stock_path
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -26,9 +28,33 @@ if TYPE_CHECKING:
 _VEC = 8
 
 
+def ar_input(comm: Optional[CustomAllReduceV2], num_tokens: int, width: int) -> Optional[torch.Tensor]:
+    """This rank's pull workspace as BF16 [num_tokens, width], or None: on SM90, exactly when the all-reduce of
+    that size takes the multicast 2-shot, which stages its input through this workspace. A producer that writes
+    its partial here lets that all-reduce run in place: `custom_all_reduce` reduces in the workspace and returns it,
+    with no staging copy in or out. The choice depends on the shape and the communicator only."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    nbytes = num_tokens * width * 2
+    if (stock_path("layerbound2") or not isinstance(comm, CustomAllReduceV2) or comm.disabled or comm.override_algo is not None
+            or not 0 < nbytes <= comm.max_pull_size or nbytes % 16 or not sm90_ag_norm()
+            or is_batch_invariant_mode_enabled()):
+        return None
+    plan = comm._pick_config(nbytes, comm._can_use_graph())
+    if plan is None or not plan.use_multicast:
+        return None
+    # _init_workspace: one symmetric allocation, [2 * world push slots | pull buffer | semaphores]
+    local = comm._symm_tensor.narrow(0, 2 * comm.world_size * comm.max_push_size, nbytes)
+    return local.view(torch.bfloat16).view(num_tokens, width)
+
+
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    # SM90 runs the cluster_size=1 row kernel; SM100+ runs the cluster kernel below 65 rows.
+    return sm90_ag_norm() or torch.cuda.get_device_capability()[0] >= 10
 
 
 @cache_once

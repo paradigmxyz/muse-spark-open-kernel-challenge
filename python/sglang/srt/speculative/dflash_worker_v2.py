@@ -257,8 +257,9 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool, tree=None
     ):
+        self.tree = tree
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
         self.block_size = int(block_size)
@@ -309,6 +310,8 @@ class _SelectorDraftSampler:
             greedy_mask=self.greedy_mask[:bs],
         )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+        if self.tree is not None:
+            self.tree.pick(scores, candidate_ids, self.out)
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
 
@@ -799,6 +802,9 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        from sglang.srt.layers.muse_sm90.token_shard import warm_dflash
+        warm_dflash(self.draft_model, get_parallel().tp_group, self.server_args.chunked_prefill_size,
+                    getattr(self._fused_kv_helper, "flat_kv_weight_t", None))
         if not is_cuda() or not is_dflash_sampling_verify_available():
             return self.model_runner.prewarm_sampling()
 
@@ -915,7 +921,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "(sampling_enabled=%s).",
                     self._selector_sampling_enabled,
                 )
+            from sglang.srt.speculative.dflash_tree import DFlashTree
+
+            max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
             return _SelectorDraftSampler(
+                tree=DFlashTree.build(target_model, max_bs, int(self.block_size), self.device),
                 draft_model=self.draft_model,
                 block_size=self.block_size,
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
@@ -1827,8 +1837,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        rows_local: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        `rows_local`: target_hidden is this rank's rows of a token-sharded prefill (`taplocal`).
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1853,7 +1866,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 f"DFLASH positions must be 1D, got shape={tuple(positions.shape)}."
             )
-        num_tokens = int(target_hidden.shape[0])
+        num_tokens = int(cache_loc.numel() if rows_local else target_hidden.shape[0])
         # Drop trailing alignment-padding rows (from TP/EP-size rounding)
         # before materializing into the draft KV; they would corrupt other
         # requests' cache slots.
@@ -1919,6 +1932,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if commit_lens.dtype != torch.int32:
                 commit_lens = commit_lens.to(torch.int32)
 
+        from sglang.srt.layers.muse_sm90.token_shard import project_dflash
+
+        target_tp_group = get_parallel().tp_group
         # `cache_loc` arrives in the draft pool's id space (`_draft_write_ids`);
         # the callers' window buffers stay virtual for the compact
         # req_to_token rebuild.
@@ -1926,7 +1942,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = project_dflash(
+                self.draft_model, target_hidden, target_tp_group, extend_lens is not None,
+                num_tokens if rows_local else None,
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2227,6 +2246,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if self._tree is not None:
+                return self._tree.accept(candidates, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2410,10 +2431,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                rows_local=logits_output.hidden_states_token_indices is not None,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
-            logits_output.hidden_states = None
+            logits_output.hidden_states = logits_output.hidden_states_token_indices = None
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2681,11 +2703,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                     bs=bs, sampling_info=batch.sampling_info
                 )
 
+        # The DFlashTree of this step, or None: a tree block needs the plain greedy accept.
+        tree = getattr(self._draft_sampler, "tree", None)
+        plain = _is_all_greedy(batch.sampling_info) and not batch.has_grammar
+        on = tree is not None and tree.set(bs, plain and not self._need_mamba_verify_commit)
+        self._tree = tree if on else None
+        from sglang.srt.speculative.dflash_echo import step as echo  # prompt lookup
+        self._echo_rows = plain and echo(self, batch, draft_input.bonus_tokens, prefix_lens)
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
             draft_out = self.draft_model_runner.forward(forward_batch)
+        if tree is not None and not draft_out.can_run_graph:
+            self._tree = tree.chain()
         draft_logits_output = draft_out.logits_output
 
         if (
@@ -2809,7 +2840,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        draft_tokens[:, 1:].copy_(torch.where(*self._echo_rows, draft_next) if self._echo_rows else draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2823,7 +2854,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         verify_input_ids = draft_tokens.reshape(-1)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=positions if self._tree is None else self._tree.positions(prefix_lens),
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -2934,6 +2965,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._tree is not None:
+            self._tree.commit(
+                batch, logits_output, self.target_worker.model_runner.token_to_kv_pool_allocator
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

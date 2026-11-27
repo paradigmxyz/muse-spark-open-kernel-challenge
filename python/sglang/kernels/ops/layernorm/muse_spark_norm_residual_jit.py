@@ -22,6 +22,8 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.nvrtc import is_sm90
+from sglang.srt.layers.muse_sm90.common import stock_path
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -83,10 +85,16 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     return cluster_size
 
 
+def sm90_ag_norm() -> bool:
+    return not stock_path("verify_norm") and is_sm90()
+
+
 def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
+    if sm90_ag_norm():  # SM90 has no cluster launch: one CTA per row, stock's large-M threads at every row count
+        return 1, *_launch_config(hidden_size, _SMALL_M)
     cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch

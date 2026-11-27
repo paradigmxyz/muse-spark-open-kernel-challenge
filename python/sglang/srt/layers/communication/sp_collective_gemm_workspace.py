@@ -27,7 +27,8 @@ class SPCollectiveGemmWorkspace:
         row_align=_TILE_M,
         flag_tile_mn=(_TILE_M, _TILE_N),
     ):
-        import cutlass.torch as cutlass_torch
+        if kind != "ag":
+            import cutlass.torch as cutlass_torch
         import torch.distributed._symmetric_memory as symm_mem
 
         # Power of two >= row_align, so capacity stays a whole number of M tiles.

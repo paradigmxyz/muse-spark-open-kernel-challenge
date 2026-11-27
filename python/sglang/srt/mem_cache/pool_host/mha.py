@@ -382,6 +382,13 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         if staging is None:
             return
+        from sglang.srt.layers.muse_sm90.common import stock_path
+        if not stock_path("hicache_stage"):
+            # Post-KV-sizing growth capped at 4,096 tokens / 128 MiB, keeping stock's 64-page floor.
+            ps = self.page_size
+            page_capacity = max(page_capacity, min(self.page_num, 4096 // ps, (128 << 20) // (ps * self.size_per_token)))
+            if any(b.shape[0] < page_capacity * ps for b in staging):
+                staging = [b.new_empty((page_capacity * ps, *b.shape[1:])) for b in staging]
         self.can_use_write_back_jit = True
         self.staging_page_capacity = page_capacity
         self.staging_token_capacity = page_capacity * self.page_size

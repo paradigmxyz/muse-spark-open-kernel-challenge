@@ -65,6 +65,43 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+from sglang.srt.utils import print_warning_once
+
+# FA3 extend split rule, in key blocks; fitted on H200 sweeps (1-24 splits, 326-4,096 new tokens on 30-100K keys).
+_FA3_FP8_TILE = (192, 160)  # sm90 tile (query rows, keys) for FP8 E4M3 KV, head dim 64
+_FA3_ITEM_START_BLOCKS = 2  # cost of starting one work item
+_FA3_COMBINE_BLOCKS = 0.003  # split-combine cost per split and new token
+_FA3_SPLIT_MIN_GAIN = 0.05  # split only when estimated >= 5% faster
+_FA3_MAX_SPLITS = 128  # FA3's bound on its dynamic split count
+_FA3_SPLIT_TOKEN_BUDGET = 32768  # splits x new tokens: <= ~128 MB of FP32 accumulators
+
+
+def _wave_fit_splits(q_lens, k_lens, num_sms, q_per_kv, kv_heads):
+    """KV split counts per sequence for one FA3 full-attention extend, or None to keep FA3's own plan.
+
+    FA3 hands whole work items (a packed query block of one KV head x one split) to num_sms persistent CTAs.
+    Pick equal-size items that fill whole waves: estimated time = waves x (largest item + start cost) + combine
+    cost. Large causal triangles (4q > k) and plans that would not split return None."""
+    block_m, block_n = _FA3_FP8_TILE
+    if any(4 * q > k for q, k in zip(q_lens, k_lens)):
+        return None
+    rows = [kv_heads * -(-q * q_per_kv // block_m) for q in q_lens]
+    blocks = [-(-k // block_n) for k in k_lens]
+    cap = max(1, min(_FA3_MAX_SPLITS, _FA3_SPLIT_TOKEN_BUDGET // sum(q_lens)))
+
+    def estimate(plan):
+        waves = -(-sum(r * s for r, s in zip(rows, plan)) // num_sms)
+        item = max(-(-n // s) for n, s in zip(blocks, plan))
+        return waves * (item + _FA3_ITEM_START_BLOCKS) + _FA3_COMBINE_BLOCKS * sum(s * q for s, q in zip(plan, q_lens))
+
+    best = [1] * len(rows)
+    best_cost = (1 - _FA3_SPLIT_MIN_GAIN) * estimate(best)
+    for g in sorted({-(-n // s) for n in blocks for s in range(1, cap + 1)}, reverse=True):
+        plan = [min(cap, -(-n // g)) for n in blocks]
+        cost = estimate(plan)
+        if cost < best_cost:
+            best, best_cost = plan, cost
+    return best if max(best) > 1 else None
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -108,6 +145,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # Wave-fitted FA3 split plan of a plain extend's full-attention layers: (scheduler_metadata, num_splits)
+    extend_split_plans: Optional[tuple] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -405,6 +444,67 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _probe_split_layout(self, device):
+        """Check once, on a batch of two, that FA3's scheduler metadata is int32 [splits | query blocks |
+        sorted -> original index | L2 heads] x 4 + semaphore with the rule's query tile; else never plan."""
+        try:
+            q_lens, group = [8, 400], self.num_attention_heads // self.num_kv_heads
+            sched = self._get_scheduler_metadata(
+                batch_size=2, max_seqlen_q=400, max_seqlen_k=4096, num_heads=self.num_attention_heads, num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim, cache_seqlens=torch.tensor([4096, 600], dtype=torch.int32, device=device), qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=torch.tensor([0, 8, 408], dtype=torch.int32, device=device), page_size=self.page_size, causal=True, num_splits=4,
+            )
+            if sched.dtype != torch.int32 or sched.numel() != 17:
+                return False
+            raw = sched.tolist()
+            order, blocks = raw[8:10], [-(-q * group // _FA3_FP8_TILE[0]) for q in q_lens]
+            return sorted(order) == [0, 1] and raw[4:6] == [blocks[i] for i in order] and all(1 <= s <= 4 for s in raw[:2])
+        except Exception:
+            return False
+
+    def _plan_extend_splits(self, forward_batch, metadata):
+        """Split plan for the full-attention layers of a plain extend, passed to FA3 as scheduler metadata (as decode
+        does). Built eagerly once per step: attention is a graph break under the breakable prefill graph."""
+        from sglang.srt.layers.muse_sm90.common import stock_path
+
+        q_lens, k_lens = forward_batch.extend_seq_lens_cpu, forward_batch.seq_lens_cpu
+        if (stock_path("fa3plan") or self.fa_impl_ver != 3 or self._get_scheduler_metadata is None or self.use_mla or self.num_splits != 0
+                or self._disable_scheduler_metadata_precompute or self.has_softcap or self.fa_skip_kv_cache
+                or self.page_size != 1 or self.head_dim != 64 or self.kv_cache_dtype != torch.float8_e4m3fn
+                or self.num_attention_heads % self.num_kv_heads or q_lens is None or k_lens is None):
+            return
+        q_lens, k_lens = [int(q) for q in q_lens], [int(k) for k in k_lens.tolist()]
+        bs = len(q_lens)
+        # 1-token extends are decode-shaped: FA3 runs them non-causal with its own split count.
+        if bs != len(k_lens) or bs != forward_batch.batch_size or min(q_lens) < 1 or max(q_lens) < 2:
+            return
+        device = metadata.cache_seqlens_int32.device
+        if getattr(self, "_split_layout_ok", None) is None:
+            self._split_layout_ok = self._probe_split_layout(device)
+        if not self._split_layout_ok:
+            print_warning_once("FA3 split plan off: unknown layout")
+            return
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        plan = _wave_fit_splits(q_lens, k_lens, num_sms, self.num_attention_heads // self.num_kv_heads, self.num_kv_heads)
+        if plan is None:
+            return
+        sched = self._get_scheduler_metadata(
+            batch_size=bs, max_seqlen_q=metadata.max_seq_len_q, max_seqlen_k=metadata.max_seq_len_k,
+            num_heads=self.num_attention_heads, num_heads_k=self.num_kv_heads, headdim=self.head_dim,
+            cache_seqlens=metadata.cache_seqlens_int32, qkv_dtype=self.kv_cache_dtype, cu_seqlens_q=metadata.cu_seqlens_q,
+            page_size=self.page_size, causal=True, num_splits=max(plan),
+        )
+        # The probed layout, width = bs rounded up to 4; any other size keeps FA3's own plan.
+        width = -(-bs // 4) * 4
+        if sched.dtype != torch.int32 or sched.numel() != 4 * width + 1:
+            return
+        # Pinned and non-blocking: a pageable copy would hold the host until the GPU drains.
+        splits = torch.tensor(plan, dtype=torch.int32, pin_memory=True).to(sched.device, non_blocking=True)
+        if bs > 1:
+            splits = splits[sched[2 * width : 2 * width + bs].long().clamp_(0, bs - 1)]
+        sched[:bs] = splits
+        metadata.extend_split_plans = (sched, max(plan))
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -1220,6 +1320,7 @@ class FlashAttentionBackend(AttentionBackend):
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
+                self._plan_extend_splits(forward_batch, metadata)
 
             if self.is_prefill_aware_swa:
                 self._pa_swa_prefill_lens[
@@ -1684,6 +1785,14 @@ class FlashAttentionBackend(AttentionBackend):
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
 
+        fa_splits = self.num_splits
+        split_plan = metadata.extend_split_plans
+        if (split_plan is not None and causal and not is_swa_layer and not use_cascade_attn and not cp_active
+                and not layer.is_cross_attention and metadata.image_token_ranges is None
+                and cache_seqlens is metadata.cache_seqlens_int32 and cu_seqlens_q is metadata.cu_seqlens_q):
+            fa_splits = split_plan[1]
+            kwargs["scheduler_metadata"] = split_plan[0]
+
         # Use Flash Attention for prefill
         if not self.use_mla:
             # Do multi-head attention
@@ -1800,7 +1909,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=fa_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

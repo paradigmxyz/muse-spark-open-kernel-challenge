@@ -111,7 +111,9 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
+from sglang.srt.layers.muse_sm90.common import stock_path
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
@@ -299,6 +301,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -655,6 +658,7 @@ class Scheduler(
         # Init chunked prefill
         self.init_chunked_prefill()
         self.maybe_init_dynamic_chunk_sizer()
+        self.init_muse_fair_sched()
 
         # Init diffusion LLM
         self.init_diffusion_llm()
@@ -1410,8 +1414,60 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
+    # Fair prefill policy (short or cached requests first, decode rounds between the
+    # chunks of a long prefill): off unless init_muse_fair_sched turns it on.
+    _muse_fair_sched: bool = False
+    _MUSE_EARLY_OUTPUT = 20  # output tokens: a request still in its first verify steps
+
+    def init_muse_fair_sched(self) -> None:
+        """Turn the fair prefill policy on for the setup it was validated on: Muse Spark with DFlash, FCFS, no
+        priorities, one pipeline stage. DP attention is excluded, since its ranks must arm the prefill/decode
+        cadence together and this policy decides per rank. The limits are fractions of the launch flags: a short
+        extend and the chunk cap while decodes run (1/4 and 1/2 of --chunked-prefill-size, else
+        --max-prefill-tokens); a busy and a very busy batch (1/4 and 3/8 of --max-running-requests)."""
+        architectures = self.model_config.hf_config.architectures or [None]
+        self._muse_fair_sched = (
+            not stock_path("sched")
+            and is_muse_spark_architecture(architectures[0])
+            and self.spec_algorithm.is_dflash_family()
+            and self.schedule_policy == "fcfs"
+            and not self.enable_priority_scheduling
+            and not self.attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and get_exec().dllm.dllm_algorithm is None
+        )
+        chunk = self.chunked_prefill_size or get_schedule().max_prefill_tokens
+        reqs = get_schedule().max_running_requests or self.max_running_requests
+        self._muse_short_tokens = chunk // 4
+        self._muse_chunk_cap = chunk // 2
+        self._muse_busy_bs = max(1, reqs // 4)
+        self._muse_very_busy_bs = max(1, 3 * reqs // 8)
+
+    @staticmethod
+    def _muse_prefill_work(r: Req) -> int:
+        return max(1, len(r.origin_input_ids) + len(r.output_ids) - max(r.prefix_len, r.num_matched_prefix_tokens))
+
+    def _muse_is_short_or_cached_req(self, r: Req) -> bool:
+        return (
+            r.num_matched_prefix_tokens > self._muse_chunk_cap
+            or len(r.origin_input_ids) <= self._muse_chunk_cap
+            or (len(r.origin_input_ids) - r.num_matched_prefix_tokens) <= self._muse_short_tokens
+        )
+
+    def _muse_xm_hold(self, running_batch: ScheduleBatch) -> bool:
+        # Fair hold (n running); the clock is the only per-rank term, so TP rank 0 decides
+        n, q = running_batch.batch_size(), self.waiting_queue
+        hold = min(.3, n * n / 1e3)
+        if (stock_path("xmhold") or not self._muse_fair_sched or self.chunked_req or not q or hold < 0.01096 + 0.000524 * n
+                or sum(map(self._muse_prefill_work, q)) >= 4096):
+            return False
+        h = torch.tensor([int(time.perf_counter() - min(r.time_stats.wait_queue_entry_time for r in q) < hold)])
+        if self.tp_size > 1:
+            torch.distributed.broadcast(h, self.tp_group.ranks[0], self.tp_cpu_group)
+        return bool(h)
+
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+        if batch is None or (self.prefill_decode_interval == 0 and not self._muse_fair_sched):
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -1423,7 +1479,40 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            if self.prefill_decode_interval > 0:
+                self._prefill_decode_interval_remaining = self.prefill_decode_interval
+                return
+            if batch.forward_mode.is_idle() or self.disaggregation_mode != DisaggregationMode.NULL:
+                return
+            running_reqs = self.running_batch.reqs
+            busy, very_busy = self._muse_busy_bs, self._muse_very_busy_bs
+            has_short_running = any(self._muse_is_short_or_cached_req(r) for r in running_reqs)
+            done_reqs = [r for r in batch.reqs if r is not self.chunked_req]
+            done_short = any(self._muse_is_short_or_cached_req(r) for r in done_reqs)
+            if batch.contains_last_prefill_chunk and (running_reqs or done_reqs):
+                long_waiting = self.chunked_req is not None or (
+                    bool(self.waiting_queue) and self._muse_prefill_work(self.waiting_queue[0]) > self._muse_short_tokens
+                )
+                if done_short and long_waiting:
+                    self._prefill_decode_interval_remaining = 2
+                elif done_short or has_short_running or len(running_reqs) >= busy:
+                    self._prefill_decode_interval_remaining = (
+                        1
+                        if stock_path("quantum")
+                        or not stock_path("xmhold")
+                        or not done_short
+                        or not all(map(self._muse_is_short_or_cached_req, done_reqs))
+                        else (len(running_reqs) + 7) // 8 or 1
+                    )
+            elif not batch.contains_last_prefill_chunk and running_reqs:
+                early_verify = any(self._muse_is_short_or_cached_req(r) and len(r.output_ids) < self._MUSE_EARLY_OUTPUT for r in running_reqs)
+                mid_cadence = (
+                    self.chunked_req is not None
+                    and getattr(self.chunked_req, "_muse_chunks_run", 0) % 2 == 0
+                    and (has_short_running or len(running_reqs) >= very_busy)
+                )
+                if early_verify or mid_cadence:
+                    self._prefill_decode_interval_remaining = 1
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -3490,6 +3579,17 @@ class Scheduler(
                 self._release_aborted_request(req)
                 return
             self._prefetch_kvcache(req)
+            if (
+                self._muse_fair_sched
+                and req.session is None
+                and req.positional_embed_overrides is None
+                and not (self.enable_hicache_storage or self.enable_lmcache)
+                and getattr(self.tree_cache, "linker", None) is None
+            ):
+                match_kv_cache(
+                    req, self.tree_cache,
+                    max_prefix_len=req._compute_max_prefix_len(len(req.origin_input_ids) + len(req.output_ids)),
+                )
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
@@ -4101,10 +4201,20 @@ class Scheduler(
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
+        fair_sched = (
+            self._muse_fair_sched
+            and self.disaggregation_mode == DisaggregationMode.NULL
+        )
+        has_short_waiting = fair_sched and any(
+            self._muse_prefill_work(r) <= self._muse_short_tokens for r in self.waiting_queue
+        )
+        if fair_sched and self._muse_xm_hold(running_batch):
+            return None, running_batch
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
             self.min_free_slots_delayer is not None
             and self.chunked_req is None
+            and not (has_short_waiting and self.get_num_allocatable_reqs(running_bs, running_batch=running_batch) > 0)
             and self.min_free_slots_delayer.should_delay(
                 running_bs=running_bs,
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
@@ -4145,6 +4255,26 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if fair_sched and len(self.waiting_queue) > 1:
+            self.waiting_queue.sort(key=self._muse_prefill_work)
+        parked_chunked_req: Optional[Req] = None
+        saved_chunk_size = chunked_prefill_size
+        if fair_sched and chunked_prefill_size is not None:
+            if (
+                chunked_prefill_size > self._muse_chunk_cap
+                and not running_batch.is_empty()
+                and has_short_waiting
+            ):
+                chunked_prefill_size = saved_chunk_size = self._muse_chunk_cap
+            if (
+                self.chunked_req is not None
+                and has_short_waiting
+                and not running_batch.batch_is_full
+                and self.get_num_allocatable_reqs(running_bs, running_batch=running_batch) > 0
+                and self._muse_prefill_work(self.chunked_req) > self._muse_short_tokens
+            ):
+                parked_chunked_req, self.chunked_req = self.chunked_req, None
+                chunked_prefill_size = min(chunked_prefill_size, self._muse_short_tokens)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4172,6 +4302,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
         )
+        adder.one_chunked_req = parked_chunked_req is not None
 
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
@@ -4237,6 +4368,9 @@ class Scheduler(
                 ):
                     break
 
+            if parked_chunked_req is not None and self._muse_prefill_work(req) > self._muse_short_tokens:
+                break
+
             if self.enable_hicache_storage or self.enable_lmcache:
                 prefetch_done = self.tree_cache.check_prefetch_progress(
                     req.cache_request_handle
@@ -4269,7 +4403,7 @@ class Scheduler(
                     continue
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=(self.chunked_req is not None or parked_chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
 
@@ -4299,12 +4433,22 @@ class Scheduler(
                         req.kv.mamba_pool_idx = None
                 break
 
+        if parked_chunked_req is not None and len(adder.can_run_list) == 0:
+            self.chunked_req, parked_chunked_req = parked_chunked_req, None
+            if saved_chunk_size is not None:
+                adder.rem_chunk_tokens = saved_chunk_size
+                adder.rem_input_tokens = max(adder.rem_input_tokens, saved_chunk_size)
+            self.chunked_req.init_next_round_input()
+            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
+            if parked_chunked_req is not None:
+                self.chunked_req = parked_chunked_req
             # Preemption already released these requests; requeue them even
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
@@ -4328,6 +4472,8 @@ class Scheduler(
 
         if self.chunked_req is not None:
             self.chunked_req.inflight_middle_chunks += 1
+            if fair_sched:  # chunks of this prefill so far: every second one arms a decode round
+                self.chunked_req._muse_chunks_run = getattr(self.chunked_req, "_muse_chunks_run", 0) + 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -4371,6 +4517,8 @@ class Scheduler(
                 ),
             ),
         )
+        if parked_chunked_req is not None:
+            self.chunked_req = parked_chunked_req
 
         # Mixed-style chunked prefill
         if (

@@ -30,6 +30,7 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import is_in_breakable_cuda_graph
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -262,6 +263,11 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
+        if input_embeds is None and self.model.language_model._entry_shard(input_ids, forward_batch):
+            # SP entry: the language model's _entry_rows embeds this rank's rows; a replay's slot stays unfilled.
+            forward_batch.ids_entry = True
+            input_embeds = input_ids.new_empty((0, self.config.hidden_size)) if is_in_breakable_cuda_graph() else None
+            return super().forward(input_ids, positions, forward_batch, input_embeds=input_embeds)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager

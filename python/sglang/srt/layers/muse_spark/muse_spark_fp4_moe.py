@@ -536,6 +536,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if getattr(self, "muse_banks", None):
+            from sglang.srt.layers.muse_sm90.expert_bank import bank_forward
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            muse_out = bank_forward(
+                self, hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm
+            )
+            if muse_out is not None:
+                return muse_out
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(

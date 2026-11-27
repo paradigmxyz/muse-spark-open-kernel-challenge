@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.layers.muse_sm90.common import stock_path
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -33,6 +34,22 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# SM90 at TP8 also column-shards the pooler (n 4096) and unpooler (n 8192) above
+# SMALL_PROJECTION_MAX_TOKENS, up to these token counts per output width.
+# Pooler (4096) and unpooler <=128 measured on 8xH200 TP8; verify_norm gates 8192 -> 256; TP4 unmeasured.
+_SM90_SHARD = not stock_path("pu_shard")
+_SM90_SHARD_MAX = {4096: 256, 8192: 128 if stock_path("verify_norm") else 256}
+
+
+def sm90_shard(world_size: int, n: int, m: int, device=None) -> bool:
+    """Whether an SM90 TP8 rank shards this [m, n] pooler / unpooler output (the multicast gather's other
+    conditions are gemm_ag_supported's)."""
+    return (
+        _SM90_SHARD
+        and world_size == 8
+        and 1 <= m <= _SM90_SHARD_MAX.get(n, 0)
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    )
 
 
 @cache_once
@@ -74,6 +91,7 @@ def gemm_ag_supported(
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
             )
+            or sm90_shard(comm.world_size, n, m, x.device)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
