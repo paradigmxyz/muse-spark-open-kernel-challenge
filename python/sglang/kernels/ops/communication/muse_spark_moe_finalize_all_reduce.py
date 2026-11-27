@@ -104,6 +104,10 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             if False, implements standard ``rms_norm(x) * weight``.
         cluster_size: Optional explicit CTA cluster size. By default, select
             from token count for H=4096; other shapes use a single CTA.
+        identity_rows: If True, the expert rows are not permuted: slot ``k``
+            of token ``t`` is row ``t * topk + k`` and the index map only
+            marks the live slots (``>= 0``). This is the output of a runner
+            that writes one row per route, such as Marlin.
     """
 
     op = "communication.muse_spark_moe_finalize_all_reduce"
@@ -120,6 +124,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         eps: float = 1e-8,
         weight_first: bool = True,
         cluster_size: int | None = None,
+        identity_rows: bool = False,
     ):
         super().__init__()
         self.topk = topk
@@ -127,6 +132,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self.eps = float(eps)
         self.weight_first = bool(weight_first)
         self.cluster_size = cluster_size
+        self.identity_rows = bool(identity_rows)
 
     def backend_eligible(self, backend, *args, **kwargs) -> bool:
         if not super().backend_eligible(backend, *args, **kwargs):
@@ -171,6 +177,11 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         hidden_dim = self.hidden_dim
         num_tokens = output.shape[0]
         idx_2d = expanded_idx_to_permuted_idx.view(num_tokens, topk)
+        if self.identity_rows:
+            rows = torch.arange(
+                num_tokens * topk, dtype=idx_2d.dtype, device=idx_2d.device
+            )
+            idx_2d = torch.where(idx_2d >= 0, rows.view(num_tokens, topk), -1)
         weights_2d = expert_weights.view(num_tokens, topk).to(torch.float32)
 
         output.zero_()
@@ -328,6 +339,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            identity_rows=self.identity_rows,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())
@@ -360,7 +372,8 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
-            helion_supported(output)
+            not self.identity_rows
+            and helion_supported(output)
             and output.shape[0] > 0
             and self.topk == 8
             and self.hidden_dim == 4096
@@ -387,6 +400,10 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> None:
         """Run Helion finalize, then a separate AR when delegated by the model."""
+        if self.identity_rows:
+            raise NotImplementedError(
+                f"{self._op_label()}: the helion backend reads permuted rows only"
+            )
 
         from sglang.kernels.jit.utils.helion_runtime import (
             run_pinned_helion,

@@ -48,7 +48,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import get_bool_env_var, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -683,6 +683,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    fc_split = False
+    _fc_rows: Optional[slice] = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,6 +761,20 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        tp_size = int(get_parallel().tp_size)
+        self.fc_split = (
+            not self.quantizable
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+            and type(self).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+            and not getattr(
+                self, "supports_pre_gather_target_hidden_projection", False
+            )
+            and get_bool_env_var("SGLANG_ENABLE_DFLASH_SPLIT_FC", "true")
+        )
+        self._fc_group = get_parallel().tp_group if self.fc_split else None
+        self._fc_split_logged = False
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -827,6 +843,37 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def post_load_weights(self) -> None:
+        """Repack fc after loading: keep a contiguous copy of this TP rank's rows and release the
+        full tensor."""
+        if not self.fc_split or self._fc_rows is not None:
+            return
+        rows = self.fc.out_features // self._fc_group.world_size
+        start = self._fc_group.rank_in_group * rows
+        self._fc_rows = slice(start, start + rows)
+        self.fc.weight.data = self.fc.weight.data[self._fc_rows].clone()
+
+    def _split_fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        group = self._fc_group
+        if not self._fc_split_logged:
+            if self._fc_rows is None:
+                raise RuntimeError("DFlash fc split: weights were not repacked.")
+            self._fc_split_logged = True
+            logger.info(
+                "DFlash fc split across ranks: rank=%d of %d, rows per rank=%d "
+                "(rows %d to %d, sliced after loading), inputs=%d, "
+                "first call tokens=%d",
+                group.rank_in_group,
+                group.world_size,
+                self.fc.weight.shape[0],
+                self._fc_rows.start,
+                self._fc_rows.stop - 1,
+                self.fc.weight.shape[1],
+                target_hidden.shape[0],
+            )
+        local = F.linear(target_hidden, self.fc.weight)
+        return group.all_gather(local, dim=-1)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -839,7 +886,10 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        if self.fc_split:
+            projected = self._split_fc(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -961,6 +1011,8 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
+                        if self._fc_rows is not None:
+                            loaded_weight = loaded_weight[self._fc_rows]
                         expected_shape = tuple(param.shape)
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
@@ -997,6 +1049,7 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self.post_load_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):

@@ -321,6 +321,7 @@ template <
     const int group_blocks,              // number of consecutive 16x16 blocks
                                          // with a separate quantization scale
     const bool is_zp_float,              // is zero point of float16 type?
+    const bool kUsePDL,
     const bool kIsEP,                    // expert parallelism
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
@@ -409,6 +410,7 @@ __global__ void Marlin(
   const int b_bias_expert_stride = prob_n / 8;
 
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  PDLWaitPrimary<kUsePDL>();
   int num_tokens_past_padded;
   int inactive_prefix_blocks = 0;
   if constexpr (kHasInactivePrefixCount) {
@@ -1836,6 +1838,7 @@ __global__ void Marlin(
     // While this pattern may not be the most readable, other ways of writing
     // the loop seemed to noticeably worse performance after compilation.
     if (slice_iters == 0) {
+      PDLTriggerSecondary<kUsePDL>();
       cp_async_wait<0>();
       bool last = slice_idx == slice_count - 1;
       // For per-column scales, we only fetch them here in the final step before

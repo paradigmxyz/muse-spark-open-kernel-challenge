@@ -143,6 +143,22 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum ``[M, h]`` partial sums over the TP group, keep this rank's shard."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    num_tokens = full.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_tokens))
+    full = full.contiguous()
+    output = full.new_empty((padded // tp_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -185,14 +201,22 @@ except Exception:
 
 
 def sp_fused_matmul_eligible(linear) -> bool:
-    """Whether the selected fused matmul+collective path applies.
+    """Whether a fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    A model may pick the path per linear through ``_sp_collectives``: "cutlass"
+    (Muse Spark on the FlashInfer runner), "plain", the unfused matmul and
+    collective, which need no symmetric memory, or "overlap", the plain path
+    with the collective overlapped with the matmul where that is bitwise
+    equal (``sp_overlap_gather``). Unset keeps the Torch symmetric-memory
+    path where it exists. The fused paths require an
+    unquantized, bias-free bf16/fp16 linear. The decision depends only on
+    static layer properties and is identical across TP ranks.
     """
+    collectives = getattr(linear, "_sp_collectives", None)
+    if collectives in ("plain", "overlap"):
+        return False
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        not (_HAS_TORCH_SYMM_MEM_FUSED or collectives == "cutlass")
         or linear.bias is not None
     ):
         return False
@@ -212,10 +236,13 @@ def column_parallel_g_matmul(
     to the full sequence, matmul, and narrow to the real token count (recorded at
     the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
     tile-gated all-gather; other models retain their existing implementation.
+    Linears marked "overlap" gather on the copy engines, overlapped with the
+    GEMM, where ``sp_overlap_gather`` finds that bitwise equal, and plainly
+    otherwise.
     """
     num_tokens = sp_num_tokens()
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if getattr(linear, "_sp_collectives", None) == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
             )
@@ -237,8 +264,34 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    if getattr(linear, "_sp_collectives", None) == "overlap" and _plain_matmul_is_linear(
+        linear, bias
+    ):
+        from sglang.srt.layers.communication.sp_overlap_gather import (
+            all_gather_matmul,
+        )
+
+        output = all_gather_matmul(input_parallel, linear.weight, num_tokens)
+        if output is not None:
+            return output
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
+
+
+def _plain_matmul_is_linear(linear, bias) -> bool:
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedLinearMethod,
+        get_bf16_gemm_backend,
+    )
+
+    backend = get_bf16_gemm_backend()
+    return (
+        bias is None
+        and type(linear.quant_method) is UnquantizedLinearMethod
+        and not (backend.is_cutedsl() or backend.is_gemv())
+        and not getattr(linear, "use_intel_amx_backend", False)
+        and linear.weight.dtype in (torch.bfloat16, torch.float16)
+    )
 
 
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
@@ -249,6 +302,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
     multicast reduce-scatter epilogue; other models retain their existing path.
+    Linears marked "overlap" are served as in ``column_parallel_g_matmul``.
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
@@ -257,7 +311,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if getattr(linear, "_sp_collectives", None) == "cutlass":
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
             )
@@ -279,7 +333,14 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    if getattr(linear, "_sp_collectives", None) == "overlap" and _plain_matmul_is_linear(
+        linear, linear.bias
+    ):
+        from sglang.srt.layers.communication.sp_overlap_gather import (
+            matmul_reduce_scatter,
+        )
+
+        output = matmul_reduce_scatter(x, linear.weight)
+        if output is not None:
+            return output
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

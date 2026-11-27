@@ -114,6 +114,13 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if x.shape[-1] == self.hidden_size:
+            # Bit for bit F.rms_norm, from a kernel that reads the row once.
+            from sglang.kernels.ops.layernorm.torch_rms_norm import torch_rms_norm
+
+            output = torch_rms_norm(x, weight, self.eps)
+            if output is not None:
+                return output
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

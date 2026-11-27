@@ -8,6 +8,11 @@ of x against them, and the partial sums are reduced by a butterfly shuffle withi
 warp and then across warps in a fixed order through shared memory. There is no split-K
 workspace or second launch, and the summation order is fixed, so results are
 deterministic (they differ from cuBLAS only by FP32 summation order).
+
+Optionally the kernel rounds x to TF32 as it loads it (``tf32_round``), by the integer
+arithmetic of ``tf32_round_bits``. The result is then bit for bit the one for x rounded
+beforehand, without a separate pass over x: the FMAs read the same values in the same
+order, only from registers the kernel rounded instead of from a rounded copy.
 """
 
 from functools import cache
@@ -22,10 +27,23 @@ MAX_TOKENS = 8
 # (more CTAs in flight), two above (x rows are re-read from L2 once per CTA).
 _THREADS = 512
 _VEC = 4  # FP32 elements per 16-byte load
+TF32_ROUNDINGS = ("nearest", "truncate", "even")
+
+
+def tf32_round_bits(bits, rule: str, u32=int):
+    """FP32 bit patterns rounded to TF32 (10 mantissa bits) by integer arithmetic."""
+    mask = u32(0xFFFFE000)
+    if rule == "truncate":
+        return bits & mask
+    if rule == "nearest":
+        return (bits + u32(0x1000)) & mask
+    if rule == "even":
+        return (bits + u32(0x0FFF) + ((bits >> u32(13)) & u32(1))) & mask
+    raise ValueError(f"unknown TF32 rounding {rule!r}")
 
 
 def _experts_per_cta(tokens: int) -> int:
-    return 1 if tokens == 1 else 2
+    return 4 if tokens == 8 else min(tokens, 2)
 
 
 @cache
@@ -33,13 +51,8 @@ def _is_sm100_family(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
-def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
-
-    With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
-    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
-    only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
-    """
+def router_gemv_cute_fits(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """FP32 decode-sized inputs with 16-byte aligned rows: what the kernel itself needs."""
     return (
         x.is_cuda
         and x.dtype == torch.float32
@@ -47,7 +60,6 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,27 +69,45 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
+        and w.shape[0] % _experts_per_cta(x.shape[0]) == 0
+    )
+
+
+def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs."""
+    return (
+        router_gemv_cute_fits(x, w)
+        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
         and _is_sm100_family(x.device.index)
     )
 
 
 def router_gemv_cute(
-    x: torch.Tensor, w: torch.Tensor, use_pdl: Optional[bool] = None
+    x: torch.Tensor,
+    w: torch.Tensor,
+    use_pdl: Optional[bool] = None,
+    tf32_round: Optional[str] = None,
 ) -> torch.Tensor:
-    """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor."""
+    """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor.
+
+    With ``tf32_round`` (one of ``TF32_ROUNDINGS``) every value of ``x`` is first
+    rounded to TF32 by ``tf32_round_bits``, inside the kernel; ``w`` is used as given.
+    """
+    if tf32_round is not None and tf32_round not in TF32_ROUNDINGS:
+        raise ValueError(f"unknown TF32 rounding {tf32_round!r}")
     if use_pdl is None:
         use_pdl = is_arch_support_pdl()
     out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
-    _compile(x.shape[0], w.shape[1], bool(use_pdl))(x, w, out)
+    _compile(x.shape[0], w.shape[1], bool(use_pdl), tf32_round)(x, w, out)
     return out
 
 
 @cache
-def _compile(tokens, hidden, use_pdl):
+def _compile(tokens, hidden, use_pdl, tf32_round=None):
     import cutlass
     import cutlass.cute as cute
 
-    kernel = _kernel_type()(tokens, hidden, use_pdl)
+    kernel = _kernel_type()(tokens, hidden, use_pdl, tf32_round)
     x = cute.runtime.make_fake_tensor(
         cutlass.Float32,
         (tokens, hidden),
@@ -110,13 +140,14 @@ def _kernel_type():
     from cutlass import Float32
 
     class RouterGemv:
-        def __init__(self, tokens, hidden, use_pdl):
+        def __init__(self, tokens, hidden, use_pdl, tf32_round=None):
             self.tokens = tokens
             self.experts = _experts_per_cta(tokens)
             self.warps = _THREADS // 32
             self.iters = hidden // (_THREADS * _VEC)
             self.outputs = tokens * self.experts
             self.use_pdl = use_pdl
+            self.tf32_round = tf32_round
 
         @cute.jit
         def __call__(self, mX: cute.Tensor, mW: cute.Tensor, mOut: cute.Tensor, stream):
@@ -172,6 +203,13 @@ def _kernel_type():
                     )
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
+                    if cutlass.const_expr(self.tf32_round is not None):
+                        # In place: the FMAs below read these registers.
+                        bits = cute.recast_tensor(frag, cutlass.Uint32)
+                        for j in cutlass.range_constexpr(_VEC):
+                            bits[j] = tf32_round_bits(
+                                bits[j], self.tf32_round, cutlass.Uint32
+                            )
                     xs.append(frag)
                 for e in cutlass.range_constexpr(self.experts):
                     s = Float32(0.0)
