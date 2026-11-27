@@ -1222,6 +1222,14 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        if not use_mlx():  # after CUDA graph capture, before the warm-up request
+            from sglang.srt.utils.triton_prewarm import prewarm_first_launches, start_batch_variant_prewarm
+
+            try:
+                start_batch_variant_prewarm(self.max_running_requests)
+                prewarm_first_launches(self)
+            except Exception as error:  # an optimization only: never fail startup
+                logger.warning(f"Triton prewarm skipped: {error}")
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
@@ -1355,6 +1363,10 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_admission_bounds = (
+            get_schedule().prefill_decode_interval_max_wait_ms,
+            get_schedule().prefill_decode_interval_min_tokens,
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1402,13 +1414,50 @@ class Scheduler(
             return False
 
         # A small running batch admits prefill every round so it can grow;
-        # the interval only protects decode once the batch is large enough.
-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs:
+        # the interval only protects decode once the batch is large enough. With
+        # nothing decoding (a long prompt's next chunk), deferring only idles.
+        if (
+            running_batch.batch_size() < max(1, self.prefill_decode_interval_min_bs)
+            or self._prefill_admission_due()
+        ):
             self._prefill_decode_interval_remaining = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _prefill_admission_due(self) -> bool:
+        """TTFT bounds on the interval: the oldest wait, or enough uncached tokens."""
+        from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+
+        max_wait_ms, min_tokens = self.prefill_admission_bounds
+        queue = self.waiting_queue
+        if max_wait_ms is None and min_tokens is None:
+            return False
+        if self.chunked_req is not None or not queue:
+            return self.chunked_req is not None
+        # Matching a prefix can run a collective (HiCache's restorable-prefix
+        # all-reduce), so every rank evaluates the token bound in the same rounds,
+        # never gated by its own clock.
+        due = min_tokens is not None and (
+            sum(map(self._uncached_tokens, queue)) >= min_tokens
+        )
+        if not due and max_wait_ms is not None:
+            oldest = min(r.time_stats.wait_queue_entry_time for r in queue)
+            due = max_wait_ms <= 1e3 * (time.perf_counter() - oldest)
+        # Clocks and cache hits differ per rank: the shard follows its first rank.
+        return attn_cp_tp_broadcast_pyobj([due])[0]
+
+    def _uncached_tokens(self, req: Req) -> int:
+        """Prompt tokens missing from the prefix cache, matched once per request."""
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.common import _req_radix_key
+
+        if getattr(req, "_uncached_tokens", None) is None:
+            ids, tree = req.origin_input_ids, self.tree_cache
+            hit = tree.match_prefix(MatchPrefixParams(_req_radix_key(tree, req, ids), req=req))
+            req._uncached_tokens = len(ids) - hit.device_prefix_len - hit.host_hit_length
+        return req._uncached_tokens
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
@@ -6164,6 +6213,10 @@ class Scheduler(
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
         freeze_gc("Scheduler", recv_req.gc_threshold)
+        if not use_mlx():  # sent once the warm-up request is done, as the server reports ready
+            from sglang.srt.utils.triton_prewarm import stop_batch_variant_prewarm
+
+            stop_batch_variant_prewarm()
         self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
         return None
 

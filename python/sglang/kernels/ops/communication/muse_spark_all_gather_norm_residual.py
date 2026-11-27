@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    cluster_launch_supported,
     norm_residual_launch_config,
 )
 
@@ -28,7 +29,7 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return cluster_launch_supported()
 
 
 @cache_once

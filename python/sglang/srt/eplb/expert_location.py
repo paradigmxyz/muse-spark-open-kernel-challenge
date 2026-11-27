@@ -179,6 +179,7 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        extra_logical_count: Optional[torch.Tensor] = None,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -198,6 +199,7 @@ class ExpertLocationMetadata:
 
         from sglang.srt.eplb import eplb_algorithms
 
+        current_metadata = get_global_expert_location_metadata()
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
@@ -210,6 +212,12 @@ class ExpertLocationMetadata:
                     num_groups=num_groups,
                     num_nodes=num_nodes,
                 ),
+                current_physical_to_logical_map=(
+                    current_metadata.physical_to_logical_map_cpu
+                    if current_metadata is not None
+                    else None
+                ),
+                extra_tokens_per_expert=extra_logical_count,
             )
         )
 

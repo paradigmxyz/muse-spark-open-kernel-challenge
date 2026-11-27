@@ -44,12 +44,13 @@ struct Params {
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
 template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
-__global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
+__global__ __launch_bounds__(1024) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
   constexpr uint32_t kNLocal = N / kWorld;
   static_assert(N % kVec == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
   const auto bx = blockIdx.x;
+  const uint32_t kBlock = blockDim.x;  // 128, or 1024 from 64K vectors (more loads in flight)
   const auto tx = threadIdx.x;
   const uint32_t tid = bx * kBlock + tx;
   PDLWaitPrimary<kUsePDL>();
@@ -161,10 +162,11 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
+    const uint32_t block = num_vecs >= 65536 ? 1024 : muse_all_gather::kBlock;
+    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, block), push.num_blocks - 1);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+    host::LaunchKernel(num_work_blocks + 1, block, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };
 

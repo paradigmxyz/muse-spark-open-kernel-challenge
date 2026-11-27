@@ -82,6 +82,17 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="moe.w4a16_grouped_mm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.w4a16_grouped_gemm:w4a16_grouped_mm",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shuffle_weighted_sum",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.shuffle_weighted_sum:shuffle_weighted_sum",

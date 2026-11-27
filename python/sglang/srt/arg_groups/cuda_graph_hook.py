@@ -487,7 +487,7 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         list(range(4, 33, 4))
         + list(range(48, 257, 16))
         + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
+        + list(range(576, 1216 + 1, 64))  # 64-token steps up to 1280 (< 64 tokens of padding)
         + list(range(1280, 4096 + 1, 256))
         + list(range(4608, max_bs + 1, 512))
     )

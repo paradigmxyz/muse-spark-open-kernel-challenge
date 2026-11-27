@@ -619,6 +619,12 @@ class Envs:
     # The engine defaults NCCL cuMem on for eligible single-node deployments.
     SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
 
+    # FA3 on Hopper with an FP8 KV cache, models with use_fa3_verify_attention: decode / verify attention
+    # in one launch (kernels/ops/attention/verify_attention.py) instead of FA3's split-KV kernels.
+    SGLANG_ENABLE_FA3_VERIFY_KERNEL = EnvBool(True)
+    # Sliding-window layers: qk-norm / rope / KV store and o-norm / gate inside it.
+    SGLANG_FUSE_VERIFY_NORMS = EnvBool(True)
+
     # Attention (aiter, ROCm): route NEXTN spec draft_extend (EAGLE-v2 KV
     # catch-up) through aiter unified_attention (GQA-packed + split-KV) instead
     # of the occupancy-starved mha_batch_prefill FMHA. Independent kill-switch
@@ -1336,6 +1342,10 @@ class Envs:
     SGLANG_LOG_EXPERT_LOCATION_METADATA = EnvBool(False)
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR = EnvStr("/tmp")
     SGLANG_EPLB_HEATMAP_COLLECTION_INTERVAL = EnvInt(0)
+    # EPLB also rebalances when the decode-cost profile's utilization is below this.
+    SGLANG_EPLB_DECODE_MIN_UTILIZATION = EnvFloat(0.92)
+    # NVFP4 EP decode/verify graphs >= 128 tokens: fp4_moe_decode instead of Marlin.
+    SGLANG_MUSE_SPARK_STREAM_DECODE_MOE = EnvBool(True)
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvIntWithAlias(
@@ -1535,6 +1545,12 @@ class Envs:
     SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(16 * 1024)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
+    # One-shot push all-reduce stores once through NVSwitch multicast (multimem.st)
+    # instead of once per peer, where the workspace has a multicast mapping.
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MULTICAST_PUSH = EnvBool(True)
+    # Barrier-free 2shot_push all-reduce where the tuned tables enable it; 0 falls
+    # back to the pull algorithms and the smaller push plane.
+    SGLANG_CUSTOM_ALL_REDUCE_V2_TWO_SHOT_PUSH = EnvBool(True)
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)

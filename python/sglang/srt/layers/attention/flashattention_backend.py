@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -127,6 +128,24 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+
+
+def verify_kernel_enabled(
+    *, fa_impl_ver: int, use_mla: bool, kv_cache_dtype: torch.dtype
+) -> bool:
+    """Static part of the verify_attention decision (see _paged_attention)."""
+    return (
+        fa_impl_ver == 3
+        and not use_mla
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and torch.version.hip is None
+        and envs.SGLANG_ENABLE_FA3_VERIFY_KERNEL.get()
+    )
+
+
+def _only_fa3_hints(kwargs: dict) -> bool:
+    """True when ``kwargs`` holds nothing but FA3 scheduling hints (``max_seqlen_k``)."""
+    return all(key == "max_seqlen_k" for key in kwargs)
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -334,9 +353,21 @@ class FlashAttentionBackend(AttentionBackend):
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
+        deterministic = get_exec().deterministic.enable_deterministic_inference
+        # verify_attention: opt-in per model (use_fa3_verify_attention), other models keep FA3's kernels; off under
+        # deterministic inference, where FA3 runs num_splits=1 (its key split depends on the batch).
+        model = getattr(model_runner, "model", None)
+        self._verify_kernel = (
+            getattr(model, "use_fa3_verify_attention", False)
+            and not deterministic
+            and verify_kernel_enabled(
+                fa_impl_ver=self.fa_impl_ver,
+                use_mla=self.use_mla,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
+        )
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
-        deterministic = get_exec().deterministic.enable_deterministic_inference
         if self._get_fa_runtime_policy is None:
             self.num_splits = 1 if deterministic else 0
             self.decode_num_splits = self.num_splits
@@ -1473,6 +1504,79 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def fused_kv_store_loc(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Cache rows (of get_key_buffer) for a kernel that stores K/V itself, else None."""
+        if (
+            self.use_mla
+            or self.kv_cache_is_mxfp8
+            or self.fa_skip_kv_cache
+            or self._kv_shard_pool is not None
+            or layer.is_cross_attention
+        ):
+            return None
+        out_cache_loc = forward_batch.out_cache_loc
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = self.token_to_kv_pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                swa_loc = self.forward_metadata.swa_out_cache_loc
+                if swa_loc is None or swa_loc.shape[0] < out_cache_loc.shape[0]:
+                    return None
+                return swa_loc[: out_cache_loc.shape[0]]
+        return out_cache_loc
+
+    def verify_attention_inputs(self, layer):
+        """(k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q) for a model that fuses its
+        sliding-window layers around verify_attention (see MuseSpark1xAttention), or None on unsupported steps."""
+        md, window = self.forward_metadata, layer.sliding_window_size
+        pt = md.swa_page_table if self.use_sliding_window_kv_pool else md.page_table
+        if (
+            pt is None
+            or (window or -1) < 0
+            or not self._verify_kernel
+            or self.topk > 1
+            or self.is_prefill_aware_swa
+            or self.local_attn_builder
+        ):
+            return None
+        k, v = self.get_paged_mha_kv_cache(layer)
+        return k, v, pt, md.cache_seqlens_int32, md.cu_seqlens_q, md.max_seq_len_q
+
+    def _paged_attention(self, layer, forward_batch, is_swa_layer, plain_call, **kw):
+        """flash_attn_with_kvcache(**kw), or verify_attention for a plain paged causal call (no
+        LSE, sinks, descales, cascade, local or SWA-spec metadata) of a verify / decode step,
+        left-window or full, of a shape it handles."""
+        window_size, mq, out = kw["window_size"], kw["max_seqlen_q"], kw["out"]
+        mode = forward_batch.forward_mode
+        if (
+            self._verify_kernel
+            and plain_call
+            and self.topk <= 1
+            and kw["causal"]
+            and (
+                window_size[0] >= 0 and window_size[1] == 0
+                if is_swa_layer
+                else window_size[0] < 0 and window_size[1] <= 0
+            )
+            and isinstance(mq, int)
+            and (mode.is_target_verify() or mode.is_decode())
+            and not layer.is_cross_attention
+            and (out is None or out.dtype == torch.bfloat16)
+        ):
+            from sglang.kernels.ops.attention import verify_attention as va
+
+            q, k, v, pt = kw["q"], kw["k_cache"], kw["v_cache"], kw["page_table"]
+            sl, cu, scale = kw["cache_seqlens"], kw["cu_seqlens_q"], kw["softmax_scale"]
+            window = window_size[0] if is_swa_layer else -1
+            if va.verify_attention_supported(
+                q, k, mq, window, layer.logit_cap, v, forward_batch.batch_size
+            ):
+                return va.verify_attention(
+                    q, k, v, pt, sl, cu, mq, scale, window, out=out
+                )
+        return flash_attn_with_kvcache(**kw)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1786,7 +1890,17 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                result = self._paged_attention(
+                    layer,
+                    forward_batch,
+                    is_swa_layer,
+                    plain_call=not (
+                        use_cascade_attn
+                        or use_local_attn
+                        or return_lse
+                        or kwargs
+                        or metadata.swa_spec_metadata is not None
+                    ),
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -2282,7 +2396,16 @@ class FlashAttentionBackend(AttentionBackend):
                     sched_meta = metadata.scheduler_metadata
                 if self._decode_uses_static_max_seqlen_k:
                     kwargs["max_seqlen_k"] = metadata.max_seq_len_k
-                result = flash_attn_with_kvcache(
+                result = self._paged_attention(
+                    layer,
+                    forward_batch,
+                    is_swa_layer,
+                    plain_call=not (
+                        use_cascade_attn
+                        or return_lse
+                        or not _only_fa3_hints(kwargs)
+                        or pa_swa_active
+                    ),
                     q=q_reshaped,
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -2430,6 +2553,12 @@ class FlashAttentionBackend(AttentionBackend):
         to avoid memory allocations.
         """
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
+        if self._verify_kernel:
+            from sglang.kernels.ops.attention import verify_attention as va
+
+            va.prepare_verify_attention(
+                self.device, self.page_size, max_bs, self.num_kv_heads, self.has_swa
+            )
 
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {

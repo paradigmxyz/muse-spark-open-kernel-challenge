@@ -35,6 +35,17 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+def large_projection_gather_supported(device: torch.device | int | None = None) -> bool:
+    """Whether column-parallel projections gather above ``SMALL_PROJECTION_MAX_TOKENS``:
+    on B300 and H100 NVSwitch nodes, 1 / world of the weight plus a multicast gather
+    beats every rank streaming the whole weight up to ``MAX_TOKENS`` rows."""
+    capability = torch.cuda.get_device_capability(device)
+    if torch.version.hip is not None:
+        # ROCm reports gfx versions here (gfx942 is (9, 4)); this path is NVIDIA-only.
+        return False
+    return capability == (10, 3) or capability[0] == 9
+
+
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -71,8 +82,8 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and n in (2048, 4096, 8192)
+                and large_projection_gather_supported(x.device)
             )
         )
         and weight.shape[1] == k

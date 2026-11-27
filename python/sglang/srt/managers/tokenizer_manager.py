@@ -1064,6 +1064,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
+            elif not is_cross_encoder and input_format == InputFormat.SINGLE_STRING:
+                # Long prompts reuse cached ids of chunks shared with earlier prompts.
+                from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+                    parallel_prompt_encode,
+                )
+
+                input_ids = [parallel_prompt_encode(self.tokenizer, tokenizer_input[0])]
+                token_type_ids = None
             else:
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
                 input_ids = encoded["input_ids"]

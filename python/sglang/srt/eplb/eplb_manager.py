@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch.cuda
 import torch.distributed as dist
@@ -18,6 +19,7 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -49,6 +51,10 @@ class EPLBManager:
             get_exec().moe.eplb_rebalance_layers_per_chunk
         )
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
+        # Fewer window tokens than the context length may be a single request's routing.
+        self._min_window_tokens = int(model_config.context_len)
+        self._top_k = getattr(model_config.hf_text_config, "num_experts_per_tok", 1)
+        self._cache_emptied = False
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
 
@@ -87,6 +93,8 @@ class EPLBManager:
 
     # can be more complex if needed
     def _entrypoint(self):
+        # Build the world NCCL communicator (~0.4 s) in warmup, not in a request's TTFT.
+        dist.all_reduce(torch.zeros(1, device=get_device_namespace().device))
         while True:
             for _ in range(self._rebalance_num_iterations):
                 yield
@@ -127,14 +135,25 @@ class EPLBManager:
         average_utilization_rate_over_window = dump_record_output[
             "average_utilization_rate_over_window"
         ]
+        # None until the model holds _min_window_tokens decode tokens.
+        unrecorded_logical_count = self._consume_unrecorded_logical_count()
 
         # Check whether rebalancing is needed
-        if not self._check_rebalance_needed(average_utilization_rate_over_window):
+        if not self._check_rebalance_needed(
+            average_utilization_rate_over_window,
+            logical_count,
+            unrecorded_logical_count,
+            recorded_tokens=logical_count.sum(dim=(0, 2)).amax().item() / self._top_k,
+        ):
             return
+        if not self._cache_emptied:  # room for the first transfer (not on skipped checks)
+            self._cache_emptied = True
+            torch.get_device_module().empty_cache()
 
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
+            extra_logical_count=unrecorded_logical_count,
         )
 
         from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
@@ -170,6 +189,10 @@ class EPLBManager:
                     model_config=self._model_config
                 ),
             )
+            # Models refresh dispatch tables derived from the placement.
+            on_updated = getattr(self._get_model(), "on_expert_location_updated", None)
+            if on_updated is not None:
+                on_updated(chunk_layer_ids)
             if is_post_scale_rebalance:
                 # P2P waits only synchronize participating peers. Ranks without
                 # moves must also install this chunk before NIXL resumes.
@@ -184,13 +207,36 @@ class EPLBManager:
             msg += f" time={time_end - time_start:.3f}s"
         logger.info(msg)
 
+    def _consume_unrecorded_logical_count(self) -> Optional[torch.Tensor]:
+        """[layers, logical experts] load the recorder does not see (from the model's
+        ``consume_unrecorded_expert_load()``), or None."""
+        consume = getattr(self._get_model(), "consume_unrecorded_expert_load", None)
+        if consume is None:
+            return None
+        physical_count = consume(min_tokens=self._min_window_tokens)
+        if physical_count is None:
+            return None
+        metadata = get_global_expert_location_metadata()
+        physical_to_logical = metadata.physical_to_logical_map.to(physical_count.device)
+        # Replicas of one logical expert add up.
+        logical_count = physical_count.new_zeros(
+            physical_to_logical.shape[0], metadata.num_logical_experts
+        )
+        logical_count.scatter_add_(1, physical_to_logical.long(), physical_count)
+        return logical_count if bool(logical_count.any()) else None
+
     def _compute_expert_location_metadata(
-        self, logical_count, *, broadcast_over_world: bool
+        self,
+        logical_count,
+        *,
+        broadcast_over_world: bool,
+        extra_logical_count: Optional[torch.Tensor] = None,
     ) -> ExpertLocationMetadata:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
+                extra_logical_count=extra_logical_count,
             )
 
         current_metadata = get_global_expert_location_metadata()
@@ -203,6 +249,7 @@ class EPLBManager:
                 logical_count,
                 # Arbitrary append topologies may not preserve node divisibility.
                 use_flat_topology=True,
+                extra_logical_count=extra_logical_count,
             )
             physical_to_logical_map = (
                 computed_metadata.physical_to_logical_map.contiguous()
@@ -222,9 +269,47 @@ class EPLBManager:
     def _elastic_global_rank(self) -> int:
         return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
 
-    def _check_rebalance_needed(self, average_utilization_rate_over_window):
+    def _check_rebalance_needed(
+        self,
+        average_utilization_rate_over_window,
+        logical_count,
+        extra_logical_count,
+        recorded_tokens,
+    ):
+        judge_placement = not math.isclose(
+            get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
+        )
+        if extra_logical_count is not None and judge_placement:
+            # Either profile out of balance triggers; decode cost has its own threshold.
+            extra_rate = _utilization_rate_of_current_placement(
+                extra_logical_count[None]
+            )
+            if average_utilization_rate_over_window is None:
+                average_utilization_rate_over_window = (
+                    _utilization_rate_of_current_placement(logical_count)
+                )
+            logger.info(
+                "[EPLBManager] GPU utilization of the current placement: "
+                f"recorded passes {average_utilization_rate_over_window}, "
+                f"unrecorded load {extra_rate:.2f}"
+            )
+            if extra_rate < envs.SGLANG_EPLB_DECODE_MIN_UTILIZATION.get():
+                return True
+        # Models that report decode load apart record prefill only: a short window may be one request's routing.
+        reports_decode = hasattr(self._get_model(), "consume_unrecorded_expert_load")
+        if reports_decode and recorded_tokens < self._min_window_tokens:
+            logger.info(
+                f"[EPLBManager] Skipped ep rebalancing: {recorded_tokens:.0f} prefill tokens "
+                f"in the window < {self._min_window_tokens}"
+            )
+            return False
         if average_utilization_rate_over_window is None:
-            return True
+            if not judge_placement:
+                return True
+            # No balancedness report: judge the current placement on this window.
+            average_utilization_rate_over_window = (
+                _utilization_rate_of_current_placement(logical_count)
+            )
 
         if (
             average_utilization_rate_over_window
@@ -346,6 +431,24 @@ def update_expert_location_with_recovery(
     # Re-init LPLB solvers after expert location update
     if ep_dispatch_algorithm == "lp":
         init_lplb_solvers_callable()
+
+
+def _utilization_rate_of_current_placement(logical_count: torch.Tensor) -> float:
+    """Mean over layers of mean / max GPU load under the current placement, for
+    ``logical_count`` ``(steps, layers, logical experts)``; replicas share a logical
+    expert's load evenly and layers without tokens are skipped."""
+    metadata = get_global_expert_location_metadata()
+    count = logical_count.sum(dim=0).float()
+    num_valid = metadata.logical_to_all_physical_map_num_valid.to(count.device)
+    per_replica = count / num_valid.clamp(min=1).float()
+    physical_to_logical = metadata.physical_to_logical_map.to(count.device)
+    physical = torch.gather(per_replica, 1, physical_to_logical.clamp(min=0).long())
+    gpu = physical.view(metadata.num_layers, metadata.ep_size, -1).sum(dim=-1)
+    active = gpu.sum(dim=-1) > 0
+    if not bool(active.any()):
+        return 1.0
+    gpu = gpu[active]
+    return (gpu.mean(dim=-1) / gpu.amax(dim=-1)).mean().item()
 
 
 def _chunk_list(items: List, chunk_size):

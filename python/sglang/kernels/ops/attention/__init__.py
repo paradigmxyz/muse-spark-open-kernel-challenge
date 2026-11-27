@@ -344,6 +344,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.verify_attention:verify_attention",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fused_k_indexer_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsa.indexer_k:fused_k_indexer_norm_rope",

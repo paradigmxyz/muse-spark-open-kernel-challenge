@@ -144,6 +144,11 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        if not envs.SGLANG_CUSTOM_ALL_REDUCE_V2_TWO_SHOT_PUSH.get():
+            base_config = base_config._replace(
+                graph=base_config.graph._replace(two_shot_push_threshold=0),
+                eager=base_config.eager._replace(two_shot_push_threshold=0),
+            )
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -303,6 +308,10 @@ class CustomAllReduceV2:
 
         multicast_ptr = int(symm_mem.multicast_ptr)
         self.has_multicast = multicast_ptr != 0
+        # 1shot push through multimem.st (NVLS fan-out); unicast without multicast.
+        self.multicast_push = (
+            self.has_multicast and envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MULTICAST_PUSH.get()
+        )
 
         def mc_at(offset: int) -> Optional[int]:
             return multicast_ptr + offset if self.has_multicast else None
@@ -387,7 +396,9 @@ class CustomAllReduceV2:
         heuristic = self.config.graph if can_use_graph else self.config.eager
         can_use_multicast = self.config.num_mc_blocks is not None
         if nbytes <= heuristic.one_shot_push_threshold:
-            return AllReduceConfig(AllReduceAlgo.ONE_SHOT_PUSH)
+            return AllReduceConfig(
+                AllReduceAlgo.ONE_SHOT_PUSH, use_multicast=self.multicast_push
+            )
         if nbytes <= heuristic.two_shot_push_threshold:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PUSH)
         if nbytes <= heuristic.one_shot_pull_threshold:
@@ -469,7 +480,7 @@ class CustomAllReduceV2:
             # TODO: enhance this override pattern
             algo = self.override_algo
             use_graph = self._can_use_graph() and not algo.is_push()
-            use_multicast = False
+            use_multicast = algo == AllReduceAlgo.ONE_SHOT_PUSH and self.multicast_push
         else:
             config = self._pick_config(nbytes, self._can_use_graph())
             assert config is not None, f"No config for {nbytes = }"

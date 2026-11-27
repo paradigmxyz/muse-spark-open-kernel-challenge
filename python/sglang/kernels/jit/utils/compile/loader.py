@@ -268,6 +268,25 @@ def _build_lock(scope: pathlib.Path):
 
 
 def _load(library: pathlib.Path) -> Module:
+    from threading import current_thread
+
     from tvm_ffi import load_module
 
+    if current_thread().name.startswith("jit-prewarm"):
+        return None
     return load_module(str(library))
+
+
+_prewarmed = set()
+
+
+def prewarm_jit(factory, variants) -> None:
+    """Build each new ``factory(*args)`` in threads that never load it (no CUDA calls):
+    the call that needs it then loads the build or waits on its lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(8, "jit-prewarm")
+    for job in {(factory, args) for args in variants} - _prewarmed:
+        _prewarmed.add(job)
+        pool.submit(factory.__wrapped__, *job[1])
+    pool.shutdown(wait=False)

@@ -35,6 +35,15 @@ logger = logging.getLogger(__name__)
 _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
 
 
+# Process group for the expert weight P2P copies; None means the default group.
+_expert_transfer_group = None
+
+
+def set_expert_transfer_group(group) -> None:
+    global _expert_transfer_group
+    _expert_transfer_group = group
+
+
 class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
@@ -144,6 +153,42 @@ def _update_expert_weights_raw(
     rank: int,
 ):
     log_metrics = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS")
+    m, nl = old_expert_location_metadata, old_expert_location_metadata.num_local_physical_experts
+    if nnodes == 1 and m.num_physical_experts == m.num_logical_experts and not ElasticEPStateManager.instance():
+        # One slot per expert: a P2P batch per group of layers whose moves fit the staging buffer
+        old, new = (x.physical_to_logical_map_cpu[update_layer_ids] for x in (m, new_expert_location_metadata))
+        weights = [routed_experts_weights_of_layer[i] for i in update_layer_ids]
+        lo, hi, temp = rank * nl, (rank + 1) * nl, create_temp_buffers(weights[0])
+        groups, used = [[]], 0
+        for layer, n in enumerate((old != new).view(len(old), -1, nl).sum(-1)):
+            if (used + n).max() > nl:
+                groups.append([])
+                used = 0
+            groups[-1].append(layer)
+            used += n
+        for group in groups:
+            ops, writes = [], []
+            for layer in group:
+                w, o, n, p2p = weights[layer], old[layer].tolist(), new[layer].tolist(), []
+                for s in (s for s in range(lo, hi) if o[s] != n[s]):
+                    src, dst, k = o.index(n[s]), n.index(o[s]), len(writes)
+                    writes.append((w, s - lo, k))
+                    if lo <= src < hi:  # same GPU: staged before any slot is written
+                        for t, b in zip(w, temp):
+                            b[k].copy_(t[src - lo])
+                    else:
+                        p2p.append((n[s], 0, src // nl, temp, k))
+                    if not lo <= dst < hi:
+                        p2p.append((o[s], 1, dst // nl, w, s - lo))
+                for _, send, peer, bufs, i in sorted(p2p, key=lambda x: x[:2]):
+                    op = torch.distributed.isend if send else torch.distributed.irecv
+                    ops += [P2POp(op, b[i], peer, _expert_transfer_group) for b in bufs]
+            for req in torch.distributed.batch_isend_irecv(ops) if ops else []:
+                req.wait()
+            for w, i, k in writes:
+                for t, b in zip(w, temp):
+                    t[i].copy_(b[k])
+        return {}
 
     temp_buffers = create_temp_buffers(
         routed_experts_weights_of_layer[update_layer_ids[0]]
@@ -356,6 +401,7 @@ def update_expert_weights_single_layer(
                         op=torch.distributed.irecv,
                         tensor=_get_tensor(temp_buffers, i, dst_expert_location),
                         peer=src_rank,
+                        group=_expert_transfer_group,
                     )
                     for i in range(num_tensors)
                 ],
@@ -406,6 +452,7 @@ def update_expert_weights_single_layer(
                             routed_experts_weights, i, src_expert_location
                         ),
                         peer=dst_rank,
+                        group=_expert_transfer_group,
                     )
                     for dst_rank in all_dst_ranks
                     for i in range(num_tensors)

@@ -78,9 +78,22 @@ def megamoe_prefill_only_recorder_enabled() -> bool:
     )
 
 
+_prefill_only_recording_requested = False
+
+
+def request_prefill_only_expert_recording() -> None:
+    """Record expert selections (and count EPLB passes) in prefill passes only."""
+    global _prefill_only_recording_requested
+    _prefill_only_recording_requested = True
+
+
+def prefill_only_recorder_enabled() -> bool:
+    return _prefill_only_recording_requested or megamoe_prefill_only_recorder_enabled()
+
+
 # non-hip platform always return True
 def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
-    if not megamoe_prefill_only_recorder_enabled():
+    if not prefill_only_recorder_enabled():
         return True
     if _is_model_capture_mode():
         return False
@@ -100,9 +113,15 @@ def should_advance_eplb_counter(forward_batch: ForwardBatch) -> bool:
     counter has to advance in lockstep across ranks, so it keys off the globally
     synchronized `is_extend_in_batch` rather than this rank's forward mode.
     """
-    if not megamoe_prefill_only_recorder_enabled():
+    if not prefill_only_recorder_enabled():
         return True
-    return forward_batch.is_extend_in_batch
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+    if is_dp_attention_enabled():
+        return forward_batch.is_extend_in_batch
+    # Without DP attention every rank runs the same batch (and `is_extend_in_batch`
+    # is never filled in), so the local mode is already in lockstep.
+    return forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.SPLIT_PREFILL)
 
 
 def _is_model_capture_mode() -> bool:
@@ -220,6 +239,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._recording = False
         self._disable_all = False
         self._record_current_pass = False
+        self._current_pass_has_data = False
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
@@ -267,6 +287,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._record_current_pass = False
             return
         self._record_current_pass = should_record_forward_pass(forward_batch)
+        self._current_pass_has_data = False
         if not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
@@ -275,6 +296,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def _on_forward_pass_end(self, forward_pass_id: int, outputs: Dict[str, Any]):
         if not self._recording or not self._record_current_pass:
+            return
+        # A model's prefill-only window counts passes: skip those that routed nothing (a drafter). MegaMoE's arm keeps
+        # every pass, as stock does: its fused map-record kernel counts outside the hooks.
+        if _prefill_only_recording_requested and not self._current_pass_has_data:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
             single_pass_data = gatherer.collect()
@@ -319,7 +344,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def _on_hook(self, hook_name: str, **kwargs):
         if self._disable_all:
             return
-        if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
+        if prefill_only_recorder_enabled() and not self._record_current_pass:
             return
         if not (
             self._recording or torch.get_device_module().is_current_stream_capturing()
@@ -330,6 +355,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 self._current_debug_name.value
             )
         ]
+        self._current_pass_has_data = True
         getattr(gatherer, hook_name)(layer_idx=self._current_layer_idx.value, **kwargs)
 
     def _reset(self):
@@ -960,7 +986,6 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             dtype=torch.int32,
             device=get_device_namespace().device,
         )
-        self._first_dump = True
 
     def append(
         self,
@@ -986,10 +1011,6 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
         )
-
-        if self._first_dump:
-            self._first_dump = False
-            torch.get_device_module().empty_cache()
 
         torch.distributed.all_reduce(
             logical_count_of_buffered_step, op=torch.distributed.ReduceOp.SUM

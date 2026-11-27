@@ -31,15 +31,16 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+Long prompts are cut into prefix-stable chunks (``_STABLE_CHUNK_CHARS``), so a
+prompt extending an earlier one encodes only its new tail (segment cache).
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
 import json
 import logging
-import os
 import re
 import threading
-import time
 import weakref
 from collections import OrderedDict
 from itertools import chain
@@ -54,8 +55,11 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# Sized for the chunks of a few dozen long conversations kept at once.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
+_SEGMENT_CACHE_MAX_ENTRY_TOKENS = 1 << 17
+# Target size of the prefix-stable chunks of a long prompt.
+_STABLE_CHUNK_CHARS = 8192
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -87,10 +91,6 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
-# None: not yet checked; False: encode_batch consumed only one CPU (rayon
-# disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
-_parallel_pid = os.getpid()
-_parallel_ok = None
 
 
 def _pre_tokenizer_safe(cfg):
@@ -256,17 +256,31 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
+def split_prompt_stable(text, pattern, npattern, intra=None, target=_STABLE_CHUNK_CHARS):
+    """Like ``split_prompt`` with a fixed target size, so the cut points of a
+    prefix do not depend on what follows it."""
+    n = len(text)
+    chunks, start, pos = [], 0, 0
+    for s, e in _added_spans(text, pattern, npattern) + [(n, n)]:
+        while intra is not None:
+            m = intra.search(text, max(start + target, pos + 1), s)
+            if m is None:
+                break
+            chunks.append(text[start : m.start()])
+            start = m.start()
+        if e - start >= target and e < n:
+            chunks.append(text[start:e])
+            start = e
+        pos = e
+    chunks.append(text[start:])
+    return chunks
+
+
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
-    pid = os.getpid()
-    if pid != _parallel_pid:
-        _parallel_pid = pid
-        _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -284,26 +298,11 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
-    chunks = split_prompt(text, pattern, npattern, intra)
-    if len(chunks) < 2:
+    chunks = split_prompt_stable(text, pattern, npattern, intra)
+    encoder = _segment_encoder_for(tokenizer)
+    if len(chunks) < 2 or encoder is None:
         return tokenizer.encode(text, **encode_kwargs)
-
-    check = _parallel_ok is None
-    if check:
-        w0, c0 = time.perf_counter(), time.process_time()
-    encodings = backend.encode_batch(chunks, add_special_tokens=False)
-    if check:
-        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-        # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
-        # 1.5 leaves headroom for scheduler and measurement noise.
-        _parallel_ok = not (wall > 0.005 and cpu < 1.5 * wall)
-        if not _parallel_ok:
-            logger.warning(
-                "parallel_prompt_encode: tokenizers encode_batch runs serially in "
-                "this process (TOKENIZERS_PARALLELISM off or process forked after "
-                "tokenizers used its pool); using the original encode."
-            )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    return encoder.encode_chunks(chunks)
 
 
 def _cuts_at(token, added_tokens):
@@ -382,6 +381,35 @@ class _SegmentEncoder:
                 ids.append(item)
         return ids
 
+    def encode_chunks(self, chunks):
+        """Ids of ``"".join(chunks)`` for chunks cut at exact cut points."""
+        known = {}
+        with self.lock:
+            for chunk in chunks:
+                ids = self.cache.get(chunk)
+                if ids is not None:
+                    self.cache.move_to_end(chunk)
+                    known[chunk] = ids
+        missing = list(dict.fromkeys(c for c in chunks if c and c not in known))
+        if missing:
+            encodings = self.backend.encode_batch(missing, add_special_tokens=False)
+            encoded = {c: tuple(e.ids) for c, e in zip(missing, encodings)}
+            known.update(encoded)
+            self._store(encoded)
+        return list(chain.from_iterable(known[c] for c in chunks if c))
+
+    def _store(self, encoded):
+        with self.lock:
+            for text, ids in encoded.items():
+                if (
+                    text not in self.cache
+                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                ):
+                    self.cache[text] = ids
+                    self.cached_tokens += len(ids)
+            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+
     def _encode(self, texts):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         chunks, counts = [], []
@@ -401,16 +429,7 @@ class _SegmentEncoder:
             )
             start += count
 
-        with self.lock:
-            for text, ids in encoded.items():
-                if (
-                    text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
-                ):
-                    self.cache[text] = ids
-                    self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+        self._store(encoded)
         return encoded
 
 
