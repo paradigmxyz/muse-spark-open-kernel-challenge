@@ -51,6 +51,14 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Small batches are occupancy-bound: at a few dozen routes per expert the
+# stock heuristic's 48/64-row tiles spend most of their rows on padding and
+# leave the SMs underfilled.  Capping the tile at 32 rows keeps more blocks
+# resident (one to two blocks per expert) without rereading a weight tile for
+# every short segment.  Prefill-size batches keep the stock candidates, where
+# reusing one weight tile across many rows dominates instead.
+_MARLIN_SMALL_BATCH_MAX_ROUTES_PER_EXPERT = 128
+_MARLIN_SMALL_BATCH_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32)
 
 
 def _resolve_moe_runner_backend():
@@ -407,7 +415,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        candidates = (
+            _MARLIN_SMALL_BATCH_BLOCK_SIZE_M_CANDIDATES
+            if num_tokens * topk
+            <= _MARLIN_SMALL_BATCH_MAX_ROUTES_PER_EXPERT * self.num_local_experts
+            else _MARLIN_BLOCK_SIZE_M_CANDIDATES
+        )
+        for block_size_m in candidates:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
