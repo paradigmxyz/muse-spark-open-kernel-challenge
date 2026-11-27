@@ -30,6 +30,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe import muse_w4a16_jit
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
@@ -195,6 +196,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._w4a16_jit = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -229,7 +231,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=self.w13_weight.device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -538,6 +540,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if (
+            self._w4a16_jit is not None
+            and muse_w4a16_jit.MIN_TOKENS <= hidden_states.shape[0] <= muse_w4a16_jit.MAX_TOKENS
+        ):
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if not self._w4a16_jit.post_norm_set and not self._w4a16_jit.set_post_norm_weight(
+                self._post_expert_norm_weight, self._post_expert_norm_eps, self._post_expert_norm_weight_first
+            ):
+                self._w4a16_jit = None  # a norm form the kernel does not implement: Marlin from here on
+            if self._w4a16_jit is not None:
+                from sglang.srt.layers.moe.token_dispatcher.standard import (
+                    _map_topk_ids_to_local_experts,
+                )
+
+                local_ids = topk_ids.to(torch.int32)
+                if self._expert_map is not None:
+                    local_ids = _map_topk_ids_to_local_experts(local_ids, self._expert_map)
+                return self._w4a16_jit.forward(hidden_states, topk_scores, local_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

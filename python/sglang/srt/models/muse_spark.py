@@ -29,6 +29,8 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
+    router_gemm,
+    router_gemm_supported,
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
@@ -224,6 +226,8 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._weight_t = None
+        self._weight_t_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -244,10 +248,38 @@ class MuseSpark1xRouter(nn.Module):
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
 
+    def prepare_jit_router(self) -> None:
+        """Build the transposed weight and compile the JIT GEMM at load, outside any capture."""
+        if not envs.SGLANG_MUSE_SPARK_JIT_ROUTER.get() or self.weight.dtype != torch.float32:
+            return
+        self._build_weight_t()
+        probe = torch.zeros((1, self.weight.shape[1]), dtype=torch.float32, device=self.weight.device)
+        if router_gemm_supported(probe, self._weight_t):
+            router_gemm(probe, self._weight_t)
+
+    @torch.no_grad()
+    def _build_weight_t(self) -> None:
+        w = self.weight.data
+        key = (w.data_ptr(), w.shape, w._version)
+        if self._weight_t_key == key:
+            return
+        self._weight_t = w.t().contiguous()
+        self._weight_t_key = key
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        # Hopper: the in-tree split-K router GEMM beats cuBLAS's skinny fp32 GEMM at <= 8 tokens.
+        if (
+            envs.SGLANG_MUSE_SPARK_JIT_ROUTER.get()
+            and self._weight_t is not None
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= ROUTER_GEMM_MAX_TOKENS
+            and hidden_states.dtype == torch.float32
+            and router_gemm_supported(hidden_states, self._weight_t)
+        ):
+            return router_gemm(hidden_states, self._weight_t)
         return F.linear(hidden_states, self.weight)
 
 
@@ -1627,6 +1659,9 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xRouter):
+                module.prepare_jit_router()
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (

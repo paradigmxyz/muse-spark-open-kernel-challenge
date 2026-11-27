@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +615,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._prompt_lookup_enabled = supports_gpu_triton and envs.SGLANG_DFLASH_PROMPT_LOOKUP.get()
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
+
+    def _get_prompt_lookup(self) -> Optional[DFlashPromptLookup]:
+        """Built on first use: the request-to-token pool does not exist yet at construction."""
+        if self._prompt_lookup is None and self._prompt_lookup_enabled:
+            pool = self.model_runner.req_to_token_pool
+            if pool is None:
+                return None
+            self._prompt_lookup = DFlashPromptLookup(
+                num_slots=pool.req_to_token.shape[0],
+                max_context_len=pool.req_to_token.shape[1],
+                block_size=int(self.block_size),
+                device=self.device,
+            )
+        return self._prompt_lookup
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2415,6 +2432,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            prompt_lookup = self._get_prompt_lookup()
+            if prompt_lookup is not None:
+                prompt_lookup.record_prompts(
+                    slots=batch.req_pool_indices_cpu.tolist(),
+                    tokens=[
+                        req.full_untruncated_fill_ids[: prefix + extend]
+                        for req, prefix, extend in zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
+                    ],
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2837,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Greedy verify is exact, so swapping a row's chain cannot change outputs.
+        prompt_lookup = self._get_prompt_lookup()
+        use_prompt_lookup = (
+            prompt_lookup is not None
+            and _is_all_greedy(batch.sampling_info)
+            and self._selector_sample is None
+            and not batch.has_grammar
+        )
+        if use_prompt_lookup:
+            prompt_lookup.propose(
+                draft_tokens=draft_tokens, slots=batch.req_pool_indices, starts=prefix_lens
+            )
+        if prompt_lookup is not None:
+            prompt_lookup.record_block(
+                draft_tokens=draft_tokens, slots=batch.req_pool_indices, starts=prefix_lens
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2977,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if use_prompt_lookup and target_predict is not None:
+            prompt_lookup.observe(
+                target_predict=target_predict, num_correct_drafts=accept_len, slots=batch.req_pool_indices
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

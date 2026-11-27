@@ -1567,6 +1567,13 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Swap DFlash draft chains for prompt-lookup chains when expected to beat them (greedy only).
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    # Muse Spark: use the JIT split-K router GEMM at <= 8 tokens instead of cuBLAS fp32 F.linear.
+    SGLANG_MUSE_SPARK_JIT_ROUTER = EnvBool(True)
+    # Muse Spark on Hopper: our W4A16 experts kernel on Marlin's packed layout at 128-256 tokens.
+    SGLANG_MUSE_SPARK_W4A16_JIT = EnvBool(True)
+    SGLANG_MUSE_SPARK_W4A16_AUTOTUNE = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
