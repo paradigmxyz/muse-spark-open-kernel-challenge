@@ -228,6 +228,9 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the NVIDIA megakernel from the sgl-nvidia-mega package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
+    enable_fused_full_verify_attention: A[
+        bool, "MuseSpark: fused target-verify attention also on full-attention layers.",
+    ] = False
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
@@ -729,6 +732,9 @@ class ExecComm(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    enable_inplace_multicast_all_reduce: A[
+        bool, "Muse Spark: o_proj and NVFP4 decode experts write into the multicast all-reduce's workspace.",
+    ] = False
     enable_mscclpp: A[
         bool,
         "Enable MSCCL++ for tuned AllReduce and AllGather messages, with NCCL fallback.",
@@ -914,6 +920,35 @@ class ExecMoe(msgspec.Struct):
     ep_num_redundant_experts: A[
         int, "Allocate this number of redundant experts in expert parallel."
     ] = 0
+    moe_native_decode_max_tokens: A[
+        int,
+        "Muse Spark native NVFP4 experts: forwards of 2 to this many tokens (<= 1024) run the decode kernel; 0: none.",
+    ] = 256
+    moe_expert_replicas: A[
+        int,
+        "Muse Spark native NVFP4 experts under EP: copies of other ranks' experts per GPU (28 MB each), placed "
+        "from routing counts; 0 disables.",
+    ] = 32
+    moe_expert_replica_warmup_forwards: A[int, "Forwards counted before placing the expert replicas."] = 64
+    moe_expert_replica_adapt_tokens: A[
+        int,
+        "Re-place the expert replicas at every forward of at least this many tokens from the previous one's "
+        "counts; 0 disables.",
+    ] = 0
+    moe_expert_replace: A[
+        bool, "At the first replica placement (also with 0 replicas), permute each layer's experts over the EP ranks.",
+    ] = False
+    moe_expert_replica_pull: A[
+        int,
+        "Muse Spark, with --moe-expert-replicas or --moe-expert-replace: forwards of 8192+ tokens add up to this many "
+        "(<= 4) copies per GPU placed from their own routing, pulled from the home GPUs if a startup check and timing "
+        "pass; 0 disables.",
+    ] = 0
+    moe_last_layer_live_rows: A[
+        bool,
+        "Muse Spark: in LayerNorm-SP extends, the last layer computes only the rows the logits read (each request's "
+        "last token): its BF16 experts and its FA3 attention, each if its own startup check passes.",
+    ] = False
     ep_dispatch_algorithm: A[
         Optional[Literal["static", "dynamic", "fake", "lp"]],
         "The algorithm to choose ranks for redundant experts in expert parallel.",

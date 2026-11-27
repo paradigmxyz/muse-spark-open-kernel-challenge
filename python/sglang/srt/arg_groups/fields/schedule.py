@@ -283,3 +283,12 @@ class Schedule(msgspec.Struct):
             "pipeline parallelism."
         ),
     ] = None
+    min_queued_prefill_ratio: A[
+        Optional[float],
+        "Hold new prefills while fewer than int(running reqs x ratio) wait, so "
+        "requests arriving during decode share one prefill. Per-rank, unlike "
+        "--prefill-delayer-queue-min-ratio (no collective).",
+    ] = None
+    min_queued_prefill_max_delay_passes: A[
+        int, "Most consecutive scheduler passes one such hold may last."
+    ] = 5

@@ -159,3 +159,52 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("serving_shapes")
+async def serving_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Warm every serving shape before ready (Triton's == 1 and % 16 token specializations, lazy kernels and buffers,
+    NCCL peers, replica (re-)placement) on this package's source text, for natural routing counts; a forward commits
+    at most the draft tokens, so the first decode outlasts the warm-up forwards."""
+    from itertools import islice
+    from pathlib import Path
+
+    from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+
+    moe, draft = get_exec().moe, get_spec().speculative_num_draft_tokens or 1
+    chunk = get_schedule().chunked_prefill_size
+    chunk = chunk if chunk and chunk > 0 else 8192
+    users = get_schedule().max_running_requests or get_exec().graph.cuda_graph_config.decode.max_bs or 1
+    new, size = chunk // 16, max(moe.moe_expert_replica_adapt_tokens, chunk // 2) + 3
+    decode = max((moe.moe_expert_replica_warmup_forwards + 1) * draft, 64 + draft * users)
+    n = min(4 * chunk + chunk // 2 + 1, tokenizer_manager.context_len - decode - 2 * new)
+    fresh = [size - i for i in range(2 * chunk // size + 1)]
+    tokenizer, need, ids = tokenizer_manager.tokenizer, n + 2 * new + 1 + sum(fresh) + users * new, []
+    if disaggregation_mode != "null" or tokenizer is None or n < chunk:
+        return
+    for path in sorted(Path(__file__).parents[1].rglob("*.py")):
+        ids += tokenizer.encode(path.read_text(errors="ignore"), add_special_tokens=False)
+        if len(ids) >= need:
+            break
+    ids *= need // max(len(ids), 1) + 1
+    head, rest = ids[:n], iter(ids[n:])
+    params = tokenizer_manager.model_config.get_default_sampling_params()
+
+    def take(count: int) -> List[int]:
+        return list(islice(rest, count))
+
+    async def run(prompts: List[List[int]], max_new_tokens: List[int]) -> None:
+        sampling = [{**params, "max_new_tokens": m, "ignore_eos": True} for m in max_new_tokens]
+        one = len(prompts) == 1
+        req = GenerateReqInput(
+            input_ids=prompts[0] if one else prompts, sampling_params=sampling[0] if one else sampling
+        )
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+
+    await run([head], [decode])
+    for k in (new, new + 1):
+        await run([head + take(k)], [64])
+    await run([take(k) for k in fresh], [64] * len(fresh))
+    await run([head + take(new - i % 16) for i in range(users)], [64 + draft * i for i in range(users)])
+    logger.info("Serving-shape warm-up done: a %d-token prompt, then %d requests.", n, 2 + len(fresh) + users)

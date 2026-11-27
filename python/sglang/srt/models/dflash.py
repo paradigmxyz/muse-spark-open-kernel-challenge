@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import MultimemAllGatherer, recommended_max_tokens
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -668,6 +669,11 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _fc_gather_max_tokens() -> int:
+    """Rows the fc split covers (a decode batch)."""
+    return recommended_max_tokens(include_prefill=False, floor=128)
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +689,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # DSpark drafts may project each rank's SP shard before the target's gather.
+    supports_pre_gather_target_hidden_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -772,6 +780,10 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        self._split_fc_across_tp = (not self.quantizable and not self.supports_pre_gather_target_hidden_projection)
+        self._fc_gatherer: Optional[MultimemAllGatherer] = None
+        self._fc_split_max_tokens = 0
+        self._fc_rows_split = False
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +851,83 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
         if self.quantizable:
-            projected = projected[0]
+            projected = self.fc(target_hidden)[0]
+        elif self._fc_gatherer is not None and 1 <= target_hidden.shape[0] <= self._fc_split_max_tokens:
+            projected = self._project_context_split(target_hidden)
+        elif self._fc_rows_split and target_hidden.shape[0] > self._fc_split_max_tokens:
+            return self._project_context_rows(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+        # (the norm copies the multimem gather's buffer view out)
         return self.hidden_norm(projected)
+
+    def _project_context_rows(self, target_hidden: torch.Tensor, num_tokens: Optional[int] = None) -> torch.Tensor:
+        """``hidden_norm(fc(target_hidden))``, each TP rank projecting its rows (with ``num_tokens``: its SP shard)."""
+        parallel = get_parallel()
+        if num_tokens is None:
+            num_tokens = target_hidden.shape[0]
+            rows = -(-num_tokens // parallel.tp_size)
+            block = target_hidden[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
+        else:
+            # Real rows only; an all-padding shard projects one row rather than launch on none.
+            rows = target_hidden.shape[0]
+            block = target_hidden[: max(1, num_tokens - parallel.tp_rank * rows)]
+        local = self.hidden_norm(self.fc(block))
+        if local.shape[0] < rows:
+            local = F.pad(local, (0, 0, 0, rows - local.shape[0]))
+        out = local.new_empty((rows * parallel.tp_size, local.shape[1]))
+        parallel.tp_group.all_gather_into_tensor(out, local)
+        return out[:num_tokens]
+
+    def project_context_shard(self, shard: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """``project_target_hidden`` of ``num_tokens`` rows given as this rank's LayerNorm-SP shard."""
+        if self._fc_rows_split:
+            return self._project_context_rows(shard, num_tokens)
+        parallel = get_parallel()
+        full = shard.new_empty((shard.shape[0] * parallel.tp_size, shard.shape[1]))
+        parallel.tp_group.all_gather_into_tensor(full, shard.contiguous())
+        return self.project_target_hidden(full[:num_tokens])
+
+    def _project_context_split(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """``self.fc(target_hidden)``, each TP rank reading 1 / world of fc."""
+        weight = self.fc.weight
+        parallel = get_parallel()
+        rows = weight.shape[0] // parallel.tp_size
+        w_slice = weight.narrow(0, parallel.tp_rank * rows, rows)
+        return self._fc_gatherer(F.linear(target_hidden, w_slice))
+
+    def _can_split_fc(self) -> bool:
+        world_size = get_parallel().tp_size
+        return (
+            self._split_fc_across_tp
+            and type(self).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+            and world_size > 1
+            # (identical rows on every rank)
+            and self.draft_parallel_spec.tp_execution is DraftTPExecution.SINGLE_GROUP
+            and self.fc.weight.shape[0] % world_size == 0
+        )
+
+    def warmup_context_projection(self) -> None:
+        """Enable and compile the fc split on every draft TP rank or none (collective)."""
+        if not self._can_split_fc():
+            return
+        weight = self.fc.weight
+        max_tokens = _fc_gather_max_tokens()
+        self._fc_split_max_tokens = max_tokens
+        self._fc_rows_split = True
+        gatherer = MultimemAllGatherer(max_tokens=max_tokens)
+        shard = torch.empty((1, weight.shape[0] // get_parallel().tp_size), dtype=weight.dtype, device=weight.device)
+        if not gatherer.build_on_all_ranks(shard):
+            logger.warning("DFLASH decode fc split disabled: no multimem gather.")
+            return
+        self._fc_gatherer = gatherer
+        # Triton specializes the row count on == 1 and % 16 == 0.
+        for num_tokens in (1, 8, 16):
+            self.project_target_hidden(
+                torch.zeros((num_tokens, weight.shape[1]), dtype=weight.dtype, device=weight.device)
+            )
 
     @torch.no_grad()
     def forward(

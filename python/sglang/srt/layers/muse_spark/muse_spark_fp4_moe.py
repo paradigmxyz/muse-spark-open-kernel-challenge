@@ -14,7 +14,9 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import functools
+import logging
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 from torch import nn
@@ -26,6 +28,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_moe_native as moe_native
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -33,6 +36,7 @@ from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
+    all_tp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -51,6 +55,45 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+logger = logging.getLogger(__name__)
+
+@functools.cache
+def _native_moe_ready(
+    *, hidden_size: int, intermediate_size: int, num_local_experts: int, top_k: int, dtype: torch.dtype,
+    device_capability: Optional[Tuple[int, int]], decode: bool,
+) -> Tuple[bool, bool]:
+    """(native layout, decode kernel) for Marlin-runner NVFP4 experts; collective, before weight loading."""
+    if not moe_native.is_supported(
+        hidden_size=hidden_size, intermediate_size=intermediate_size, num_local_experts=num_local_experts, top_k=top_k,
+        dtype=dtype, device_capability=device_capability,
+    ):
+        logger.info("Native NVFP4 MoE layout: unsupported device or expert shape; using Marlin.")
+        return False, False
+    ready = [False, False]
+    try:
+        moe_native.warmup(hidden_size=hidden_size, intermediate_size=intermediate_size)
+        torch.cuda.synchronize()
+        ready[0] = True
+        if decode:
+            moe_native.warmup_decode(hidden_size=hidden_size, intermediate_size=intermediate_size)
+            torch.cuda.synchronize()
+            ready[1] = True
+    except Exception:
+        logger.exception("Native NVFP4 MoE warm-up failed on this rank.")
+    torch.cuda.empty_cache()
+    ready = all_tp_ranks(*ready)
+    if not ready[0]:
+        logger.warning("Native NVFP4 MoE layout disabled: warm-up failed on a TP rank; using Marlin.")
+        return False, False
+    if decode and not ready[1]:
+        logger.warning("Native NVFP4 MoE decode kernel disabled: warm-up failed on a TP rank.")
+    logger.info(
+        "Native NVFP4 MoE layout: %s.",
+        "i4 decode kernel for small forwards, persistent RS-wgmma kernel above"
+        if ready[1]
+        else "persistent RS-wgmma kernel for every forward",
+    )
+    return True, ready[1]
 
 
 def _resolve_moe_runner_backend():
@@ -96,8 +139,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        native_decode_max_tokens: int = 0,
     ) -> None:
         super().__init__()
+        if not 0 <= native_decode_max_tokens <= moe_native.DECODE_LIMIT:
+            raise ValueError(
+                f"--moe-native-decode-max-tokens must be in [0, {moe_native.DECODE_LIMIT}], "
+                f"got {native_decode_max_tokens}"
+            )
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.
         self.num_experts = num_local_experts
@@ -131,7 +180,26 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # Decided before create_weights: process_weights_after_loading repacks for it.
+        native_ready, decode_ready = (
+            _native_moe_ready(
+                hidden_size=hidden_size, intermediate_size=intermediate_size, num_local_experts=num_local_experts,
+                top_k=top_k, dtype=self.params_dtype, device_capability=capability, decode=native_decode_max_tokens > 1,
+            )
+            if self.use_marlin
+            else (False, False)
+        )
+        self.use_native_moe = native_ready
+        # Forwards of 2 .. this many tokens run the decode kernel (0: none).
+        self._native_decode_max_tokens = native_decode_max_tokens if decode_ready else 0
+        self.native_s6 = False
         self._sm_major = capability[0] if capability is not None else 0
+        # (table, counts, pool w13, pool w2) from expert_replicas.
+        self.replicas: Optional[tuple] = None
+        # (least tokens, expert_outputs' pull) from expert_replicas: same-forward placement.
+        self.replica_pull: Optional[tuple] = None
+        # Router map expert -> rank * 32 + slot (re-placement).
+        self.vmap: Optional[torch.Tensor] = None
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -166,6 +234,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self._post_expert_norm_weight_f32: Optional[torch.Tensor] = None
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -218,6 +287,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._post_expert_norm_weight_f32 = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -233,6 +303,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._post_expert_norm_weight_f32 = self._post_expert_norm_weight.float()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -384,6 +455,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if self.use_native_moe:
+            return self._native_expert_outputs(hidden_states.contiguous(), topk_ids)
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -517,6 +590,44 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _native_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The Marlin path's contract from the native-layout kernel (with replicas, local ids are slots)."""
+        comm = getattr(self, "sp_moe", None)  # layernorm_sp.SpMoeComm (--layernorm-sp-moe-comm)
+        pull = self.replica_pull
+        return moe_native.expert_outputs(
+            hidden_states, topk_ids, self._expert_map, w13=self.w13_native,
+            w13_global_scale=self.w13_native_global_scale, w2=self.w2_native,
+            w2_global_scale=self.w2_native_global_scale, s6=self.native_s6, replicas=self.replicas,
+            pull=pull[1] if pull is not None and hidden_states.shape[0] >= pull[0] else None,
+            **(comm.native_kwargs() if comm is not None else {}),
+        )
+
+    def _runs_native_decode(self, num_tokens: int, post_expert_norm: nn.Module) -> bool:
+        """Whether the decode kernel serves this forward: it applies only the weight-first post-norm, eps 1e-8."""
+        if not 2 <= num_tokens <= self._native_decode_max_tokens:
+            return False
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return (
+            self._post_expert_norm_weight_f32 is not None
+            and self._post_expert_norm_weight_first
+            and self._post_expert_norm_eps == 1e-8
+        )
+
+    def _native_decode_outputs(
+        self, hidden_states: torch.Tensor, topk_scores: torch.Tensor, topk_ids: torch.Tensor, *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The finalized output from the decode kernel (this rank's own experts; no replicas)."""
+        return moe_native.decode_outputs(
+            hidden_states, topk_ids, topk_scores, local_start=self.local_expert_offset,
+            w13=self.w13_native, w2=self.w2_native, w13_scale=self.w13_native_decode_scale,
+            w2_scale=self.w2_native_decode_scale, norm_weight=self._post_expert_norm_weight_f32, s6=self.native_s6,
+            out=out,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +635,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,9 +651,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_native_moe and self._runs_native_decode(hidden_states.shape[0], post_expert_norm):
+            return self._native_decode_outputs(hidden_states, topk_scores, topk_ids, out=out)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
+        comm = getattr(self, "sp_moe", None)
+        if comm is not None and comm.local is not None:  # LN-SP combine: this rank's tokens, all their routes
+            expert_outputs, topk_scores, local_topk_ids = comm.receive()
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -551,6 +669,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +763,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,  # bf16 [tokens, hidden] for the Marlin path's output only
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +772,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

@@ -269,6 +269,52 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+# H200 MuseSpark TP8 decode, 1-4 requests (o_proj gains only behind vtk::verify's PDL trigger).
+_BF16_WARP_SPLITK_SM90_TACTICS = {
+    (8, 2304, 8192): (32, 8, 256, 11, 2),
+    (16, 2304, 8192): (32, 16, 256, 9, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2),
+    (32, 2304, 8192): (32, 32, 256, 6, 2),
+    (8, 8192, 1024): (32, 8, 256, 4, 1),
+    (24, 512, 8192): (16, 16, 256, 13, 2),
+    (32, 512, 8192): (16, 16, 256, 13, 2),
+    (8, 1024, 4096): (16, 8, 256, 16, 2),
+    (16, 1024, 4096): (16, 8, 256, 16, 2),
+    (24, 1024, 4096): (16, 16, 256, 13, 2),
+    (32, 1024, 4096): (16, 16, 256, 13, 2),
+}
+
+
+def _enable_hopper_warp_splitk() -> None:
+    """``--bf16-gemm-backend gemv`` on SM90: listed shapes on the warp split-K kernel."""
+    global _BF16_SPLITK_TUNED_TACTICS, _BF16_WARP_SPLITK_TUNED_TACTICS
+    global _warp_splitk_tactic, _run_warp_splitk_dense, _enable_bf16_splitk_gemm
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        run_warp_splitk_dense,
+    )
+
+    _BF16_SPLITK_TUNED_TACTICS = {}
+    _BF16_WARP_SPLITK_TUNED_TACTICS = _BF16_WARP_SPLITK_SM90_TACTICS
+    _warp_splitk_tactic = WarpSplitKTactic
+    _run_warp_splitk_dense = run_warp_splitk_dense
+    _enable_bf16_splitk_gemm = True
+
+
+def bf16_warp_splitk_gemm_fp32(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """FP32 ``x @ weight.T`` on a listed warp split-K shape, else None."""
+    if not (
+        _enable_bf16_splitk_gemm
+        and (x.shape[0], *weight.shape) in _BF16_WARP_SPLITK_TUNED_TACTICS
+        and x.is_contiguous()
+        and x.data_ptr() % 32 == 0
+    ):
+        return None
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=torch.float32, device=x.device)
+    return _bf16_splitk_gemm_out(x, weight, None, out)
+
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -348,7 +394,9 @@ def initialize_bf16_gemm_config() -> None:
         _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
 
     _enable_bf16_splitk_gemm = False
-    if should_enable_bf16_splitk_gemm(backend):
+    if backend.is_gemv() and torch.cuda.get_device_capability()[0] == 9:
+        _enable_hopper_warp_splitk()
+    elif should_enable_bf16_splitk_gemm(backend):
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
             default_tactic,
             prefer_direct_bf16_gemm_sm100,
@@ -425,8 +473,11 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
+    if (
+        _enable_bf16_splitk_gemm
+        and use_bf16_splitk_gemm(m, weight.shape[0], weight.shape[1])
+        and x.is_contiguous()
+        and x.data_ptr() % 32 == 0
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
     elif (

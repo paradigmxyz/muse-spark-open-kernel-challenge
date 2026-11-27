@@ -71,6 +71,22 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_lookup: A[
+        int,
+        "DFLASH only. Prompt lookup: when the last N tokens occurred earlier in the request (or the last N/2 twice), "
+        "verify the latest continuation instead of the draft unless the latest two differ (greedy batches; the output "
+        "is unchanged). 0 disables; -N keeps the draft and logs DFLASH_LOOKUP lines on rank 0.",
+    ] = 0
+    speculative_dflash_sp_context: A[
+        bool,
+        "DFLASH with --enable-layernorm-sp: the draft projects each rank's sequence shard of the "
+        "captured target layers instead of gathering them.",
+    ] = False
+    speculative_dflash_skip_unread_context: A[
+        bool,
+        "DFLASH, sliding-window draft: skip a prefill's draft context when every row is below its request's draft window. "
+        "A later request reusing a prefix that ends there drafts from stale rows (acceptance only).",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

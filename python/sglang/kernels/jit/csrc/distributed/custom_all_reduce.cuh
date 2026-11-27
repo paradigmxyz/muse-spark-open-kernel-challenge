@@ -156,6 +156,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
@@ -206,7 +207,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -361,6 +361,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -377,7 +378,6 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
     impl.store_multi(vec, vid);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_rel_acq(/*n=*/1);
 }
@@ -466,8 +466,10 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
+    // A multicast input already at the start of this rank's pull workspace reduces in place.
+    const auto in_workspace = use_multicast && in.data_ptr() == pull.workspaces[pull.rank];
     // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || in_workspace;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -482,6 +484,7 @@ struct AllReduceKernel {
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (dst == src) return;  // in_workspace: nothing to stage in or out
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;

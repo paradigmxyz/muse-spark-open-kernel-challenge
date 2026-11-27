@@ -248,7 +248,37 @@ class Parallel(msgspec.Struct):
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "NVLink/NVSwitch; Marlin with no A2A backend may replace that runner.",
+    ] = False
+    layernorm_sp_min_tokens: A[int, "LayerNorm-SP only for prefills of at least this many tokens; 0: all."] = 0
+    layernorm_sp_reduce: A[
+        str,
+        Arg(
+            help="LayerNorm-SP row-parallel sums: `reduce-scatter` or `all-reduce` "
+            "(bit-identical to the replicated path).",
+            choices=["reduce-scatter", "all-reduce"],
+        ),
+    ] = "reduce-scatter"
+    layernorm_sp_async_tp: A[
+        bool,
+        "Muse Spark --enable-layernorm-sp off Blackwell: torch symmetric-memory async TP "
+        "instead of NCCL, fusing the QKV/gate_up all-gather and (`reduce-scatter`) the "
+        "o_proj/down reduce-scatter with their GEMMs; the latter sums in fp32 in rank order.",
+    ] = False
+    layernorm_sp_moe_comm: A[
+        str,
+        Arg(
+            help="Muse Spark --enable-layernorm-sp off Blackwell, native NVFP4 experts, `all`: copy-engine latent "
+            "all-gather beside the router; GEMM2 stores route rows on their token's rank, whose finalize sums them "
+            "(no reduce-scatter; fp32, one rounding). Memory: 9 latent shards of the largest prefill.",
+            choices=["off", "all"],
+        ),
+    ] = "off"
+    layernorm_sp_seq_o_proj: A[
+        bool,
+        "Muse Spark --enable-layernorm-sp: o_proj as an all-to-all of the attention output and one full-width "
+        "GEMM per rank (one rounding; weights pulled during the MoE) from a prefill size a boot self-test picks. "
+        "Memory: o_proj again plus one layer.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,

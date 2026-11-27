@@ -301,6 +301,7 @@ class CustomAllReduceV2:
             assert offset + nbytes <= total_bytes
             return [slab[offset : offset + nbytes].view(shape) for slab in slabs]
 
+        self._pull_workspace = slabs[self.rank][pull_offset:sem_offset]
         multicast_ptr = int(symm_mem.multicast_ptr)
         self.has_multicast = multicast_ptr != 0
 
@@ -452,6 +453,22 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def multicast_input_buffer(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """Pull-workspace view the multicast all-reduce sums in place (valid until the next one), or None."""
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if (
+            self.disabled
+            or self.override_algo is not None
+            or not 0 < nbytes <= self.max_pull_size
+            or nbytes % 16
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

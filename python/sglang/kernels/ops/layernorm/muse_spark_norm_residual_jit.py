@@ -154,6 +154,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    shape_num_tokens: Optional[int] = None,  # launch shape, so a shard sums in the batch's order
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -182,17 +183,18 @@ def fused_norm_residual(
     if m == 0:
         return output, new_stream_out, router_out
 
+    shape_m = m if shape_num_tokens is None else shape_num_tokens
     auto_cluster = cluster_size is None
     if auto_cluster:
         supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
+            _cluster_size_for_shape(hidden_size, shape_m)
             if supports_clusters and not pre_norm_bf16
             else 1
         )
 
     assert cluster_size is not None
-    num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
+    num_threads, prefetch_weights = _cluster_launch_config(hidden_size, shape_m, cluster_size)
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
             num_threads,

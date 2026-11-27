@@ -520,6 +520,23 @@ class MultimemAllGatherer:
 
         return tensor_model_parallel_all_gather(x, dim=-1)
 
+    def build_on_all_ranks(self, shard: torch.Tensor) -> bool:
+        """Collective: True only if every TP rank built the buffer for shards like ``shard``."""
+        if self._state is self._UNINIT:
+            self._state = self._build(shard)
+        built = self._state is not None and self._state is not self._UNINIT
+        # Lazy import avoids a module-load dependency on the distributed facade.
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
+            flag = torch.tensor([int(built)], dtype=torch.int32, device="cpu")
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=tp_group.cpu_group)
+            built = bool(flag.item())
+        if not built:
+            self._state = None
+        return built
+
     def _build(self, x: torch.Tensor):
         if x.dim() != 2 or x.dtype != torch.bfloat16:
             return None
