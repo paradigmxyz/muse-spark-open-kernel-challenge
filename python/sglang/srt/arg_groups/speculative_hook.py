@@ -159,6 +159,14 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    if cfg.speculative_dflash_kv_on_target_swa:
+        from sglang.srt.speculative.dflash_swa_cache import validate_dflash_swa_request
+
+        validate_dflash_swa_request(
+            algorithm=cfg.speculative_algorithm,
+            disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
+        )
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
     if (

@@ -588,6 +588,7 @@ class ModelConfig:
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
+        dflash_kv_on_target_swa: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -596,6 +597,7 @@ class ModelConfig:
         self.is_draft_model = is_draft_model
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
         self.speculative_algorithm = speculative_algorithm
+        self._dflash_kv_on_target_swa_requested = dflash_kv_on_target_swa
         self.model_impl = model_impl
         self.sampling_defaults = sampling_defaults
         self.quantize_and_serve = quantize_and_serve
@@ -979,6 +981,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            dflash_kv_on_target_swa=cfg.speculative_dflash_kv_on_target_swa,
             **kwargs,
         )
 
@@ -1212,10 +1215,20 @@ class ModelConfig:
 
     def _derive_hybrid_model(self):
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
+        from sglang.srt.speculative.dflash_swa_cache import all_swa_dflash_requested
+
+        self.dflash_draft_kv_on_swa = (
+            not self.disable_hybrid_swa_memory
+            and self.speculative_algorithm == "DFLASH"
+            and all_swa_dflash_requested(
+                is_draft_model=self.is_draft_model, config=self.hf_text_config,
+                requested=self._dflash_kv_on_target_swa_requested,
+            )
+        )
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
-            and not self.disable_hybrid_swa_memory
-        )
+            or self.dflash_draft_kv_on_swa
+        ) and not self.disable_hybrid_swa_memory
         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
@@ -1233,7 +1246,12 @@ class ModelConfig:
                 for arch in self.hf_config.architectures
             )
 
-            if not self.is_deepseek_v4_arch:
+            if self.dflash_draft_kv_on_swa:
+                self.swa_attention_layer_ids = list(
+                    range(int(self.hf_text_config.num_hidden_layers))
+                )
+                self.full_attention_layer_ids = []
+            elif not self.is_deepseek_v4_arch:
                 self.swa_attention_layer_ids, self.full_attention_layer_ids = (
                     get_hybrid_layer_ids(
                         self.hf_config.architectures,

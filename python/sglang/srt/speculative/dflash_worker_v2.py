@@ -30,7 +30,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
+from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind, KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
@@ -596,6 +596,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        # Experimental overlap keeps the projection and its BF16 boundaries intact.
+        self._overlap_ctx_projection = (
+            is_cuda()
+            and os.getenv("SGLANG_DFLASH_OVERLAP_CTX_PROJECTION", "1") == "1"
+        )
+        self._ctx_proj_stream = None
+        self._ctx_proj_pending = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -681,6 +688,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if self.draft_model_runner.model_config.dflash_draft_kv_on_swa:
+            from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+            from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+            pool = self.draft_model_runner.token_to_kv_pool
+            alloc = token_to_kv_pool_allocator
+            if not (
+                isinstance(pool, SWAKVPool)
+                and pool.full_layer_nums == 0
+                and isinstance(alloc, SWATokenToKVPoolAllocator)
+                and pool.full_to_swa_index_mapping is alloc.full_to_swa_index_mapping
+                and pool.size_swa == alloc.size_swa
+            ):
+                raise RuntimeError(
+                    "DFLASH SWA pool must share the target SWA mapping and capacity"
+                )
+            windows = [
+                layer.self_attn.sliding_window_size
+                for layer in self.draft_model.layers
+            ]
+            target_window = self.model_runner.model_config.sliding_window_size
+            if not windows or min(windows) <= 0 or max(windows) > target_window:
+                raise RuntimeError("DFLASH SWA layers exceed the retained target window")
 
     def init_attention_backends(self):
         with (
@@ -1814,9 +1844,77 @@ class DFlashWorkerV2(BaseSpecWorker):
         return out_tokens
 
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
-        """The plan's write ids as the draft pool indexes them: the target's
-        physical ids for a fused draft, the virtual ids for a private one."""
-        return plan.write_ids(self.draft_model_runner.kv_index_translator)
+        """The plan's ids for the draft: private full ids, fused full ids,
+        or physical SWA ids when the draft shares target window placement."""
+        kind = (
+            IdSpaceKind.SLIDING_WINDOW
+            if self.draft_model_runner.model_config.dflash_draft_kv_on_swa
+            else IdSpaceKind.FULL
+        )
+        return plan.write_ids(self.draft_model_runner.kv_index_translator, kind=kind)
+
+    def _draft_direct_kv_pool(self, layer):
+        """Direct context writers already have the iteration's physical SWA ids."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        if self.draft_model_runner.model_config.dflash_draft_kv_on_swa:
+            layer_id, is_swa = pool.layers_mapping[layer.layer_id]
+            assert is_swa
+            return pool.swa_kv_pool, {"layer_id_override": layer_id}
+        return pool, {}
+
+    def _start_ctx_projection(self, target_hidden: torch.Tensor) -> None:
+        """Overlap the unchanged projection with logits processing and acceptance.
+
+        The caller must consume through _take_ctx_projection before the next target
+        graph replay overwrites its shared hidden-state output buffer.
+        """
+        # Drain a previous handover before reusing the shared target output.
+        self._take_ctx_projection(None)
+        if not self._overlap_ctx_projection:
+            return
+        if target_hidden is None or target_hidden.numel() == 0:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        current = torch.cuda.current_stream(self.device)
+        if self._ctx_proj_stream is None:
+            self._ctx_proj_stream = torch.cuda.Stream(device=self.device)
+        side = self._ctx_proj_stream
+        side.wait_stream(current)
+        try:
+            with (
+                torch.cuda.stream(side),
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                target_hidden.record_stream(side)
+                projected = self.draft_model.project_target_hidden(target_hidden)
+                done = torch.cuda.Event()
+                done.record(side)
+        except Exception as exc:
+            self._overlap_ctx_projection = False
+            logger.warning("DFLASH context projection overlap disabled: %s", exc)
+            # A failed enqueue has no pending event for the generation guard.
+            # Drain before fallback or a retry on another stream can overwrite
+            # graph-owned input. An unrecoverable CUDA error must propagate.
+            current.wait_stream(side)
+            side.synchronize()
+            return
+        self._ctx_proj_pending = (target_hidden, projected, done)
+
+    def _take_ctx_projection(self, target_hidden) -> Optional[torch.Tensor]:
+        """Join pending work even when a transformed input needs inline fallback."""
+        pending = self._ctx_proj_pending
+        if pending is None:
+            return None
+        self._ctx_proj_pending = None
+        started, projected, done = pending
+        current = torch.cuda.current_stream(self.device)
+        current.wait_event(done)
+        projected.record_stream(current)
+        if started is target_hidden:
+            return projected
+        return None
 
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
@@ -1926,7 +2024,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._take_ctx_projection(target_hidden)
+            if ctx_hidden is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -1973,7 +2073,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     k = k.view(-1, attn.num_kv_heads, attn.head_dim)
                     v = v.view(-1, attn.num_kv_heads, attn.head_dim)
 
-                    self.draft_model_runner.token_to_kv_pool.set_kv_buffer_prefix_valid(
+                    pool, layer_kwargs = self._draft_direct_kv_pool(attn.attn)
+                    pool.set_kv_buffer_prefix_valid(
                         attn.attn,
                         cache_loc_2d,
                         commit_lens,
@@ -1981,6 +2082,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         v,
                         attn.attn.k_scale,
                         attn.attn.v_scale,
+                        **layer_kwargs,
                     )
                 return
 
@@ -2028,13 +2130,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 k = attn.apply_k_rope(ctx_positions, k)
             k = k.view(-1, attn.num_kv_heads, attn.head_dim)
             v = v.view(-1, attn.num_kv_heads, attn.head_dim)
-            self.draft_model_runner.token_to_kv_pool.set_kv_buffer(
+            pool, layer_kwargs = self._draft_direct_kv_pool(attn.attn)
+            pool.set_kv_buffer(
                 attn.attn,
                 KVWriteLoc(ctx_cache_loc, physical=True),
                 k,
                 v,
                 attn.attn.k_scale,
                 attn.attn.v_scale,
+                **layer_kwargs,
             )
 
     def _append_target_hidden_fused(
@@ -2046,7 +2150,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: Optional[torch.Tensor] = None,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
-        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
@@ -2056,8 +2159,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_v: torch.Tensor,
         ) -> None:
             attn = self.draft_model.layers[layer_idx].self_attn.attn
+            pool, layer_kwargs = self._draft_direct_kv_pool(attn)
             if ctx_cache_loc_2d is not None and commit_lens is not None:
-                token_to_kv_pool.set_kv_buffer_prefix_valid(
+                pool.set_kv_buffer_prefix_valid(
                     attn,
                     ctx_cache_loc_2d,
                     commit_lens,
@@ -2065,15 +2169,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                     cache_v,
                     attn.k_scale,
                     attn.v_scale,
+                    **layer_kwargs,
                 )
             else:
-                token_to_kv_pool.set_kv_buffer(
+                pool.set_kv_buffer(
                     attn,
                     KVWriteLoc(ctx_cache_loc, physical=True),
                     cache_k,
                     cache_v,
                     attn.k_scale,
                     attn.v_scale,
+                    **layer_kwargs,
                 )
 
         self._fused_kv_helper.materialize(
@@ -2340,6 +2446,39 @@ class DFlashWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
+        succeeded = False
+        try:
+            result = self._forward_batch_generation_with_projection(
+                batch,
+                on_publish=on_publish,
+                grammar_barrier=grammar_barrier,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+            succeeded = True
+            return result
+        finally:
+            pending = self._ctx_proj_pending
+            if pending is not None:
+                if succeeded:
+                    self._take_ctx_projection(None)
+                else:
+                    # Acceptance/logits/output errors can interrupt handover.
+                    # A stopped or retried request must not leave a side read
+                    # racing the next overwrite of graph-owned target output.
+                    try:
+                        self._take_ctx_projection(None)
+                        pending[2].synchronize()
+                    except Exception:
+                        # Preserve the original failure for scheduler recovery.
+                        logger.exception("Failed to join DFLASH projection after generation error")
+
+    def _forward_batch_generation_with_projection(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
@@ -2360,7 +2499,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
-            if on_publish is not None:
+            swa_draft = self.draft_model_runner.model_config.dflash_draft_kv_on_swa
+            if on_publish is not None and not swa_draft:
                 on_publish(batch_output.new_seq_lens)
 
             # An idle DP rank runs the empty target prefill above to stay in
@@ -2411,6 +2551,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+
+            if on_publish is not None and swa_draft:
+                on_publish(batch_output.new_seq_lens)
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2882,6 +3025,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError(
+                "DFLASH verify requires target hidden states, but got None."
+            )
+        hidden = hidden.view(bs, int(self.block_size), -1)
+
+        target_hidden = hidden.reshape(-1, hidden.shape[-1])
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
@@ -2896,6 +3047,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+
+        # Queue the logits gather before the projection GEMM can occupy the SMs.
+        self._start_ctx_projection(target_hidden)
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2969,27 +3123,24 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-        if on_publish is not None:
+        swa_draft = self.draft_model_runner.model_config.dflash_draft_kv_on_swa
+        if on_publish is not None and not swa_draft:
             on_publish(new_seq_lens)
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden = logits_output.hidden_states
-        if hidden is None:
-            raise RuntimeError(
-                "DFLASH verify requires target hidden states, but got None."
-            )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
         self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=target_hidden,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,
             commit_lens=commit_lens,
         )
+
+        if on_publish is not None and swa_draft:
+            on_publish(new_seq_lens)
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

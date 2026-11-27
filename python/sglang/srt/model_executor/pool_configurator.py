@@ -759,6 +759,33 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._draft_swa_cell_size = 0
+        draft_config = kvc.spec_aux_config.draft_model_config
+        if (
+            not kvc.is_draft_worker
+            and draft_config is not None
+            and draft_config.dflash_draft_kv_on_swa
+        ):
+            from sglang.srt.speculative.dflash_swa_cache import (
+                validate_dflash_swa_placement,
+            )
+            from sglang.srt.speculative.draft_worker_common import (
+                resolve_draft_worker_attention_backend,
+            )
+
+            validate_dflash_swa_placement(
+                target_config=model_config,
+                draft_window=draft_config.sliding_window_size,
+                draft_backend=resolve_draft_worker_attention_backend(),
+                memory=get_memory(),
+                parallel=get_parallel(),
+                disagg=get_disagg(),
+                spec=get_spec(),
+            )
+            if self._draft_cell_size <= 0:
+                raise ValueError("DFLASH SWA placement requires resolved draft KV byte size")
+            self._draft_swa_cell_size = self._draft_cell_size
+            self._draft_cell_size = 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -766,6 +793,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._draft_swa_layers_num = 0
             self._draft_swa_full_layers_num = 0
             self._draft_cell_size = 0
+            self._draft_swa_cell_size = 0
 
         self._recompute_cell_size()
 
@@ -781,7 +809,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (
+            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            + self._draft_swa_cell_size
+        )
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -793,6 +824,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_per_token * self._draft_swa_layers_num
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
+                + self._draft_swa_cell_size
             )
         else:
             self._cell_size = (
