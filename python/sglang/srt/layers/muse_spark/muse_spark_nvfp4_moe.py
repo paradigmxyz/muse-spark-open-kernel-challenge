@@ -138,8 +138,82 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    # Set by MuseSpark1xFp4Experts: pack for the fused SM90 W4A16 kernel instead of Marlin.
+    _use_fused_w4a16 = False
+
+    # Natives copied into the packed tensors; the *_scale_2 natives may share storage with them.
+    _NATIVE_PACKED_SOURCES = frozenset(
+        ("gate_up_proj", "down_proj", "gate_up_proj_weight_scale", "down_proj_weight_scale")
+    )
+
+    @staticmethod
+    def _compact_scale_offset(layer) -> int | None:
+        """6-bit scale offset if all TP ranks' scales of this layer span <= 64 values."""
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe import (
+            COMPACT_SCALE_SPAN,
+            scale_byte_range,
+        )
+        from sglang.srt.runtime_context import get_exec, get_parallel
+
+        if not get_exec().moe.enable_muse_spark_compact_expert_scales:
+            return None
+        lo, hi = scale_byte_range(
+            layer.gate_up_proj_weight_scale.data, layer.down_proj_weight_scale.data
+        )
+        bounds = torch.tensor([-lo, hi], dtype=torch.int32)
+        group = get_parallel().tp_group
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                bounds, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+            )
+        lo, hi = -int(bounds[0]), int(bounds[1])
+        return lo if hi - lo < COMPACT_SCALE_SPAN else None
+
+    def _process_weights_for_fused_w4a16(self, layer):
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe import (
+            pack_muse_spark_w4a16_moe_weights,
+            prepare_muse_spark_w4a16_moe,
+        )
+
+        w13_scale_2 = layer.gate_up_proj_weight_scale_2
+        if w13_scale_2.dim() == 2:
+            # One GEMM1 global scale per expert, the gate's, as on the Marlin path: the
+            # post-expert norm cancels the constant up/gate scale ratio.
+            w13_scale_2 = w13_scale_2[:, 0]
+        layer.fused_w4a16_weights = pack_muse_spark_w4a16_moe_weights(
+            w13=layer.gate_up_proj.data,
+            w13_scale=layer.gate_up_proj_weight_scale.data,
+            w13_scale_2=w13_scale_2,
+            w2=layer.down_proj.data,
+            w2_scale=layer.down_proj_weight_scale.data,
+            w2_scale_2=layer.down_proj_weight_scale_2.data,
+            local_expert_offset=layer.local_expert_offset,
+            scale_offset=self._compact_scale_offset(layer),
+        )
+        prepare_muse_spark_w4a16_moe(layer.fused_w4a16_weights)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            param = layer._parameters.pop(native)
+            if native in self._NATIVE_PACKED_SOURCES:
+                # Free now: post-load staging holds it until the hook returns, and each
+                # layer would leave a hole the packed sizes cannot reuse.
+                param.data.untyped_storage().resize_(0)
+        torch.cuda.empty_cache()
+        # Lazy import: muse_spark_fp4_moe imports this module.
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+            calibrate_fused_w4a16_grouped_threshold,
+        )
+
+        calibrate_fused_w4a16_grouped_threshold(
+            layer.fused_w4a16_weights,
+            num_local=layer.num_local_experts,
+            global_num_experts=layer.global_num_experts,
+            top_k=layer.top_k,
+        )
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if self._use_fused_w4a16:
+            return self._process_weights_for_fused_w4a16(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

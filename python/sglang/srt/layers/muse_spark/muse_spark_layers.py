@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.rmsnorm_torch_order import (
+    rmsnorm_torch_order,
+    rmsnorm_torch_order_eligible,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -114,6 +118,8 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if x.shape[-1] == self.hidden_size and rmsnorm_torch_order_eligible(x, weight):
+            return rmsnorm_torch_order(x, weight, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 
@@ -129,6 +135,8 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return torch.ops.sgl_kernel.l2norm_cpu(
                 x.reshape(-1, self.hidden_size), self.eps
             ).reshape(x.shape)
+        if x.shape[-1] == self.hidden_size and rmsnorm_torch_order_eligible(x, None):
+            return rmsnorm_torch_order(x, None, self.eps).to(dtype)
         return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
 
 

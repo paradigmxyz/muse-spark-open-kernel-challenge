@@ -795,6 +795,13 @@ class ModelRunner:
             if get_exec().moe.enable_eplb and (not self.is_draft_worker)
             else None
         )
+        if self.eplb_manager is None and not self.is_draft_worker:
+            if get_exec().moe.enable_muse_spark_expert_rebalance:
+                from sglang.srt.layers.muse_spark.muse_spark_expert_placement import (
+                    MuseSparkExpertRebalancer,
+                )
+
+                self.eplb_manager = MuseSparkExpertRebalancer(lambda: self.model)
 
     def maybe_init_elastic_ep(self):
         if get_exec().moe.elastic_ep_backend:
@@ -1895,7 +1902,7 @@ class ModelRunner:
 
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
-            self.eplb_manager.on_forward_pass_end()
+            self.eplb_manager.on_forward_pass_end(forward_batch=forward_batch)
 
         if dumper.may_enable:
             dumper.step()

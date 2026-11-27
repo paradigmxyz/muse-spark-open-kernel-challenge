@@ -234,6 +234,15 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             speculative_draft_sink_size=sink_size,
         )
 
+    if cfg.speculative_prompt_lookup:
+        if cfg.speculative_algorithm != "DFLASH":
+            raise ValueError("--speculative-prompt-lookup requires --speculative-algorithm DFLASH")
+        lo = int(cfg.speculative_prompt_lookup_min_match)
+        hi = int(cfg.speculative_prompt_lookup_max_match)
+        # 64 = PROMPT_LOOKUP_MAX_MATCH_LIMIT of kernels/ops/speculative/prompt_lookup.py (Triton).
+        if not 1 <= lo <= hi <= 64:
+            raise ValueError(f"Need 1 <= prompt lookup min-match <= max-match <= 64: {lo}, {hi}")
+
     algo = None
     if cfg.speculative_algorithm is not None:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm

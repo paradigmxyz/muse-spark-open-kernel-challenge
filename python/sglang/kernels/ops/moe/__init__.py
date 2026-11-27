@@ -257,6 +257,16 @@ register_kernel(
     )
 )
 
+# Expert-parallel align of one rank's local routes, one deterministic launch.
+register_kernel(
+    KernelSpec(
+        op="moe.moe_align_local_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_align_local_experts:moe_align_local_experts",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # One gather for a quantized activation and its group scales: replaces the pair
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
@@ -344,9 +354,27 @@ for _bk in ("torch", "jit", "triton"):
 del _bk
 register_kernel(
     KernelSpec(
+        op="moe.muse_spark_w4a16_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_w4a16_moe:muse_spark_w4a16_moe",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.muse_spark_post_expert_finalize",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.accumulate_route_counts",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_route_counts:accumulate_route_counts",
         capabilities=CUDA_ONLY,
     )
 )

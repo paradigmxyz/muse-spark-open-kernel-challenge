@@ -69,7 +69,7 @@ class EPLBManager:
 
         self._main_generator = self._entrypoint()
 
-    def on_forward_pass_end(self):
+    def on_forward_pass_end(self, forward_batch=None):
         next(self._main_generator)
 
     def reset_generator(self):

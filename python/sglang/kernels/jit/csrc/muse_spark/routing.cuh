@@ -88,6 +88,7 @@ struct RoutingParams {
   float router_output_multiplier;
   float route_scale;
   float division_eps;
+  int64_t lo_offset;  // != 0: logit e = row[e] + row[lo_offset + e]
 };
 
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
@@ -133,6 +134,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
     if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (params.lo_offset != 0 && base < params.num_experts) {
+      const float4 l = *reinterpret_cast<const float4*>(row + params.lo_offset + base);
+      g = make_float4(__fadd_rn(g.x, l.x), __fadd_rn(g.y, l.y), __fadd_rn(g.z, l.z), __fadd_rn(g.w, l.w));
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -285,7 +290,8 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,
+    int64_t lo_offset) {
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
@@ -295,7 +301,8 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  SymbolicSize W{"row_width"};
+  TensorMatcher({T, W}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -309,6 +316,7 @@ void fused_muse_spark_routing(
   // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
   RuntimeCheck(num_experts % 4 == 0, "num_experts must be a multiple of 4, got ", num_experts);
   RuntimeCheck(gating_output.stride(0) % 4 == 0, "gating_output row stride must be a multiple of 4");
+  RuntimeCheck(lo_offset % 4 == 0 && lo_offset + num_experts == W.unwrap(), "bad lo_offset");
   RuntimeCheck(gating_output.stride(1) == 1 && bias.stride(0) == 1, "gating_output / bias must be row-contiguous");
   RuntimeCheck(topk_weights.stride(1) == 1 && topk_ids.stride(1) == 1, "topk outputs must be row-contiguous");
 
@@ -329,6 +337,7 @@ void fused_muse_spark_routing(
       .router_output_multiplier = static_cast<float>(router_output_multiplier),
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
+      .lo_offset = lo_offset,
   };
 
   if (packed_topk_ids.has_value()) {

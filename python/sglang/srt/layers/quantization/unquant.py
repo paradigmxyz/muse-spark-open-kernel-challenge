@@ -128,6 +128,7 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_skinny_gemm = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -328,6 +329,9 @@ def initialize_bf16_gemm_config() -> None:
 
         _hopper_bf16_gemv = hopper_bf16_gemv
         _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+        if torch.cuda.get_device_capability() == (9, 0):
+            global _skinny_gemm
+            from sglang.kernels.ops.gemm import hopper_skinny_gemm as _skinny_gemm
     elif backend.is_cutedsl():
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
@@ -429,6 +433,8 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
+    elif skinny_gemm_supported(x, weight) and bias is None:
+        output = _skinny_gemm.skinny_gemm(x, weight)
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -460,6 +466,28 @@ def _bf16_gemm_dispatch_impl(
     if addend is not None:
         output.add_(addend)
     return output
+
+
+def skinny_gemm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """``--bf16-gemm-backend gemv`` on SM90: 2-64 token GEMMs with K >= 2048 (no gain at 1024)."""
+    return (
+        _skinny_gemm is not None
+        and weight.shape[-1] >= 2048
+        and _skinny_gemm.skinny_gemm_supported(x, weight)
+    )
+
+
+def bf16_gemm_dispatch_uses_cublas(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether ``bf16_gemm_dispatch(x, weight, None)`` falls through to ``F.linear``."""
+    if not _is_cuda or x.dim() != 2 or is_batch_invariant_mode_enabled():
+        return False
+    m, n, k = x.shape[0], weight.shape[0], weight.shape[1]
+    return not (
+        (_enable_bf16_splitk_gemm and use_bf16_splitk_gemm(m, n, k))
+        or (_use_hopper_bf16_gemv is not None and _use_hopper_bf16_gemv(m, n, k))
+        or skinny_gemm_supported(x, weight)
+        or (_use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(m, n, k))
+    )
 
 
 @register_custom_op(fake_impl=_bf16_gemm_dispatch_fake)

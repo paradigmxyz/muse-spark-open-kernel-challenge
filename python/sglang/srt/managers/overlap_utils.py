@@ -135,6 +135,9 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
+            if batch.mix_rider_len > 1:  # pending token, then the worker's drafts
+                pad = (0, batch.mix_rider_len - 1)
+                decode_gpu = torch.nn.functional.pad(decode_gpu[:, None], pad).flatten()
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
@@ -554,14 +557,18 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        width = batch.mix_rider_len
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + width
         batch.seq_lens = seq_lens
-        out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        if width > 1:  # DFLASH mixed riders: tails are whole verify blocks
+            batch.extend_lens = batch.extend_lens[:-n] + [width] * n
+            batch.extend_num_tokens += n * (width - 1)
+        window = fresh.long().unsqueeze(1) + torch.arange(width, device=fresh.device)
+        loc = self.req_to_token[idx.long().unsqueeze(1), window].flatten()
+        batch.out_cache_loc = torch.cat(
+            [batch.out_cache_loc[:-n], loc.to(batch.out_cache_loc.dtype)]
         )
-        batch.out_cache_loc = out_cache_loc
 
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
@@ -577,7 +584,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + width
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

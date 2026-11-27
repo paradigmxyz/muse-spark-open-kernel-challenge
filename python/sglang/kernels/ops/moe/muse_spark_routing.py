@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.environ import envs
@@ -739,6 +739,19 @@ class FusedMuseSparkRouting(BaseFusedOp):
         """
         self.num_valid_tokens = num_valid_tokens
 
+    def route(self, logits: torch.Tensor, topk: int):
+        """Packed routes; [T, 2E] ``logits`` are split2's hi | lo halves, added in the JIT kernel."""
+        e = self.expert_bias.shape[0]
+        if logits.shape[1] == 2 * e:
+            if (
+                not self.is_torch_compile
+                and get_fused_op_backend() is None
+                and self.backend_eligible(KernelBackend.JIT, None, logits, topk, True)
+            ):
+                return self.forward_jit(None, logits, topk, True, True, lo_offset=e)
+            logits = logits[:, :e] + logits[:, e:]
+        return self(None, logits, topk, True, want_packed=True)
+
     def backend_eligible(
         self,
         backend: KernelBackend,
@@ -769,6 +782,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        lo_offset: int = 0,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -800,6 +814,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            lo_offset=lo_offset,
         )
         if want_packed:
             return topk_weights, topk_ids, packed

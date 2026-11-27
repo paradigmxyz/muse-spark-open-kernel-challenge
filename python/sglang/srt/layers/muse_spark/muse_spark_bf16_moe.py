@@ -190,8 +190,19 @@ class MuseSpark1xBf16Experts(nn.Module):
             return
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
+                from sglang.kernels.ops.moe import muse_spark_w4a16_moe as fused
+                from sglang.srt.runtime_context import get_exec
+
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.use_fused = get_exec().moe.enable_muse_spark_fused_bf16_moe
+                if self.use_fused and not fused.muse_spark_bf16_moe_supported(
+                    self, post_expert_norm
+                ):
+                    logger.warning(
+                        "--enable-muse-spark-fused-bf16-moe is ignored: unsupported GPU or shapes"
+                    )
+                    self.use_fused = False
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,8 +521,14 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
+        from sglang.kernels.ops.moe import muse_spark_w4a16_moe as fused
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        if self.use_fused and hidden_states.shape[0] <= fused.MAX_TOKENS_PER_LAUNCH:
+            return fused.muse_spark_bf16_moe(
+                hidden_states, topk_ids, topk_scores, self, post_expert_norm
+            )
 
         offset = self.local_expert_offset
         local_topk_ids = torch.where(

@@ -19,6 +19,20 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     does not use layer boundaries rejects the flag instead of ignoring it.
     """
     cfg = resolving_view(server_args)
+    if cfg.enable_muse_spark_prefill_sp:
+        from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+        arch = model_config_of(server_args).hf_config.architectures
+        if not is_muse_spark_architecture(arch[0] if arch else None):
+            raise ValueError("--enable-muse-spark-prefill-sp supports only Muse Spark.")
+        if cfg.enable_layernorm_sp or attn_dp_enabled_of(cfg) or cfg.pp_size > 1:
+            raise ValueError("--enable-muse-spark-prefill-sp excludes layernorm SP, attn DP, PP.")
+        if cfg.ep_size != cfg.tp_size:
+            raise ValueError("--enable-muse-spark-prefill-sp needs EP equal to TP.")
+    elif cfg.enable_muse_spark_prefill_overlap:
+        raise ValueError(
+            "--enable-muse-spark-prefill-overlap needs --enable-muse-spark-prefill-sp."
+        )
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
     if not cfg.enable_layernorm_sp:
         if use_megamoe:

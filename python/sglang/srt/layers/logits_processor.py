@@ -627,6 +627,10 @@ class LogitsProcessor(nn.Module):
         last_hidden_states_to_store = self._get_last_hidden_states_to_store(
             hidden_states, aux_hidden_states, logits_metadata
         )
+        if getattr(self, "mix_rider_index", None) is not None:  # DFLASH mixed riders
+            self.mix_rider_logits = self._get_logits(
+                hidden_states[self.mix_rider_index], lm_head, logits_metadata, use_logits_buffer=False
+            )
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
