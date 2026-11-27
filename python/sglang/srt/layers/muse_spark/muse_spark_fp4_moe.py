@@ -26,10 +26,20 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.moe_nvfp4_wgs import (
+    HIDDEN as WGS_HIDDEN,
+    moe_nvfp4_wgs,
+    supports_nvfp4_wgs,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
@@ -75,6 +85,44 @@ class _DirectDispatcher:
 
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
+
+
+# Capture records only the break: the graph's buffers hold no batch yet, so the
+# experts run at replay (and in the eager warmups before capture).
+@eager_on_graph(capture_stub=lambda *args, **kwargs: None)
+def _moe_nvfp4_wgs_between_segments(
+    hidden_states,
+    topk_ids,
+    topk_scores,
+    w13,
+    w2,
+    w13_global_scale,
+    w2_global_scale,
+    norm_weight,
+    local_start,
+    num_local,
+    eps,
+    out,
+) -> None:
+    """``moe_nvfp4_wgs`` into ``out`` as an eager break of a breakable CUDA
+    graph: replays run it on the graph's static buffers outside capture, so
+    the paths that size their buffers on the host stay available (the
+    grouped-GEMM path only here, on served batches)."""
+    moe_nvfp4_wgs(
+        hidden_states,
+        topk_ids,
+        topk_scores,
+        w13,
+        w2,
+        w13_global_scale,
+        w2_global_scale,
+        norm_weight,
+        local_start,
+        num_local,
+        out=out,
+        eps=eps,
+        grouped_gemm=True,
+    )
 
 
 class MuseSpark1xFp4Experts(nn.Module):
@@ -152,6 +200,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        # On Hopper the experts run in moe_nvfp4_wgs, one persistent kernel per
+        # call: routing, both GEMMs, the post-expert norm and the weighted sum.
+        # process_weights_after_loading repacks the weights for it instead of
+        # for Marlin (and clears this flag if the checkpoint does not fit it).
+        self.use_wgs_moe = (
+            self.use_marlin
+            and envs.SGLANG_ENABLE_MUSE_SPARK_WGS_MOE.get()
+            and num_local_experts <= 32
+            and supports_nvfp4_wgs(hidden_size, intermediate_size, top_k)
+        )
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -229,7 +287,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=(
+                    self.wgs_w13 if self.use_wgs_moe else self.gate_up_proj
+                ).device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -517,6 +577,45 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_wgs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise ValueError(
+                "moe_nvfp4_wgs applies the post-expert norm weight before the "
+                "RMS normalization (MuseSpark1xRMSNormWithInputScale); disable "
+                "it with SGLANG_ENABLE_MUSE_SPARK_WGS_MOE=0 for other norms."
+            )
+        args = (
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.wgs_w13,
+            self.wgs_w2,
+            self.wgs_w13_global_scale,
+            self.wgs_w2_global_scale,
+            self._post_expert_norm_weight,
+            self.local_expert_offset,
+            self.num_local_experts,
+        )
+        if is_in_breakable_cuda_graph() and torch.cuda.is_current_stream_capturing():
+            # A batch captured in a breakable prefill graph (up to the chunked
+            # prefill size) runs its experts eagerly between segments, on the
+            # sorted or grouped-GEMM paths, instead of as captured launches of
+            # 384 full top-k rows.
+            out = hidden_states.new_empty(
+                (hidden_states.shape[0], WGS_HIDDEN), dtype=torch.bfloat16
+            )
+            _moe_nvfp4_wgs_between_segments(*args, self._post_expert_norm_eps, out)
+            return out
+        return moe_nvfp4_wgs(*args, eps=self._post_expert_norm_eps)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +637,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_wgs_moe:
+            return self._forward_wgs(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

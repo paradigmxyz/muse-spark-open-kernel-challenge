@@ -47,6 +47,15 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def large_projection_supported(device: torch.device) -> bool:
+    """Architectures supporting the multicast column-parallel projection path.
+
+    The existing small-row path is architecture-independent. Hopper and GB300
+    also use it for larger rows when the communicator has a multicast mapping.
+    """
+    return torch.cuda.get_device_capability(device) in ((9, 0), (10, 3))
+
+
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
@@ -72,7 +81,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_supported(x.device)
             )
         )
         and weight.shape[1] == k

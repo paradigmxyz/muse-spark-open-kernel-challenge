@@ -67,26 +67,42 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        _sp_state.min_tokens = HOPPER_SP_MIN_TOKENS
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: int) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and on
+    Hopper only batches of at least ``HOPPER_SP_MIN_TOKENS`` tokens.
 
-    Code outside the CUDA-graph-captured region must use this and not
-    ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    ``num_tokens`` is the forward's row count (``input_ids`` or embeddings), so
+    every caller decides the same way. Code outside the CUDA-graph-captured
+    region must use this and not ``get_forward().sp_active``: Python writes made
+    inside that region do not re-execute on graph replay, so the flag is stale.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and num_tokens >= _sp_state.min_tokens
+    )
+
+
+# Hopper runs the SP collectives unfused (and Muse Spark's experts on gathered
+# tokens). From 2048 rows (graph buckets included) the replicated work SP shards
+# (pre/post-expert projections, norms, router) costs more than those collectives;
+# smaller batches keep the replicated path.
+HOPPER_SP_MIN_TOKENS = 2048
 
 
 class _SPForwardState:
-    """Real (unpadded) token count of the current SP forward.
+    """Real (unpadded) token count of the current SP forward, and the smallest
+    batch that runs SP.
 
     An instance attribute, not a ForwardFlags int slot: this is read inside
     torch.compile-traced linear code, where dynamo gives an attribute-source int
@@ -94,6 +110,7 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
@@ -156,7 +173,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,12 +204,14 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
+    Muse Spark selects CUTLASS on Blackwell and the unfused collectives
+    elsewhere; other models keep the Torch symmetric-memory path. Both fused
+    paths require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_unfused", False)
         or linear.bias is not None
     ):
         return False

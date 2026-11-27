@@ -2026,6 +2026,16 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On Hopper's Marlin path, run the NVFP4 experts through the persistent
+    # moe_nvfp4_wgs kernel, whose weight layout replaces Marlin's.
+    SGLANG_ENABLE_MUSE_SPARK_WGS_MOE = EnvBool(True)
+    # With moe_nvfp4_wgs, run large eager batches (long prefill chunks) through
+    # the grouped wgmma expert kernels of moe_nvfp4_prefill.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_MOE = EnvBool(True)
+    # On Hopper's FA3 backend, run Muse Spark's decode and verify attention
+    # (QK norm, RoPE, FP8 KV store, attention, output norm and gate) as one
+    # muse_gated_attn_decode kernel.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_DECODE_ATTN = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

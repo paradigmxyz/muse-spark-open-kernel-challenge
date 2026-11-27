@@ -138,10 +138,113 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    _WGS_NATIVE_PARAMS = (
+        "gate_up_proj",
+        "down_proj",
+        "gate_up_proj_weight_scale",
+        "down_proj_weight_scale",
+        "gate_up_proj_weight_scale_2",
+        "down_proj_weight_scale_2",
+    )
+
+    def _process_weights_for_wgs(self, layer) -> bool:
+        """Repack the experts into moe_nvfp4_wgs's layout in place of Marlin's.
+
+        Negative, zero and subnormal E4M3 block scales are first rewritten to
+        what Marlin computes with them; False (the layer stays on Marlin) on NaN.
+        """
+        from sglang.kernels.ops.moe.moe_nvfp4_wgs import (
+            WGS_LAYER_STATS,
+            build_nvfp4_wgs_modules,
+            normalize_nvfp4_block_scales,
+            prepare_nvfp4_wgs_weights,
+            scales_support_nvfp4_wgs,
+        )
+
+        try:
+            fixed = normalize_nvfp4_block_scales(
+                (layer.gate_up_proj.data, layer.gate_up_proj_weight_scale.data),
+                (layer.down_proj.data, layer.down_proj_weight_scale.data),
+            )
+        except Exception:  # noqa: BLE001 (the layer stays on Marlin; the rewrites are exact for it too)
+            fixed = None
+        for i, n in enumerate(fixed or ()):
+            WGS_LAYER_STATS["blocks"][i] += n
+        if fixed is None or not scales_support_nvfp4_wgs(
+            layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+        ):
+            WGS_LAYER_STATS["stock"] += 1
+            return False
+        if any(fixed):
+            WGS_LAYER_STATS["rewritten"] += 1
+        # One global scale per expert for gate and up, collapsed to the gate
+        # column as on the Marlin path; the post-expert RMSNorm cancels the gain.
+        w13_global_scale = layer.gate_up_proj_weight_scale_2.data
+        if w13_global_scale.dim() == 2:
+            w13_global_scale = w13_global_scale[:, 0]
+        w13_global_scale = w13_global_scale.float().contiguous()
+        w2_global_scale = layer.down_proj_weight_scale_2.data.float().contiguous()
+        # The repacked experts are larger than the checkpoint tensors they
+        # replace (scales interleaved), so a freed block of the previous layer
+        # would be split to hold them and its tail stranded (~13 GB over the
+        # model). Release the free blocks first: the repack gets fresh segments.
+        torch.cuda.empty_cache()
+        w13, w2 = prepare_nvfp4_wgs_weights(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+        )
+        for name in self._WGS_NATIVE_PARAMS:
+            if name in layer._parameters:
+                del layer._parameters[name]
+            elif hasattr(layer, name):
+                delattr(layer, name)
+        torch.cuda.empty_cache()  # the checkpoint tensors' segments, before anything else allocates
+        layer.register_buffer("wgs_w13", w13, persistent=False)
+        layer.register_buffer("wgs_w2", w2, persistent=False)
+        layer.register_buffer("wgs_w13_global_scale", w13_global_scale, persistent=False)
+        layer.register_buffer("wgs_w2_global_scale", w2_global_scale, persistent=False)
+        build_nvfp4_wgs_modules()
+        self._prepare_prefill_moe(layer)
+        WGS_LAYER_STATS["wgs"] += 1
+        return True
+
+    @staticmethod
+    def _prepare_prefill_moe(layer) -> None:
+        """Turn on moe_nvfp4_prefill for long prefill batches: once per device, checked on this layer's experts."""
+        from sglang.kernels.ops.moe import moe_nvfp4_prefill as prefill
+        from sglang.kernels.ops.moe.moe_nvfp4_wgs import moe_nvfp4_wgs
+        from sglang.srt.environ import envs
+
+        w13, w2 = layer.wgs_w13, layer.wgs_w2
+        if (
+            not envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_MOE.get()
+            or w13.shape[0] != prefill.LOCAL_EXPERTS
+        ):
+            return
+        gs13, gs2 = layer.wgs_w13_global_scale, layer.wgs_w2_global_scale
+        start = layer.local_expert_offset
+        if prefill.prepare_nvfp4_prefill(
+            w13,
+            w2,
+            gs13,
+            gs2,
+            start,
+            lambda x, ids, tw, norm_w: moe_nvfp4_wgs(
+                x, ids, tw, w13, w2, gs13, gs2, norm_w, start, prefill.LOCAL_EXPERTS
+            ),
+        ):
+            prefill.register_nvfp4_prefill_layer(w13, w2)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "use_wgs_moe", False):
+                if self._process_weights_for_wgs(layer):
+                    return None
+                layer.use_wgs_moe = False
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
