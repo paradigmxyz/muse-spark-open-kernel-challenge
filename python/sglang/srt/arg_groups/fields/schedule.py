@@ -98,6 +98,7 @@ class Schedule(msgspec.Struct):
                 "hrrn",
                 "shortest-prefill-first",
             ],
+            resolvable=True,
         ),
     ] = "fcfs"
     enable_priority_scheduling: A[
