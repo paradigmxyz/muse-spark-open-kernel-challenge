@@ -12,8 +12,11 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import push_capacity
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _cluster_launch_config,
     norm_residual_launch_config,
+    sm90_cluster_size,
 )
 
 if TYPE_CHECKING:
@@ -29,6 +32,28 @@ _VEC = 8
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+_sm90_allowed = False
+_sm90_clusters = False
+def allow_sm90_boundary(allowed: bool, *, clusters: bool = False) -> None:
+    """Let sm_90 run the kernel: the one-CTA-per-row variant, and with `clusters` the cluster size muse_spark_norm_residual_jit.SM90_CLUSTER_RULES picks (1 without a rule)."""
+    global _sm90_allowed, _sm90_clusters
+    _sm90_allowed, _sm90_clusters = allowed, clusters
+def _boundary_config(
+    hidden_size: int, num_tokens: int, num_push_blocks: int
+) -> Optional[tuple[int, int, bool]]:
+    """(cluster size, threads, prefetch weights) for the kernel, or None when this part cannot run it."""
+    if _supports_clusters():
+        return norm_residual_launch_config(
+            hidden_size=hidden_size, num_tokens=num_tokens
+        )
+    if _sm90_allowed and torch.cuda.get_device_capability()[0] == 9:
+        cluster_size = (
+            sm90_cluster_size(hidden_size, num_tokens) if _sm90_clusters else 1
+        )
+        while cluster_size > 1 and cluster_size * num_tokens > num_push_blocks:
+            cluster_size //= 2
+        return (cluster_size, *_cluster_launch_config(hidden_size, num_tokens, cluster_size))
+    return None
 
 
 @cache_once
@@ -75,17 +100,16 @@ def all_gather_norm_residual_supported(
         or comm.world_size < 2
         or num_tokens <= 0
         or hidden_size % (comm.world_size * _VEC)
-        or num_tokens * hidden_size * 2 > comm.max_push_size
+        or num_tokens * hidden_size * 2 > push_capacity(comm)
     ):
         return False
-    if not _supports_clusters():
-        return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        config = _boundary_config(hidden_size, num_tokens, comm.config.num_push_blocks)
     except RuntimeError:
         return False
+    if config is None:
+        return False
+    cluster_size = config[0]
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks
     )
@@ -106,7 +130,8 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _boundary_config(hidden_size, num_tokens, comm.config.num_push_blocks)
+    assert config is not None
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

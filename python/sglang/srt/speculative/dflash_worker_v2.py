@@ -26,6 +26,7 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers import muse_spark_opt
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -59,6 +60,9 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative import dflash_accept_stats
+from sglang.srt.speculative import dflash_lookup
+from sglang.srt.speculative.dflash_lookup import DflashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -407,6 +411,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.device = target_worker.device
 
         self._warned_sampling_fallback = False
+        self._sampling_logged = False
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
         self._logged_first_verify = False
@@ -569,6 +574,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             length=self.block_size, device=self.device
         )
         self._draft_block_ids_buf: Optional[torch.Tensor] = None  # [cap_bs, block_size]
+        self._lookup: Optional[DflashPromptLookup] = None
+        self._accept_hist: Optional[dflash_accept_stats.AcceptHistogram] = None
         self._draft_block_positions_buf: Optional[torch.Tensor] = (
             None  # [cap_bs, block_size]
         )
@@ -598,6 +605,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
+        muse_spark_opt.load_draft_components(draft_model=self.draft_model)
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
@@ -681,6 +689,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._prompt_lookup()
 
     def init_attention_backends(self):
         with (
@@ -1089,6 +1098,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+    def _prompt_lookup(self) -> DflashPromptLookup:
+        if self._lookup is None:
+            self._lookup = DflashPromptLookup(
+                num_slots=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+                max_len=self.target_worker.model_runner.model_config.context_len,
+                block_size=int(self.block_size),
+                device=self.device,
+            )
+        return self._lookup
+    def _accept_histogram(self) -> Optional[dflash_accept_stats.AcceptHistogram]:
+        if self._accept_hist is None and dflash_accept_stats.ENABLED and self._target_tp_rank == 0:
+            self._accept_hist = dflash_accept_stats.AcceptHistogram(
+                device=self.device, block_size=int(self.block_size)
+            )
+        return self._accept_hist
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -2284,8 +2308,21 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
 
+    def _verify_kind(self, sampling_info) -> str:
+        if _is_all_greedy(sampling_info):
+            return "argmax"
+        if self.selector is not None:
+            return "selector-sampled" if self._selector_sampling_enabled else "argmax (sampling unavailable)"
+        if self.lilicorr is not None and self._lilicorr_sampling_enabled:
+            return "lilicorr-sampled"
+        return "sampled" if is_dflash_sampling_verify_available() else "argmax (sampling unavailable)"
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
+        is_decode = not (batch.forward_mode.is_extend() or batch.is_extend_in_batch or batch.forward_mode.is_idle())
+        if is_decode and not self._sampling_logged and self._target_tp_rank == 0:
+            self._sampling_logged = True
+            logger.info(dflash_accept_stats.sampling_line(sampling_info, verify=self._verify_kind(sampling_info)))
+            logger.info(muse_spark_opt.component.summary())
         if sampling_info is None or sampling_info.is_all_greedy:
             return
 
@@ -2410,6 +2447,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+            )
+            self._prompt_lookup().record_extend(
+                reqs=batch.reqs,
+                input_ids=batch.input_ids,
+                prefix_lens=batch.prefix_lens,
+                extend_lens=batch.extend_lens,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -2810,6 +2853,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        self._prompt_lookup().propose(
+            draft_tokens=draft_tokens,
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=prefix_lens,
+            use_lookup=(
+                (self.selector is None and self.lilicorr is None)
+                or (dflash_lookup.WITH_SELECTOR and self._selector_sample is None)
+            )
+            and not batch.has_grammar,
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2971,6 +3024,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
+        accept_hist = self._accept_histogram()
+        if accept_hist is not None:
+            accept_hist.observe(
+                bs=bs,
+                num_accept_tokens=commit_lens,
+                lookup_rows=self._prompt_lookup().chosen_rows(bs),
+            )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states

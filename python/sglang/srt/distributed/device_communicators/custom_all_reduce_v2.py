@@ -70,8 +70,9 @@ MB = 1024 * 1024
 _ALIGN_BYTES = 1024
 _SEMAPHORE_BYTES = 128
 _MAX_GRAPH_INPUTS = 131072
+MAX_SIZE_KB_OVERRIDE = None
 # resolved once at import time; explicit constructor sizes take precedence
-_DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
+_DEFAULT_MAX_SIZE = (MAX_SIZE_KB_OVERRIDE or envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get()) * 1024
 # forced per-direction workspace sizes; highest priority, override both the
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()

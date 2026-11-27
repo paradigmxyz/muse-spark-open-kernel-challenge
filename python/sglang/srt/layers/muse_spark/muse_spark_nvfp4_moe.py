@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers import muse_spark_opt
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -142,7 +143,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
-            return self._process_weights_for_marlin(layer)
+            return muse_spark_opt.repack_experts(
+                layer, stock_repack=self._process_weights_for_marlin
+            )
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

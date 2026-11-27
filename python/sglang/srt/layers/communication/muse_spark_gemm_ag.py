@@ -17,6 +17,7 @@ import torch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
+    push_reserve_bytes,
 )
 
 if TYPE_CHECKING:
@@ -25,8 +26,10 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
-    """Reserve shared push storage during model construction, before capture.
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], n: int, max_tokens: int = MAX_TOKENS
+) -> None:
+    """Reserve shared push storage for `max_tokens` rows during model construction, before capture.
 
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
     The gather strides over its output using the existing counter capacity.
@@ -42,7 +45,7 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(push_reserve_bytes(comm, n, max_tokens))
 
 
 def gemm_local(
