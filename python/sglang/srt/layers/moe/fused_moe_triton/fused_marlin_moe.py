@@ -109,6 +109,57 @@ def get_scalar_type(
         return scalar_types.uint4b8 if num_bits == 4 else scalar_types.uint8b128
 
 
+MARLIN_MOE_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+def _smallest_unfilled_block_size_m(
+    rows_per_expert: float, min_block_size_m: int = 0
+) -> int:
+    """The smallest candidate block that ``rows_per_expert`` rows fill to less
+    than 90 %; the largest candidate when they fill every one."""
+    for block_size_m in MARLIN_MOE_BLOCK_SIZE_M_CANDIDATES:
+        if block_size_m >= min_block_size_m and rows_per_expert / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
+def marlin_moe_block_size_m(
+    num_tokens: int,
+    topk: int,
+    num_local_experts: int,
+    global_num_experts: Optional[int] = None,
+) -> int:
+    """Marlin M-block for a MoE GEMM: the smallest block the rows of a typical
+    expert do not fill.
+
+    The batch's ``num_tokens * topk`` routes over this rank's
+    ``num_local_experts`` are the rows per expert when the rank serves every
+    route. Under expert parallelism (``global_num_experts`` larger than
+    ``num_local_experts``) every rank still sees the whole batch but serves
+    only the routes to its own experts, so the rows per local expert are the
+    rows per *global* expert. The local estimate is then an upper bound,
+    ep_size times too large, and its block pads most of every tile. The block
+    is sized from the global count as well and the smaller of the two is
+    taken: expert parallelism can only shrink the block, never grow it, and a
+    batch whose block is already the smallest keeps it.
+    """
+    block_size_m = _smallest_unfilled_block_size_m(
+        num_tokens * topk / num_local_experts
+    )
+    if global_num_experts is None or global_num_experts <= num_local_experts:
+        return block_size_m
+    # A rank's routes are a 1/ep_size sample of the batch's: the busy experts
+    # of a skewed draw hold 4-8x the mean rows, and a small block splits them
+    # into tiles that each re-stream the expert's weights. So the estimate is
+    # twice the mean and does not pick the 8-row block.
+    # Muse Spark Open, EP8, H100: 256 tokens block 16 449 us, 32 442 us,
+    # 64 621 us; 32 tokens block 8 152 us, 16 144 us.
+    ep_block_size_m = _smallest_unfilled_block_size_m(
+        2 * num_tokens * topk / global_num_experts, min_block_size_m=16
+    )
+    return min(block_size_m, ep_block_size_m)
+
+
 def swiglu_limit_func(
     output: torch.Tensor,
     input: torch.Tensor,  # first half is gate, second half is up
@@ -243,14 +294,13 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
-
     if global_num_experts == -1:
         global_num_experts = E
+    # Under EP this rank serves only the routes of its own E experts out of
+    # global_num_experts; see marlin_moe_block_size_m.
+    block_size_m = marlin_moe_block_size_m(
+        M, topk, E, global_num_experts if expert_map is not None else None
+    )
     if (
         M == 1
         and topk <= 32

@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
-_MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
 def _resolve_moe_runner_backend():
@@ -60,6 +59,51 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+def _local_expert_map(
+    num_experts: int, num_local_experts: int, local_expert_offset: int
+) -> torch.Tensor:
+    """Global expert id -> this rank's local id, -1 for another rank's expert.
+
+    The table is one entry longer than the expert count and that entry is -1.
+    The router marks a padded row with the id -1 so that the experts skip it,
+    and -1 has to stay -1: indexing a table of exactly ``num_experts`` entries
+    with it reads the last expert's entry and sends every padded row to that
+    expert on the rank that owns it (#40498). Here -1 indexes the extra entry,
+    so ``table[topk_ids]`` maps routed ids the way
+    ``_map_topk_ids_to_local_experts`` does (compare, clamp, gather, select)
+    with the gather alone.
+    """
+    end = local_expert_offset + num_local_experts
+    table = torch.full((num_experts + 1,), -1, dtype=torch.int32)
+    table[local_expert_offset:end] = torch.arange(num_local_experts, dtype=torch.int32)
+    return table
+
+
+def _local_expert_ids(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor, num_experts: int
+) -> torch.Tensor:
+    """Routed global expert ids -> local ids through ``expert_map``; the -1 of
+    a padded row stays -1.
+
+    A table from ``_local_expert_map`` has the extra entry that -1 indexes, so
+    the gather is the whole mapping. A table of another length -- one entry per
+    expert, set on the layer by hand -- has no such entry and goes through the
+    dispatcher's helper, which masks negative ids itself.
+
+    The gather assumes routed ids in ``[0, num_experts)``, or -1 for an
+    unserved route, which is what the Muse router emits. Any other value is not
+    mapped as the dispatcher's helper would map it: another negative id is not
+    masked to -1.
+    """
+    if expert_map.shape[0] == num_experts + 1:
+        return expert_map[topk_ids]
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        _map_topk_ids_to_local_experts,
+    )
+
+    return _map_topk_ids_to_local_experts(topk_ids, expert_map)
 
 
 class _DirectDispatcher:
@@ -169,10 +213,8 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         expert_map = None
         if num_local_experts != num_experts:
-            start = local_expert_offset
-            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
-            expert_map[start : start + num_local_experts] = torch.arange(
-                num_local_experts, dtype=torch.int32
+            expert_map = _local_expert_map(
+                num_experts, num_local_experts, local_expert_offset
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
 
@@ -389,8 +431,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
+        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+            marlin_moe_block_size_m,
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
@@ -403,13 +445,20 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = _local_expert_ids(
+                local_topk_ids, expert_map, self.global_num_experts
+            )
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        # Under EP this rank serves only the routes of its own experts
+        # (marlin_moe_block_size_m).
+        block_size_m = marlin_moe_block_size_m(
+            num_tokens,
+            topk,
+            self.num_local_experts,
+            self.global_num_experts if expert_map is not None else None,
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
