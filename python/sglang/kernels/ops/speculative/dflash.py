@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
 
 @triton.jit
 def _dflash_accept_bonus_contig_kernel(
@@ -25,7 +27,11 @@ def _dflash_accept_bonus_contig_kernel(
     new_seq_lens_stride,
     block_size,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
     row_mask = cols < block_size
@@ -119,6 +125,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
 
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
+    pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     _dflash_accept_bonus_contig_kernel[(batch_size,)](
         candidates,
         target_top1,
@@ -139,6 +146,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         block_size,
         BLOCK_SIZE=block,
         num_warps=num_warps,
+        **pdl,
     )
 
 
@@ -162,7 +170,11 @@ def _prepare_dflash_draft_block_contig_kernel(
     block_size,
     mask_token_id,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
     row_mask = cols < block_size
@@ -225,6 +237,7 @@ def _prepare_dflash_draft_block_unchecked(
     block_size = int(block_ids_out.shape[1])
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
+    pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     _prepare_dflash_draft_block_contig_kernel[(batch_size,)](
         bonus_tokens,
         prefix_lens,
@@ -245,6 +258,7 @@ def _prepare_dflash_draft_block_unchecked(
         int(mask_token_id),
         BLOCK_SIZE=block,
         num_warps=num_warps,
+        **pdl,
     )
 
 

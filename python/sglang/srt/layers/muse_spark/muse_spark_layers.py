@@ -17,9 +17,12 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+if _is_cuda:
+    from sgl_kernel import rmsnorm as _sgl_rmsnorm
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +117,16 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            _is_cuda
+            and x.is_cuda
+            and weight is not None
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == x.dtype
+            and weight.is_contiguous()
+        ):
+            x_2d = x.contiguous().reshape(-1, self.hidden_size)
+            return _sgl_rmsnorm(x_2d, weight, self.eps).reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

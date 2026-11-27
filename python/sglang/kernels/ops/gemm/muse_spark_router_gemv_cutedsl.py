@@ -29,12 +29,12 @@ def _experts_per_cta(tokens: int) -> int:
 
 
 @cache
-def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+def _supports_router_gemv_cute(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on Hopper+ GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
     server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
@@ -57,7 +57,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and _supports_router_gemv_cute(x.device.index)
     )
 
 

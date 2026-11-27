@@ -79,7 +79,11 @@ class FinalizePushWorkspace:
             or not 0 < num_tokens <= self.max_tokens
         ):
             return False
-        if self.world_size > 4 and not self.uses_one_shot_push(num_tokens):
+        if (
+            self.world_size > 4
+            and not self.uses_one_shot_push(num_tokens)
+            and not (self.multicast and num_tokens * self.hidden_dim * 2 <= 512 * 1024)
+        ):
             return False
         if self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
             return False

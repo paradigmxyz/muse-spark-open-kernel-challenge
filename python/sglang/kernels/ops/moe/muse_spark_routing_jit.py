@@ -93,6 +93,10 @@ def fused_muse_spark_routing_jit(
         packed_topk_ids[:num_tokens, :topk] if packed_topk_ids is not None else None
     )
 
+    num_valid_view = (
+        num_valid_tokens.reshape(1) if num_valid_tokens is not None else None
+    )
+
     module = _jit_module(
         topk,
         _experts_per_lane(num_experts),
@@ -106,7 +110,7 @@ def fused_muse_spark_routing_jit(
         topk_ids_view,
         packed_view,
         local_expert_mapping,
-        num_valid_tokens,
+        num_valid_view,
         float(
             router_output_multiplier if router_output_multiplier is not None else 1.0
         ),

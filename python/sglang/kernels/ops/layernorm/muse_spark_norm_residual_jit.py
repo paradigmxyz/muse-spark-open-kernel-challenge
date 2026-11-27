@@ -76,8 +76,29 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+@cache_once
+def _max_cluster_size(device_index: Optional[int] = None) -> int:
+    if not torch.cuda.is_available():
+        return 16
+    major, _ = (
+        torch.cuda.get_device_capability(device_index)
+        if device_index is not None
+        else torch.cuda.get_device_capability()
+    )
+    if major >= 10:
+        return 16
+    if major == 9:
+        return 8
+    return 1
+
+
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, device_index: Optional[int] = None
+) -> int:
+    max_cluster = _max_cluster_size(device_index)
+    if max_cluster <= 1:
+        return 1
+    cluster_size = min(cluster_size_for_num_tokens(num_tokens), max_cluster)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,10 +205,9 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            _cluster_size_for_shape(hidden_size, m, branch.device.index)
+            if not pre_norm_bf16
             else 1
         )
 
