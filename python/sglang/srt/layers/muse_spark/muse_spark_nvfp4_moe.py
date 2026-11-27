@@ -140,6 +140,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if getattr(self, "_muse_moe_skip", False):
+            # The Muse WGS MoE kernel consumed the native NVFP4 parameters
+            # (in-place WGS rebind) during post_load_weights; running the
+            # Marlin/TRT-LLM repack would destroy the kernel's layout.
+            return
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
