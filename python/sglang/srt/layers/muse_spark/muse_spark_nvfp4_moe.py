@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+S16_VALUE_CHECK: list = []  # the load-time value check's max BF16 ulps from Marlin (its runs were bit-identical)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,7 +130,176 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    _NATIVE_EXPERT_PARAMS = tuple(native for _, native in _MARLIN_PARAM_ALIASES)
+    _s16_logged = False
+    # The value check's cases: each decode build and the prefill kernel; routes over all experts, the local ones, or 8.
+    _S16_CHECK_TOKENS = (8, 16, 32, 128, 1024)
+    _S16_CHECK_ROUTINGS = ("all", "local", "concentrated")
+
+    def _check_s16_against_marlin(self, layer, packed: dict, prmt_scales: bool) -> None:
+        """A safety net against gross error in the S16 kernels (indexing, scheduling, scale decode), not the lossless
+        argument: on the first packed layer, before any checkpoint tensor is freed, stock's Marlin path is built and
+        both run the same inputs at every serving build, and S16 runs twice. A mismatch raises, and the caller keeps
+        Marlin on every layer and rank. Both paths round to BF16 at the same points (GEMM1, SwiGLU, GEMM2, the norm's
+        weighted sum) and differ only in FP32 summation order, which shifts a rounding by one ulp now and then: at most
+        about 2 ulps of max(|value|, row RMS) at the output. The bound is 16 such ulps (wide until a run logs the real
+        margin); a wrong expert, row or scale moves values by the order of the RMS (2^7 ulps)."""
+        before = set(vars(layer)) | set(layer._parameters) | set(layer._buffers)
+        worst = 0.0
+        try:
+            for alias, native in self._MARLIN_PARAM_ALIASES:
+                setattr(layer, alias, getattr(layer, native))
+            super().process_weights_after_loading(layer)  # stock's Marlin preparation, from the same tensors
+            for name, value in packed.items():
+                setattr(layer, name, value)
+            layer.s16_prmt_scales = prmt_scales
+            norm = layer.post_expert_norm
+            device = packed["w13_s16"].device
+            gen = torch.Generator().manual_seed(16)
+            n_global, offset = layer.global_num_experts, layer.local_expert_offset
+            local = packed["w13_s16"].shape[0]
+            for m in self._S16_CHECK_TOKENS:
+                x = torch.randn(m, packed["w2_s16"].shape[1] * 16, generator=gen).to(device, torch.bfloat16)
+                scores = torch.randn(m, 8, generator=gen).softmax(-1).to(device)
+                for routing in self._S16_CHECK_ROUTINGS:
+                    if routing == "all":
+                        ids = torch.rand(m, n_global, generator=gen).argsort(1)[:, :8]
+                    elif routing == "local":
+                        ids = torch.rand(m, local, generator=gen).argsort(1)[:, :8] + offset
+                    else:
+                        ids = (torch.randperm(local, generator=gen)[:8] + offset).repeat(m, 1)
+                    ids = ids.to(device, torch.int32)
+                    layer.use_s16 = False
+                    ref = layer._forward_marlin(x, scores, ids, norm).float()
+                    layer.use_s16 = True
+                    got = layer._forward_s16(x, scores, ids, norm)
+                    again = layer._forward_s16(x, scores, ids, norm)
+                    if not torch.equal(got.view(torch.int16), again.view(torch.int16)):
+                        raise RuntimeError(f"S16 value check: two runs differ at {m} tokens ({routing})")
+                    scale = torch.maximum(ref.abs(), ref.square().mean(1, keepdim=True).sqrt())
+                    ulp = torch.ldexp(torch.ones_like(scale), torch.frexp(scale).exponent - 8)  # BF16 ulp of scale
+                    diff = ((got.float() - ref).abs() / ulp).max().item()
+                    worst = max(worst, diff)
+                    if not diff <= 16.0:
+                        raise RuntimeError(f"S16 value check: {diff:.1f} ulp from Marlin at {m} tokens ({routing})")
+            S16_VALUE_CHECK.append(worst)  # logged with the allocator line at the first verify forward
+        finally:
+            layer.use_s16 = False
+            for name in (set(vars(layer)) | set(layer._parameters) | set(layer._buffers)) - before:
+                if name in layer._parameters:
+                    del layer._parameters[name]
+                elif name in layer._buffers:
+                    del layer._buffers[name]
+                else:
+                    delattr(layer, name)
+            torch.cuda.empty_cache()
+
+    @staticmethod
+    def _pack_and_test_s16(layer) -> tuple[dict, bool]:
+        """The S16 tensors of ``layer`` and their scale mode, with the kernel builds compiled and run once on
+        them. The checkpoint tensors are left as they are."""
+        from sglang.srt.runtime_context import max_prefill_buffer_tokens
+        from sglang.kernels.ops.moe.muse_nvfp4_s16 import (
+            empty_experts_s16,
+            kernel_ids_agree,
+            marlin_scale_bytes,
+            pack_experts_s16,
+            prepare_s16_moe,
+            scales_prmt_exact,
+            self_test_s16_moe,
+        )
+
+        # The kernel fuses the weight-first post-expert RMSNorm with eps 1e-8 only: settle it before the natives go.
+        layer.set_post_expert_norm(layer.post_expert_norm)
+        if not (
+            layer._post_expert_norm_weight is not None
+            and layer._post_expert_norm_weight_first
+            and layer._post_expert_norm_eps == 1e-8
+        ):
+            raise ValueError("the S16 MoE kernel needs Muse's weight-first post-expert norm")
+        s13, s2 = (marlin_scale_bytes(s.data) for s in (layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale))
+        prmt_scales = scales_prmt_exact(s13, s2)
+        # Allocator order matters here. Packing makes GiB-sized temporaries; S16 tensors carved out of cached blocks of
+        # them would pin the rest of each block (160 MiB a layer, 9.4 GiB over 60 layers, measured as weight memory).
+        # So hand every cached block back first, and give both S16 tensors (and, on the first layer, the kernel
+        # workspace) their own segments before any packing temporary exists.
+        torch.cuda.empty_cache()
+        w13_out, w2_out = empty_experts_s16(layer.gate_up_proj.data), empty_experts_s16(layer.down_proj.data)
+        prepare_s16_moe(w13_out.device, prmt_scales=prmt_scales)
+        packed = {
+            "w13_s16": pack_experts_s16(layer.gate_up_proj.data, s13, gated=True, out=w13_out),
+            "w2_s16": pack_experts_s16(layer.down_proj.data, s2, gated=False, out=w2_out),
+            # One global scale per gate/up stack, the gate's, rounded to the params dtype, as on the Marlin path:
+            # the post-expert RMSNorm cancels the constant gain left on the up half.
+            "w13_s16_global_scale": layer.gate_up_proj_weight_scale_2.data[:, 0]
+            .to(layer.params_dtype)
+            .float()
+            .contiguous(),
+            "w2_s16_global_scale": layer.down_proj_weight_scale_2.data.to(layer.params_dtype).float().contiguous(),
+        }
+        self_test_s16_moe(
+            packed["w13_s16"],
+            packed["w2_s16"],
+            packed["w13_s16_global_scale"],
+            packed["w2_s16_global_scale"],
+            prmt_scales=prmt_scales,
+            prefill_tokens=max_prefill_buffer_tokens(),
+        )
+        if fast_paths.enabled(fast_paths.S16_KERNEL_IDS):
+            try:
+                if not kernel_ids_agree(*packed.values(), prmt_scales):
+                    raise RuntimeError("the expert offset self-check failed")
+            except Exception as error:
+                fast_paths.fail_open(fast_paths.S16_KERNEL_IDS, error)
+        return packed, prmt_scales
+
+    def _process_weights_for_s16(self, layer) -> bool:
+        """Pack the native experts into S16, the one copy the SM90 MoE kernel reads. False, with the layer
+        untouched, when the kernel cannot be built or run here or on another TP rank: Marlin then takes it."""
+        from sglang.kernels.ops.moe.muse_nvfp4_s16 import release_s16_moe
+
+        packed = None
+        try:
+            packed, prmt_scales = self._pack_and_test_s16(layer)
+            if not self._s16_logged and envs.SGLANG_MUSE_SPARK_S16_VALUE_CHECK.get():
+                self._check_s16_against_marlin(layer, packed, prmt_scales)
+            layer.s16_prmt_scales = prmt_scales
+        except Exception as error:
+            fast_paths.fail_open(fast_paths.S16_MOE, error)
+        # Every rank reaches this once per layer; the natives are freed only after all of them succeeded.
+        fast_paths.sync()
+        if not fast_paths.enabled(fast_paths.S16_MOE):
+            del packed
+            if self._s16_logged:
+                logger.warning("Muse Spark: the MoE layers packed before this one stay on the S16 kernel")
+            else:
+                release_s16_moe(layer.gate_up_proj.device)
+            torch.cuda.empty_cache()
+            return False
+        for native in self._NATIVE_EXPERT_PARAMS:
+            del layer._parameters[native]
+        for name, value in packed.items():
+            layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+        # Release the natives and this layer's packing temporaries now: whatever is allocated after the last layer
+        # (workspaces at the end of load) must not split a cached block of them either.
+        torch.cuda.empty_cache()
+        layer.use_s16 = True
+        if not self._s16_logged:
+            MuseSparkNvFp4FusedMoEMethod._s16_logged = True
+            logger.info(
+                "Muse Spark: NVFP4 experts packed to S16 for the SM90 MoE kernel (%s scale decode, ids in kernel: %s)",
+                "PRMT" if layer.s16_prmt_scales else "LUT",
+                fast_paths.enabled(fast_paths.S16_KERNEL_IDS),
+            )
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if (
+            layer.s16_supported
+            and fast_paths.enabled(fast_paths.S16_MOE)
+            and self._process_weights_for_s16(layer)
+        ):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

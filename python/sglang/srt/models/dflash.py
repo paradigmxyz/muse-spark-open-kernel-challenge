@@ -39,6 +39,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -759,6 +760,13 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        tp_size = int(get_parallel().tp_size)
+        self._fc_sharded = (
+            fast_paths.enabled(fast_paths.DFLASH_SHARDED_FC)
+            and not self.quantizable
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+        )
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -768,7 +776,22 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
-        else:
+        elif self._fc_sharded:
+            # A 1/tp column slice per rank plus an all-gather instead of the whole
+            # [hidden, K * hidden] weight on every rank; it runs once per decode step.
+            try:
+                self.fc = ColumnParallelLinear(
+                    self.num_context_features * hidden_size,
+                    hidden_size,
+                    bias=False,
+                    gather_output=True,
+                    prefix=f"{prefix}.fc" if prefix else "fc",
+                )
+            except Exception as error:
+                # The same configuration fails the same way on every rank.
+                fast_paths.fail_open(fast_paths.DFLASH_SHARDED_FC, error)
+                self._fc_sharded = False
+        if not (self.quantizable or self._fc_sharded):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
@@ -829,7 +852,7 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.num_context_features * int(self.config.hidden_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -840,7 +863,7 @@ class DFlashDraftModel(nn.Module):
                 "the draft checkpoint/config expects."
             )
         projected = self.fc(target_hidden)
-        if self.quantizable:
+        if self.quantizable or self._fc_sharded:
             projected = projected[0]
         return self.hidden_norm(projected)
 
@@ -961,7 +984,15 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        # A sharded fc's loader takes the full checkpoint weight.
+                        expected_shape = (
+                            (
+                                int(self.config.hidden_size),
+                                int(self.num_context_features * self.config.hidden_size),
+                            )
+                            if self._fc_sharded
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:

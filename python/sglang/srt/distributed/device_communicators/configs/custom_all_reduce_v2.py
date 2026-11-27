@@ -11,6 +11,8 @@ from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 KB, MB = 1024, 1024 * 1024
 
 
@@ -265,9 +267,11 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+        # 2shot_push postdates this H200 tuning; opt-in until swept (env note).
+        push = envs.SGLANG_SM90_AR_TWO_SHOT_PUSH_KB.get() * KB if world_size == 8 else 0
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
-            eager=_pack_heuristic(*eager),
+            graph=_pack_heuristic(*graph)._replace(two_shot_push_threshold=push),
+            eager=_pack_heuristic(*eager)._replace(two_shot_push_threshold=push),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,

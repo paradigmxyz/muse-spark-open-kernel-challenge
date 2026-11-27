@@ -1567,6 +1567,14 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Under TP, run the draft's fc as a column slice + all-gather instead of a replicated GEMM.
+    SGLANG_ENABLE_DFLASH_SHARDED_FC = EnvBool(True)
+    # Embed only each draft block's bonus token; its MASK rows repeat one cached row.
+    SGLANG_ENABLE_DFLASH_BONUS_ONLY_EMBED = EnvBool(True)
+    # A/B: DFlash rows in copy mode verify a copy from the request's own history instead.
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(False)
+    # Log the prompt-lookup counters every N verify steps (0: never).
+    SGLANG_DFLASH_PROMPT_LOOKUP_LOG_INTERVAL = EnvInt(0)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1676,6 +1684,10 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Encode a rendered chat prompt from cached ids of the text between its added tokens.
+    SGLANG_INCREMENTAL_PROMPT_ENCODE = EnvBool(True)
+    # ... and also encode it whole every time, to check the ids are equal (debug).
+    SGLANG_INCREMENTAL_PROMPT_ENCODE_CHECK = EnvBool(False)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2038,43 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Master switch of every fast path below and of the DFlash draft-step ones: off runs the stock server.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_FAST_PATHS = EnvBool(True)
+    # After loading, run the TP gathers of the two paths below once on known data and check every word.
+    SGLANG_MUSE_SPARK_GATHER_PROBE = EnvBool(True)
+    # SM90: slice the pooler and unpooler across TP ranks above 8 tokens, as SM103 does.
+    SGLANG_ENABLE_MUSE_SPARK_PROJECTION_SLICE = EnvBool(True)
+    # ... at any row count (prefill too): the rows beyond one gather launch go in further launches.
+    SGLANG_MUSE_SPARK_PROJECTION_SLICE_ANY_ROWS = EnvBool(True)
+    # NVFP4 experts on Marlin under EP: size the Marlin block by the routes a local expert really gets.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_EP_BLOCK = EnvBool(True)
+    # SM90: gather the unpooler slice inside the FFN boundary kernel, as SM100 does.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_AG_NORM_FUSION = EnvBool(True)
+    # SM90, --bf16-gemm-backend auto: the skinny BF16 GEMM for projections of up to 32 rows.
+    SGLANG_ENABLE_MUSE_SPARK_SKINNY_GEMM = EnvBool(True)
+    # SM90: run the NVFP4 routed experts on the S16 MoE kernel (one repacked copy) instead of Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_S16_MOE = EnvBool(True)
+    # ... and that kernel localises the router's expert ids (off: five elementwise launches per layer do).
+    SGLANG_ENABLE_MUSE_SPARK_S16_KERNEL_IDS = EnvBool(True)
+    # Load-time guard: the first packed layer is compared with stock's Marlin path (off: no comparison).
+    SGLANG_MUSE_SPARK_S16_VALUE_CHECK = EnvBool(True)
+    # Each TP rank computes only its experts' router logits, gathered with the sliced pooler.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_SLICE = EnvBool(True)
+    # SM90: programmatic dependent launch (PDL) of the S16 MoE and the fused verify attention.
+    SGLANG_MUSE_SPARK_SM90_PDL = EnvBool(True)
+    # SM90 TP8 custom all-reduce: sizes up to this many KB take 2shot_push (0: stock's H200 table).
+    SGLANG_SM90_AR_TWO_SHOT_PUSH_KB = EnvInt(0)
+    # SM90: the unpooler is sliced up to this many rows and above one gather launch, replicated between.
+    SGLANG_MUSE_SPARK_UNPOOLER_SLICE_MAX_ROWS = EnvInt(64)
+    # SM90: run each DFlash verify block's gated attention as one fused kernel instead of FA3 (FP8 P with FA3's 2^8
+    # headroom against each 64-key tile's max; one workspace copy per split). Off until its GPU tests have passed.
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTN = EnvBool(False)
+    # Also run full-attention layers on that kernel (sliding-window layers only otherwise).
+    SGLANG_MUSE_SPARK_VERIFY_ATTN_FULL_LAYERS = EnvBool(False)
+    # That kernel reads SGLang's RoPE cos / sin table, as the stock QK-norm kernel does, instead of computing them.
+    SGLANG_MUSE_SPARK_VERIFY_ATTN_ROPE_TABLE = EnvBool(True)
+    # Let that kernel finalize grid-wide when its whole grid is resident (else a last-CTA finalize).
+    SGLANG_MUSE_SPARK_VERIFY_ATTN_COOP = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
