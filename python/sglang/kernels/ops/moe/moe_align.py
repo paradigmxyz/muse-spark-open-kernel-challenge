@@ -31,6 +31,10 @@ def _jit_moe_align_module(
         cuda_files=["moe/moe_align_kernel.cu"],
         cuda_wrappers=[
             ("moe_align_block_size", f"MoeAlignBlockSizeKernel<{args}>::run"),
+            (
+                "moe_align_block_size_with_workspace",
+                f"MoeAlignBlockSizeKernel<{args}>::run_with_workspace",
+            ),
         ],
     )
 
@@ -48,11 +52,14 @@ def moe_align_block_size(
     write_inactive_prefix_count: bool = False,
     map_invalid_experts_to_sentinel: bool = False,
     pad_expert_ids: bool = False,
+    workspace_to_zero: torch.Tensor | None = None,
 ) -> None:
     """Align +1-offset buckets, optionally publishing a padded-token/block pair.
 
     ``write_inactive_prefix_count`` requires an aligned int32[2] count output.
     ``pad_expert_ids`` fills unused expert-map capacity with -1.
+    ``workspace_to_zero`` is a private contiguous int32 scratch buffer on the
+    same device. The producer initializes it without a separate memset launch.
     IDs must be in ``[-1, num_experts - 2]`` unless
     ``map_invalid_experts_to_sentinel`` maps other signed IDs into bucket zero.
     """
@@ -62,7 +69,7 @@ def moe_align_block_size(
         map_invalid_experts_to_sentinel,
         pad_expert_ids,
     )
-    module.moe_align_block_size(
+    arguments = (
         topk_ids,
         num_experts,
         block_size,
@@ -72,3 +79,7 @@ def moe_align_block_size(
         cumsum_buffer,
         pad_sorted_token_ids,
     )
+    if workspace_to_zero is None:
+        module.moe_align_block_size(*arguments)
+    else:
+        module.moe_align_block_size_with_workspace(*arguments, workspace_to_zero)

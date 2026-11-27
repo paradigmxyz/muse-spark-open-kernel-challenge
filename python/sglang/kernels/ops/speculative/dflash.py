@@ -301,12 +301,25 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    tokens_out=None,
+    q_rows_out=None,
 ):
+    """Walk into optional contiguous outputs, which must not alias the inputs."""
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    if tokens_out is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+    else:
+        if (tokens_out.shape != (batch, slots) or tokens_out.dtype != torch.int64
+                or tokens_out.device != scores.device or not tokens_out.is_contiguous()):
+            raise ValueError("Selector token output must be contiguous int64 [batch, slots] on the score device")
+        tokens = tokens_out
+    if q_rows_out is None:
+        q_rows = torch.empty((batch, slots, top_k), dtype=torch.float32, device=scores.device)
+    else:
+        if (q_rows_out.shape != (batch, slots, top_k) or q_rows_out.dtype != torch.float32
+                or q_rows_out.device != scores.device or not q_rows_out.is_contiguous()):
+            raise ValueError("Selector probability output must be contiguous FP32 [batch, slots, top_k] on the score device")
+        q_rows = q_rows_out
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),

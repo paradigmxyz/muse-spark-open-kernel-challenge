@@ -84,6 +84,11 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    def __init__(self, quant_config):
+        from sglang.srt.layers.moe import get_moe_runner_backend
+
+        super().__init__(quant_config, allow_humming_w4a16=get_moe_runner_backend().is_humming())
+
     def create_weights(
         self,
         layer,
@@ -143,6 +148,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_humming():
+            from sglang.srt.layers.muse_spark.muse_spark_humming_moe import prepare_humming_experts
+
+            return prepare_humming_experts(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

@@ -14,6 +14,8 @@ def _post_expert_norm_weighted_sum_kernel(
     s_ptr,
     out_ptr,
     ids_ptr,
+    global_scales_ptr,
+    HAS_GLOBAL_SCALE: tl.constexpr,
     TOPK: tl.constexpr,
     H: tl.constexpr,
     eps,
@@ -40,6 +42,14 @@ def _post_expert_norm_weighted_sum_kernel(
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_GLOBAL_SCALE:
+                expert = tl.load(ids_ptr + tok * TOPK + k)
+                scale = tl.load(global_scales_ptr + expert).to(tl.float32)
+                # Explicit no-FTZ multiply, then the stock BF16 rounding boundary.
+                x = tl.inline_asm_elementwise(
+                    "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[x, scale],
+                    dtype=tl.float32, is_pure=True, pack=1,
+                ).to(x_ptr.dtype.element_ty).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -73,18 +83,32 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    expert_global_scales: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
+    With expert_global_scales, IDs must be -1 or a valid local scale index.
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
     """
+    if expert_global_scales is not None:
+        if slot_expert_ids is None or expert_output.dtype != torch.bfloat16:
+            raise ValueError("Expert global scaling requires BF16 outputs and slot expert IDs")
+        if (expert_global_scales.ndim != 1 or expert_global_scales.numel() == 0
+                or expert_global_scales.dtype != torch.bfloat16
+                or not expert_global_scales.is_contiguous()
+                or expert_global_scales.device != expert_output.device):
+            raise ValueError("Expert global scales must be contiguous BF16 on the output device")
+        if (slot_expert_ids.shape != expert_output.shape[:2]
+                or slot_expert_ids.device != expert_output.device
+                or slot_expert_ids.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("Slot expert IDs must match the output routes, device and integer dtype")
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
+    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product and expert_global_scales is None:
         y = x
         if apply_norm:
             f = y.float()
@@ -109,6 +133,8 @@ def fused_post_expert_norm_weighted_sum(
         topk_scores.contiguous(),
         out,
         slot_expert_ids.contiguous() if slot_expert_ids is not None else x,
+        expert_global_scales if expert_global_scales is not None else x,
+        HAS_GLOBAL_SCALE=expert_global_scales is not None,
         TOPK=topk,
         H=hidden,
         eps=eps,

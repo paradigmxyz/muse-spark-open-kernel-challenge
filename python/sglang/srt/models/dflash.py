@@ -12,6 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.sampling.packed_vocab_topk import (
+    pack_vocab_topk,
+    select_packed_vocab_topk_ids,
+    unpack_vocab_topk_values,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -143,15 +148,38 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    org_vocab_size = getattr(lm_head, "org_vocab_size", None)
+    packed_gather = (
+        vals.is_cuda
+        and torch.version.hip is None
+        and isinstance(org_vocab_size, int)
+        and 0 < org_vocab_size <= 2**31
+        and vals.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and ids.dtype in (torch.int32, torch.int64)
+        and vals.is_contiguous()
+        and ids.is_contiguous()
+    )
+    col_offset = int(lm_head.shard_indices.org_vocab_start_index)
+    if packed_gather:
+        # One 64-bit word carries both the exact FP32 key and its integer ID.
+        # Keep rank/candidate order and the final Torch top-k unchanged.
+        packed = pack_vocab_topk(vals, ids, col_offset)
+        gathered = tensor_model_parallel_all_gather(packed, dim=-1)
+        gathered_vals = unpack_vocab_topk_values(gathered)
+    else:
+        global_ids = ids.long() + col_offset
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    if packed_gather:
+        result_ids = select_packed_vocab_topk_ids(gathered, sel)
+    else:
+        result_ids = torch.gather(gathered_ids, -1, sel).long()
+    return result_ids, top_vals, lse
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -1207,6 +1235,8 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        tokens_out: Optional[torch.Tensor] = None,
+        q_rows_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
@@ -1218,6 +1248,8 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                tokens_out=tokens_out,
+                q_rows_out=q_rows_out,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -1258,7 +1290,14 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
-        return tokens, q_rows
+        # CPU and other non-CUDA callers keep the reference arithmetic.
+        for output, value in ((tokens_out, tokens), (q_rows_out, q_rows)):
+            if output is not None:
+                if (output.shape != value.shape or output.dtype != value.dtype
+                        or output.device != value.device or not output.is_contiguous()):
+                    raise ValueError("Selector output metadata does not match the reference result")
+                output.copy_(value)
+        return tokens if tokens_out is None else tokens_out, q_rows if q_rows_out is None else q_rows_out
 
 
 class DFlash2DraftModel(DFlashDraftModel):
