@@ -123,6 +123,12 @@ class SchedulerInternalStateController:
         accept_length = self._average_accept_length()
         if accept_length is not None:
             state["avg_spec_accept_length"] = accept_length
+        if scheduler.spec_algorithm.is_dflash():
+            state.update(_a0_state())
+            from sglang.srt.speculative.dflash_mixed_spec import STATS
+            state["muse_spec_mixed"] = dict(active=STATS.active_steps, tail_rows=STATS.tail_rows, fallbacks=dict(STATS.fallbacks),
+                                            disabled=STATS.disabled, mixed=bool(scheduler.is_mixed_chunk), ph=STATS.phases())
+            state["muse_xray"] = _muse_xray(scheduler)
         if scheduler.spec_algorithm.is_dspark() and scheduler.draft_worker is not None:
             info_record = scheduler.draft_worker.dump_info_records()
             if info_record is not None:
@@ -182,6 +188,11 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "muse_spec_safe": _UpdateHandler(
+                self._muse_spec_safe, lambda k, v: self._muse_spec_safe(k, v, True)
+            ),
+            "muse_extend_probe": _UpdateHandler(_muse_extend_probe, lambda k, v: _muse_extend_probe(k, v, True, self.scheduler)),
+            "muse_mixed": _UpdateHandler(_muse_mixed, lambda k, v: _muse_mixed(k, v, True, self.scheduler)),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -231,6 +242,12 @@ class SchedulerInternalStateController:
     def _apply_dspark_clear_records(self, key: str, value: Any) -> None:
         if value:
             self.scheduler.draft_worker.clear_info_records()
+    def _muse_spec_safe(self, key: str, value: Any, apply: bool = False) -> None:
+        if not self.scheduler.spec_algorithm.is_dflash() or int(value) not in (1, 2):
+            raise UpdateRejected(f"{key} takes 1 or 2 on a DFLASH server.")
+        if apply:
+            self.scheduler.draft_worker._ngram = None
+            logger.warning(f"Muse spec proposers off (level {int(value)})")
 
     def _require_dspark_worker(self, key: str, command: str) -> None:
         if not self.scheduler.spec_algorithm.is_dspark() or not hasattr(
@@ -294,3 +311,76 @@ class _UpdateHandler:
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
     return {key: value}
+def _a0_state():
+    """A0 inputs: extend markers (gpu ms or -1, rows, host ms, stall gap or -1, target-fwd gpu ms, host ms to it), replays, brk, P1."""
+    try:
+        from sglang.kernels.ops.moe import muse_spark_moe_prefill_deq as d
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import breakable_cuda_graph as g
+        from sglang.srt.speculative.dflash_worker_v2 import _DW
+        r = {"muse_dw": [(a.elapsed_time(b) if b.query() else -1, r, h, -1 if gap is None else gap, a.elapsed_time(m) if b.query() else -1, hm)
+                            for a, b, r, h, _, gap, m, hm in _DW.get("x", [])],
+                "muse_rep": g.REPLAYS[0], "muse_p1g": bool(getattr(d, "P1_GRAPH_SAFE", False))}
+    except Exception:
+        return {}
+    try:
+        from sglang.srt.managers import muse_phase as mp
+        r["muse_ph"] = list(mp.PH)
+        mp.PH.clear()
+    except Exception:
+        pass
+    return r
+def _muse_xray(scheduler) -> Dict[str, str]:
+    from sglang.srt.layers.muse_spark import muse_spark_xray as mx
+    try:
+        from sglang.kernels.ops.moe import muse_spark_moe_p1 as p1
+        p1.refresh_xray()
+    except Exception:
+        pass
+    try:
+        from sglang.srt.speculative.dflash_worker_v2 import _DW
+        _DW["x"] = []
+    except Exception:
+        pass
+    out = dict(mx._status)
+    try:
+        from sglang.srt.layers.muse_spark import muse_spark_gen as mg
+        out["gen"] = mg.line(*mg.from_bags())
+    except Exception:
+        pass
+    try:
+        for m in scheduler.tp_worker.model_runner.model.modules():
+            if hasattr(m, "_cw_s"):
+                m._cw_n, m._cw_s, m._cw_prev = 0, [], None
+    except Exception:
+        pass
+    return out
+def _muse_mixed(key: str, value: Any, apply: bool = False, sched: Any = None) -> None:
+    rng = list(value[1:5]) if isinstance(value, (list, tuple)) and len(value) in (4, 5) and value[0] == 1 else None
+    value = 1 if rng else value
+    if value not in (0, 1):
+        raise UpdateRejected(f"{key} takes 0 / 1 / [1, lo, hi, max_bs(, burst)].")
+    if apply:  # the V1 boot gate: 0 = stock non-mixed scheduling (x_d8b's path); 1 = back to the launch flag; [1, lo, hi] + replay rows
+        from sglang.srt.speculative.dflash_mixed_spec import STATS
+        if rng:
+            STATS.replay, STATS.mix_bs = (int(rng[0]), int(rng[1])), int(rng[2])
+            STATS.burst = int(rng[3]) if len(rng) > 3 else 1  # burst-chunk riders allowed (the gate's own open legs: yes)
+        elif not value:
+            STATS.replay, STATS.mix_bs, STATS.burst = (0, -1), 0, 0
+        # watchdog: the gate's OPEN range arms it (180 s = its 150 s budget + 30 s); its final ON / OFF disarms it
+        STATS.deadline = __import__("time").monotonic() + 180.0 if rng and int(rng[1]) >= 1 << 29 else None
+        flag = sched.__dict__.setdefault("_muse_mixed_flag", bool(sched.is_mixed_chunk))
+        sched.is_mixed_chunk = bool(value) and flag
+        STATS.disabled = not sched.is_mixed_chunk
+        logger.info("Muse mixed: %s", "on" if sched.is_mixed_chunk else "off")
+def _muse_extend_probe(key: str, value: Any, apply: bool = False, sched: Any = None) -> None:
+    if value not in (4, 5, 6):
+        raise UpdateRejected(f"{key} takes 4-6.")
+    if apply:
+        if value == 4:
+            sched.flush_cache(empty_cache=False)
+            return
+        from sglang.srt.layers.communication import muse_spark_prefill_sp as sp
+        if hasattr(sp, "_b1_small"):
+            b = sp.__dict__.setdefault("_b1_boot", sp._b1_small)
+            sp._b1_small = False if value == 5 else b
+            logger.info("Muse b1-path: set %d -> _b1_small=%s (boot %s)", value, sp._b1_small, b)

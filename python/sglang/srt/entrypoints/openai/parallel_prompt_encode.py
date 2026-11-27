@@ -54,8 +54,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23  # Muse: 32 conversations x ~120k + 30+ turns (held-out data)
+_SEGMENT_CACHE_MAX_ENTRY_TOKENS = 1 << 19  # per-entry cap unchanged (was 1 << 22 // 8)
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -86,6 +86,8 @@ _INTRA_SPLIT_REGEX = (
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
+_turn_checks = [0, True]
+_lossy_ok = [False]
 _segment_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
@@ -265,8 +267,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -284,9 +285,23 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
-    chunks = split_prompt(text, pattern, npattern, intra)
+    cached = None
+    if _turn_checks[1]:
+        segments, pos = [], 0
+        for start, end in _added_spans(text, pattern, npattern):
+            segments += [text[pos:start], text[start:end]]
+            pos = end
+        cached = _segment_encoder_for(tokenizer).encode(segments + [text[pos:]])
+        _turn_checks[0] += 1
+        if _turn_checks[0] > 2 and _turn_checks[0] % 64:
+            return cached
+    chunks = [] if _parallel_ok is False else split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
-        return tokenizer.encode(text, **encode_kwargs)
+        ids = tokenizer.encode(text, **encode_kwargs)
+        if cached is not None and cached != ids:
+            _turn_checks[1] = False
+            logger.warning("parallel_prompt_encode: segment cache ids differ; cache off")
+        return ids
 
     check = _parallel_ok is None
     if check:
@@ -303,7 +318,11 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "this process (TOKENIZERS_PARALLELISM off or process forked after "
                 "tokenizers used its pool); using the original encode."
             )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    ids = list(chain.from_iterable(e.ids for e in encodings))
+    if cached is not None and cached != ids:
+        _turn_checks[1] = False
+        logger.warning("parallel_prompt_encode: segment cache ids differ; cache off")
+    return ids
 
 
 def _cuts_at(token, added_tokens):

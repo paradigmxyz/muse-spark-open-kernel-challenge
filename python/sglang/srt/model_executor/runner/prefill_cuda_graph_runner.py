@@ -486,6 +486,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.has_mha_companion_layers = any(
             layer is not None for layer in self.mha_companion_layers
         )
+        self.model_allows_replay = getattr(model_runner.model, "allow_prefill_graph_replay", None)
         self.moe_layers = self.model_runner.moe_layers
         self.moe_fusions = self.model_runner.moe_fusions
         self.dsa_indexers = getattr(self.model_runner, "dsa_indexers", None)
@@ -744,6 +745,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
+        if forward_batch.spec_mixed_keep_index is not None:  # V1 riders: the kept rows (host metadata, no sync)
+            return int(forward_batch.spec_mixed_keep_index.numel())
         if not forward_batch.return_logprob:
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
@@ -1372,6 +1375,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # schedule-time vote derives this from enable_lora alone.
         if lora_ineligible:
             return False
+        if self.model_allows_replay is not None and not self.model_allows_replay(
+            batch_size=batch_size, num_tokens=num_tokens, is_mixed=is_mixed
+        ):
+            return False
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
             return False
         if input_embeds is not None:
@@ -1441,6 +1448,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
+        # V1 spec-mixed steps may replay: every input below must stay batch-derived (rank-identical); a rank split = SP vs non-SP collectives = hang.
         # Non-DP local check (sole decision for tp-only).
         batch_max_context_len = (
             self._batch_max_context_len(forward_batch)
@@ -2022,6 +2030,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             mrope_positions=mrope_positions,
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
+            spec_mixed_keep_index=forward_batch.spec_mixed_keep_index,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,

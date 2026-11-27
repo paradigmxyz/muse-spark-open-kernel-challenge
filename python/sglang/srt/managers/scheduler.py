@@ -4049,6 +4049,20 @@ class Scheduler(
 
         return res
 
+    def _muse_v1_mix_ok(self, new_batch, running_batch) -> bool:
+        if not getattr(self.draft_worker, "_spec_mixed_enabled", False):
+            return True
+        from sglang.srt.managers import muse_hold_pack
+        from sglang.srt.speculative.dflash_mixed_spec import mix_ok
+        if muse_hold_pack.FS[0] or not muse_hold_pack.MIXED[0]:  # latched, or this step's decision (hold()) is no mix
+            return False
+        try:
+            return mix_ok(n_prefill=len(new_batch.reqs), prefill_tokens=int(new_batch.extend_num_tokens), running_bs=running_batch.batch_size(),
+                          block=int(getattr(self.draft_worker, "block_size", 1)), model_runner=self.tp_worker.model_runner)
+        except muse_hold_pack.LOGIC as e:
+            muse_hold_pack.trip("mix_ok", e)
+            return False
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -4124,6 +4138,13 @@ class Scheduler(
         ):
             running_batch.batch_is_full = True
             return None, running_batch
+        from sglang.srt.managers import muse_hold_pack
+
+        from sglang.srt.speculative import dflash_mixed_spec as _v1
+        _v1on = getattr(self.draft_worker, "_spec_mixed_enabled", False)
+        muse_hold_pack.step_flags(running_bs, self.is_mixed_chunk, _v1on, int(getattr(self.draft_worker, "block_size", 1)), _v1)
+        if self.chunked_req is None and muse_hold_pack.hold(self.waiting_queue, running_bs, self.tp_cpu_group, self.tree_cache, self.chunked_prefill_size):
+            return None, running_batch
 
         # Get priority queue
         self.policy.calc_priority(
@@ -4162,7 +4183,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * (getattr(self.draft_worker, "block_size", 1) if _v1on else 1) if muse_hold_pack.MIXED[0] else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4381,6 +4402,7 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and self._muse_v1_mix_ok(new_batch, running_batch)  # V1: replayable later-turn shapes or burst chunks only
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
@@ -4390,7 +4412,7 @@ class Scheduler(
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
+            if not running_batch.is_empty() and self._muse_v1_mix_ok(new_batch, running_batch) and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs

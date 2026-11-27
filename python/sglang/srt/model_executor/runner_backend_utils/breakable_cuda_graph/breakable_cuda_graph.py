@@ -244,6 +244,9 @@ class _EagerOnGraphCallable:
         return bound
 
 
+REPLAYS = [0]
+
+
 def eager_on_graph(
     fn: Optional[Callable] = None,
     capture_stub: Optional[Callable] = None,
@@ -330,6 +333,7 @@ class BreakableCUDAGraph:
         self._deduped_cuda_graph = deduped_cuda_graph
 
     def replay(self) -> None:
+        REPLAYS[0] += 1
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
