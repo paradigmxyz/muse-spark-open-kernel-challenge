@@ -132,6 +132,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        self._sab_capability = capability
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -184,6 +185,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self._sab_state = None
+        self._prefill_state = None
+        if self.use_marlin:
+            self.quant_method.before_marlin_prepare = self._prepare_sab_bank
+            self.quant_method.after_marlin_prepare = self._bind_sab_bank
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -382,6 +388,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        weight_bank=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -394,6 +401,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
+        bank = self if weight_bank is None else weight_bank
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
@@ -453,10 +461,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
-            self.w13_weight,
+            bank.w13_weight,
             None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
+            bank.w13_weight_scale,
+            bank.w13_weight_scale_2,
             None,
             None,
             None,
@@ -489,10 +497,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
-            self.w2_weight,
+            bank.w2_weight,
             None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
+            bank.w2_weight_scale,
+            bank.w2_weight_scale_2,
             None,
             None,
             None,
@@ -517,6 +525,97 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _prepare_sab_bank(self) -> None:
+        """Pack supported Hopper weights without changing unsupported stock paths."""
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+
+        norm = getattr(self, "post_expert_norm", None)
+        quant = self.quant_config
+        if not (
+            self.use_marlin
+            and self._sab_capability == (9, 0)
+            and isinstance(quant, ModelOptFp4Config)
+            and quant.is_checkpoint_nvfp4_serialized
+            and quant.group_size == 16
+            and not quant.is_awq
+            and self.params_dtype == torch.bfloat16
+            and self.global_num_experts == 256
+            and self.num_local_experts == 32
+            and self.top_k == 8
+            and self.hidden_size == 4096
+            and self.intermediate_size_per_partition == 4096
+            and type(norm) is MuseSpark1xRMSNormWithInputScale
+            and 0 <= self.local_expert_offset <= 224
+            and self.local_expert_offset % 32 == 0
+            and norm.eps == 1e-8
+        ):
+            return
+        from sglang.srt.layers.muse_spark.muse_spark_sab_experts import prepare_sab
+
+        self._sab_state = prepare_sab(self)
+
+    def _bind_sab_bank(self) -> None:
+        if self._sab_state is None:
+            return
+        from sglang.srt.layers.muse_spark.muse_spark_prefill_experts import (
+            prepare_expert_state,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_sab_experts import (
+            bind_single_bank,
+            expansion_module,
+        )
+
+        self._prefill_state = prepare_expert_state(self, expansion_module())
+        bind_single_bank(self)
+
+    def _can_forward_sab(self, x, scores, ids):
+        """Only the packed kernel's supported tensor/norm contract is eligible."""
+        return (
+            x.device == self._sab_state["w13"].device
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2 and x.shape[1] == 4096
+            and ids.device == x.device and scores.device == x.device
+            and ids.shape == (x.shape[0], 8) and scores.shape == ids.shape
+            and self._post_expert_norm_weight is not None
+            and self._post_expert_norm_weight.shape == (4096,)
+            and self._post_expert_norm_weight.device == x.device
+            and self._post_expert_norm_weight.dtype == torch.bfloat16
+            and self._post_expert_norm_weight.is_contiguous()
+            and self._post_expert_norm_weight_first
+            and self._post_expert_norm_eps == 1e-8
+        )
+
+    def _forward_sab(self, hidden_states, topk_scores, topk_ids):
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_prefill_experts import (
+            cutlass_experts,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_sab_experts import (
+            expert_method,
+            sab_experts,
+        )
+
+        x = hidden_states.contiguous()
+        ids = topk_ids.to(torch.int32).contiguous()
+        weights = topk_scores.to(torch.float32).contiguous()
+        if expert_method(x.shape[0]) == "sab":
+            return sab_experts(x, ids, weights, self._post_expert_norm_weight, self._sab_state)
+        local_ids = ids
+        if self._expert_map is not None:
+            # New routing marks graph-padding rows with -1. Preserve that sentinel.
+            local_ids = _map_topk_ids_to_local_experts(ids, self._expert_map).contiguous()
+        return cutlass_experts(
+            x, weights, local_ids,
+            dict(self._prefill_state, post_expert_w=self._post_expert_norm_weight),
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,11 +637,20 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        bank = None
+        if self._sab_state is not None:
+            if self._can_forward_sab(hidden_states, topk_scores, topk_ids):
+                return self._forward_sab(hidden_states, topk_scores, topk_ids)
+            from sglang.srt.layers.muse_spark.muse_spark_sab_experts import marlin_bank
+
+            # Keep the persistent bank and captured graph pointers unchanged.
+            # Unsupported calls use a temporary, losslessly permuted stock bank.
+            bank = marlin_bank(self._sab_state, self)
+        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids, weight_bank=bank
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
