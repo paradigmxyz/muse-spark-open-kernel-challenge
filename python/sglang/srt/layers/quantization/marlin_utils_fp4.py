@@ -476,6 +476,11 @@ def prepare_moe_nvfp4_layer_for_marlin(
     if group_size != 16:
         raise ValueError(f"NVFP4 Marlin MoE requires group_size=16, got {group_size}.")
 
+    from sglang.srt.layers.muse_spark.muse_spark_w4a16_moe import install as w4a16_moe_install
+
+    if w4a16_moe_install(layer):
+        return
+
     w13 = layer.w13_weight.data
     w2 = layer.w2_weight.data
     w13_scale = layer.w13_weight_scale.data

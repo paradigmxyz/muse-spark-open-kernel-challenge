@@ -417,6 +417,27 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     return int(sliding_window) - 1
 
 
+def dflash_draft_fits_target_swa(
+    draft_config: Any, target_window_left: Optional[int]
+) -> bool:
+    """Whether the DFLASH draft KV can live in the target's SWA id space.
+
+    True when every draft layer is sliding-window attention whose window is no
+    wider than the target's SWA window. The draft then reads only keys the
+    target's SWA retention keeps, so its KV pool can follow the target SWA
+    sub-pool (sized and indexed like it) instead of spanning the full pool.
+    """
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_DFLASH_DRAFT_SWA_POOL.get() or target_window_left is None:
+        return False
+    layer_types = get_dflash_layer_types(draft_config)
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        return False
+    window_left = get_dflash_attention_sliding_window_size(draft_config)
+    return window_left is not None and 0 <= window_left <= target_window_left
+
+
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)

@@ -67,6 +67,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.speculative.dflash_utils import dflash_draft_fits_target_swa
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -345,6 +346,8 @@ class KVCacheConfigurator:
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
+    # The DFLASH draft KV follows the target's SWA sub-pool instead of the full one.
+    dflash_draft_swa_pool: bool = field(init=False, default=False)
     draft_model_idx: Optional[int] = None
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
@@ -377,6 +380,9 @@ class KVCacheConfigurator:
                 draft_num_layers=aux.dflash_draft_num_layers,
                 attn_tp_size=self.draft_attn_tp_size,
             )
+            self.dflash_draft_swa_pool = self._dflash_draft_fits_swa_pool(
+                aux.draft_model_config
+            )
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
@@ -384,6 +390,49 @@ class KVCacheConfigurator:
         self.is_hybrid_swa_mtp_draft = self.layer_info.is_hybrid_swa_mtp_draft
         self.draft_swa_full_capacity = self.is_hybrid_swa_mtp_draft and bool(
             self.layer_info.swa_attention_layer_ids
+        )
+
+    def _dflash_draft_fits_swa_pool(self, draft_model_config: ModelConfig) -> bool:
+        # Only a paged hybrid-SWA target exposes the full->SWA id mapping the draft
+        # pool reuses; unified, DCP-replicated and DSV4 pools keep a full-span draft.
+        if (
+            not self.is_hybrid_swa
+            or not self.layer_info.full_attention_layer_ids
+            or is_deepseek_v4(self.model_config.hf_config)
+            or get_memory().enable_unified_memory
+            or get_parallel().attn_dcp_size > 1
+        ):
+            return False
+        return dflash_draft_fits_target_swa(
+            draft_model_config.hf_config, self.sliding_window_size
+        )
+
+    def _use_dflash_draft_swa_pool(self, allocator: Any) -> None:
+        """Build this DFLASH draft's KV as an all-SWA pool on the target's SWA ids."""
+        if not isinstance(allocator, SWATokenToKVPoolAllocator) or isinstance(
+            allocator, (PureSWATokenToKVPoolAllocator, UnifiedSWAAllocatorBase)
+        ):
+            raise ValueError(
+                "DFLASH draft SWA pool needs the target's paged SWA allocator, got "
+                f"{type(allocator).__name__}; set SGLANG_DFLASH_DRAFT_SWA_POOL=0."
+            )
+        if is_swa_req_ring(allocator):
+            raise ValueError(
+                "DFLASH draft SWA pool cannot follow a per-request SWA ring; "
+                "set SGLANG_DFLASH_DRAFT_SWA_POOL=0."
+            )
+        draft_layer_ids = list(
+            range(self.layer_info.start_layer, self.layer_info.end_layer)
+        )
+        self.is_hybrid_swa = True
+        self.layer_info = msgspec.structs.replace(
+            self.layer_info,
+            swa_attention_layer_ids=draft_layer_ids,
+            full_attention_layer_ids=[],
+        )
+        logger.info(
+            "DFLASH draft KV follows the target SWA pool (%d sliding layers).",
+            len(draft_layer_ids),
         )
 
     def hybrid_swa_token_capacity(
@@ -472,8 +521,11 @@ class KVCacheConfigurator:
                 "Draft worker requires memory_pool_config"
             )
             config = self.memory_pool_config
+            if config.dflash_draft_swa_pool and self.spec_algorithm.is_dflash_family():
+                self._use_dflash_draft_swa_pool(self.token_to_kv_pool_allocator)
         else:
             config = self._resolve_memory_pool_config(pre_model_load_memory)
+            config.dflash_draft_swa_pool = self.dflash_draft_swa_pool
 
         sizes = self._derive_pool_sizes(config=config)
 

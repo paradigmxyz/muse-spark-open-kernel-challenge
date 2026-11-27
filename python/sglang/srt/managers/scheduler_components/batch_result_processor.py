@@ -291,6 +291,12 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            ride = getattr(result, "ride_tokens", None)  # SV-RIDEV
+            if ride is not None:
+                ride = [
+                    t[:c] for t, c in zip(ride.tolist(), result.ride_commit.tolist())
+                ]
+            ride_p = len(batch.reqs) - len(ride) if ride is not None else len(batch.reqs)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +366,13 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif i >= ride_p:  # SV-RIDEV: the block's accepted run
+                        toks = ride[i - ride_p]
+                        req.kv.kv_committed_len += len(toks)
+                        req.spec_verify_ct += 1
+                        req.output_ids.extend(toks)
+                        self._maybe_update_reasoning_tokens(req, toks)
+                        req.update_finish_state(len(toks))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -370,7 +383,8 @@ class SchedulerBatchResultProcessor:
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
-                        not req.finished()
+                        i < ride_p
+                        and not req.finished()
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()

@@ -318,6 +318,7 @@ class LogitsMetadata:
     extend_return_logprob: bool = False
     extend_return_top_logprob: bool = False
     extend_token_ids_logprob: bool = False
+    ride_n: int = 0
     extend_seq_lens: Optional[torch.Tensor] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
@@ -398,6 +399,7 @@ class LogitsMetadata:
             forward_mode=forward_mode,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
+            ride_n=forward_batch.ride_n,
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -720,6 +722,15 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.ride_n:  # SV-RIDEV: every row of the verify blocks
+                lens = list(logits_metadata.extend_seq_lens_cpu)
+                lo = int(sum(lens[: -logits_metadata.ride_n]))
+                last_index = torch.cat(
+                    [
+                        last_index[: -logits_metadata.ride_n],
+                        torch.arange(lo, int(sum(lens)), device=last_index.device),
+                    ]
+                )
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1011,9 +1022,9 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify()
+                or logits_metadata.ride_n
             ):
                 return logits
             return self._gather_softcap_fused(

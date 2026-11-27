@@ -88,6 +88,67 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+def _fc_sharded(fc: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+    """Each TP rank multiplies 1/world of fc's output columns and the slices are gathered (gemm_ag), instead of every
+    rank reading the whole replicated weight. None when the multicast gather does not apply (row count, dtype, arch)."""
+    if torch.cuda.is_available() and x.is_cuda and torch.distributed.is_initialized():
+        from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().tp_group
+        weight = getattr(fc, "weight", None)
+        if group.world_size > 1 and weight is not None and gemm_ag_supported(group.ca_comm, x, weight):
+            return gemm_ag(group.ca_comm, x, weight)
+    return None
+
+
+_FC_TOKEN_SHARD_BITWISE = {}  # rows -> the sharded fc gave stock's exact rows on every TP rank (checked once)
+
+
+def _fc_token_sharded(fc: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+    """Full prefill chunks (rows == chunked_prefill_size): each TP rank multiplies its T / world rows of x by the
+    whole fc weight and the rows are all-gathered (muse_shard_pool), instead of every rank multiplying all T rows.
+    The first such chunk also runs the stock GEMM and compares: sharding stays on only if every row on every rank is
+    bitwise stock (cuBLAS may reduce a smaller-M GEMM in another order). None means: use the stock path."""
+    weight = getattr(fc, "weight", None)
+    if (
+        not isinstance(fc, nn.Linear)
+        or fc.bias is not None
+        or weight is None
+        or x.dim() != 2
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not torch.distributed.is_initialized()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    from sglang.srt.layers import muse_shard_pool
+    from sglang.srt.runtime_context import get_schedule
+
+    group = get_parallel().tp_group
+    t, world = x.shape[0], group.world_size
+    if (
+        muse_shard_pool.MODE == 0
+        or world == 1
+        or t < muse_shard_pool.MIN_TOKENS
+        or t != get_schedule().chunked_prefill_size
+        or _FC_TOKEN_SHARD_BITWISE.get(t) is False
+    ):
+        return None
+    c = -(-t // world)
+    out = muse_shard_pool._gather(group, F.linear(muse_shard_pool._rows(x, group.rank_in_group, world, c), weight), t)
+    if t not in _FC_TOKEN_SHARD_BITWISE:
+        ref = F.linear(x, weight)
+        same = torch.tensor([int(torch.equal(out, ref))], dtype=torch.int32, device=x.device)
+        torch.distributed.all_reduce(same, op=torch.distributed.ReduceOp.MIN, group=group.device_group)
+        _FC_TOKEN_SHARD_BITWISE[t] = bool(same.item())
+        logger.info(f"DFLASH fc token sharding at {t} rows: bitwise {_FC_TOKEN_SHARD_BITWISE[t]}")
+        return ref
+    return out
+
+
 def _project_candidate_logits(
     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
 ) -> torch.Tensor:
@@ -839,9 +900,13 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = _fc_sharded(self.fc, target_hidden)
+        if projected is None:
+            projected = _fc_token_sharded(self.fc, target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

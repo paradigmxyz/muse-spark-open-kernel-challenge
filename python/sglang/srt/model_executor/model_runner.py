@@ -1059,6 +1059,11 @@ class ModelRunner:
         )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
+        try:  # a log line: it runs no collective and never fails a boot
+            if hasattr(self.model, "boot_status"):
+                logger.info("Post-capture status: %s", self.model.boot_status())
+        except Exception as e:  # noqa: BLE001
+            logger.info("Post-capture status: not available (%r)", e)
         resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
         self.max_total_num_tokens = resize.max_total_num_tokens
         if self.is_hybrid_swa:

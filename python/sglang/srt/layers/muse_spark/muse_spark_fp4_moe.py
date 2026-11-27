@@ -411,6 +411,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
+        marlin_is_ep = expert_map is not None
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -421,17 +422,21 @@ class MuseSpark1xFp4Experts(nn.Module):
                     local_topk_ids, block_size_m, return_inactive_prefix_count=True
                 )
             )
-        else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
+        elif expert_map is not None:
+            # EP: align only this rank's routes over its local experts. Other-rank
+            # (-1) routes are dropped instead of forming a prefix of expert_id == -1
+            # blocks, so every block is active: Marlin runs its sorted path
+            # (is_ep=False, no prefix count) and no CTA scans or skips blocks.
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                local_topk_ids, block_size_m, self.num_local_experts, ignore_invalid_expert=True,
             )
+            marlin_is_ep = False
+        else:
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                self.num_local_experts,
+                return_inactive_prefix_count=True,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -468,7 +473,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=topk,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=marlin_is_ep,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens,
             size_n=gemm1_n,
@@ -504,7 +509,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=marlin_is_ep,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens * topk,
             size_n=size_k,
@@ -538,6 +543,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if getattr(self, "_w4a16_moe", None) is not None:
+            from sglang.srt.layers.muse_spark.muse_spark_w4a16_moe import forward as w4a16_moe_forward
+
+            return w4a16_moe_forward(self, hidden_states, topk_scores, topk_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

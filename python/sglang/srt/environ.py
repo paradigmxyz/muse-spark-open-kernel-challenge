@@ -1409,6 +1409,16 @@ class Envs:
     # deployment that expects a pre-seeded cache fails loudly at startup
     # rather than silently eating a cold compile.
     SGLANG_CRASH_ON_JIT_COMPILE = EnvBool(False)
+    # Muse Spark verify blocks on the fused Hopper kernel; 0 stays on the stock path.
+    SGLANG_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
+    # Muse Spark NVFP4 experts on the W4A16 Hopper kernels; 0 keeps Marlin.
+    SGLANG_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    # Muse Spark W4A16 experts: install also empties Muse's native raw expert names, so their segments are released.
+    SGLANG_MUSE_SPARK_W4A16_MOE_DROP_NATIVE = EnvBool(True)
+    # Muse Spark W4A16 prefill MoE: idle TP ranks compute the busiest rank's hottest experts (CUDA IPC); 0 turns it off.
+    SGLANG_MUSE_SPARK_W4A16_MOE_STEAL = EnvBool(True)
+    # Muse Spark prefill pooler / unpooler rows split over TP ranks (bitwise to stock); 0 keeps them replicated.
+    SGLANG_MUSE_SPARK_SHARD_POOL = EnvBool(True)
     # Ask the device compiler for per-kernel resource usage (registers, spills,
     # shared memory) and log it at INFO. Changes the build flags, so it compiles
     # into its own cache entry and leaves the normal one alone -- but that entry
@@ -1564,9 +1574,24 @@ class Envs:
     # avoiding a second blocking readback after generating the same indptr.
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
+    # Sync-free DFLASH target-verify plan when the model has sliding-window layers
+    SGLANG_MUSE_SWA_VERIFY_HOST_PLAN = EnvBool(True)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_DFLASH_SELECTOR_BLOCK_VERIFICATION = EnvBool(True)
+    # DFLASH: draft slots take a long copy-draft (prompt-lookup) match from the request's own tokens.
+    SGLANG_DFLASH_COPY_DRAFT = EnvBool(True)
+    # DFLASH: a row on a copy run verifies a second 8-token block in the same forward (commits up to 16 a step).
+    SGLANG_DFLASH_COPY_LONG = EnvBool(True)
+    # Second blocks are added only while the step's verify rows (request rows + second blocks) stay within this.
+    SGLANG_DFLASH_COPY_LONG_ROWS = EnvInt(8)
+    # Shortest backward match (beyond the 3-token key) that overrides: key + 9 = a 12-token match.
+    SGLANG_DFLASH_COPY_DRAFT_MIN_BACK = EnvInt(9)
+    # Self-gate: every N-th matched row-step tries the arm (copy / DFlash) with the shorter mean commit; 0 = always copy.
+    SGLANG_DFLASH_COPY_DRAFT_EXPLORE = EnvInt(16)
+    # DFLASH: an all-sliding-window draft keeps its KV in an SWA-sized pool indexed by the target's SWA ids.
+    SGLANG_DFLASH_DRAFT_SWA_POOL = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1645,7 +1670,7 @@ class Envs:
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
-    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(False)
+    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(True)  # rider_gate: ok skip 0-len pad fill
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -1676,6 +1701,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Prompts whose ids are kept so that a later prompt starting with one of them (a chat client resending its
+    # conversation) is encoded only from there on. 0 = off.
+    SGLANG_PROMPT_ENCODE_CACHE = EnvInt(64)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

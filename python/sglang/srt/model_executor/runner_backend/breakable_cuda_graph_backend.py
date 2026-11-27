@@ -118,7 +118,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         warmup_out = None
-        for _ in range(2):
+        for _ in range(1 if self._precarve.minted else 2):
+            warmup_out = None
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
@@ -134,8 +135,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             )
             if capacity_rows is None:
                 capacity_rows = size
+            warmup_spec = self._alloc_full_buffer(warmup_out, 0)
+            warmup_out = None
+            self._device_module.synchronize()
+            self._device_module.empty_cache()
             self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
+                warmup_spec, capacity_rows
             )
         buffer = self._shared_output_buffer
         with (

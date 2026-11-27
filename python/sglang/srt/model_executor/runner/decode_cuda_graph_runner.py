@@ -377,6 +377,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 model_runner, self.capture_forward_mode, self.captured_req_width
             )
         )
+        if (
+            self.attention_graph_variants is None
+            and envs.SGLANG_DFLASH_COPY_LONG.get()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dflash_family()
+        ):
+            # fused attention on: each verify size also as the graph that launches the second blocks
+            from sglang.srt.layers.muse_spark_verify_attn import row2_variants
+
+            self.attention_graph_variants = row2_variants()
 
         if (
             self.dllm_attention is not None

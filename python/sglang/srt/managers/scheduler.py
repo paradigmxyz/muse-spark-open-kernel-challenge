@@ -299,6 +299,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -387,6 +388,13 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+# Extend coalescing (Scheduler._should_coalesce_extends): active above the
+# batch size that 16 concurrent requests can reach; the row target is the
+# smallest token count that takes the large-prefill MoE path.
+_COALESCE_MIN_BS = 17
+_COALESCE_ROWS = 4096
+_COALESCE_MAX_ROUNDS = 16
 
 
 def _prewarm_hccl_group(device, group, device_module):
@@ -1355,6 +1363,10 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._extend_hold_rounds = 0
+        # Extend coalescing at large decode batches (see _should_coalesce_extends).
+        self._coalesce_rounds = 0
+        self._coalesce_stats = [0, 0, 0, 0]  # batches >= target, their rows, timeouts, held rounds
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1408,6 +1420,104 @@ class Scheduler(
             return False
 
         self._prefill_decode_interval_remaining -= 1
+        return True
+
+    def _should_hold_extend(self, running_batch: ScheduleBatch) -> bool:
+        """Hold a few waiting requests for some decode rounds so that they share
+        one prefill forward instead of paying one forward's fixed cost each.
+
+        Under a large decode batch, multi-turn requests arrive one at a time and
+        prefill-first runs each alone. Holding at most 2 rounds (12 at bs >= 24)
+        only reorders work: every token is the same, and with a big running
+        batch the GPU stays busy on decode while the requests wait. Only batch
+        sizes and round counts are read, so every TP rank decides the same.
+        """
+        n = len(self.waiting_queue)
+        bs = running_batch.batch_size()
+        if (
+            bs >= _COALESCE_MIN_BS
+            and n > 0
+            and self.chunked_req is None
+            and not self.require_mlp_sync
+            and not self.prefill_decode_interval
+        ):
+            self._extend_hold_rounds = 0
+            return self._should_coalesce_extends()
+        self._coalesce_rounds = 0
+        max_reqs, max_rounds = (4, 2) if bs < 24 else (32, 12)
+        if (
+            n == 0
+            or n >= max_reqs
+            or bs < 8
+            or self._extend_hold_rounds >= max_rounds
+            or self.chunked_req is not None
+            or self.require_mlp_sync
+            or self.prefill_decode_interval
+        ):
+            self._extend_hold_rounds = 0
+            return False
+        self._extend_hold_rounds += 1
+        return True
+
+    def _should_coalesce_extends(self) -> bool:
+        """Hold later turns until their uncached rows fill one large prefill forward.
+
+        Above _COALESCE_MIN_BS running requests the GPU is busy on decode, and
+        later turns (a short uncached tail on a long cached prefix) arrive one
+        at a time. Each one alone runs a mid-size forward; batched to
+        _COALESCE_ROWS rows they run the large-prefill path. Only waiters with
+        at most _COALESCE_ROWS uncached tokens count. A longer waiter (a first
+        turn) stops the hold as soon as it could fit in free plus evictable KV
+        (an upper bound on what admission grants), so the hold never delays a
+        first turn that admission would take; first turns waiting for KV
+        space neither count nor block. The hold lasts at most
+        _COALESCE_MAX_ROUNDS decode rounds. Every token is the same; only the
+        batching changes. The inputs are the queue, the radix tree, the KV
+        allocator and a round counter, which are identical on every TP rank.
+        """
+        rows = 0
+        shortest_first = None
+        for req in self.waiting_queue:
+            if req.num_matched_prefix_tokens == 0:
+                match_kv_cache(req, self.tree_cache)
+            uncached = len(req.origin_input_ids) - req.num_matched_prefix_tokens
+            if uncached <= _COALESCE_ROWS:
+                rows += max(uncached, 1)
+            elif shortest_first is None or uncached < shortest_first:
+                shortest_first = uncached
+        stats = self._coalesce_stats
+        if shortest_first is not None:
+            alloc = self.token_to_kv_pool_allocator
+            if hasattr(alloc, "full_available_size"):
+                # Hybrid SWA: available_size() is min(full, SWA) free; admission
+                # (SWAPrefillBudget) checks the full tier, so this does too.
+                room = alloc.full_available_size() + self.tree_cache.full_evictable_size()
+            else:
+                room = alloc.available_size() + (
+                    self.tree_cache.full_evictable_size()
+                    if self.tree_cache.supports_mamba()
+                    else self.tree_cache.evictable_size()
+                )
+            if shortest_first <= room:
+                rows = 0
+        if rows == 0:
+            self._coalesce_rounds = 0
+            return False
+        if rows >= _COALESCE_ROWS or self._coalesce_rounds >= _COALESCE_MAX_ROUNDS:
+            if rows >= _COALESCE_ROWS:
+                stats[0] += 1
+                stats[1] += rows
+            else:
+                stats[2] += 1
+            if (stats[0] + stats[2]) % 64 == 1:
+                logger.info(
+                    "extend coalescing: batches=%d rows=%d timeouts=%d held_rounds=%d",
+                    *stats,
+                )
+            self._coalesce_rounds = 0
+            return False
+        self._coalesce_rounds += 1
+        stats[3] += 1
         return True
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
@@ -3969,7 +4079,9 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
-        elif self._should_defer_prefill(running_batch):
+        elif self._should_defer_prefill(running_batch) or self._should_hold_extend(
+            running_batch
+        ):
             new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
@@ -4162,7 +4274,8 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            (running_bs * _ridev_k(running_batch) if self.chunked_prefill_size else 0)
+            or (running_bs if self.is_mixed_chunk else 0),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4374,7 +4487,7 @@ class Scheduler(
 
         # Mixed-style chunked prefill
         if (
-            self.is_mixed_chunk
+            (self.is_mixed_chunk or (self.chunked_prefill_size and _ridev_k(running_batch)))
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -4392,7 +4505,9 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(
+                    running_batch, ride_k=_ridev_k(running_batch)
+                )
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -6407,3 +6522,52 @@ def _make_abort_req(
             num_output_tokens=len(req.output_ids),
         ),
     )
+
+
+def _ridev_k(running_batch) -> int:
+    """SV-RIDEV: verify-block rows per ridden decode tail of a mixed step, or 0
+    (stock 1-row tails). Greedy DFlash tails only: the ride accepts by argmax."""
+    if os.environ.get("SGLANG_RIDEV", "1") != "1" or not running_batch.reqs:
+        return 0
+    if not running_batch.spec_algorithm.is_dflash_family() or not _ridev_compat():
+        return 0
+    for r in running_batch.reqs:
+        sp = r.sampling_params
+        if (
+            sp.top_k != 1
+            or r.grammar is not None
+            or r.return_logprob
+            or sp.frequency_penalty
+            or sp.presence_penalty
+            or sp.repetition_penalty != 1.0
+            or sp.min_new_tokens
+            or getattr(sp, "logit_bias", None)
+        ):
+            return 0
+    return int(get_spec().speculative_num_draft_tokens)
+
+
+_RIDEV_COMPAT = []
+
+
+def _ridev_compat() -> bool:
+    """SV-RIDEV rides mix without --enable-mixed-chunk, so they keep the configs
+    where server-arg validation would refuse that flag out of the ride."""
+    if _RIDEV_COMPAT:
+        return _RIDEV_COMPAT[0]
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import get_server_args
+
+    sa = get_server_args()
+    _RIDEV_COMPAT.append(
+        get_exec().graph.cuda_graph_config.prefill.backend
+        in (Backend.BREAKABLE, Backend.FULL)
+        and not getattr(sa, "enable_hisparse", False)
+        and not getattr(sa, "enable_layernorm_sp", False)
+        and getattr(sa, "dsa_prefill_backend", None) != "flashmla_sparse_q8"
+        and getattr(sa, "disaggregation_mode", "null") == "null"
+        and not getattr(sa, "enable_lora", False)
+        and not getattr(sa, "enable_cp_tp_group_sharing", False)
+        and (getattr(sa, "dcp_size", 1) or 1) <= 1
+    )
+    return _RIDEV_COMPAT[0]

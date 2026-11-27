@@ -191,6 +191,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
+                self._fsw = self.gate_up_proj.dtype == torch.bfloat16
+                if self._fsw:  # rider_gate: ok fuse SwiGLU into up-GEMM
+                    for w in self.gate_up_proj.data:
+                        w.copy_(w.view(2, self.intermediate_size, -1).transpose(0, 1).reshape_as(w))
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -531,6 +535,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self._fsw,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +546,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if hidden_states.shape[0] >= 32 else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()
