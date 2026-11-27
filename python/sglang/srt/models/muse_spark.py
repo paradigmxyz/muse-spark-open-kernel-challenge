@@ -633,22 +633,30 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
-    def _routing_op(self) -> FusedMuseSparkRouting:
+    def _routing_op(
+        self, expert_map: Optional[torch.Tensor] = None
+    ) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
 
         Built lazily and rebound if ``expert_bias`` is replaced, because
         ``Module._apply`` (``.to()``, ``.cuda()``) swaps the buffer for a new
         tensor and the op holds a direct reference to it.
         """
-        op = getattr(self, "_fused_routing_op", None)
-        if op is None or op.expert_bias is not self.gate.e_score_correction_bias:
+        attr = "_local_routing_op" if expert_map is not None else "_fused_routing_op"
+        op = getattr(self, attr, None)
+        if (
+            op is None
+            or op.expert_bias is not self.gate.e_score_correction_bias
+            or op.local_expert_mapping is not expert_map
+        ):
             op = FusedMuseSparkRouting(
                 expert_bias=self.gate.e_score_correction_bias,
                 route_scale=self.route_scale,
                 router_output_multiplier=self.router_multiplier,
                 router_score_division_eps=self.route_eps,
             )
-            self._fused_routing_op = op
+            op.set_local_expert_mapping(expert_map)
+            setattr(self, attr, op)
         return op
 
     def forward(
@@ -795,10 +803,24 @@ class MuseSpark1xMoE(nn.Module):
             and not sp_active
             and not getattr(self.experts, "use_marlin", False)
         )
+        use_marlin = self.nvfp4_checkpoint and self.experts.use_marlin
+        capturer = get_global_experts_capturer()
+        expert_map = (
+            self.experts._expert_map
+            if use_marlin and not sp_active and capturer is None
+            else None
+        )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
+        overlap_marlin = (
+            expert_map is not None
+            and use_side_stream
+            and self.pre_expert_norm is not None
+            and torch.cuda.is_current_stream_capturing()
+        )
+        marlin_alignment = None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
         # nn.Linear bypasses the bf16 GEMM dispatcher.
@@ -823,6 +845,8 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        elif overlap_marlin:
+            expert_input = self.pre_expert_norm(expert_input)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,9 +857,16 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+            router = self._routing_op(expert_map)
+            if use_marlin:
+                topk_scores, topk_ids = router(None, router_logits, self.top_k, True)
+                packed_topk_ids = None
+                if overlap_marlin:
+                    marlin_alignment = self.experts.prepare_marlin_alignment(topk_ids)
+            else:
+                topk_scores, topk_ids, packed_topk_ids = router(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -848,7 +879,7 @@ class MuseSpark1xMoE(nn.Module):
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -867,10 +898,12 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if overlap_marlin else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                ids_are_local=expert_map is not None,
+                marlin_alignment=marlin_alignment,
             )
         else:
             if self.pre_expert_norm is not None:
