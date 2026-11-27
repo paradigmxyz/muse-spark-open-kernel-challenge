@@ -136,6 +136,12 @@ def _trace_e2e_logits(stage: str, **fields) -> None:
     print(f"SGLANG_TRACE_LOGITS_E2E {rank} stage={stage} {details}", flush=True)
 
 
+def _cat_rows(slices: List[torch.Tensor]) -> torch.Tensor:
+    """Concatenate row slices; a single slice is returned as the view it is,
+    without copying (long-prompt logprob batches are often one request)."""
+    return slices[0] if len(slices) == 1 else torch.cat(slices)
+
+
 def _has_lm_head_runtime_attrs(lm_head, attr_names: Tuple[str, ...]) -> bool:
     return all(hasattr(lm_head, attr_name) for attr_name in attr_names)
 
@@ -762,7 +768,12 @@ class LogitsProcessor(nn.Module):
             pt, pruned_states_list, pruned_states_before_norm_list = 0, [], []
             is_packed_aux_hidden_states = isinstance(aux_hidden_states, torch.Tensor)
             aux_pruned_states_lists = None
-            if aux_hidden_states is not None:
+            # Only LAST capture reads the pruned aux states (FULL stores the
+            # unpruned ones); skip copying every logprob row of every layer.
+            if (
+                aux_hidden_states is not None
+                and logits_metadata.capture_hidden_mode.is_last()
+            ):
                 aux_pruned_states_lists = (
                     []
                     if is_packed_aux_hidden_states
@@ -816,14 +827,14 @@ class LogitsProcessor(nn.Module):
                 )
                 input_logprob_indices_pt += extend_len - start_len
 
-            pruned_states = torch.cat(pruned_states_list)
+            pruned_states = _cat_rows(pruned_states_list)
             if hidden_states_before_norm is not None:
-                pruned_states_before_norm = torch.cat(pruned_states_before_norm_list)
+                pruned_states_before_norm = _cat_rows(pruned_states_before_norm_list)
             if aux_pruned_states_lists is not None:
                 aux_pruned_states = (
-                    torch.cat(aux_pruned_states_lists)
+                    _cat_rows(aux_pruned_states_lists)
                     if is_packed_aux_hidden_states
-                    else [torch.cat(lst) for lst in aux_pruned_states_lists]
+                    else [_cat_rows(lst) for lst in aux_pruned_states_lists]
                 )
 
             logits_metadata.sample_indices_cpu = sample_indices

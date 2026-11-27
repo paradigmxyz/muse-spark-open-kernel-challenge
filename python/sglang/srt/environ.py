@@ -1567,6 +1567,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Prefill batches of at least this many tokens split the draft's replicated
+    # context projection by tokens across the TP group (0 disables).
+    SGLANG_DFLASH_SHARDED_PROJECTION_MIN_TOKENS = EnvInt(1024)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2029,40 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # NVFP4 Marlin experts on Hopper: batches of at least this many tokens use exact
+    # BF16 copies of the expert weights and grouped BF16 GEMMs. 0 disables.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_MIN_TOKENS = EnvInt(8192)
+    # Keep one layer of BF16 expert copies (3.2 GB per GPU for Muse Spark) and
+    # convert the next layer on a side stream while the current one finishes.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_PREFETCH = EnvBool(True)
+    # Run those grouped GEMMs with DeepGEMM when installed, else torch._grouped_mm.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_DEEP_GEMM = EnvBool(True)
+    # SP dense prefill on Hopper: the expert all-gather and reduce-scatter run on
+    # copy engines over symmetric memory, overlapped with the expert GEMMs.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_EXCHANGE = EnvBool(True)
+    # Ring positions (1..world-1) where the down projection and its reduce-scatter
+    # split, so earlier shards' partial sums are pushed while later ones compute.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_EXCHANGE_SPLITS = EnvTuple(("3", "6"))
+    # EP prefill balancing (exact): an overloaded rank's busiest expert's tail rows
+    # move to the least loaded rank (see muse_spark_ep_balance).
+    SGLANG_MUSE_SPARK_EP_OFFLOAD = EnvBool(True)
+    SGLANG_MUSE_SPARK_EP_OFFLOAD_MIN_ROWS = EnvInt(256)
+    SGLANG_MUSE_SPARK_EP_OFFLOAD_TRANSFER_ROWS = EnvInt(256)
+    SGLANG_MUSE_SPARK_EP_OFFLOAD_MAX_PIECES = EnvInt(8)
+    # Hopper SP prefill: torch symmetric-memory fused all-gather + GEMM and
+    # GEMM + reduce-scatter for the attention projections.
+    SGLANG_MUSE_SPARK_SP_TORCH_FUSED_MATMUL = EnvBool(True)
+    SGLANG_MUSE_SPARK_SP_TORCH_FUSED_MIN_TOKENS = EnvInt(8192)
+    # ... or move them with copy engines (o_proj: all-to-all, gathered weight).
+    SGLANG_MUSE_SPARK_SP_COPY_ENGINE_PROJECTIONS = EnvBool(True)
+    SGLANG_HOPPER_SMALL_M_GEMM = EnvBool(True)
+    # Muse Spark verify on Hopper: the whole attention block in one kernel.
+    SGLANG_MUSE_SPARK_FUSED_VERIFY_ATTENTION = EnvBool(True)
+    # Muse Spark verify on Hopper TP8 at <= 8 rows: o_proj streams its weights during
+    # the attention; pooler, router, gather and top-k are one launch.
+    SGLANG_MUSE_SPARK_SMALL_VERIFY_FUSION = EnvBool(True)
+    # Packed Hopper experts apply the pre-expert RMS norm while gathering rows.
+    SGLANG_MUSE_SPARK_HOPPER_EXPERTS_PRE_NORM = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

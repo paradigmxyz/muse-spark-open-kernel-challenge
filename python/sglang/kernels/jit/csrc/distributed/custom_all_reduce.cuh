@@ -466,8 +466,10 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    // only 2shot pull + graph mode forces inplace implementation, or an input its
+    // producer wrote into the pull buffer (no staging copies)
+    const bool staged = !use_graph && algo == "2shot_pull" && in.data_ptr() == pull.workspaces[pull.rank];
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || staged;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -482,6 +484,7 @@ struct AllReduceKernel {
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (staged) return;
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;

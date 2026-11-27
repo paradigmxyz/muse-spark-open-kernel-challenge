@@ -19,6 +19,10 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.srt.layers.muse_spark.muse_spark_dense_prefill_moe import (
+    dense_prefill_bf16_moe,
+    dense_prefill_bf16_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -396,6 +400,18 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
+            if post_expert_norm is not None and dense_prefill_bf16_supported(
+                self, hidden_states
+            ):
+                weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+                if weight is not None:
+                    return dense_prefill_bf16_moe(
+                        self,
+                        hidden_states,
+                        topk_scores.to(torch.float32),
+                        topk_ids,
+                        (weight, eps, weight_first),
+                    )
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
             )

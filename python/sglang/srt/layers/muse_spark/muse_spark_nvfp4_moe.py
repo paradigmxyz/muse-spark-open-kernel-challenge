@@ -125,6 +125,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark.muse_spark_hopper_moe import (
+            prepare_hopper_experts,
+        )
+
+        if prepare_hopper_experts(layer):
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

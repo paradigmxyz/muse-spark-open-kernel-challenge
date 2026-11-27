@@ -28,6 +28,14 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# MHA write-back stages at least this many tokens per relayout + copy round, so
+# small pages (page_size 1) do not turn a long prefill into thousands of rounds.
+_WRITE_BACK_STAGING_MIN_TOKENS = 4096
+
+
+def write_back_staging_pages(page_size: int) -> int:
+    """Pages staged per MHA write-back round."""
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_MIN_TOKENS // page_size)
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

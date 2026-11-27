@@ -104,6 +104,21 @@ def _project_candidate_logits(
     return logits
 
 
+def _staged_output(linear: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+    """Custom all-reduce v2's pull buffer when it reduces ``linear``'s output by
+    multicast 2-shot pull: the GEMM writes there, saving the staging copies."""
+    from sglang.srt.runtime_context import get_forward
+
+    comm, flags = get_parallel().tp_group.ca_comm, get_forward()
+    if flags.sp_active or flags.mlp_reduce_scatter or not (
+        hasattr(comm, "staging_buffer")
+        and linear.reduce_results
+        and hasattr(linear.quant_method, "apply_into")
+    ):
+        return None
+    return comm.staging_buffer((x.shape[0], linear.output_size), x.dtype)
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -143,10 +158,11 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    # One all-gather of [fp32 value bits, int32 global ids] instead of one each.
+    global_ids = ids.int() + int(lm_head.shard_indices.org_vocab_start_index)
+    packed = torch.stack((vals.float().view(torch.int32), global_ids))
+    gathered_vals, gathered_ids = tensor_model_parallel_all_gather(packed, dim=-1)
+    top_vals, sel = torch.topk(gathered_vals.view(torch.float32), k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
@@ -418,7 +434,8 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        staged = _staged_output(self.o_proj, attn_output)
+        output, _ = self.o_proj(attn_output, output_tensor=staged)
         return output
 
     def apply_attention_output(
@@ -512,7 +529,7 @@ class DFlashMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, output_tensor=_staged_output(self.down_proj, x))
         return x
 
 
@@ -827,9 +844,59 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _plain_context_weight(self) -> Optional[torch.Tensor]:
+        """The context projection's weight if it is a plain BF16 GEMM (no bias,
+        unquantized), else None."""
+        weight = getattr(self.fc, "weight", None)
+        if (
+            weight is None
+            or weight.dtype != torch.bfloat16
+            or getattr(self.fc, "bias", None) is not None
+            or (self.quantizable and getattr(self.fc, "quant_method", None) is not None
+                and type(self.fc.quant_method).__name__ != "UnquantizedLinearMethod")
+        ):
+            return None
+        return weight
+
+    def shardable_context_projection(self) -> Optional[Tuple[torch.Tensor, int]]:
+        """``(weight, min_tokens)`` of the context projection if it is a plain
+        BF16 GEMM, for a sequence-parallel target to apply to its token shard
+        of batches of at least ``min_tokens`` tokens before gathering.
+        ``project_target_hidden`` accepts such pre-projected input once this
+        has been handed out."""
+        from sglang.srt.environ import envs
+
+        min_tokens = envs.SGLANG_DFLASH_SHARDED_PROJECTION_MIN_TOKENS.get()
+        weight = self._plain_context_weight()
+        if min_tokens <= 0 or weight is None:
+            return None
+        self._accepts_projected_context = True
+        return weight, min_tokens
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        projected_dim = int(self.fc.weight.shape[0]) if hasattr(self.fc, "weight") else -1
+        if (
+            getattr(self, "_accepts_projected_context", False)
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == projected_dim != expected
+        ):
+            # Already projected by the target (see shardable_context_projection).
+            return self.hidden_norm(target_hidden)
+        weight = self._plain_context_weight()
+        comm = getattr(get_parallel().tp_group, "ca_comm", None)
+        if weight is not None and comm is not None:
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (
+                gemm_ag_supported,
+            )
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+            if gemm_ag_supported(comm, target_hidden, weight):
+                # Every TP rank projects the same rows, so all take this
+                # branch: each computes 1 / world of the output features,
+                # reading that share of the weight, and the shares are gathered.
+                return self.hidden_norm(gemm_ag(comm, target_hidden, weight))
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "

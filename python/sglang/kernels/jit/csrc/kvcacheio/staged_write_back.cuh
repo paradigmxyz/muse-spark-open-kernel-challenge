@@ -81,12 +81,24 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging pages are contiguous; host pages usually come in contiguous runs.
+    // Copy each run of consecutive destination pages with one memcpy instead of
+    // one per page, which matters with small pages (page_size 1 is the default).
+    int64_t run_begin = 0;
+    while (run_begin < num_pages) {
+      const int64_t first_index = dst_indices_ptr[run_begin * page_size];
+      int64_t run_end = run_begin + 1;
+      while (run_end < num_pages &&
+             dst_indices_ptr[run_end * page_size] == first_index + (run_end - run_begin) * page_size) {
+        ++run_end;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+                            static_cast<size_t>(run_begin * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(first_index * dst_stride0 * elem_size);
+      const size_t run_bytes = static_cast<size_t>(run_end - run_begin) * src_page_bytes;
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run_bytes, cudaMemcpyDeviceToHost, stream));
+      run_begin = run_end;
     }
   }
 }
@@ -119,6 +131,11 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
+  if (src_ptrs.empty() ||
+      static_cast<size_t>(page_size * src_ptrs[0].stride(0) * host::dtype_bytes(src_ptrs[0].dtype())) <
+          kLargeCopyThresholdBytes) {
+    return false;
+  }
   const size_t num_copies = static_cast<size_t>(src_ptrs.size()) * static_cast<size_t>(num_pages);
   batch_srcs.clear();
   batch_dsts.clear();

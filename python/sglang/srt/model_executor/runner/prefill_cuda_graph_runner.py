@@ -237,6 +237,19 @@ def _slice_output_rows(output: Any, num_tokens: int) -> Any:
     raise TypeError(f"Unsupported full prefill CUDA graph output: {type(output)}")
 
 
+def _output_rows_max(output: Any) -> int:
+    """Largest leading dimension among the tensors of a graph output."""
+    if output is None:
+        return 0
+    if torch.is_tensor(output):
+        return output.shape[0]
+    if isinstance(output, PPProxyTensors):
+        return max((t.shape[0] for t in output.tensors.values()), default=0)
+    if isinstance(output, (tuple, list)):
+        return max((_output_rows_max(item) for item in output), default=0)
+    return 0
+
+
 @dataclass(frozen=True)
 class _ChunkedPrefixCaptureBuffers:
     """Runner-owned tensors shared by every prefix and token-bucket variant.
@@ -302,6 +315,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
     dllm_attention = None
+
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        """A sequence-parallel layer stack returns this rank's token shard, so
+        the shared output buffer needs the first (largest) shape's shard rows,
+        not its token count. Shapes are captured largest first."""
+        from sglang.srt.layers import layernorm_sp
+
+        if not layernorm_sp.layernorm_sp_enabled():
+            return None
+        rows = _output_rows_max(output)
+        return rows if rows else None
 
     @property
     def _attn_backend_is_dsa(self) -> bool:

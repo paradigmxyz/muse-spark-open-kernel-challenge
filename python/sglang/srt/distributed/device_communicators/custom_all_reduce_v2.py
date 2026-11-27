@@ -320,6 +320,7 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_local = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -452,6 +453,17 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staging_buffer(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """The pull buffer, if a multicast 2-shot pull all-reduces this shape: a
+        producer writing there saves both staging copies (the result stays there)."""
+        nbytes = shape[0] * shape[1] * dtype.itemsize
+        if self.disabled or self.override_algo is not None or nbytes % 16:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -80,7 +80,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._debug_eager = debug_eager
         self._shared_output_buffer: Optional[Any] = None
-        self._precarve = GraphPoolPrecarve()
+        self._precarve = GraphPoolPrecarve(min_nbytes=self._input_logprob_carve_bytes())
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -92,6 +92,19 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             raise NotImplementedError(
                 "Breakable CUDA graph is not compatible with memory saver mode"
             )
+
+    def _input_logprob_carve_bytes(self) -> int:
+        """Prefill graphs share the pool that input-logprob chunks borrow: carve
+        one chunk plus headroom for the captures' long-lived blocks, so those
+        requests borrow instead of allocating beyond the memory budget
+        (post-capture KV sizing absorbs the carve). 0 when borrowing is off."""
+        model_config = getattr(self._model_runner, "model_config", None)
+        if model_config is None:
+            return 0
+        from sglang.srt.layers.logprob_processor import input_logprob_borrow_bytes
+
+        borrow = input_logprob_borrow_bytes(model_config.vocab_size)
+        return borrow + (1 << 30) if borrow else 0
 
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
@@ -134,6 +147,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             )
             if capacity_rows is None:
                 capacity_rows = size
+            # The buffer lives as long as the graphs. Return the warmups' cached
+            # blocks first so it gets segments of its own instead of a piece of
+            # a larger cached block, whose remainder it would pin for good.
+            empty_cache = getattr(self._device_module, "empty_cache", None)
+            if empty_cache is not None:
+                self._device_module.synchronize()
+                empty_cache()
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )

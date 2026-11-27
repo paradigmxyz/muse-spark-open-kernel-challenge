@@ -125,10 +125,14 @@ def get_or_create_global_graph_capture_stream() -> Any:
 
 
 class GraphPoolPrecarve:
-    """Pre-carve the memory pool to reduce fragmentation."""
+    """Pre-carve the memory pool to reduce fragmentation.
 
-    def __init__(self) -> None:
+    ``min_nbytes`` is a floor on the carved span, for a borrower that needs
+    one contiguous free run of that size after capture (input logprobs)."""
+
+    def __init__(self, min_nbytes: int = 0) -> None:
         self.nbytes = 0
+        self.min_nbytes = min_nbytes
         self.minted = False
 
     @contextmanager
@@ -154,11 +158,14 @@ class GraphPoolPrecarve:
         if self.minted:
             return
         self.minted = True
-        if self.nbytes <= 0:
+        if not envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.get():
             return
-        span = torch.empty(self.nbytes, dtype=torch.uint8, device="cuda")
+        nbytes = max(self.nbytes, self.min_nbytes)
+        if nbytes <= 0:
+            return
+        span = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
         del span
-        logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
+        logger.info("Graph pool pre-carved: %.2f GB", nbytes / 2**30)
 
 
 def graph_pool_borrow_enabled() -> bool:

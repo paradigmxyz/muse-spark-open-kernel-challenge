@@ -439,6 +439,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # A sequence-parallel target projects its own token shard of the context
+        # features before gathering them; the drafter then only normalizes.
+        target_model = target_worker.model_runner.model
+        projection = getattr(self.draft_model, "shardable_context_projection", None)
+        if projection is not None and hasattr(target_model, "set_dflash_context_projection"):
+            shardable = projection()
+            if shardable is not None:
+                target_model.set_dflash_context_projection(*shardable)
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu

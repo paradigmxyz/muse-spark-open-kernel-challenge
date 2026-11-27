@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -24,6 +25,10 @@ if TYPE_CHECKING:
     )
 
 _VEC = 8
+# Without clusters (Hopper), one CTA per row: it beats a separate gather and
+# norm at up to 8 and from 128 rows, but not in between.
+_MAX_ROWS_WITHOUT_CLUSTERS = 8
+_MIN_ROWS_WITHOUT_CLUSTERS = 128
 
 
 @cache_once
@@ -79,7 +84,9 @@ def all_gather_norm_residual_supported(
     ):
         return False
     if not _supports_clusters():
-        return False
+        return comm.config.num_push_blocks >= 2 and not (
+            _MAX_ROWS_WITHOUT_CLUSTERS < num_tokens < _MIN_ROWS_WITHOUT_CLUSTERS
+        )
     try:
         cluster_size, _, _ = norm_residual_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
@@ -106,7 +113,11 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = (
+        norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+        if _supports_clusters()
+        else (1, *_launch_config(hidden_size, num_tokens))
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )
