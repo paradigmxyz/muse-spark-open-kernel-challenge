@@ -399,3 +399,112 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _prompt_lookup_match_kernel(
+    hist_ptr,
+    hist_stride,
+    pool_idx_ptr,
+    pos_ptr,
+    tokens_ptr,
+    tokens_stride,
+    best_ptr,
+    MIN_MATCH: tl.constexpr,
+    PREFERRED_MATCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0)
+    s = tl.load(pos_ptr + b).to(tl.int64)
+    e = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    row = hist_ptr + tl.load(pool_idx_ptr + b).to(tl.int64) * hist_stride
+    hit = (e >= MIN_MATCH - 1) & (e < s)
+    bonus = tl.load(tokens_ptr + b * tokens_stride)
+    hit &= tl.load(row + e, mask=hit, other=-1) == bonus
+    for k in range(1, MIN_MATCH):
+        q = tl.load(row + s - k, mask=s >= k, other=-2)
+        hit &= tl.load(row + e - k, mask=hit, other=-1) == q
+    last = tl.max(tl.where(hit, e, -1), axis=0)
+    if last >= 0:
+        tl.atomic_max(best_ptr + 2 * b + 1, last)
+    hit &= e >= PREFERRED_MATCH - 1
+    for k in range(MIN_MATCH, PREFERRED_MATCH):
+        q = tl.load(row + s - k, mask=s >= k, other=-2)
+        hit &= tl.load(row + e - k, mask=hit, other=-1) == q
+    last = tl.max(tl.where(hit, e, -1), axis=0)
+    if last >= 0:
+        tl.atomic_max(best_ptr + 2 * b, last)
+
+
+@triton.jit
+def _prompt_lookup_apply_kernel(
+    hist_ptr,
+    hist_stride,
+    pool_idx_ptr,
+    pos_ptr,
+    best_ptr,
+    tokens_ptr,
+    tokens_stride,
+    block_size,
+    BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0)
+    s = tl.load(pos_ptr + b).to(tl.int64)
+    row = hist_ptr + tl.load(pool_idx_ptr + b).to(tl.int64) * hist_stride
+    tok_row = tokens_ptr + b * tokens_stride
+    cols = tl.arange(0, BLOCK)
+    in_block = cols < block_size
+    tokens = tl.load(tok_row + cols, mask=in_block, other=0)
+    e = tl.load(best_ptr + 2 * b).to(tl.int64)
+    e = tl.where(e >= 0, e, tl.load(best_ptr + 2 * b + 1).to(tl.int64))
+    src = e + 1 + (cols - 1) % tl.maximum(s - e, 1)
+    use = (e >= 0) & (cols >= 1) & in_block
+    looked = tl.load(row + src, mask=use & (src < s), other=0)
+    looked = tl.where(src == s, tl.load(tok_row), looked)
+    tokens = tl.where(use, looked, tokens)
+    tl.store(tok_row + cols, tokens, mask=in_block)
+    tl.store(row + s + cols, tokens.to(tl.int32), mask=in_block)
+
+
+def prompt_lookup_replace_drafts(
+    hist: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    positions: torch.Tensor,
+    tokens: torch.Tensor,
+    best: torch.Tensor,
+    min_match: int,
+    preferred_match: int,
+) -> None:
+    """Where the last ``min_match`` tokens (``hist`` row before ``positions``, then the
+    bonus ``tokens[:, 0]``) occurred earlier, ``tokens[:, 1:]`` takes what followed the
+    most recent occurrence, or the most recent one matching ``preferred_match`` tokens
+    if there is one. ``best`` is [bs, 2] scratch. The block is then recorded in
+    ``hist`` at ``positions``."""
+    bs, block_size = tokens.shape
+    best.fill_(-1)
+    match_block = 1024
+    _prompt_lookup_match_kernel[(bs, triton.cdiv(hist.shape[1], match_block))](
+        hist,
+        hist.stride(0),
+        req_pool_indices,
+        positions,
+        tokens,
+        tokens.stride(0),
+        best,
+        MIN_MATCH=min_match,
+        PREFERRED_MATCH=preferred_match,
+        BLOCK=match_block,
+        num_warps=4,
+    )
+    _prompt_lookup_apply_kernel[(bs,)](
+        hist,
+        hist.stride(0),
+        req_pool_indices,
+        positions,
+        best,
+        tokens,
+        tokens.stride(0),
+        block_size,
+        BLOCK=triton.next_power_of_2(block_size),
+        num_warps=1,
+    )

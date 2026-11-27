@@ -60,8 +60,12 @@ class EPLBManager:
             "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
         )
 
-        if not get_global_expert_distribution_recorder().recording:
-            get_global_expert_distribution_recorder().start_record()
+        self._recorder_started = False
+        self._model_load_ema = None
+        self._need_solver = None
+        self._need_applied = False
+        self._forwards = 0
+        self._decode_ema = None
 
         logger.info(
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
@@ -70,6 +74,13 @@ class EPLBManager:
         self._main_generator = self._entrypoint()
 
     def on_forward_pass_end(self):
+        self._forwards += 1
+        if not self._recorder_started:
+            self._recorder_started = True
+            model = self._get_model()
+            if getattr(model, "get_expert_load_for_eplb", None) is None:
+                if not get_global_expert_distribution_recorder().recording:
+                    get_global_expert_distribution_recorder().start_record()
         next(self._main_generator)
 
     def reset_generator(self):
@@ -112,6 +123,12 @@ class EPLBManager:
         ):
             return
 
+        model = self._get_model()
+        model_disabled_reason = getattr(model, "eplb_disabled_reason", None)
+        if model_disabled_reason is not None:
+            self.disable_rebalance(model_disabled_reason)
+            return
+
         logger.info("[EPLBManager] rebalance start")
 
         enable_timing = self._rebalance_layers_per_chunk is None
@@ -119,6 +136,16 @@ class EPLBManager:
         if enable_timing:
             torch.get_device_module().synchronize()
             time_start = time.time()
+
+        if getattr(model, "get_expert_load_for_eplb", None) is not None:
+            snapshot = getattr(model, "snapshot_expert_load_for_eplb", None)
+            if snapshot is not None:
+                snapshot()
+                yield
+            logical_count = self._model_expert_load(model)
+            if logical_count is not None:
+                yield from self._rebalance_in_place(model, logical_count)
+            return
 
         dump_record_output = get_global_expert_distribution_recorder().dump_record(
             output_mode="object"
@@ -183,6 +210,119 @@ class EPLBManager:
             time_end = time.time()
             msg += f" time={time_end - time_start:.3f}s"
         logger.info(msg)
+
+    _MIN_ROUTES_PER_EXPERT = 64
+    _LOAD_DECAY = 0.5
+
+    def _model_expert_load(self, model):
+        """The model's load counts (rank 0's, blended with earlier windows); None if the window is too thin."""
+        group = get_parallel().moe_ep_group
+        window = model.get_expert_load_for_eplb().to(torch.float64).cpu()
+        dist.broadcast(window, src=group.ranks[0], group=group.cpu_group)
+        replicated = getattr(model, "eplb_replicated_load", None)
+        if replicated is not None:
+            fwd, self._forwards = float(self._forwards), 0
+            rep = replicated.to(torch.float64)
+            if self._decode_ema is not None:
+                rep, fwd = self._decode_ema[0] * self._LOAD_DECAY + rep, self._decode_ema[1] * self._LOAD_DECAY + fwd
+            self._decode_ema = (rep, fwd)
+        if self._model_load_ema is None:
+            load = window
+        else:
+            load = self._model_load_ema * self._LOAD_DECAY + window
+        self._model_load_ema = load
+        num_layers, num_logical = load.shape
+        routes_per_layer = float(load.sum()) / num_layers
+        if routes_per_layer < self._MIN_ROUTES_PER_EXPERT * num_logical:
+            logger.info(
+                "[EPLBManager] Skipped ep rebalancing: %.0f routes per layer in the "
+                "window, need %d",
+                routes_per_layer,
+                self._MIN_ROUTES_PER_EXPERT * num_logical,
+            )
+            return None
+        return load.unsqueeze(0)
+
+    def _rebalance_in_place(self, model, logical_count):
+        """No redundant experts: one chunk of layers per forward pass, solved, agreed on and moved in its own hook."""
+        updater = self._get_expert_location_updater()
+        updater._pending = []
+        chunks = self._compute_update_layer_ids_chunks()
+        target = self._need_aware_target(model)
+        moved = 0
+        for chunk_layer_ids in chunks:
+            if len(chunks) > 1:
+                yield
+            rows = self._solve_chunk(logical_count, chunk_layer_ids, target)
+            moved += updater.update_in_place(model, self._model_config, chunk_layer_ids, rows)
+        updater.verify_in_place(model, self._model_config)
+        self._log_rebalance_layout_after_update(update_layer_ids=sorted({i for c in chunks for i in c}))
+        logger.info("[EPLBManager] rebalance moved %d layers", moved)
+
+    def _need_aware_target(self, model):
+        """need_aware, rank 0: the latest background solution as full rows, or None; never waits."""
+        sample = getattr(model, "eplb_route_sample", None)
+        if sample is None:
+            return None
+        from sglang.srt.eplb.eplb_algorithms.need_aware import NeedAwareSolver
+
+        moe_args = get_exec().moe
+        if self._need_solver is None:
+            self._need_solver = NeedAwareSolver(decode_weight=moe_args.eplb_decode_weight)
+        solved = self._need_solver.poll()
+        target = None
+        current = get_global_expert_location_metadata().physical_to_logical_map_cpu
+        if solved is not None:
+            target = current.clone()
+            target[sample.layer_ids] = torch.from_numpy(solved).to(target.dtype)
+            logger.info("[EPLBManager] need_aware placement: %d swaps", int((target != current).sum()) // 2)
+        if not self._need_solver.busy:
+            ids = sample.take()
+            if ids is None:
+                if sample.event is None:
+                    sample.snapshot()
+            elif ids.shape[1] >= sample.MIN_ROWS:
+                touch = None
+                if moe_args.eplb_decode_weight > 0 and self._decode_ema is not None:
+                    rep, fwd = self._decode_ema
+                    touch = (1 - torch.exp(-rep[sample.layer_ids] / max(fwd, 1.0))).numpy()
+                self._need_solver.start(ids, current[sample.layer_ids].numpy(), touch)
+        return target
+
+    def _solve_chunk(self, logical_count, layer_ids, target=None):
+        """The chunk's new physical-to-logical rows, solved on CPU; rank 0's result on every rank."""
+        from sglang.srt.eplb import eplb_algorithms
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        current = get_global_expert_location_metadata()
+        index = torch.tensor(layer_ids, dtype=torch.long)
+        previous = current.physical_to_logical_map_cpu[index]
+        num_groups = ModelConfigForExpertLocation.from_model_config(
+            self._model_config
+        ).num_groups
+        num_nodes = get_parallel().nnodes
+        rows, _, _ = eplb_algorithms.rebalance_experts(
+            tokens_per_expert=logical_count.cpu().index_select(-2, index),
+            num_physical_experts=current.num_physical_experts,
+            num_local_physical_experts=current.num_local_physical_experts,
+            num_groups=num_groups,
+            num_nodes=num_nodes,
+            algorithm=eplb_algorithms.compute_algorithm(
+                raw_algorithm=get_exec().moe.eplb_algorithm,
+                num_groups=num_groups,
+                num_nodes=num_nodes,
+            ),
+            previous_physical_to_logical_map=previous,
+        )
+        rows = rows.cpu()
+        if target is not None:
+            rows = target[index].to(rows.dtype)
+            self._need_applied = True
+        elif self._need_applied:
+            rows = previous.to(rows.dtype)
+        group = get_parallel().moe_ep_group
+        dist.broadcast(rows, src=group.ranks[0], group=group.cpu_group)
+        return rows
 
     def _compute_expert_location_metadata(
         self, logical_count, *, broadcast_over_world: bool

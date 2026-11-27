@@ -552,5 +552,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "prefill_delayer_finish_window_ms",
+    "prefill_delayer_finish_max_hold_ms",
 )
 # fmt: on

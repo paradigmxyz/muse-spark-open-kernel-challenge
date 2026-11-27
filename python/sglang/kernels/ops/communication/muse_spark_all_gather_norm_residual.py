@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -12,7 +13,9 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import FUSED_MAX_TOKENS
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -23,12 +26,17 @@ if TYPE_CHECKING:
         CustomAllReduceV2,
     )
 
+logger = logging.getLogger(__name__)
+
 _VEC = 8
 
 
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+
+
+_hopper_ready: set = set()
 
 
 @cache_once
@@ -79,7 +87,11 @@ def all_gather_norm_residual_supported(
     ):
         return False
     if not _supports_clusters():
-        return False
+        return (
+            id(comm) in _hopper_ready
+            and num_tokens <= FUSED_MAX_TOKENS
+            and comm.config.num_push_blocks >= 2
+        )
     try:
         cluster_size, _, _ = norm_residual_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
@@ -106,7 +118,11 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = (
+        norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+        if _supports_clusters()
+        else (1, *_launch_config(hidden_size, num_tokens))
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )
@@ -134,3 +150,35 @@ def all_gather_norm_residual(
         pre_eps,
     )
     return output, new_stream
+
+
+def prepare_hopper_fusion(comm, boundary) -> None:
+    """Hopper: build the C = 1 path's kernels at load (not inside CUDA-graph capture) and enable it."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    if (
+        not isinstance(comm, CustomAllReduceV2)
+        or comm.disabled
+        or not comm.has_multicast
+        or torch.cuda.get_device_capability(comm.device) != (9, 0)
+    ):
+        return
+    hidden = boundary._hidden_size
+    kwargs = boundary.jit_kernel_kwargs()
+    for m in (1, FUSED_MAX_TOKENS):
+        _jit_module(
+            hidden,
+            comm.world_size,
+            (1, *_launch_config(hidden, m)),
+            kwargs["post_norm_is_input_scale"],
+            kwargs["post_weight"] is not None,
+            kwargs["alpha"] is not None,
+        )
+    _hopper_ready.add(id(comm))
+    if comm.rank == 0:
+        logger.info(
+            "Muse Spark: Hopper unpooler gather + FFN-boundary fusion on up to %d tokens",
+            FUSED_MAX_TOKENS,
+        )

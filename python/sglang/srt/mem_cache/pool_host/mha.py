@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    write_back_staging_pages,
     HostKVCache,
     host_memory_budget_bytes,
 )
@@ -111,7 +112,7 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    token_capacity = min(page_capacity, write_back_staging_pages(page_size)) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +373,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(self.page_num, write_back_staging_pages(self.page_size))
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

@@ -104,6 +104,10 @@ class GenerationBatchResult:
 
     cap_lens: Optional[torch.Tensor] = None
 
+    spec_long_lookup: Optional[torch.Tensor] = None
+
+    rider: Optional[tuple] = None
+
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
@@ -208,6 +212,9 @@ class GenerationBatchResult:
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)
+
+        if self.spec_long_lookup is not None:
+            self.spec_long_lookup = _async_d2h(self.spec_long_lookup)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so

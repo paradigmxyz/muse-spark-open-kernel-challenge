@@ -180,6 +180,7 @@ def init_parallel_runtime(
         device == "cuda"
         and backend == "nccl"
         and get_exec().moe.enable_eplb
+        and envs.SGLANG_EPLB_PREWARM_DEFAULT_GROUP_P2P.get()
         and get_exec().moe.elastic_ep_backend is None
         and parallel.nnodes == 1
         and parallel.pp_size == 1

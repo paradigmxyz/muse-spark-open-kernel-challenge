@@ -490,6 +490,7 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self.predict_index: Optional[torch.Tensor] = None
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -719,7 +720,9 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = self.predict_index
+            if last_index is None:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1011,9 +1014,9 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify()
+                or self.predict_index is not None
             ):
                 return logits
             return self._gather_softcap_fused(

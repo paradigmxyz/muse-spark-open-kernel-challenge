@@ -12,10 +12,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication import muse_spark_all_gather as gather
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -30,6 +32,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.quantization.unquant import _small_m_linear
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -533,6 +536,11 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
     return out.flatten(-2)
 
 
+def _draft_linear(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    y = _small_m_linear(x.reshape(-1, x.shape[-1]), linear.weight, linear.bias)
+    return linear(x) if y is None else y.view(*x.shape[:-1], y.shape[-1])
+
+
 class DFlashGroupedConv(nn.Module):
     """Grouped dynamic depthwise K-tap convolution across one DFlash block.
 
@@ -579,7 +587,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _draft_linear(self.kernel_projection, hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -839,10 +847,76 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        comm = self._fc_gather_comm(target_hidden)
+        if comm is not None:
+            out = target_hidden.new_empty(len(target_hidden), self.fc.out_features)
+            projected = gather.all_gather(
+                comm, self._fc_columns(comm, target_hidden), out
+            )
+        elif self._use_row_split_fc(target_hidden):
+            projected = self._row_split_fc(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _fc_gather_comm(self, x: torch.Tensor):
+        comm = None if self.quantizable else get_tp_group().ca_comm
+        if (
+            gather.gemm_ag_supported(comm, x[:1], self.fc.weight)
+            and 2 * len(x) * self.fc.out_features <= comm.max_push_size
+        ):
+            return comm
+
+    def _fc_columns(self, comm, x: torch.Tensor) -> torch.Tensor:
+        weight = self.fc.weight.tensor_split(comm.world_size)[comm.rank]
+        return torch.mm(x, weight.t(), out_dtype=torch.float32).to(x.dtype)
+
+    FC_ROW_SPLIT_MIN_TOKENS = 1024
+
+    def _use_row_split_fc(self, target_hidden: torch.Tensor) -> bool:
+        if self.quantizable or not target_hidden.is_cuda:
+            return False
+        if int(target_hidden.shape[0]) < self.FC_ROW_SPLIT_MIN_TOKENS:
+            return False
+        return get_tp_group().world_size > 1
+
+    def fc_reads_own_rows(self, num_tokens: int) -> bool:
+        if self.quantizable:
+            return False
+        x = self.fc.weight[:1].expand(num_tokens, -1)
+        return self._fc_gather_comm(x) is None and self._use_row_split_fc(x)
+
+    def preload_fc_gemms(self, max_tokens: int) -> None:
+        if self.quantizable or not self.fc.weight.is_cuda:
+            return
+        weight = self.fc.weight
+        world = get_tp_group().world_size
+        small = min(max_tokens, self.FC_ROW_SPLIT_MIN_TOKENS - 1)
+        rows = -(-max_tokens // world) if world > 1 else 0
+        x = weight.new_zeros(max(small, rows), weight.shape[1])
+        for m in range(1, small + 1):
+            comm = self._fc_gather_comm(x[:m])
+            self.fc(x[:m]) if comm is None else self._fc_columns(comm, x[:m])
+        for r in range(1, rows + 1):
+            torch.mm(x[:r], weight.t(), out_dtype=torch.float32)
+
+    def _row_split_fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        tp_group = get_tp_group()
+        world, rank = tp_group.world_size, tp_group.rank_in_group
+        m = int(target_hidden.shape[0])
+        rows = -(-m // world)
+        weight = self.fc.weight
+        mine = target_hidden[min(m, rank * rows) : min(m, (rank + 1) * rows)]
+        local = torch.mm(mine, weight.t(), out_dtype=torch.float32).to(
+            target_hidden.dtype
+        )
+        if local.shape[0] != rows:
+            local = F.pad(local, (0, 0, 0, rows - local.shape[0]))
+        out = local.new_empty(rows * world, weight.shape[0])
+        tp_group.all_gather_into_tensor(out, local)
+        return out[:m]
 
     @torch.no_grad()
     def forward(
@@ -1185,7 +1259,7 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        hidden = _draft_linear(self.hidden_projection, hidden_states)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)

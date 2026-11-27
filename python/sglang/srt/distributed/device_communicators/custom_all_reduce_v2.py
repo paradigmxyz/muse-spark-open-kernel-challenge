@@ -25,6 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
+import math
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -320,7 +321,9 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_staging = None
         if self.pull_enabled:
+            self._pull_staging = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -452,6 +455,26 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staging_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """The pull workspace as an input of ``shape`` when that size stages through
+        it (else None): writing it skips the copy in. Valid until the next all-reduce."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        if (
+            self.disabled
+            or self._pull_staging is None
+            or self.override_algo is not None
+            or nbytes == 0
+            or nbytes % 16
+            or nbytes > self._pull_staging.numel()
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.algo.is_push() or config.use_graph:
+            return None
+        return self._pull_staging[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

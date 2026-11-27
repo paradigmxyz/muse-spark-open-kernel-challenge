@@ -94,13 +94,21 @@ class PrefillDelayer:
             self._max_delay_ms = 5000.0
         self._queue_trigger_enabled = self._queue_min_ratio is not None
         self._prefill_max_requests = get_schedule().prefill_max_requests
+        finish_window_ms = get_schedule().prefill_delayer_finish_window_ms
+        self._finish_window_s = (finish_window_ms or 0.0) / 1000.0
+        self._finish_max_hold_s = (
+            get_schedule().prefill_delayer_finish_max_hold_ms / 1000.0
+        )
+        self._unanswered_finishes = deque()
         logger.info(
             f"PrefillDelayer initialized with "
             f"max_delay_passes={self._max_delay_passes} "
             f"token_usage_low_watermark={self._token_usage_low_watermark} "
             f"queue_min_ratio={self._queue_min_ratio} "
             f"max_delay_ms={self._max_delay_ms} "
-            f"queue_trigger_enabled={self._queue_trigger_enabled}"
+            f"queue_trigger_enabled={self._queue_trigger_enabled} "
+            f"finish_window_ms={finish_window_ms} "
+            f"finish_max_hold_ms={self._finish_max_hold_s * 1000.0}"
         )
         parallel = get_parallel()
         self.num_dp_ranks = parallel.num_dp_ranks
@@ -127,7 +135,7 @@ class PrefillDelayer:
         # waiting_queue_len, queue_timeout_expired. The gather spans the TP
         # group, whose ranks are laid out DP-major over attn_cp_size * attn_tp_size.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 7),
             dtype=torch.int64,
             device=self._gather_device,
         )
@@ -136,9 +144,34 @@ class PrefillDelayer:
 
         self._curr_state: Optional[_State] = None
         self.skip_first_delayer = True
+        self._skip_gather_without_candidates = not self.attn_dp_enabled
 
         assert not get_schedule().disable_overlap_schedule, (
             "To use PrefillDelayer, disable_overlap_schedule must be False."
+        )
+
+    def note_request_finished(self) -> None:
+        """A running request finished: its client may send a follow-up soon."""
+        if self._finish_window_s > 0:
+            self._unanswered_finishes.append(time.perf_counter())
+
+    def note_request_arrived(self) -> None:
+        """A new request reached the waiting queue; it answers the oldest finish."""
+        if self._unanswered_finishes:
+            self._unanswered_finishes.popleft()
+
+    def _expecting_arrival(self, prev_state: Optional[_State]) -> bool:
+        """Whether a recent finish's follow-up is still expected within the finish-aware cap."""
+        if self._finish_window_s <= 0:
+            return False
+        now = time.perf_counter()
+        pending = self._unanswered_finishes
+        while pending and now - pending[0] > self._finish_window_s:
+            pending.popleft()
+        if not pending:
+            return False
+        return (
+            prev_state is None or now - prev_state.start_time < self._finish_max_hold_s
         )
 
     def _negotiate_should_allow_prefill(
@@ -161,6 +194,22 @@ class PrefillDelayer:
         )
         self._curr_state = out.next_state
         return out
+
+    def _negotiate_without_candidates(self) -> _NegotiateOutput:
+        """The outcome of a pass in which no rank has a prefill candidate, decided locally."""
+        prev_state, self._curr_state = self._curr_state, None
+        return _NegotiateOutput(
+            next_state=None,
+            input_estimation="none",
+            output_allow=True,
+            output_reason="",
+            num_prefillable=0,
+            num_token_watermark_force_allow=0,
+            wait_forward_passes=prev_state.delayed_count if prev_state else 0,
+            wait_seconds=(
+                (time.perf_counter() - prev_state.start_time) if prev_state else 0.0
+            ),
+        )
 
     # (Almost) pure function, do not modify self state
     def _negotiate_should_allow_prefill_pure(
@@ -193,6 +242,7 @@ class PrefillDelayer:
                 and (time.perf_counter() - prev_state.start_time) * 1000.0
                 >= self._max_delay_ms
             ),
+            expecting_arrival=self._expecting_arrival(prev_state),
         )
         global_prefillable = tp0_info[:, 0]
         global_token_watermark_force_allow = tp0_info[:, 1]
@@ -247,6 +297,11 @@ class PrefillDelayer:
             global_running_batch_max = int(global_running_batch.max().item())
             global_max_prefill_bs_max = int(global_max_prefill_bs.max().item())
             global_waiting_queue_max = int(global_waiting_queue_len.max().item())
+            queue_capacity = (
+                self._prefill_max_requests
+                if self._prefill_max_requests is not None
+                else global_max_prefill_bs_max
+            )
 
             # Queue-based trigger: delay prefill until the waiting queue
             # reaches queue_min = min(running_req * ratio, max_prefill_bs),
@@ -255,11 +310,6 @@ class PrefillDelayer:
             # and fragment prefill into many tiny batches.
             queue_condition = False
             if self._queue_trigger_enabled and global_running_batch_max > 0:
-                queue_capacity = (
-                    self._prefill_max_requests
-                    if self._prefill_max_requests is not None
-                    else global_max_prefill_bs_max
-                )
                 queue_min_effective = min(
                     int(global_running_batch_max * self._queue_min_ratio),
                     queue_capacity,
@@ -276,7 +326,13 @@ class PrefillDelayer:
                 < global_max_prefill_bs_max
             )
 
-            if slot_condition or queue_condition:
+            finish_condition = (
+                global_running_batch_max > 0
+                and tp0_info[:, 6].max().item() > 0
+                and global_waiting_queue_max < queue_capacity
+            )
+
+            if slot_condition or queue_condition or finish_condition:
                 # When the "max_decode_bs - running_bs < max_prefill_bs" condition is met,
                 # the first merge_batch causes the decoding to fail to reach the maximum batch size.
                 if self.skip_first_delayer:
@@ -359,6 +415,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
+        expecting_arrival: bool = False,
     ):
         local_info = torch.tensor(
             [
@@ -368,6 +425,7 @@ class PrefillDelayer:
                 max_prefill_bs,
                 waiting_queue_len,
                 int(queue_timeout_expired),
+                int(expecting_arrival),
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -394,7 +452,10 @@ class PrefillDelayerSinglePassExecutor:
 
     def finalize(self, *, actual_prefill_bs: int) -> int:
         if not self._called:
-            self.negotiate_should_allow_prefill(local_prefillable=False)
+            if self._prefill_delayer._skip_gather_without_candidates:
+                self._result = self._prefill_delayer._negotiate_without_candidates()
+            else:
+                self.negotiate_should_allow_prefill(local_prefillable=False)
 
         _record_single_pass_result(
             actual_execution=actual_prefill_bs > 0,

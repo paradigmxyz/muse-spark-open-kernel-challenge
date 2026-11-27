@@ -1319,6 +1319,8 @@ class ModelRunner:
             )
         self.loader = loaded.loader
         self.model = loaded.model
+        if not self.is_draft_worker and hasattr(self.model, "setup_eplb"):
+            self.model.setup_eplb()
         current_platform.post_load_model(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:

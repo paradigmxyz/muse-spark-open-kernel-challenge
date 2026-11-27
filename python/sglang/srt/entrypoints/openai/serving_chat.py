@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
 import time
@@ -19,7 +20,7 @@ from typing import (
     Optional,
 )
 
-from sglang.srt.runtime_context import get_model, get_serving
+from sglang.srt.runtime_context import get_model, get_schedule, get_serving
 
 
 class ThinkingMode(str, Enum):
@@ -54,7 +55,8 @@ from sglang.srt.entrypoints.openai import (
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
-    parallel_prompt_encode,
+    encode_rendered_prompt,
+    set_segment_cache_capacity,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -468,9 +470,13 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        self._chat_template_cache: OrderedDict[
+            bytes, tuple[tuple[int, ...], Optional[str]]
+        ] = OrderedDict()
+        max_running = get_schedule().max_running_requests
+        context_length = get_model().context_length
+        if max_running and context_length:
+            set_segment_cache_capacity(max_running * context_length)
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1244,7 +1250,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
-            return "text", processed_messages.prompt
+            return "text", processed_messages.get_prompt()
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
@@ -2017,7 +2023,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
-        decoded_prompt = None
+        prompt_loader = None
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -2195,7 +2201,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 else {}
             )
             try:
-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                prompt_ids, prompt_loader = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
@@ -2212,7 +2218,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                    prompt_ids, prompt_loader = self._render_and_encode_chat_template(
                         openai_compatible_messages,
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
@@ -2232,13 +2238,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
                 # The cached decode corresponds to prompt_ids before the prefix.
-                decoded_prompt = None
+                prompt_loader = None
 
-            if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+            if is_multimodal and prompt_loader is None:
+                prompt_loader = functools.partial(
+                    self.tokenizer_manager.tokenizer.decode, prompt_ids
                 )
 
         stop = request.stop
@@ -2254,6 +2258,7 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+            prompt_loader=prompt_loader,
         )
 
     def _render_and_encode_chat_template(
@@ -2265,7 +2270,8 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> tuple[List[int], Optional[Callable[[], str]]]:
+        """Render and encode the prompt; with `use_cache`, also return a lazy loader for its text."""
         cache_key = None
         if use_cache:
             try:
@@ -2291,8 +2297,7 @@ class OpenAIServingChat(OpenAIServingBase):
             cached = self._chat_template_cache.get(cache_key)
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
-                prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                return list(cached[0]), self._prompt_text_loader(cache_key, cached[0])
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2328,21 +2333,33 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
+                prompt_ids = encode_rendered_prompt(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
+        prompt_loader = None
 
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            cached_ids = tuple(prompt_ids)
+            self._chat_template_cache[cache_key] = (cached_ids, None)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
+            prompt_loader = self._prompt_text_loader(cache_key, cached_ids)
 
-        return prompt_ids, decoded_prompt
+        return prompt_ids, prompt_loader
+
+    def _prompt_text_loader(
+        self, cache_key: bytes, prompt_ids: tuple[int, ...]
+    ) -> Callable[[], str]:
+        def load() -> str:
+            cached = self._chat_template_cache.get(cache_key)
+            if cached is not None and cached[1] is not None:
+                return cached[1]
+            text = self.tokenizer_manager.tokenizer.decode(list(prompt_ids))
+            if cached is not None:
+                self._chat_template_cache[cache_key] = (cached[0], text)
+            return text
+
+        return load
 
     def _apply_conversation_template(
         self,

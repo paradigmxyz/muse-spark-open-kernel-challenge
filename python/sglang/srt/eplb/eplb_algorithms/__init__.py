@@ -13,6 +13,8 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
+    incremental = auto()
+    need_aware = auto()
     # TODO may have more algorithm later
 
 
@@ -23,7 +25,25 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    previous_physical_to_logical_map: Optional[torch.Tensor] = None,
 ):
+    if algorithm in (EplbAlgorithm.incremental, EplbAlgorithm.need_aware):
+        from sglang.srt.eplb.expert_permutation import rebalance_incremental
+
+        num_layers, num_logical = tokens_per_expert.shape[-2:]
+        assert num_physical_experts == num_logical, (
+            "--eplb-algorithm incremental does not support --ep-num-redundant-experts"
+        )
+        if previous_physical_to_logical_map is None:
+            previous_physical_to_logical_map = torch.arange(num_logical).repeat(
+                num_layers, 1
+            )
+        return rebalance_incremental(
+            tokens_per_expert,
+            previous_physical_to_logical_map,
+            num_gpus=num_physical_experts // num_local_physical_experts,
+        )
+
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),

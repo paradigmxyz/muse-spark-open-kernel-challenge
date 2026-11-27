@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     )
     from sglang.srt.managers.auxiliary_output import HostAuxiliaryOutput
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.managers.prefill_delayer import PrefillDelayer
     from sglang.srt.managers.scheduler_components.logprob_result_processor import (
         SchedulerLogprobResultProcessor,
     )
@@ -113,6 +114,7 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
+    prefill_delayer: Optional[PrefillDelayer] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -796,6 +798,11 @@ class SchedulerBatchResultProcessor:
             sum(block_accept_lens) if block_accept_lens else 0
         )
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
+        long_lookup = (
+            result.spec_long_lookup.tolist()
+            if result.spec_long_lookup is not None
+            else None
+        )
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
         # Feed the adaptive controller now that accept_lens is on CPU,
@@ -840,6 +847,7 @@ class SchedulerBatchResultProcessor:
                 if cap_lens is not None:
                     req.spec_num_cap_tokens += cap_lens[i]
                     req.update_spec_cap_lens_histogram(cap_lens[i])
+                req.spec_last_long_lookup = bool(long_lookup and long_lookup[i])
 
             predict_tokens.append(accept_tokens)
 
@@ -1443,6 +1451,8 @@ class SchedulerBatchResultProcessor:
                     rid=req.rid,
                     natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN),
                 )
+            if self.prefill_delayer is not None:
+                self.prefill_delayer.note_request_finished()
 
             # delete feature to save memory
             if req.multimodal_inputs is not None and req.session is None:

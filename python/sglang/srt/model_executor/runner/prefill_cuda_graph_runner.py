@@ -1416,7 +1416,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
-        if padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR:
+        if padded_num_tokens > max(
+            num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR,
+            self.capture_num_tokens[0],
+        ):
             return False
         return True
 
@@ -2063,6 +2066,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         static_forward_batch = self.model_runner.prepare_dummy_forward_batch(
             static_forward_batch
+        )
+        static_forward_batch.contains_last_prefill_chunk = (
+            forward_batch.contains_last_prefill_chunk
+            or forward_batch.forward_mode.is_mixed()
         )
         if self._is_full_backend:
             forward_batch.next_token_logits_buffer = (

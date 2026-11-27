@@ -36,6 +36,8 @@ Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHA
 
 import json
 import logging
+from array import array
+from bisect import bisect_right
 import os
 import re
 import threading
@@ -54,8 +56,10 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
+# set_segment_cache_capacity raises the total to what the server can hold live.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+_PREFIX_PROMPTS = 32
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -317,6 +321,46 @@ def _cuts_at(token, added_tokens):
     )
 
 
+class _RenderedPrompt:
+    """A rendered prompt, its ids, and per cut the text offset after it and the id count before it."""
+
+    __slots__ = ("text", "ids", "pos", "cnt")
+
+    def __init__(self, text, ids, pos, cnt):
+        self.text, self.ids, self.pos, self.cnt = text, ids, pos, cnt
+
+
+def _common_prefix(a, b, block=1 << 14):
+    """Length of the longest common prefix of two strings."""
+    n, lo = min(len(a), len(b)), 0
+    while lo < n and a[lo : lo + block] == b[lo : lo + block]:
+        lo += block
+    if lo >= n:
+        return n
+    hi = min(n, lo + block)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _added_token_segments(pattern, text, start=0):
+    """``text[start:]`` cut before and after every added-token match, scanning
+    with the whole text as context."""
+    segments, pos = [], start
+    for m in pattern.finditer(text, start):
+        if m.start() > pos:
+            segments.append(text[pos : m.start()])
+        segments.append(m.group())
+        pos = m.end()
+    if pos < len(text):
+        segments.append(text[pos:])
+    return segments
+
+
 class _SegmentEncoder:
     def __init__(self, plan):
         (
@@ -336,6 +380,7 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.prompts = []
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -347,8 +392,16 @@ class _SegmentEncoder:
         return token_id if cuts else None
 
     def encode(self, segments):
-        layout, run = [], []
+        layout, _ = self._layout(segments)
+        return self._assemble(layout, [])
+
+    def _layout(self, segments, offset=0):
+        """Merge the text between cut tokens into runs. Also returns, per cut,
+        the text offset after it (counting from ``offset``) and the length of
+        the layout up to it."""
+        layout, run, cuts = [], [], []
         for segment in segments:
+            offset += len(segment)
             if len(segment) <= self.max_cut_len:
                 token_id = self.cut_id(segment)
                 if token_id is not None:
@@ -356,30 +409,75 @@ class _SegmentEncoder:
                         layout.append("".join(run))
                         run = []
                     layout.append(token_id)
+                    cuts.append((offset, len(layout)))
                     continue
             if segment:
                 run.append(segment)
         if run:
             layout.append("".join(run))
+        return layout, cuts
 
+    def _assemble(self, layout, ids, cuts=(), counts=None):
+        """Append the ids of ``layout`` to ``ids``; ``counts`` receives the
+        length of ``ids`` at each of ``cuts``."""
         texts = [item for item in layout if isinstance(item, str)]
         known = {}
         with self.lock:
             for text in texts:
-                ids = self.cache.get(text)
-                if ids is not None:
+                cached = self.cache.get(text)
+                if cached is not None:
                     self.cache.move_to_end(text)
-                    known[text] = ids
+                    known[text] = cached
         missing = list(dict.fromkeys(text for text in texts if text not in known))
         if missing:
             known.update(self._encode(missing))
 
-        ids = []
-        for item in layout:
+        c = 0
+        for i, item in enumerate(layout, 1):
             if isinstance(item, str):
                 ids.extend(known[item])
             else:
                 ids.append(item)
+            while c < len(cuts) and cuts[c][1] == i:
+                counts.append(len(ids))
+                c += 1
+        return ids
+
+    def encode_rendered(self, text):
+        """``encode`` of the added-token segments of a prompt rendered in one
+        piece, or None when it has fewer than two. The ids up to the last cut
+        inside the longest prefix shared with one of the last ``_PREFIX_PROMPTS``
+        prompts (the conversation's previous turn) are reused."""
+        with self.lock:
+            prompts = list(self.prompts)
+        base, shared, k = None, 0, 0
+        for prompt in reversed(prompts):
+            n = _common_prefix(prompt.text, text)
+            i = bisect_right(prompt.pos, n) - 1
+            if prompt.pos[i] > (base.pos[k] if base is not None else 0):
+                base, shared, k = prompt, n, i
+        start = base.pos[k] if base is not None else 0
+        segments = _added_token_segments(self.pattern, text, start)
+        if base is None and len(segments) < 2:
+            return None
+        layout, cuts = self._layout(segments, start)
+        if base is not None:
+            ids = list(base.ids[: base.cnt[k]])
+            pos, cnt = list(base.pos[: k + 1]), list(base.cnt[: k + 1])
+        else:
+            ids, pos, cnt = [], [0], [0]
+        self._assemble(layout, ids, cuts, cnt)
+        pos += [offset for offset, _ in cuts]
+        prompt = _RenderedPrompt(text, tuple(ids), tuple(pos), tuple(cnt))
+        with self.lock:
+            if (
+                base is not None
+                and 2 * shared > len(base.text)
+                and base in self.prompts
+            ):
+                self.prompts.remove(base)
+            self.prompts.append(prompt)
+            del self.prompts[:-_PREFIX_PROMPTS]
         return ids
 
     def _encode(self, texts):
@@ -396,8 +494,8 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i", chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count
 
@@ -436,12 +534,48 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         set(encode_kwargs) - {"add_special_tokens"}
     ):
         encoder = _segment_encoder_for(tokenizer)
-    if (
-        encoder is None
-        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
-        or encoder.backend.truncation is not None
-        or encoder.backend.padding is not None
-        or encoder.backend.encode_special_tokens
-    ):
+    if encoder is None or not _encodes_segments(encoder, encode_kwargs):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def _encodes_segments(encoder, encode_kwargs):
+    backend = encoder.backend
+    return not (
+        (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
+        or backend.truncation is not None
+        or backend.padding is not None
+        or backend.encode_special_tokens
+    )
+
+
+def set_segment_cache_capacity(max_tokens):
+    """Let the segment cache keep ``max_tokens`` ids per tokenizer (never less than the default)."""
+    global _SEGMENT_CACHE_MAX_TOKENS
+    _SEGMENT_CACHE_MAX_TOKENS = max(_SEGMENT_CACHE_MAX_TOKENS, int(max_tokens))
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that reuses the segment cache: the text is cut around every added-token
+    match, so a growing conversation re-encodes only its new messages.
+    """
+    encode_kwargs = encode_kwargs or {}
+    if (
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        or not isinstance(text, str)
+        or set(encode_kwargs) - {"add_special_tokens"}
+    ):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    encoder = _segment_encoder_for(tokenizer)
+    if encoder is None or encoder.pattern is None or encoder.npattern is not None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    if _encodes_segments(encoder, encode_kwargs):
+        ids = encoder.encode_rendered(text)
+        if ids is None:
+            return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+        return ids
+    segments = _added_token_segments(encoder.pattern, text)
+    if len(segments) < 2:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)

@@ -131,6 +131,15 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_wgs = (
+            self.use_marlin
+            and num_local_experts == 32
+            and hidden_size == 4096
+            and intermediate_size == 4096
+            and top_k == 8
+            and is_cuda()
+            and capability == (9, 0)
+        )
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -195,6 +204,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+
+    def expert_weight_tensors(self) -> Optional[list[torch.Tensor]]:
+        """Every per-expert tensor the forward reads ([num_local, ...]), for EPLB to
+        move experts in place; None when the weights are not laid out per expert."""
+        if self.use_wgs and hasattr(self, "wgs_w13"):
+            n = self.num_local_experts
+            return [
+                self.wgs_w13.view(n, -1),
+                self.wgs_w2.view(n, -1),
+                self.wgs_w13_global_scale,
+                self.wgs_w2_global_scale,
+            ]
+        return None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -560,6 +582,66 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_wgs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+        scatter: Optional[tuple] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Experts, post-expert norm and the local top-k sum in one kernel (``_forward_marlin``'s result)."""
+        from sglang.kernels.ops.moe.muse_spark_moe_wgs import (
+            POST_NORM_EPS,
+            moe_tile_takes,
+            moe_wgs_forward,
+        )
+
+        if post_expert_norm is None:
+            raise ValueError("WGS MoE needs moe_use_post_expert_norm")
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+            if (
+                not self._post_expert_norm_weight_first
+                or self._post_expert_norm_eps != POST_NORM_EPS
+                or getattr(post_expert_norm, "gain_center", None) != 1.0
+            ):
+                raise ValueError(
+                    "the WGS MoE kernel fuses only the weight-first post-expert "
+                    f"norm with gain centre 1 and eps {POST_NORM_EPS}"
+                )
+            self._wgs_norm_offset = (
+                self._post_expert_norm_weight.float() - 1.0
+            ).to(torch.bfloat16)
+        prenorm = None
+        if pre_expert_norm is not None:
+            pre_weight = self._pre_norm_weight(pre_expert_norm)
+            if (
+                hidden_states.dtype == torch.bfloat16
+                and pre_weight is not None
+                and pre_expert_norm._get_effective_weight().dtype == torch.bfloat16
+                and moe_tile_takes(hidden_states)
+            ):
+                prenorm = (pre_weight, pre_expert_norm.eps)
+            else:
+                hidden_states = pre_expert_norm(hidden_states)
+        return moe_wgs_forward(
+            hidden_states.to(torch.bfloat16),
+            topk_ids,
+            topk_scores,
+            self.wgs_w13,
+            self.wgs_w2,
+            self.wgs_w13_global_scale,
+            self.wgs_w2_global_scale,
+            self._wgs_norm_offset,
+            self.local_expert_offset,
+            prenorm=prenorm,
+            scatter=scatter,
+            out=out,
+        ).to(hidden_states.dtype)
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -644,7 +726,23 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        scatter: Optional[tuple] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``out``: bf16 [M, hidden] storage for the result; only the WGS kernel takes it."""
+        assert scatter is None or self.use_wgs
+        if self.use_wgs:
+            assert ar_workspace is None
+            return self._forward_wgs(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+                scatter=scatter,
+                out=out,
+            )
+        assert out is None
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

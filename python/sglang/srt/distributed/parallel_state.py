@@ -946,6 +946,30 @@ class GroupCoordinator:
         except Exception:
             return None
 
+    def all_reduce_staging_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """``CustomAllReduceV2.staging_buffer`` where ``all_reduce`` would use it."""
+        staging_buffer = getattr(self.ca_comm, "staging_buffer", None)
+        if (
+            self.world_size == 1
+            or staging_buffer is None
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        buffer = staging_buffer(shape, dtype)
+        if (
+            buffer is None
+            or self._can_use_flashinfer_allreduce(buffer)
+            or self._resolve_outplace_all_reduce_method(buffer) != "ca"
+        ):
+            return None
+        return buffer
+
+    def all_reduce_staged(self, buffer: torch.Tensor) -> torch.Tensor:
+        """``all_reduce`` of a buffer from ``all_reduce_staging_buffer``."""
+        return self.ca_comm.custom_all_reduce(buffer)
+
     def _resolve_outplace_all_reduce_method(
         self,
         input_: torch.Tensor,

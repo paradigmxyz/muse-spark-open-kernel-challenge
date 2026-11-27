@@ -726,6 +726,19 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        self.expert_counts: Optional[torch.Tensor] = None
+        self.count_num_valid: Optional[torch.Tensor] = None
+
+    def set_expert_counts(
+        self,
+        expert_counts: Optional[torch.Tensor],
+        count_num_valid: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Count selected experts (pre-mapping ids) into int32 ``expert_counts``
+        for rows below the device scalar ``count_num_valid`` (all if None);
+        only the JIT kernel counts."""
+        self.expert_counts = expert_counts
+        self.count_num_valid = count_num_valid
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -738,6 +751,13 @@ class FusedMuseSparkRouting(BaseFusedOp):
         non-padded count). ``None`` disables masking (all rows treated real).
         """
         self.num_valid_tokens = num_valid_tokens
+
+    def _count_num_valid_i32(self) -> Optional[torch.Tensor]:
+        bound = self.count_num_valid
+        if bound is None or self.expert_counts is None:
+            return None
+        bound = bound.reshape(1)
+        return bound if bound.dtype == torch.int32 else bound.to(torch.int32)
 
     def backend_eligible(
         self,
@@ -753,7 +773,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         ):
             return False
         if backend is not KernelBackend.JIT:
-            return True
+            return self.expert_counts is None
         # 128-bit row loads need num_experts % 4; the rest are static_asserts
         # in routing.cuh that would otherwise fail at compile time.
         return (
@@ -800,6 +820,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            expert_counts=self.expert_counts,
+            count_num_valid=self._count_num_valid_i32(),
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -855,6 +877,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         else:
             topk_scores = topk_scores / score_sum * self.route_scale
 
+        if self.expert_counts is not None:
+            raise NotImplementedError("EPLB expert counts need the JIT routing kernel")
         if self.local_expert_mapping is not None:
             topk_indices = self.local_expert_mapping[topk_indices.long()]
 

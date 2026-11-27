@@ -160,6 +160,8 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
     - ``forward_jit``: the JIT CUDA kernel.
     """
 
+    launch_rows_fn = None
+
     op = "layernorm.muse_spark_norm_residual"
     priority = (KernelBackend.JIT, KernelBackend.TRITON)
     capabilities = {
@@ -446,15 +448,22 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             )
 
         from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            _launch_config,
             fused_norm_residual as _jit_fused_norm_residual,
         )
 
+        rows = self.launch_rows_fn() if self.launch_rows_fn is not None else None
+        launch_config = None
+        if rows is not None and rows != branch.shape[0]:
+            launch_config = _launch_config(branch.shape[1], rows)
         return _jit_fused_norm_residual(
             branch,
             stream,
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            launch_config=launch_config,
+            cluster_size=1 if launch_config is not None else None,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

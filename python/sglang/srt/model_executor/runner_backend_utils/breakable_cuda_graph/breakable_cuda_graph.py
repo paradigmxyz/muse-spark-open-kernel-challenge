@@ -38,6 +38,7 @@ except ImportError:
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
 
 _is_xpu = is_xpu()
@@ -328,16 +329,25 @@ class BreakableCUDAGraph:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
         self._deduped_cuda_graph = deduped_cuda_graph
+        self.tail_start = None
 
     def replay(self) -> None:
+        fb = None if self.tail_start is None else get_forward_batch()
+        stop = None if fb is None or fb.contains_last_prefill_chunk or fb.return_logprob else self.tail_start
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
             for i, seg in enumerate(self._segments):
                 seg.replay()
+                if i == stop:
+                    fb.kv_store_only = True
                 if i < len(self._break_fns):
                     self._break_fns[i]()
+                if i == stop:
+                    return
         finally:
+            if stop is not None:
+                fb.kv_store_only = False
             _current_stream_var.reset(token)
 
     def _append_segment(self, graph, needs_instantiate: bool) -> None:
@@ -454,6 +464,13 @@ class BreakableCUDAGraphCapture:
         self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
         self._current_graph = None
         self._current_graph_needs_instantiate = False
+
+
+def mark_tail() -> None:
+    """Under capture: the next break and what follows feed only the forward's outputs."""
+    capture = _current_capture_var.get()
+    if capture is not None:
+        capture.cuda_graph.tail_start = len(capture.cuda_graph._break_fns)
 
 
 @eager_on_graph
