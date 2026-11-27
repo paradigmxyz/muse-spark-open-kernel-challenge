@@ -288,6 +288,17 @@ class SWAKVPool(BaseSWAKVPool):
                 layer_id_override=layer_id_pool,
             )
 
+    def set_kv_buffer_prefix_valid(self, layer: RadixAttention, loc_2d, commit_lens, cache_k, cache_v, k_scale=None, v_scale=None):
+        # loc_2d holds full-pool ids
+        loc_2d, swa, _ = unwrap_write_loc(loc_2d)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        if is_swa_layer:
+            loc_2d = self.translate_loc_from_full_to_swa(loc_2d.to(torch.int64)) if swa is None else swa
+        pool.set_kv_buffer_prefix_valid(
+            layer, loc_2d, commit_lens, cache_k, cache_v, k_scale, v_scale, layer_id_override=layer_id_pool
+        )
+
     def set_mla_kv_buffer(
         self,
         layer: RadixAttention,

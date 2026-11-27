@@ -435,7 +435,10 @@ class SchedulePolicy:
         if not reserved:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+        # A continuing chunk shorter than the sliding window corrupts later chunks' sliding-window layers.
+        window = self.tree_cache.swa_retain_window if self.tree_cache.supports_swa() else None
+        limit = max((budget - reserved) // page_size * page_size, _ceil_div(window, page_size) * page_size if window else page_size)
+        return limit if limit < budget else None
 
     @staticmethod
     def _sort_by_longest_prefix(
@@ -1443,7 +1446,8 @@ class PrefillAdder:
                 return admission
 
             # A rejected candidate must not report prefillable or queue H2D.
-            if (self.prefill_delayer_single_pass is not None) and (
+            # Once this pass prefills, holding the rest back saves no forward.
+            if self.prefill_delayer_single_pass is not None and not self.can_run_list and (
                 not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                     local_prefillable=True,
                     running_batch=self.running_batch.batch_size(),

@@ -1823,14 +1823,11 @@ def _flash_attn_fwd(
                 )
             compiled_fwd(*call_args)
     if is_split_kv:
-        _flash_attn_fwd_combine(
-            out_partial,
-            lse_partial.transpose(-1, -2),
-            out,
-            lse.transpose(-1, -2) if lse is not None else None,
-            cu_seqlens_q,
-            seqused_q,
-        )
+        args = [out_partial, lse_partial.transpose(-1, -2), out, lse.transpose(-1, -2) if lse is not None else None, cu_seqlens_q]
+        if cu_seqlens_q is not None and seqused_q is None and qv is None and arch_forward_host is None and total_q == batch_size * max_seqlen_q:
+            # Equal-length requests: the batched grid has only each request's row blocks (varlen spans all of total_q); each row is still merged once, per row.
+            args = [t if t is None else t.unflatten(d, (batch_size, max_seqlen_q)) for t, d in zip(args[:4], (1, 1, 0, 0))] + [None]
+        _flash_attn_fwd_combine(*args, seqused_q)
     if (
         not fake_mode
         and not torch.cuda.is_current_stream_capturing()

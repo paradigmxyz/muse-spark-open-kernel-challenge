@@ -1786,8 +1786,10 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                # FA4 reads q by its strides (no packing copy)
+                strided = self.fa_impl_ver == 4 and q.dim() == 2 and q.stride(-1) == 1 and q.shape[-1] == layer.tp_q_head_num * layer.head_dim
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=(q if strided else q.contiguous()).view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,

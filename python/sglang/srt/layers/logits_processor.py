@@ -14,6 +14,7 @@
 """Logits processing."""
 
 import dataclasses
+import functools
 import logging
 from contextlib import contextmanager
 from enum import IntEnum
@@ -36,6 +37,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.sampling.softcap_row_argmax import softcap_row_argmax
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
+from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
@@ -356,6 +358,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    extend_logits_row_index: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -418,6 +421,7 @@ class LogitsMetadata:
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
+            extend_logits_row_index=forward_batch.extend_logits_row_index,
             draft_extend_select_index=draft_extend_select_index,
         )
 
@@ -452,6 +456,11 @@ class LogitsMetadata:
             dtype=dtype,
             device=device,
         )
+
+
+@functools.cache
+def row_gather(group):
+    return make_vocab_gather(group, local_width=4, symm_rows=0)
 
 
 class LogitsProcessor(nn.Module):
@@ -719,7 +728,8 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = logits_metadata.extend_logits_row_index
+            if last_index is None: last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1023,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or logits_metadata.extend_logits_row_index is not None)
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1111,10 +1121,11 @@ class LogitsProcessor(nn.Module):
         local = softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
-        gathered = torch.empty(
-            (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
-        )
-        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        if num_tokens % 2 == 0 and local.is_contiguous():
+            gathered = row_gather(group).gather_stacked(local.view(-1, 4)).view(group.world_size, num_tokens, 2)
+        else:
+            gathered = torch.empty((group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device)
+            group.all_gather_into_tensor(gathered.view(-1, 2), local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 

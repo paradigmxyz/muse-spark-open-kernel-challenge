@@ -71,8 +71,8 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and n in (2048, 4096, 8192)
+                and torch.cuda.get_device_capability(x.device) in ((10, 3), (9, 0))
             )
         )
         and weight.shape[1] == k

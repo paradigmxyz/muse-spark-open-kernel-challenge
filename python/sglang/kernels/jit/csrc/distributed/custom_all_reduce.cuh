@@ -156,6 +156,8 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
+  // dependents wait for this grid before reading the output
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
@@ -206,7 +208,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -243,6 +244,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto peer_len = get_chunk_len(peer);
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // reduce-scatter: my partial of the peer's chunk to its owner
@@ -315,7 +317,6 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -328,6 +329,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   const auto num_vecs = params.num_vecs;
   const auto impl = Impl{params};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -349,7 +351,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_relaxed(/*n=*/1);
 }
 
-template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL, bool kScatter = false>
 ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -361,6 +363,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -374,7 +377,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     impl.load_reduce(vec, vid);
-    impl.store_multi(vec, vid);
+    if constexpr (kScatter) vec.store(params.output, vid); else impl.store_multi(vec, vid);
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -418,6 +421,28 @@ struct AllReduceKernel {
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
 
  public:
+  static void reduce_scatter(const CommunicatorRef comm_ref, const TensorView in, const TensorView out, const bool use_multicast) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    const auto nbytes = static_cast<int64_t>(in.numel() * sizeof(T));
+    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto& pull = comm.get_pull_obj();
+    const auto ws = pull.get_workspace<kWorldSize>(nbytes);
+    CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
+    const auto copy_vecs = static_cast<uint32_t>(nbytes / device::kMaxVecBytes);
+    if (SGL_ARCH_HOPPER_OR_GREATER && nbytes % device::kMaxVecBytes == 0 && nbytes <= (SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8) << 20) {
+      LaunchKernel(div_ceil(copy_vecs, 128u), 128u, stream).enable_pdl(kUsePDL)(memcpy_kernel<device::kMaxVecBytes>, ws.workspaces[pull.rank], in.data_ptr(), copy_vecs);
+    } else {
+      CHECK_CUDA(cudaMemcpyAsync(ws.workspaces[pull.rank], in.data_ptr(), nbytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+    const auto params = PullParams{.output = out.data_ptr(), .num_vecs = num_vecs, .rank = pull.rank, .graph_params = nullptr, .ws = ws};
+    LaunchKernel(use_multicast ? comm.get_pull_multicast_blocks() : comm.get_pull_blocks(), use_multicast ? 512u : choose_block_size(num_vecs / kWorldSize), stream)
+        .enable_pdl(kUsePDL)(use_multicast ? all_reduce_2shot_pull_kernel<MultiCastImpl<vec_t, kWorldSize, false>, T, kWorldSize, kUsePDL, true>
+                                           : all_reduce_2shot_pull_kernel<LoadStoreImpl<vec_t, kWorldSize, false>, T, kWorldSize, kUsePDL, true>, params);
+  }
+
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
@@ -468,7 +493,8 @@ struct AllReduceKernel {
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
     // only 2shot pull + graph mode forces inplace implementation
     const auto is_inplace = use_graph && algo == "2shot_pull";
-    Tensor out = is_inplace ? in : ffi::empty_like(in);
+    // or an input already in this rank's mc pull workspace
+    Tensor out = is_inplace || use_multicast && in.data_ptr() == pull.workspaces[pull.rank] ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
@@ -482,6 +508,7 @@ struct AllReduceKernel {
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (dst == src) return;
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;

@@ -291,6 +291,7 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            mixed_verify_lens = result.accept_lens.tolist() if result.mixed_verify else None
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -351,6 +352,7 @@ class SchedulerBatchResultProcessor:
                 if req.inflight_middle_chunks <= 0:
                     req.time_stats.set_prefill_finished_time()
 
+                    committed = None
                     if discard_finish_reason is not None:
                         req.to_finish = discard_finish_reason
                         req.update_finish_state(0)
@@ -361,12 +363,20 @@ class SchedulerBatchResultProcessor:
                             req, up_to_tick=batch.forward_iter
                         )
                     else:
+                        if mixed_verify_lens is None: committed = [next_token_id]
+                        elif batch.decoding_reqs and req in batch.decoding_reqs:
+                            # A verify step run inside the extend forward
+                            committed = next_token_id[: mixed_verify_lens[i]]
+                            req.spec_verify_ct += 1
+                            req.spec_num_correct_drafts += len(committed) - 1
+                            req.update_spec_correct_drafts_histogram(len(committed) - 1)
+                        else: committed = next_token_id[:1]
                         # req output_ids are set here
-                        req.output_ids.append(next_token_id)
+                        req.output_ids.extend(committed)
 
-                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        self._maybe_update_reasoning_tokens(req, committed if len(committed) > 1 else committed[0])
 
-                        req.update_finish_state()
+                        req.update_finish_state(len(committed))
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
@@ -374,8 +384,9 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and committed is not None
                     ):
-                        req.kv.kv_committed_len += 1
+                        req.kv.kv_committed_len += len(committed)
                     if req.finished():
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)

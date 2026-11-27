@@ -328,6 +328,8 @@ def initialize_bf16_gemm_config() -> None:
 
         _hopper_bf16_gemv = hopper_bf16_gemv
         _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+    elif backend_str == "auto" and envs.SGLANG_HOPPER_SMALL_M_GEMV.get() and _is_cuda and torch.cuda.get_device_capability() == (9, 0) and not get_exec().deterministic.enable_deterministic_inference:
+        from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import gemv as _hopper_bf16_gemv, use as _use_hopper_bf16_gemv
     elif backend.is_cutedsl():
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
@@ -595,7 +597,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (get_bf16_gemm_backend().is_cutedsl() or _use_hopper_bf16_gemv is not None)
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
@@ -640,6 +642,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if bias is None and _use_hopper_bf16_gemv and not get_bf16_gemm_backend().is_gemv() and _use_hopper_bf16_gemv(*output.shape, x.shape[-1]) and x.is_contiguous():
+            return _hopper_bf16_gemv(x, layer.weight, output)
         if (
             _enable_bf16_splitk_gemm
             and bias is None

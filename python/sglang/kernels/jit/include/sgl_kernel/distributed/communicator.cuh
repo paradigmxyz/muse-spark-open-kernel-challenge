@@ -157,33 +157,31 @@ struct LamportTrait {
 
 template <uint32_t kWorldSize>
 struct Barrier {
+  static_assert(2 + kWorldSize <= 31, "slots overlap McBarrier's counter (word 31)");
+
  public:
   SGL_DEVICE Barrier(Semaphore* const* semaphores, uint32_t rank, uint32_t num_arrives)
       : m_counter(0), m_rank(rank), m_semaphores(semaphores) {
-    const auto counter = semaphores[rank][blockIdx.x].counter_ptr();
-    const auto signal = num_arrives * kWorldSize;
-    m_counter = threadIdx.x == rank ? counter->inc(signal) : 0;
+    if (threadIdx.x < 32) {
+      uint32_t base = 0;
+      if (threadIdx.x == 0) base = semaphores[rank][blockIdx.x].counter_ptr()->inc(num_arrives);
+      m_counter = __shfl_sync(0xffffffffu, base, 0);
+    }
   }
 
   template <bool kNeedFence>
   SGL_DEVICE void arrive(uint32_t n) const {
     if (const auto tx = threadIdx.x; tx < kWorldSize) {
-      const auto bx = blockIdx.x;
-      const auto semaphore = &m_semaphores[tx][bx];
-      const auto current = m_counter + n * kWorldSize;
+      const uint32_t want = m_counter + n + 1;
+      uint32_t* const out = slot(tx, m_rank);
       if constexpr (kNeedFence) {
-        semaphore->put_release();
-        if (tx == m_rank) {
-          while (semaphore->get_acquire() - current < kWorldSize)
-            ;
-        }
+        asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(out), "r"(want) : "memory");
       } else {
-        semaphore->put_relaxed();
-        if (tx == m_rank) {
-          while (semaphore->get_relaxed() - current < kWorldSize)
-            ;
-        }
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(out), "r"(want) : "memory");
       }
+      const uint32_t* const in = slot(m_rank, tx);
+      while (static_cast<int32_t>((kNeedFence ? ptx::load_acquire_sys(in) : ptx::load_relaxed_sys(in)) - want) < 0)
+        ;
     }
   }
 
@@ -196,6 +194,10 @@ struct Barrier {
   }
 
  private:
+  SGL_DEVICE uint32_t* slot(uint32_t owner, uint32_t src) const {
+    return reinterpret_cast<uint32_t*>(&m_semaphores[owner][blockIdx.x]) + 2 + src;
+  }
+
   uint32_t m_counter;
   uint32_t m_rank;
   Semaphore* const* m_semaphores;
@@ -259,7 +261,7 @@ struct McBarrier {
   SGL_DEVICE McBarrier(Semaphore* local, Semaphore* mc, uint32_t world_size, uint32_t num_arrives)
       : m_counter(0), m_world_size(world_size), m_local(local), m_mc(mc) {
     if (threadIdx.x == 0) {
-      m_counter = local[blockIdx.x].counter_ptr()->inc(num_arrives * world_size);
+      m_counter = reinterpret_cast<Counter*>(&local[blockIdx.x])[31].inc(num_arrives * world_size);
     }
   }
 
@@ -291,12 +293,15 @@ struct McBarrier {
     const auto bx = blockIdx.x;
     const auto semaphore = &local[bx];
     const auto mc_semaphore = &mc[bx];
+    // The flag is signalled through its multicast alias and polled through its unicast one.
     if constexpr (kNeedFence) {
       mc_semaphore->put_release_multicast();
+      ptx::fence_proxy_alias();
       while (semaphore->get_acquire() - window < world_size)
         ;
     } else {
       mc_semaphore->put_relaxed_multicast();
+      ptx::fence_proxy_alias();
       while (semaphore->get_relaxed() - window < world_size)
         ;
     }

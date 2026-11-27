@@ -625,6 +625,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     sampling_info: SamplingBatchInfo = None
     # Speculative decoding
     spec_info: Optional[SpecInput] = None
+    extend_logits_row_index: Optional[torch.Tensor] = None
+    # trailing speculative-verify requests
+    mixed_verify_rows: int = 0
+    # their dflash_tree (ancestor bits, depths); None: chains
+    mixed_verify_tree: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     # === Derived from ScheduleBatch.reqs ===
     # True for synthetic capture batches; init_new snapshots real request ranges.

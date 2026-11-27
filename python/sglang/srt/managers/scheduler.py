@@ -388,6 +388,8 @@ else:
 
 logger = logging.getLogger(__name__)
 
+_LOGPROB_PREFILL_TOKENS = 16384
+
 
 def _prewarm_hccl_group(device, group, device_module):
     warmup_tensor = torch.zeros(1, dtype=torch.int32, device=device)
@@ -4051,7 +4053,10 @@ class Scheduler(
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
-        if self.prefill_delayer:
+        if self.prefill_delayer and not (self.waiting_queue or self.chunked_req is not None or self.grammar_manager.has_waiting_grammars() or self.prefill_delayer.attn_dp_enabled):
+            # The verdict is "none" on every rank: skip the all-gather.
+            self.prefill_delayer._curr_state = None
+        elif self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
             max_pool_usage = (
                 self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
@@ -4065,9 +4070,9 @@ class Scheduler(
             running_batch=running_batch,
         )
 
-        if self.prefill_delayer:
+        if prefill_delayer_single_pass is not None:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
-                actual_prefill_bs=ret.batch_size() if ret is not None else 0
+                actual_prefill_bs=ret.batch_size() - len(ret.decoding_reqs or ()) if ret is not None else 0
             )
             if observed_prefill_bs > 0:
                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
@@ -4145,6 +4150,11 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if chunked_prefill_size is not None and chunked_prefill_size > _LOGPROB_PREFILL_TOKENS and any(
+            r.return_logprob and 0 <= r.logprob_start_len < len(r.origin_input_ids) for r in (self.chunked_req, *self.waiting_queue) if r
+        ):
+            # input-logprob chunks run the logits tail eagerly (outside the prefill graph): keep them at 16384 rows to bound those activations, whatever chunked_prefill_size is
+            chunked_prefill_size = _LOGPROB_PREFILL_TOKENS
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4162,7 +4172,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * (int(get_spec().speculative_num_draft_tokens or 1) if self.spec_algorithm.is_dflash() else 1) if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4699,6 +4709,8 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
+                            if self.future_map.deferred_tails is not None:
+                                fwd_kwargs["bind_tails"] = partial(self.future_map.bind_tails, batch)
 
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.model_worker.forward_batch_generation(
@@ -4744,6 +4756,9 @@ class Scheduler(
                                 self._copy_result_to_cpu(batch_result, batch)
                         else:
                             batch_result.future_indices = future_indices
+                    if self.future_map.deferred_tails is not None:
+                        self.future_map.bind_tails(batch)
+                        self.future_map.deferred_tails = None
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None

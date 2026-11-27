@@ -22,6 +22,10 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_ENABLE_FINE_PREFILL_GRAPH_BUCKETS, True),
+    (envs.SGLANG_CUSTOM_AR_PULL_REDUCE_SCATTER, True),
+    (envs.SGLANG_HOPPER_SMALL_M_GEMV, True),
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
 )
 
 
@@ -55,6 +59,12 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    from sglang.srt.runtime_context import get_platform
+
+    if cfg.nnodes == 1 and cfg.tp_size > 1 and get_platform().is_sm90 and "NCCL_CUMEM_ENABLE" not in os.environ:
+        # cuMem-backed NCCL buffers leave more memory for the KV cache
+        os.environ["NCCL_CUMEM_ENABLE"] = "1"
+        applied.append("NCCL_CUMEM_ENABLE=1")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"

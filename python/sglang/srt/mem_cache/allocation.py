@@ -688,7 +688,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     return out_cache_loc
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["req_pool_indices", "start_offset", "end_offset", "out_cache_loc"])
 def assign_req_to_token_pool(
     req_pool_indices,
     req_to_token,
@@ -759,7 +759,7 @@ def assign_req_to_token_pool_func(
         end_offset,
         out_cache_loc,
         req_to_token.shape[1],
-        next_power_of_2(batch_size),
+        next_power_of_2(max(batch_size, req_to_token.shape[0])),
     )
 
 

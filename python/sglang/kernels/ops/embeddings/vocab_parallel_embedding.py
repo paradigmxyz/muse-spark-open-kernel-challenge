@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["input_ptr"])
 def _vocab_parallel_embedding_kernel(
     input_ptr,
     weight_ptr,
