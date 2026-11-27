@@ -26,9 +26,15 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe import (
+    muse_spark_nvfp4_wgmma_moe,
+    nvfp4_wgmma_moe_supports,
+    nvfp4_wgmma_sort_state_size,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -51,6 +57,7 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_MARLIN_MAX_BLOCKS_PER_SM = 4
 
 
 def _resolve_moe_runner_backend():
@@ -175,6 +182,57 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Negative ids index from the end, so one gather maps a global id to its
+        # local id and the -1 drop sentinel to itself.
+        self.register_buffer(
+            "_expert_map_with_sentinel",
+            (
+                None
+                if expert_map is None
+                else torch.cat((expert_map, expert_map.new_full((1,), -1)))
+            ),
+            persistent=False,
+        )
+        # Marlin releases its slice locks back to zero, so one workspace serves
+        # every call instead of a fresh zero fill per GEMM pair.
+        marlin_workspace = None
+        if self.use_marlin and capability is not None:
+            sms = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            marlin_workspace = torch.zeros(
+                sms * _MARLIN_MAX_BLOCKS_PER_SM, dtype=torch.int
+            )
+        self.register_buffer("_marlin_workspace", marlin_workspace, persistent=False)
+
+        # The fused WGMMA kernel replaces the Marlin sequence on Hopper. It
+        # needs its own weight layout, so the choice is made here, before
+        # process_weights_after_loading, and only one layout is ever built.
+        self.use_wgmma_moe = (
+            self.use_marlin
+            and capability is not None
+            and capability[0] == 9
+            and envs.SGLANG_ENABLE_MUSE_SPARK_NVFP4_WGMMA_MOE.get()
+            and self.params_dtype == torch.bfloat16
+            and nvfp4_wgmma_moe_supports(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_local_experts=num_local_experts,
+            )
+        )
+        # The kernel's route counters: zero between calls, shared by every
+        # captured graph and eager call of this layer, which run sequentially.
+        self.register_buffer(
+            "_wgmma_sort_state",
+            (
+                torch.zeros(
+                    nvfp4_wgmma_sort_state_size(top_k=top_k), dtype=torch.int32
+                )
+                if self.use_wgmma_moe
+                else None
+            ),
+            persistent=False,
+        )
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -389,9 +447,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -403,7 +458,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = self._expert_map_with_sentinel[local_topk_ids]
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
@@ -436,7 +491,11 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_workspace
+        if workspace is None:
+            workspace = marlin_make_workspace(
+                hidden_states.device, max_blocks_per_sm=_MARLIN_MAX_BLOCKS_PER_SM
+            )
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -517,6 +576,35 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_wgmma(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Local experts, post-expert norm and weighted sum in one fused op."""
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        # process_weights_after_loading rebound the native parameters to the
+        # packed layout and the per-expert BF16-rounded global scales.
+        return muse_spark_nvfp4_wgmma_moe(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_scores,
+            w13_words=self.gate_up_proj,
+            w13_scale_pairs=self.gate_up_proj_weight_scale,
+            w13_global_scale=self.gate_up_proj_weight_scale_2,
+            w2_words=self.down_proj,
+            w2_scale_pairs=self.down_proj_weight_scale,
+            w2_global_scale=self.down_proj_weight_scale_2,
+            norm_weight=self._post_expert_norm_weight,
+            sort_state=self._wgmma_sort_state,
+            local_expert_offset=self.local_expert_offset,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +626,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_wgmma_moe:
+            return self._forward_wgmma(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe import (
+    nvfp4_scales_are_packable,
+    nvfp4_wgmma_global_scale,
+    pack_nvfp4_for_wgmma,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +146,70 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_wgmma(self, layer) -> bool:
+        """Repack the experts in place for the fused WGMMA kernel.
+
+        The native parameter names are kept and rebound to the packed layout
+        (see ``pack_nvfp4_for_wgmma``), one tensor at a time so a layer never
+        holds more than one extra copy of its largest tensor. Returns False,
+        leaving the layer untouched, when the checkpoint cannot be packed.
+        """
+        if self.quant_config.group_size != 16:
+            return False
+        if not (
+            nvfp4_scales_are_packable(layer.gate_up_proj_weight_scale.data)
+            and nvfp4_scales_are_packable(layer.down_proj_weight_scale.data)
+        ):
+            logger.warning(
+                "NVFP4 block scales are negative or NaN; using the Marlin path "
+                "instead of the WGMMA MoE kernel."
+            )
+            return False
+
+        # Same collapse as the Marlin path: one global scale per expert, the
+        # gate column, with the up/gate ratio left to the post-expert RMSNorm.
+        w13_scale_2 = layer.gate_up_proj_weight_scale_2.data
+        if w13_scale_2.dim() == 2:
+            if w13_scale_2.shape[1] >= 2 and not torch.allclose(
+                w13_scale_2[:, 0], w13_scale_2[:, 1]
+            ):
+                logger.warning(
+                    "w1_weight_scale_2 must match w3_weight_scale_2. "
+                    "Accuracy may be affected."
+                )
+            w13_scale_2 = w13_scale_2[:, 0]
+
+        for name, gate_up in (("gate_up_proj", True), ("down_proj", False)):
+            words, scale_pairs = pack_nvfp4_for_wgmma(
+                getattr(layer, name).data,
+                getattr(layer, f"{name}_weight_scale").data,
+                gate_up=gate_up,
+            )
+            copy_or_rebind_param(layer, name, words)
+            copy_or_rebind_param(layer, f"{name}_weight_scale", scale_pairs)
+        copy_or_rebind_param(
+            layer,
+            "gate_up_proj_weight_scale_2",
+            nvfp4_wgmma_global_scale(w13_scale_2.to(torch.float32)),
+        )
+        copy_or_rebind_param(
+            layer,
+            "down_proj_weight_scale_2",
+            nvfp4_wgmma_global_scale(
+                layer.down_proj_weight_scale_2.data.to(torch.float32)
+            ),
+        )
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_wgmma_moe:
+                if self._process_weights_for_wgmma(layer):
+                    return None
+                # The forward dispatches on this flag; Marlin owns the layer now.
+                layer.use_wgmma_moe = False
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

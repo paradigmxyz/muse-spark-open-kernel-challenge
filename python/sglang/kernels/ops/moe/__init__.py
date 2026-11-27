@@ -350,3 +350,14 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_wgmma_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe:muse_spark_nvfp4_wgmma_moe",
+        # Register-operand wgmma exists only on sm_90a.
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
