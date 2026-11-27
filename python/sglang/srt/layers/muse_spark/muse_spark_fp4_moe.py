@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -128,6 +129,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # SM90 Marlin only: set by bind_hopper_moe(); None keeps the stock path.
+        self.hopper_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -524,7 +527,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        forward_mode: Optional[ForwardMode] = None,
     ) -> torch.Tensor:
+        if self.hopper_moe is not None and not torch.compiler.is_compiling():
+            output = self.hopper_moe(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                forward_mode=forward_mode,
+                post_expert_norm=post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
+            if output is not None:
+                return output
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -644,6 +659,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        forward_mode: Optional[ForwardMode] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +668,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                forward_mode=forward_mode,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

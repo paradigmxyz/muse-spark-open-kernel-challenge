@@ -207,6 +207,11 @@ def compute_post_capture_kv_resize(
             draft_pool.size,
             draft_pool.post_capture_backed_bytes / (1 << 30),
         )
+    # A model can report what its startup checks set up, once capture is done.
+    model = getattr(model_runner, "model", None)
+    summary = getattr(model, "startup_summary", None)
+    if summary is not None and (line := summary()):
+        logger.info("%s", line)
     return PostCaptureKVResize(
         max_total_num_tokens=config.max_total_num_tokens,
         full_max_total_num_tokens=config.full_max_total_num_tokens,

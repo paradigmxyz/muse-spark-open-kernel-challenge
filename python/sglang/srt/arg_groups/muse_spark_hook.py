@@ -22,6 +22,10 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Not from the reference launcher: prompt lookup beside the DFLASH drafter.
+    (envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP, True),
+    # Not from the reference launcher: the DFLASH draft's fc split across TP ranks.
+    (envs.SGLANG_OPT_DFLASH_SPLIT_FC, True),
 )
 
 

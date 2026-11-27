@@ -71,4 +71,13 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.prompt_lookup_draft",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.speculative.prompt_lookup:prompt_lookup_draft",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 __all__ = []

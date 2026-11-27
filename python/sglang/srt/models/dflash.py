@@ -773,6 +773,9 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # Set by the DFLASH worker after loading (speculative/dflash_split_fc.py);
+        # None keeps the replicated fc.
+        self.split_fc = None
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -839,6 +842,8 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.split_fc is not None and self.split_fc.applies(target_hidden):
+            return self.hidden_norm(self.split_fc(target_hidden, self.fc.weight))
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

@@ -1565,8 +1565,15 @@ class Envs:
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+    # DFLASH: split the draft's replicated context projection (fc) across TP ranks.
+    # Off by default; Muse Spark turns it on (arg_groups/muse_spark_hook.py).
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH prompt lookup: greedy, grammar-free rows verify a continuation copied
+    # from their own prompt and output when the suffix match is long enough.
+    # Off by default; Muse Spark turns it on (arg_groups/muse_spark_hook.py).
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,9 +2033,33 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Hopper (SM90) NVFP4 experts on the Marlin MoE runner: a fused kernel for small
+    # decode / target-verify batches and a wgmma kernel for large ones. Neither is
+    # bit-identical to stock Marlin (rel. L2 ~1e-3); 0 keeps stock.
+    SGLANG_OPT_MUSE_SPARK_FUSED_MOE = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_LARGE_M_MOE = EnvBool(True)
+    # A slimmer MoE data flow, bit for bit or as stock computes it: SP prefill norms
+    # each rank's rows before the expert all-gather (the order of stock's SP path),
+    # and the large-M kernel computes SiLU as stock's fast-math activation does and
+    # keeps its down projection BF16 until the finish (one workspace unit less).
+    # 0 keeps the previous paths.
+    SGLANG_OPT_MUSE_SPARK_SLIM_MOE = EnvBool(True)
+    # Sequence-parallel prefill on Hopper with the Marlin MoE runner (layernorm SP
+    # without --enable-layernorm-sp) for extend batches of 1536+ tokens, at the
+    # sizes where the pooler / unpooler sharding below binds by rows at startup.
+    SGLANG_OPT_MUSE_SPARK_PREFILL_SP = EnvBool(True)
+    # Shard the MoE pooler / unpooler GEMMs across TP ranks on Hopper for extend
+    # batches of 1536+ tokens (checked bit for bit against the full GEMM at startup).
+    SGLANG_OPT_MUSE_SPARK_PREFILL_PROJ_SHARD = EnvBool(True)
+    # Split the MoE pooler / unpooler across TP ranks on Hopper TP8 for target-verify
+    # batches (up to 256 / 64 rows), where the slices keep FP32 sums at startup.
+    SGLANG_OPT_MUSE_SPARK_VERIFY_PROJ_SPLIT = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # FA3 with an FP8 KV cache: the fused QK-norm/RoPE kernel stores K/V and
+    # returns FP8 q in decode and target verify, as it does on TRT-LLM MHA.
+    SGLANG_OPT_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

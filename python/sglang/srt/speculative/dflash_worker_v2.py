@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import dflash_split_fc
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -92,6 +93,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.prompt_lookup import create_prompt_lookup, verify_is_argmax
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -439,6 +441,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # A collective over the TP group with a startup self-check: after loading,
+        # before KV-cache sizing and CUDA graph capture.
+        self.draft_model.split_fc, self._split_fc_line = dflash_split_fc.bind_split_fc(
+            self.draft_model
+        )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -614,6 +621,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._prompt_lookup = create_prompt_lookup(
+            block_size=int(self.block_size), tp_sync=self._tp_sync
+        )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -748,6 +758,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if self._split_fc_line is not None and self._target_tp_rank == 0:
+                # The bind logs while the weights load; repeat it beside the graph lines.
+                logger.info("%s", self._split_fc_line)
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
 
@@ -2810,6 +2823,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if (
+            self._prompt_lookup is not None
+            and not batch.has_grammar
+            and self._selector_sample is None
+            and verify_is_argmax(batch.sampling_info)
+        ):
+            # Argmax verify keeps the outputs under any drafts, up to near-ties.
+            req_to_token = self.model_runner.req_to_token_pool.req_to_token
+            self._prompt_lookup.substitute_drafts(
+                reqs=batch.reqs,
+                req_pool_indices=batch.req_pool_indices,
+                draft_tokens=draft_tokens,
+                prefix_lens=prefix_lens,
+                num_req_slots=req_to_token.shape[0],
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
