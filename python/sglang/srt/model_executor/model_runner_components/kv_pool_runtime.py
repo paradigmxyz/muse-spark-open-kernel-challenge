@@ -207,6 +207,9 @@ def compute_post_capture_kv_resize(
             draft_pool.size,
             draft_pool.post_capture_backed_bytes / (1 << 30),
         )
+    from sglang.kernels.ops.muse_spark_okc import moe_fused as okc_moe
+
+    okc_moe.log_status()
     return PostCaptureKVResize(
         max_total_num_tokens=config.max_total_num_tokens,
         full_max_total_num_tokens=config.full_max_total_num_tokens,

@@ -69,6 +69,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.dflash_ngram import DFlashNgramSplicer
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
     validate_domino_runtime,
@@ -614,6 +615,59 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._ngram_splicer: Optional[DFlashNgramSplicer] = (
+            self._maybe_build_ngram_splicer(use_triton=supports_gpu_triton)
+        )
+
+    def _maybe_build_ngram_splicer(
+        self, *, use_triton: bool
+    ) -> Optional[DFlashNgramSplicer]:
+        if not envs.SGLANG_ENABLE_DFLASH_NGRAM_SPLICE.get():
+            return None
+        # Selector / LiLiCorr verify against the draft sampler's own q rows, and
+        # Domino rolls out from its own drafts; a spliced block would not match.
+        if self.selector is not None or self.lilicorr is not None or self._is_domino:
+            return None
+        if not use_triton:
+            return None
+        num_slots, max_context_len = self.model_runner.req_to_token_pool.req_to_token.shape
+        hist_bytes = int(num_slots) * (int(max_context_len) + 2 * self.block_size) * 4
+        # Arbitrary cap; the judge's 33 slots x 131K context is about 17 MB.
+        if hist_bytes > (1 << 30):
+            logger.warning(
+                "DFLASH n-gram splice off: token history would need %d bytes.",
+                hist_bytes,
+            )
+            return None
+        splicer = DFlashNgramSplicer(
+            num_slots=int(num_slots),
+            max_context_len=int(max_context_len),
+            block_size=self.block_size,
+            device=torch.device(self.device),
+            min_match=envs.SGLANG_DFLASH_NGRAM_MIN_MATCH.get(),
+            min_match_agree=envs.SGLANG_DFLASH_NGRAM_MIN_MATCH_AGREE.get(),
+            max_match=envs.SGLANG_DFLASH_NGRAM_MAX_MATCH.get(),
+            splice_sampling_rows=envs.SGLANG_ENABLE_DFLASH_NGRAM_SPLICE_SAMPLING.get(),
+            log_interval=(
+                envs.SGLANG_LOG_DFLASH_NGRAM_SPLICE_INTERVAL.get()
+                if get_parallel().tp_rank == 0
+                else 0
+            ),
+            use_triton=use_triton,
+        )
+        # Keeps Triton's first-launch compile off the first decode step.
+        splicer.warmup()
+        if not splicer.enabled:
+            return None
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH n-gram splice on: min_match=%d min_match_agree=%d max_match=%d history=%s",
+                splicer.min_match,
+                splicer.min_match_agree,
+                splicer.max_match,
+                tuple(splicer.token_hist.shape),
+            )
+        return splicer
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2415,6 +2469,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._ngram_splicer is not None:
+                self._ngram_splicer.record_extend(
+                    reqs=batch.reqs,
+                    prefix_lens=batch.prefix_lens,
+                    extend_lens=batch.extend_lens,
+                    req_pool_indices=batch.req_pool_indices,
+                    seq_lens=new_seq_lens,
+                    next_token_ids=next_token_ids,
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2874,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._ngram_splicer is not None:
+            # Eager, between the draft and verify graph replays; no host sync.
+            self._ngram_splicer.splice(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                sampling_info=batch.sampling_info,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2969,6 +3041,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if self._ngram_splicer is not None:
+            self._ngram_splicer.record_commit(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
         if on_publish is not None:
             on_publish(new_seq_lens)
 
