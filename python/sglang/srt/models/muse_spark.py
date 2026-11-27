@@ -651,6 +651,24 @@ class MuseSpark1xMoE(nn.Module):
             self._fused_routing_op = op
         return op
 
+    def _router_expert_map(self, sp_active: bool) -> Optional[torch.Tensor]:
+        """EP table the routing kernel applies to the ids it writes, or None.
+
+        The NVFP4 Marlin path maps the routed ids to local ones before using
+        them; the routing kernel can do that lookup as it writes them, which
+        saves the separate remap. Routed-experts and SoL capture and SP
+        dispatch need global ids, and so do the other expert backends.
+        """
+        experts = self.experts
+        if (
+            sp_active
+            or not isinstance(experts, MuseSpark1xFp4Experts)
+            or get_global_experts_capturer() is not None
+            or self._routing_op().sol_topk_out is not None
+        ):
+            return None
+        return experts.router_expert_map()
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -801,6 +819,24 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
+        # Enqueue the router before the pooler, so its side-stream kernels are
+        # launched first and can run beside the pooler GEMM instead of after it.
+        with (
+            torch.cuda.stream(side_stream)
+            if use_side_stream
+            else contextlib.nullcontext()
+        ):
+            router_logits = (
+                self.gate.forward_split2(hidden_states)
+                if use_split2
+                else self.gate(router_input)
+            )
+            routing_op = self._routing_op()
+            expert_map = self._router_expert_map(sp_active)
+            routing_op.set_local_expert_mapping(expert_map)
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
+                None, router_logits, self.top_k, True, want_packed=True
+            )
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             expert_input = hidden_states
@@ -822,19 +858,6 @@ class MuseSpark1xMoE(nn.Module):
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
-            )
-        with (
-            torch.cuda.stream(side_stream)
-            if use_side_stream
-            else contextlib.nullcontext()
-        ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
@@ -871,6 +894,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=expert_map is not None,
             )
         else:
             if self.pre_expert_norm is not None:
