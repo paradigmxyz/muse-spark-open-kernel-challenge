@@ -820,6 +820,8 @@ class Envs:
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
+    # Pages per staged HiCache write-back pass (device staging rows per host pool).
+    SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES = EnvInt(1024)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1575,11 +1577,12 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
-    # Which speculative decisions rank 0 broadcasts to its TP group; narrowing
-    # it under live traffic isolates where ranks actually diverge. Comma
+    # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # The default syncs only the startup memory probes: ranks compute every per-step
+    # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
+    SGLANG_SPEC_TP_SYNC = EnvStr("init")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2029,19 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Column-shard the replicated pooler / unpooler across TP on Hopper too: each
+    # rank reads 1/world of the weight and the multicast gather assembles the
+    # rows (no multicast: they stay replicated). Same dot products as stock.
+    SGLANG_MUSE_SPARK_SHARD_POOLER = EnvBool(True)
+    # Run the NVFP4 experts on the Hopper W4A16 kernels (one resident layout,
+    # built instead of Marlin's) wherever the Marlin backend would run them.
+    SGLANG_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    # With the W4A16 kernels on: hold the experts in the WGS kernel's layout and
+    # run them on the WGS kernel (kernels/ops/moe/muse_spark_wgs_moe.py).
+    SGLANG_MUSE_SPARK_WGS_MOE = EnvBool(True)
+    # With the WGS MoE on: run prefill-sized MoE calls (T >= muse_spark_prefill_moe.MIN_T)
+    # on the prefill MoE kernel (large-M wgmma over the same expert layout).
+    SGLANG_MUSE_SPARK_PREFILL_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

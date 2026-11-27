@@ -2301,6 +2301,20 @@ class MHATokenToKVPool(KVCache):
             else None
         )
 
+        # BF16 K/V into an FP8 E4M3 cache in one launch (convert + store_cache
+        # fused); this exact class and NHD rows only; built here, before any capture.
+        self._fused_fp8_store = False
+        if (
+            _is_cuda
+            and type(self) is MHATokenToKVPool
+            and self.dtype == torch.float8_e4m3fn
+            and not self.use_hnd
+            and getattr(self, "kv_cache_layout", "nhd") == "nhd"
+        ):
+            from sglang.kernels.ops.attention import muse_spark_kv_store
+
+            self._fused_fp8_store = muse_spark_kv_store._ext() is not None
+
         if enable_kv_cache_copy and not self.use_hnd:
             # The tiled byte copy assumes NHD slot-rows; HND uses a (page, off)
             # gather in move_kv_cache instead, so skip the slot-row copy config.
@@ -2922,6 +2936,29 @@ class MHATokenToKVPool(KVCache):
                 v_scale,
             )
             return
+
+        if (
+            self._fused_fp8_store
+            and cache_k.dtype == torch.bfloat16
+            and cache_v.dtype == torch.bfloat16
+            and k_scale is None
+            and v_scale is None
+            and dcp_kv_mask is None
+        ):
+            from sglang.kernels.ops.attention import muse_spark_kv_store
+
+            layer_idx = layer_id - self.start_layer
+            # Same bytes as the convert + store_cache below (slot 0 is store_cache's
+            # reserved skip slot); False when the shapes do not fit -> stock path.
+            if muse_spark_kv_store.cast_store(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_idx],
+                self.v_buffer[layer_idx],
+                loc,
+                skip_index=0,
+            ):
+                return
 
         if cache_k.dtype != self.dtype:
             if k_scale is not None:

@@ -37,7 +37,7 @@ from sglang.srt.utils.common import (
 from sglang.utils import LazyImport
 
 if is_cuda():
-    from sgl_kernel import (
+    from sglang.srt.layers.sampling_renorm import (
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
