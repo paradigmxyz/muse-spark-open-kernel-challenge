@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +128,30 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        try:
+            # Our mq/mqg experts, built from the native tensors while they still exist.  This
+            # replaces the Marlin layout outright: one layout fits, both do not (60 layers x
+            # 906 MB/rank each, against a 120 GB budget that also has to hold the KV pool).
+            from sglang.srt.layers.muse_spark_okc import experts_mq
+
+            experts_mq.install(layer)
+        except Exception as exc:  # noqa: BLE001 - every failure keeps the stock Marlin path
+            logger.warning(
+                "OKC experts unavailable (%s: %s); using the Marlin W4A16 path.",
+                type(exc).__name__,
+                str(exc)[:300],
+            )
+        else:
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            # Hand the freed native tensors and the bank build's scratch back to the device: the
+            # KV pool is sized from free device memory, and blocks left in the caching allocator
+            # cost the pool about 0.5 GB per layer (the bank's tensors do not fit the freed ones).
+            torch.cuda.empty_cache()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

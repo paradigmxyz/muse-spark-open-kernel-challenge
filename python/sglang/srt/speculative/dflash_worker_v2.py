@@ -26,6 +26,8 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.muse_spark_okc import summary as okc_summary
+from sglang.srt.layers.muse_spark_okc import stepstats as okc_steps
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -91,6 +93,15 @@ from sglang.srt.speculative.lilicorr_utils import (
     publish_anchor,
     resolve_sampling_enabled,
     target_input_embeddings,
+)
+from sglang.srt.speculative.prompt_lookup_okc import (
+    MAX_LAG as okc_max_lag,
+    SUBSTITUTE_MIN_MATCH as okc_substitute_min_match,
+    LookupStats,
+    PromptLookup,
+    align_proposals,
+    clock as okc_clock,
+    mode as prompt_lookup_mode,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
@@ -614,6 +625,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt-lookup drafting (Open Kernel Challenge): proposals from the request's own
+        # committed tokens, measured against the target argmax in "log" mode or substituted into
+        # the draft block in "substitute" mode. See srt/speculative/prompt_lookup_okc.py.
+        self._okc_lookup = PromptLookup()
+        self._okc_stats: Optional[LookupStats] = None
+        self._okc_pending: Optional[tuple] = None
+        self._okc_substituted: Optional[torch.Tensor] = None
+        self._okc_dead = False
+        self._okc_target_predict: Optional[torch.Tensor] = None
+        self._okc_stats_failed = False  # the statistics broke: they stop, the collective schedule does not change
+        self._okc_propose_failed = False  # rank 0's proposal failed once (substitute mode keeps the schedule, see _okc_propose)
+        self._okc_host_s = 0.0
+        self._okc_skipped_ct = 0
+        # Step statistics (Open Kernel Challenge, read-only): CUDA events around each step, read one step late, rank 0
+        # only. See srt/layers/muse_spark_okc/stepstats.py; None when switched off or on another rank.
+        self._okc_steps = okc_steps.create(torch, tp_rank=self._target_tp_rank, model=self._target_worker.model_runner.model)
+        if self._okc_steps is not None:
+            self.forward_batch_generation = self._okc_timed(type(self).forward_batch_generation.__get__(self))
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2184,6 +2213,137 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    # ---- prompt-lookup drafting (Open Kernel Challenge, lane dec) -------------------------------
+    def _okc_timed(self, forward):
+        """forward_batch_generation bracketed by the step statistics' events (they never wait for the device)."""
+        steps = self._okc_steps
+
+        def timed(batch, *args, **kwargs):
+            steps.begin(batch)
+            try:
+                return forward(batch, *args, **kwargs)
+            finally:
+                steps.end()
+
+        return timed
+
+    def _okc_disable(self, exc: Exception) -> None:
+        """Drafting must never break a step: the first failure turns the lookup off for this worker (printed once)."""
+        if not self._okc_dead:
+            print(f"MUSE-DRAFT disabled after {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+        self._okc_dead = True
+        self._okc_pending = None
+        self._okc_substituted = None
+
+    def _okc_maybe_propose(
+        self, *, reqs, prefix_lens, sampling_info, has_grammar, block_ids, draft_tokens
+    ) -> None:
+        """Propose lookup candidates for this step's draft block (see prompt_lookup_okc.py)."""
+        self._okc_pending = None
+        self._okc_substituted = None
+        mode = prompt_lookup_mode()
+        if mode == "off" or self.block_size < 2:
+            return
+        # A dead lookup stops, except in substitute mode at TP > 1: there every rank reaches the broadcast on every step whatever
+        # failed on it (a rank stopping alone leaves the others waiting in NCCL); a dead rank 0 sends an all -1 block, which
+        # rewrites nothing on any rank, and every rank keeps applying rank 0's block.
+        if self._okc_dead and not (mode == "substitute" and get_dp_tp_group().world_size > 1):
+            return
+        started = okc_clock()
+        try:
+            self._okc_propose(
+                mode=mode,
+                reqs=reqs,
+                prefix_lens=prefix_lens,
+                sampling_info=sampling_info,
+                has_grammar=has_grammar,
+                block_ids=block_ids,
+                draft_tokens=draft_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - drafting must never break the step
+            self._okc_disable(exc)
+        self._okc_host_s += okc_clock() - started
+
+    def _okc_propose(
+        self, *, mode, reqs, prefix_lens, sampling_info, has_grammar, block_ids, draft_tokens
+    ) -> None:
+        if not reqs or len(reqs) != block_ids.shape[0]:
+            return
+        if sampling_info is not None and not sampling_info.is_all_greedy:
+            self._okc_skipped_ct += 1  # a sampled batch keeps stock drafting
+            return
+        if has_grammar or self._selector_sample is not None:
+            return
+        width = int(self.block_size) - 1
+        tp_group = get_dp_tp_group()
+        shared = mode == "substitute" and tp_group.world_size > 1
+        packed = None
+        # In substitute mode every rank must reach the broadcast below on every step, or the others wait in NCCL: rank 0 alone does
+        # the host work (a failure there becomes an all -1 block, which rewrites nothing) and the other ranks do none before it.
+        if not (shared and tp_group.rank_in_group != 0) and not self._okc_dead:
+            try:
+                proposals = self._okc_lookup.propose(reqs=reqs, width=width)
+                packed = proposals.device_tensors(device=draft_tokens.device)
+            except Exception as exc:  # noqa: BLE001 - drafting must never break the step
+                if not shared:
+                    raise
+                if not self._okc_propose_failed:
+                    self._okc_propose_failed = True
+                    print(f"MUSE-DRAFT proposal failed (rewrites nothing this step): {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+        if packed is None:
+            packed = torch.full(
+                (len(reqs), width + okc_max_lag + 4), -1, dtype=torch.int64, device=draft_tokens.device
+            )
+        if shared:
+            tp_group.broadcast(packed, src=0)  # every rank rewrites its block with the same tokens
+        lookup_tokens, gates, has_proposals, lags, match_lens = align_proposals(
+            packed=packed, prefix_lens=prefix_lens, bonus_tokens=block_ids[:, 0], width=width
+        )
+        own_tokens = draft_tokens[:, 1:]
+        merged_tokens = torch.where(
+            lookup_tokens >= 0, lookup_tokens.to(own_tokens.dtype), own_tokens
+        )
+        if mode == "substitute":
+            rewrite = gates & (match_lens >= okc_substitute_min_match)
+            draft_tokens[:, 1:] = torch.where(rewrite[:, None], merged_tokens, own_tokens)
+            self._okc_substituted = rewrite
+        else:
+            self._okc_pending = (lookup_tokens, merged_tokens, gates, has_proposals, lags, match_lens)
+
+    def _okc_note_accept(self, *, target_predict, num_correct_drafts, sampling_info) -> None:
+        """Log mode: the pending proposal's counterfactual against the target argmax. Substitute mode:
+        the realised correct drafts of the rewritten rows."""
+        pending, substituted = self._okc_pending, self._okc_substituted
+        self._okc_pending = self._okc_substituted = None
+        if (pending is None and substituted is None) or self._okc_stats_failed:
+            return
+        try:
+            if self._okc_stats is None:
+                device = substituted.device if substituted is not None else pending[0].device
+                self._okc_stats = LookupStats(
+                    device=device, verbose=self._target_tp_rank == 0, extra=okc_summary
+                )
+            stats = self._okc_stats
+            stats.host_s, stats.skipped_ct = self._okc_host_s, self._okc_skipped_ct
+            if substituted is not None:
+                stats.note_substituted(gates=substituted, num_correct_drafts=num_correct_drafts)
+            elif target_predict is not None:
+                lookup_tokens, merged_tokens, gates, has_proposals, lags, match_lens = pending
+                stats.note(
+                    lookup_tokens=lookup_tokens,
+                    merged_tokens=merged_tokens,
+                    gates=gates,
+                    has_proposals=has_proposals,
+                    lags=lags,
+                    match_lens=match_lens,
+                    target_predict=target_predict.reshape(lookup_tokens.shape[0], -1),
+                    num_correct_drafts=num_correct_drafts,
+                )
+        except Exception as exc:  # noqa: BLE001 - drafting must never break the step
+            # Rank 0 alone runs the report; turning the whole lookup off here would skip this rank's broadcast on later steps.
+            self._okc_stats_failed = True
+            print(f"MUSE-DRAFT statistics disabled after {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+
     def _accept_block(
         self,
         *,
@@ -2227,6 +2387,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            self._okc_target_predict = target_predict  # for _okc_note_accept, called after this block returns
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2811,6 +2972,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # Prompt-lookup candidates from the requests' own tokens (log mode measures them, substitute
+        # mode replaces the block's draft tokens where the gates allow). Must stay ahead of the
+        # grammar tree and the verify launch below, which read draft_tokens.
+        if self._okc_steps is not None:  # the draft forward is launched: split draft from verify in the step statistics
+            self._okc_steps.mark()
+        self._okc_maybe_propose(
+            reqs=batch.reqs,
+            prefix_lens=prefix_lens,
+            sampling_info=batch.sampling_info,
+            has_grammar=batch.has_grammar,
+            block_ids=block_ids,
+            draft_tokens=draft_tokens,
+        )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2918,6 +3093,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if grammar_mask is not None:
             grammar_mask.apply(logits_output.next_token_logits)
 
+        self._okc_target_predict = None
         candidates = draft_tokens
         (
             accept_len,
@@ -2933,6 +3109,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+        )
+        self._okc_note_accept(
+            target_predict=self._okc_target_predict,
+            num_correct_drafts=accept_len,
+            sampling_info=sampling_info,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(

@@ -66,6 +66,23 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_with_kvcache,
 )
 
+# Open Kernel Challenge patch (lane dec): fused Triton attention for Muse Spark's decode/verify
+# shapes. Guarded so a broken import can never take the stock backend down with it.
+try:
+    from sglang.srt.layers.attention.muse_attn_okc import (
+        maybe_muse_attention as _muse_maybe_attention,
+    )
+    from sglang.srt.layers.attention.muse_attn_okc import (
+        precompile as _muse_precompile,
+    )
+except Exception:  # pragma: no cover - fall back to stock FA3
+
+    def _muse_maybe_attention(*args, **kwargs):
+        return None
+
+    def _muse_precompile(*args, **kwargs):
+        return None
+
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
@@ -1501,6 +1518,16 @@ class FlashAttentionBackend(AttentionBackend):
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
 
+        # Open Kernel Challenge patch (lane dec): our fused Triton attention for the tuned
+        # decode/verify shapes. It performs the KV store itself, so it must run before the
+        # set_kv_buffer call below; None means "stock FA3".
+        if not return_lse and not cp_active:
+            _muse_out = _muse_maybe_attention(
+                self, q, k, v, layer, forward_batch, save_kv_cache
+            )
+            if _muse_out is not None:
+                return _muse_out
+
         if k is not None:
             assert v is not None
 
@@ -2094,6 +2121,14 @@ class FlashAttentionBackend(AttentionBackend):
         if return_lse and self.use_mla:
             raise NotImplementedError("MLA decode does not return an LSE.")
         decode_lse = None
+        # Open Kernel Challenge patch (lane dec): fused Triton attention for the tuned shapes;
+        # it stores K/V itself, so it runs before set_kv_buffer. None means "stock FA3".
+        if not return_lse:
+            _muse_out = _muse_maybe_attention(
+                self, q, k, v, layer, forward_batch, save_kv_cache
+            )
+            if _muse_out is not None:
+                return _muse_out
         if k is not None:
             assert v is not None
             if save_kv_cache:
@@ -2714,6 +2749,10 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             # For decoder-only models, skip encoder_metadata allocation
             self.encoder_metadata = {}
+
+        # Open Kernel Challenge patch (lane dec): compile every fused-attention launch config now,
+        # outside CUDA-graph capture (a first-use JIT compile inside capture is not acceptable).
+        _muse_precompile(self, max_bs)
 
     def _bind_metadata_buffers(
         self,
