@@ -851,6 +851,7 @@ class TboForwardBatchPreparer:
                 temperature=None,
                 top_p=None,
                 mm_inputs=None,
+                draft_taps_cut=batch.draft_taps_cut,
                 top_logprobs_nums=None,
                 token_ids_logprobs=None,
                 extend_input_logprob_token_ids_gpu=None,

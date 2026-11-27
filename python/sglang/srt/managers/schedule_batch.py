@@ -964,6 +964,8 @@ class ReqKvInfo:
 
     # SWA slots in [swa_dead_lo(page_size), get_evicted_seqlen(SWA)) are freed.
     swa_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
+    # [0, here) of the request's own rows may lack draft KV (draft_kv_window).
+    draft_kv_skip_end: int = 0
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(
         default_factory=dict
     )
@@ -1024,10 +1026,14 @@ class ReqKvInfo:
     def clamp_evicted_seqlens(self, length: int) -> None:
         for component, cursor in self.component_evicted_seqlens.items():
             self.component_evicted_seqlens[component] = min(cursor, length)
+        if self.draft_kv_skip_end:
+            self.draft_kv_skip_end = min(self.draft_kv_skip_end, length)
 
     def mark_kv_released(self) -> None:
         self.kv_allocated_len = 0
         self.component_evicted_seqlens.clear()
+        if self.draft_kv_skip_end:
+            self.draft_kv_skip_end = 0
 
 
 class Req(ReqDllmMixin):
@@ -2485,6 +2491,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    chunk_yield_pass: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.
     prefill_chunk_processed: bool = False
@@ -2493,6 +2500,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    rider = None
 
     # For split prefill
     split_index: int = 0

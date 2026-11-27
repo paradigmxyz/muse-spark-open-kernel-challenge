@@ -250,6 +250,11 @@ class Parallel(msgspec.Struct):
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
         "NVLink/NVSwitch.",
     ] = False
+    layernorm_sp_held_weight_share: A[
+        float,
+        "LayerNorm-SP prefill (Muse Spark, SM90): share of post-load free memory for the held weight "
+        "banks (qkv_proj row-group shards, whole o_proj), half each at real bytes, from the KV pool. 0 = none.",
+    ] = 0.0
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

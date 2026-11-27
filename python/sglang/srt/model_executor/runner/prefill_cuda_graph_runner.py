@@ -85,6 +85,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
     NgramEmbeddingInfo,
     PPProxyTensors,
+    UnreadLogitsForwardBatch,
     compute_local_num_token_non_padded,
     enable_num_token_non_padded,
     prefill_graph_tolerates_sum_len,
@@ -302,6 +303,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
     dllm_attention = None
+    _top_kv = None
 
     @property
     def _attn_backend_is_dsa(self) -> bool:
@@ -690,6 +692,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 ),
                 None,
             )
+        bcg = (get_flags().muse_spark_sm90 and isinstance(self.backend, BreakableCudaGraphBackend) and not self.enable_cp_bcg_capture)
+        if bcg and hasattr(self.layer_model, "top_layer_kv_only"):
+            self._top_kv = self.layer_model.top_layer_kv_only
 
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
@@ -1096,6 +1101,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
+        if (self._top_kv and num_tokens == self.max_num_tokens and self._top_kv(forward_batch)):
+            return ShapeKey(size=num_tokens, variant_label=variant, attention_variant="top_kv")
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
@@ -1734,6 +1741,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
             self.capture_one_shape(num_tokens)
+            if self._top_kv and num_tokens == self.max_num_tokens:
+                self.capture_one_shape(num_tokens, top_kv=True)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1741,12 +1750,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         prefix_num_chunks=captured_n,
                     )
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(self, size, *, prefix_num_chunks=0, top_kv=False):
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        if top_kv:
+            forward_batch.__class__ = UnreadLogitsForwardBatch
+            if not self._top_kv(forward_batch):
+                self._top_kv = None
+                return
         # Recapture can follow decode replay, which may change model-owned storage.
         prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -1776,6 +1790,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if prefix_num_chunks
                 else None
             ),
+            attention_variant="top_kv" if top_kv else None,
         )
         if prefix_num_chunks:
             self._prepare_chunked_prefix_capture(
@@ -1974,7 +1989,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 hidden_states=self.static_draft_hidden_states[:static_num_tokens],
             )
 
-        static_forward_batch = ForwardBatch(
+        static_forward_batch = (UnreadLogitsForwardBatch if forward_batch.next_token_logits_unread else ForwardBatch)(
             forward_mode=pcg_forward_mode,
             batch_size=bs,
             input_ids=input_ids,

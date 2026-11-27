@@ -163,10 +163,6 @@ class DFlashDraftInputV2(SpecInput):
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
-
             nxt_kv_lens_sum += nxt
             if top_k > max_top_k:
                 max_top_k = top_k
@@ -174,6 +170,9 @@ class DFlashDraftInputV2(SpecInput):
                 uniform_top_k_value = top_k
             elif uniform_top_k and top_k != uniform_top_k_value:
                 uniform_top_k = False
+        batch_seq_lens_cpu_t.numpy()[:] = [int(r.kv.kv_committed_len) for r in batch.reqs]
+        cur_kv_lens_cpu_t.numpy()[:] = cur_kv_lens
+        nxt_kv_lens_cpu_t.numpy()[:] = nxt_kv_lens
 
         self.max_top_k = max(max_top_k, 1)
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None

@@ -4,9 +4,11 @@ import logging
 import os
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.hf_transformers_utils import get_config
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,8 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
+
+MUSE_SPARK_SM90_LAUNCH_DEFAULTS = {"layernorm_sp_held_weight_share": 0.17, "eplb_algorithm": "greedy_swap"}
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
@@ -50,8 +54,11 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     if arch is None:
         return
 
+    line = _on_sm90_serving_line(cfg)
     applied = []
     for field, value in MUSE_SPARK_ENV_DEFAULTS:
+        if line and field is envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS:
+            continue
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
@@ -64,6 +71,36 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+    if line:
+        _declare_launch_defaults(server_args, arch)
+
+
+def _on_sm90_serving_line(cfg):
+    return (
+        get_platform().is_sm90
+        and not cfg.enable_deterministic_inference
+        and cfg.tp_size == cfg.ep_size == 8
+        and cfg.pp_size == 1
+        and cfg.attn_dp_size == 1
+        and cfg.speculative_algorithm == "DFLASH"
+        and cfg.quantization == "modelopt_fp4"
+        and cfg.moe_runner_backend == "marlin"
+    )
+
+
+def _declare_launch_defaults(server_args, arch):
+    cfg = resolving_view(server_args)
+    stock = {field.name: field.default for field in record_fields(type(server_args))}
+    asked = {word.split("=", 1)[0].removeprefix("Engine(") for word in (server_args.launch_command or "").split()}
+    declared = {
+        field: value
+        for field, value in MUSE_SPARK_SM90_LAUNCH_DEFAULTS.items()
+        if getattr(cfg, field) == stock[field]
+        and not {field, "--" + field.replace("_", "-")} & asked
+    }
+    if declared:
+        declare_resolution(server_args, "_declare_launch_defaults", **declared)
+        logger.info(f"{arch} launch defaults on SM90: {declared}")
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

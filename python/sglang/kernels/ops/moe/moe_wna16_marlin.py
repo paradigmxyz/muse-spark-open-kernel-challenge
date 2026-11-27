@@ -45,6 +45,21 @@ def _jit_moe_wna16_marlin_module(
     )
 
 
+@cache_once
+def _jit_moe_wna16_marlin_fp4_repack_module(
+    dtype: torch.dtype, is_ep: bool, has_bias: bool, expert_ids_are_sorted: bool = False, zero_inactive_output: bool = False,
+    has_inactive_prefix_count: bool = False,
+) -> Module:
+    if dtype != torch.bfloat16:
+        raise ValueError(f"layout-2 NVFP4 decodes to BF16, not {dtype}")
+    args = make_cpp_args(dtype, is_ep, has_bias, expert_ids_are_sorted, zero_inactive_output, has_inactive_prefix_count)
+    return load_jit(
+        "moe_wna16_marlin_fp4_kperm3", *args, cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        cuda_wrappers=[("moe_wna16_marlin_gemm", f"moe_wna16_marlin_gemm<{args}>"), ("fp4_repack_check", "muse_spark_fp4::self_test")],
+        extra_cuda_cflags=["-DMUSE_SPARK_FP4_REPACK"],
+    )
+
+
 def _or_empty(
     t: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
 ) -> torch.Tensor:
@@ -82,6 +97,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fp4_repacked: int = 0,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -164,7 +180,7 @@ def moe_wna16_marlin_gemm(
     b_bias_t = _or_empty(b_bias_or_none, device, a.dtype)
     global_scale_t = _or_empty(global_scale_or_none, device, a.dtype)
 
-    module = _jit_moe_wna16_marlin_module(
+    module = (_jit_moe_wna16_marlin_fp4_repack_module if fp4_repacked else _jit_moe_wna16_marlin_module)(
         a.dtype,
         is_ep,
         has_bias,

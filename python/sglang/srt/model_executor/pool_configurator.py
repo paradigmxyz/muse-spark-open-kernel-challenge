@@ -91,6 +91,8 @@ class MemoryPoolConfig:
     # instead of re-summing token counts; None when a user token cap is the budget.
     unified_total_bytes: Optional[int] = None
 
+    draft_kv_swa_ids: bool = False
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -766,6 +768,14 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._draft_swa_layers_num = 0
             self._draft_swa_full_layers_num = 0
             self._draft_cell_size = 0
+        self._draft_kv_swa_ids = False
+        if self._draft_cell_size:
+            from sglang.srt.mem_cache.draft_kv_window import decide_draft_kv_swa_ids
+
+            if decide_draft_kv_swa_ids(kvc):
+                self._draft_kv_swa_ids = True
+                self._draft_swa_cell_size = self._draft_cell_size
+                self._draft_cell_size = 0
 
         self._recompute_cell_size()
 
@@ -778,10 +788,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._full_layers_num + self._draft_full_layers_num
         )
 
+    _draft_swa_cell_size = 0
+
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num) + self._draft_swa_cell_size)
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -902,6 +914,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 if self._enable_unified_memory
                 else None
             ),
+            draft_kv_swa_ids=self._draft_kv_swa_ids,
         )
 
     def calculate_pool_sizes(

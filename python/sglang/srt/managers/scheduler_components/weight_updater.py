@@ -314,7 +314,13 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        for _, runner in self._select_runners(recv_req.selector):
+        runners = self._select_runners(recv_req.selector)
+        for _, runner in runners:
+            modules = runner.weight_updater.get_model().modules()
+            error = next((e for m in modules if (e := vars(m).get("_weight_update_session_error")) is not None), None)
+            if isinstance(error, str):
+                return BeginWeightUpdateReqOutput(success=False, message=error)
+        for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
         torch.distributed.barrier(group=self.tp_cpu_group)

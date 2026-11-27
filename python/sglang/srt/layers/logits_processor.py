@@ -455,6 +455,8 @@ class LogitsMetadata:
 
 
 class LogitsProcessor(nn.Module):
+    verify_tail_rows = 0
+
     def __init__(
         self,
         config,
@@ -612,6 +614,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            self.verify_tail_rows,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -670,6 +673,7 @@ class LogitsProcessor(nn.Module):
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        verify_tail_rows: int = 0,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -720,6 +724,14 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if verify_rows := verify_tail_rows:
+                lens = logits_metadata.extend_seq_lens_cpu
+                rows, requests, end = sum(lens), 0, 0
+                while end + lens[requests] <= rows - verify_rows:
+                    end += lens[requests]
+                    requests += 1
+                tail = torch.arange(rows - verify_rows, rows, device=last_index.device)
+                last_index = torch.cat([last_index[:requests], tail])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1025,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or self.verify_tail_rows)
             ):
                 return logits
             return self._gather_softcap_fused(

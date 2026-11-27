@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    min_tokens: int = 0
+    nccl_collectives: bool = False
 
 
 class Flags(_FlagGroupBase):
@@ -625,6 +627,7 @@ class Flags(_FlagGroupBase):
     moe: MoeFlags = msgspec.field(default_factory=MoeFlags)
     dp: DpFlags = msgspec.field(default_factory=DpFlags)
     sp: SpFlags = msgspec.field(default_factory=SpFlags)
+    muse_spark_sm90: bool = False
 
 
 class Resources(_FlagGroupBase):
@@ -1903,6 +1906,42 @@ _PLATFORM = PlatformContext()
 def get_platform() -> PlatformContext:
     """The machine's facts. Answers before publish, unlike a config bag."""
     return _PLATFORM
+
+
+MUSE_SPARK_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
+
+
+def served_gpu_is_sm90(gpu_id=None) -> bool:
+    import torch
+
+    cuda = torch.cuda.is_available() and torch.version.cuda
+    if not cuda or tuple(map(int, cuda.split(".")[:2])) < (12, 3):
+        return False
+    if gpu_id is None:
+        gpu_id = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            get = pynvml.nvmlDeviceGetHandleByIndex
+            majors = {pynvml.nvmlDeviceGetCudaComputeCapability(get(i))[0] for i in range(pynvml.nvmlDeviceGetCount())}
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        majors = ()
+    if len(majors) == 1:
+        return 9 in majors
+    return torch.cuda.get_device_capability(gpu_id)[0] == 9
+
+
+def set_muse_spark_sm90(architectures, gpu_id=None):
+    get_flags().muse_spark_sm90 = bool(
+        isinstance(architectures, (list, tuple))
+        and architectures
+        and architectures[0] in MUSE_SPARK_ARCHITECTURES
+        and served_gpu_is_sm90(gpu_id)
+    )
 
 
 class _PlatformOverride:

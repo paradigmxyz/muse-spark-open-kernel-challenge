@@ -19,6 +19,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     does not use layer boundaries rejects the flag instead of ignoring it.
     """
     cfg = resolving_view(server_args)
+    if not 0 <= cfg.layernorm_sp_held_weight_share < 1:
+        raise ValueError("--layernorm-sp-held-weight-share must be in [0, 1).")
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
@@ -38,6 +40,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        prefill_cuda_graph_backend=cfg.cuda_graph_config.prefill.backend,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -118,6 +121,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    prefill_cuda_graph_backend: Optional[str] = None,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -153,21 +157,31 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        from sglang.srt.runtime_context import get_platform
+
+        sm90 = get_platform().is_sm90
+        marlin = (sm90 and moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp)
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif marlin:
+            if moe_a2a_backend != "none":
+                raise ValueError("--enable-layernorm-sp with marlin requires --moe-a2a-backend none.")
+            if prefill_cuda_graph_backend == "full":
+                raise ValueError("--enable-layernorm-sp with marlin: no full prefill CUDA graph.")
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm"
+                + (", or marlin with --moe-a2a-backend none." if sm90 else ".")
             )
     if attn_dp_enabled:
         raise ValueError(

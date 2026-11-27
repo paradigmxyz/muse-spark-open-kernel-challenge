@@ -101,6 +101,17 @@ REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)
 _MODEL_PARALLEL_GROUP_TIMEOUT: Optional[timedelta] = None
 
 
+_DEFAULT_GROUP_MAX_CTAS = 2
+
+
+def _default_group_nccl_options(backend):
+    if not (backend == "nccl" and get_flags().muse_spark_sm90 and get_parallel().nnodes == 1):
+        return None
+    options = torch.distributed.ProcessGroupNCCL.Options()
+    options.config.max_ctas = _DEFAULT_GROUP_MAX_CTAS
+    return options
+
+
 def get_torch_distributed_pg_options(group_name=None):
     if not _is_npu:
         return None
@@ -2512,6 +2523,8 @@ def init_distributed_environment(
                 pg_options = MooncakeBackendOptions(active_ranks, recovered_rank)
         else:
             pg_options = get_torch_distributed_pg_options()
+            if pg_options is None:
+                pg_options = _default_group_nccl_options(backend)
 
         # this backend is used for WORLD
         torch.distributed.init_process_group(

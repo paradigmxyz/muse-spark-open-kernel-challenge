@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_flags
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -63,6 +64,7 @@ def _jit_hicache_staged_module(
         unroll,
         block_quota,
         1024,  # num_threads, kept for template compatibility
+        get_flags().muse_spark_sm90,
     )
     return load_jit(
         "hicache_staged",

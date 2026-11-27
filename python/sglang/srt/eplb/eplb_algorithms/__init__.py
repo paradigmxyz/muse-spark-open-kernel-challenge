@@ -13,6 +13,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
+    greedy_swap = auto()
     # TODO may have more algorithm later
 
 
@@ -67,6 +68,19 @@ def rebalance_experts(
                 if ElasticEPStateManager.instance() is not None
                 else ElasticEPStateManager.healthy_rank_state()
             ),
+        )
+
+    if algorithm == EplbAlgorithm.greedy_swap:
+        from sglang.srt.eplb.eplb_algorithms import greedy_swap
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+        current = get_global_expert_location_metadata()
+        if current is None:
+            algorithm = compute_algorithm("auto", num_groups, num_nodes)
+            return rebalance_experts(tokens_per_expert, num_physical_experts, num_local_physical_experts, num_groups, num_nodes, algorithm)
+        return greedy_swap.rebalance_experts(
+            weight=tokens_per_expert.sum(dim=0), physical_to_logical_map=current.physical_to_logical_map_cpu,
+            num_local_physical_experts=num_local_physical_experts,
         )
 
     raise NotImplementedError

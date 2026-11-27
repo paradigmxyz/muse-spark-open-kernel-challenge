@@ -61,6 +61,7 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+template <bool kCoalesce = false>
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,12 +82,22 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
+		// kCoalesce (Muse Spark on sm_90): one copy per run of host-contiguous pages; else one per page, as stock.
+		int64_t end = 0;
     for (const auto page_offset : irange(num_pages)) {
+			if (page_offset < end) continue;
+			const int64_t dst_row = dst_indices_ptr[page_offset * page_size];
+			end = page_offset + 1;
+			while (kCoalesce && end < num_pages &&
+						 dst_indices_ptr[end * page_size] == dst_row + (end - page_offset) * page_size) {
+				++end;
+			}
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+			const size_t bytes = static_cast<size_t>(end - page_offset) * src_page_bytes;
+			RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToHost, stream));
     }
   }
 }
@@ -183,7 +194,7 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
-template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize, bool kCoalesce>
 struct HiCacheStagedWriteBackKernel {
  private:
   template <bool kIsMLA>
@@ -284,7 +295,7 @@ struct HiCacheStagedWriteBackKernel {
               page_size,
               device.device_id,
               stream)) {
-        copy_page_first_pages_fallback(
+				copy_page_first_pages_fallback<kCoalesce>(
             {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
       }
     }

@@ -33,11 +33,16 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+H200_WIDE_SPLIT_ROWS = (9, 256)
+H200_POOLER_SPLIT_FROM = 2
+_POLL_THREADS, _POLL_VECS = 512, 4
 
 
 @cache_once
-def _jit_module(n: int, world_size: int) -> Module:
+def _jit_module(n, world_size, poll=False) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
+    if poll:
+        args = make_cpp_args(n, world_size, is_arch_support_pdl(), _POLL_THREADS, _POLL_VECS)
     return load_jit(
         "muse_spark_all_gather",
         *args,
@@ -45,6 +50,27 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def tp8_multicast_plane(comm):
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (CustomAllReduceV2,)
+
+    return bool(isinstance(comm, CustomAllReduceV2) and not comm.disabled and comm.has_multicast and comm.world_size == 8)
+
+
+def h200_wide_split_plane(comm):
+    from sglang.srt.runtime_context import get_flags
+
+    if tp8_multicast_plane(comm) and get_flags().muse_spark_sm90:
+        return True
+    return False
+
+
+def h200_projection_split_wide(comm, m, n, device=None):
+    lo, hi = H200_WIDE_SPLIT_ROWS
+    if n == 4096:
+        lo = H200_POOLER_SPLIT_FROM
+    return n in (4096, 8192) and lo <= m <= hi and h200_wide_split_plane(comm)
 
 
 def gemm_ag_supported(
@@ -72,7 +98,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (torch.cuda.get_device_capability(x.device) == (10, 3) or h200_projection_split_wide(comm, m, n, x.device))
             )
         )
         and weight.shape[1] == k
@@ -91,7 +117,8 @@ def all_gather(
     c: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
+    poll = h200_projection_split_wide(comm, out.shape[0], out.shape[1], out.device)
+    _jit_module(out.shape[1], comm.world_size, poll).run(
         comm.obj, local.contiguous(), b, c, out
     )
     return out

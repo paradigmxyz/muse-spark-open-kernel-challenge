@@ -870,6 +870,7 @@ def _fused_moe_kernel_sequence(
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
     del intermediate_cache1
+    del gemm1_out
 
     intermediate_cache3 = torch.empty(
         (num_tokens, topk, w2.shape[1]),

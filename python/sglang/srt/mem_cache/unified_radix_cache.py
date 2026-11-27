@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.draft_kv_window import (attach_radix_cache, free_skipped_swa_slots)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -351,6 +352,7 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Init Unified Radix Cache. Components: {self.tree_components}. "
             f"Tree Core: {type(self.tree_core).__name__}"
         )
+        attach_radix_cache(self, gates_prefix_match=params.swa_gates_prefix_match)
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
         reduced = False
@@ -1167,6 +1169,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
+        up_to = free_skipped_swa_slots(self, req, up_to=up_to, finished=is_finished)
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:

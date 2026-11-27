@@ -213,12 +213,14 @@ class ExpertLocationMetadata:
             )
         )
 
+        on_cpu = lambda t: t if t.device.type == "cpu" else None
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
             physical_to_logical_map=physical_to_logical_map.to(get_device().device),
             logical_to_all_physical_map=logical_to_all_physical_map.to(
                 get_device().device
             ),
+            physical_to_logical_map_cpu=on_cpu(physical_to_logical_map), logical_to_all_physical_map_cpu=on_cpu(logical_to_all_physical_map),
         )
 
     @staticmethod
@@ -270,6 +272,7 @@ class ExpertLocationMetadata:
         physical_to_logical_map: torch.Tensor,
         logical_to_all_physical_map: torch.Tensor,
         moe_ep_rank: Optional[int] = None,
+        physical_to_logical_map_cpu: Optional[torch.Tensor] = None, logical_to_all_physical_map_cpu: Optional[torch.Tensor] = None,
     ):
 
         _, num_physical_experts = physical_to_logical_map.shape
@@ -279,6 +282,9 @@ class ExpertLocationMetadata:
             (0, num_physical_experts - logical_to_all_physical_map.shape[-1]),
             value=-1,
         )
+        p_cpu, l_cpu = physical_to_logical_map_cpu, logical_to_all_physical_map_cpu
+        if l_cpu is not None:
+            l_cpu = F.pad(l_cpu, (0, num_physical_experts - l_cpu.shape[-1]), value=-1)
 
         logical_to_all_physical_map_num_valid = torch.count_nonzero(
             logical_to_all_physical_map != -1, dim=-1
@@ -286,9 +292,13 @@ class ExpertLocationMetadata:
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
-            physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
+            physical_to_logical_map_cpu=physical_to_logical_map.cpu()
+            if p_cpu is None
+            else p_cpu,
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
-            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
+            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu()
+            if l_cpu is None
+            else l_cpu,
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
             ep_size=ep_size,
             logical_to_rank_dispatch_physical_map=(
@@ -336,7 +346,7 @@ class ExpertLocationMetadata:
                 )
                 mask_update = mask_update.view(*([-1] + [1] * (self_field.dim() - 1)))
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
-                self_field[...] = torch.where(mask_update, other_field, self_field)
+                torch.where(mask_update, other_field.to(self_field.dtype), self_field, out=self_field)
 
     # -------------------------------- usage ------------------------------------
 
