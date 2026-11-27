@@ -31,6 +31,10 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_hopper_moe import (
+    hopper_experts_forward,
+    hopper_nvfp4_moe_supported,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -131,6 +135,16 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # Marlin's layout is never built when the fused Hopper kernel takes the layer; the quant method clears
+        # this flag if the checkpoint turns out to need Marlin.
+        self.use_hopper_nvfp4 = self.use_marlin and hopper_nvfp4_moe_supported(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            group_size=quant_config.group_size,
+            params_dtype=self.params_dtype,
+        )
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -166,6 +180,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self._hopper_norm_weight_cache = (None, None)
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -184,6 +199,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self.quant_method._use_hopper_nvfp4_moe = self.use_hopper_nvfp4
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -517,6 +533,51 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _hopper_norm_weight(self) -> torch.Tensor:
+        """Post-expert norm weight in the kernel's FP32 form, converted once per ``set_post_expert_norm``."""
+        weight = self._post_expert_norm_weight
+        cached = self._hopper_norm_weight_cache
+        if cached[0] is not weight:
+            cached = (weight, weight.float().contiguous())
+            self._hopper_norm_weight_cache = cached
+        return cached[1]
+
+    def _forward_hopper(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        if post_expert_norm is None:
+            raise ValueError(
+                "The Hopper NVFP4 MoE kernel requires moe_use_post_expert_norm=True: like Marlin it carries one "
+                "global scale per expert for gate and up, and the post-expert RMSNorm cancels the resulting "
+                "constant gain. Launch with SGLANG_ENABLE_MUSE_SPARK_HOPPER_NVFP4_MOE=0 to use Marlin instead."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise ValueError(
+                "The Hopper NVFP4 MoE kernel implements the weight-first post-expert norm only. Launch with "
+                "SGLANG_ENABLE_MUSE_SPARK_HOPPER_NVFP4_MOE=0 to use Marlin instead."
+            )
+        return hopper_experts_forward(
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            w13=self.hopper_w13,
+            w2=self.hopper_w2,
+            gs13=self.hopper_gs13,
+            gs2=self.hopper_gs2,
+            norm_weight=self._hopper_norm_weight(),
+            local_expert_offset=self.local_expert_offset,
+            eps=self._post_expert_norm_eps,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +706,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_hopper_nvfp4:
+            return self._forward_hopper(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
