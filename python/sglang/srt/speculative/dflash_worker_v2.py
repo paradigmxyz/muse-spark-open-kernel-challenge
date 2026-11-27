@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.accstat import accstat_dflash_decode_step
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -2997,6 +2998,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
+        )
+
+        # ACCSTAT (logging only): after all of this step's work; reads, never writes, its buffers.
+        accstat_dflash_decode_step(
+            self,
+            bs=bs,
+            accept_len=accept_len,
+            draft_graph_ran=bool(draft_out.can_run_graph),
+            sampling_info=sampling_info,
         )
 
         return GenerationBatchResult(

@@ -6,6 +6,10 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.moe import MoeRunnerBackend
+from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+    process_weights_for_humming,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -84,6 +88,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    # MuseSpark1xFp4Experts has a humming W4A16 forward (muse_spark_humming_moe).
+    serves_humming_w4a16 = True
+
     def create_weights(
         self,
         layer,
@@ -138,11 +145,19 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _fall_back_to_marlin(self, layer):
+        # The base method picks its branch from this layer's backend.
+        self._moe_runner_backend = MoeRunnerBackend.MARLIN
+        return self._process_weights_for_marlin(layer)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_humming():
+            process_weights_for_humming(layer, prepare_marlin=self._fall_back_to_marlin)
+            return
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

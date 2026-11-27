@@ -49,6 +49,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
+from sglang.srt.speculative.accstat import accstat_record_verify
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -804,6 +805,11 @@ class SchedulerBatchResultProcessor:
         self.model_worker.on_verify_complete_cpu(
             result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
         )
+        if batch.spec_algorithm.is_dflash():
+            # ACCSTAT (logging only): tally the accept counts already copied to host.
+            accstat_record_verify(
+                batch.reqs, result.num_correct_drafts_per_req_cpu, stride
+            )
 
         # Advance the grammar FSM over this batch's committed tokens (idempotent):
         # the EAGLE overlap path already did this inside verify() via the grammar
