@@ -13,14 +13,22 @@
 # ==============================================================================
 """Fused Triton kernel for DFlash KV materialization.
 
-Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
+Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes, or stores
+straight into the KV pool for a pool that exposes plain per-layer row buffers.
 """
 
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+# No float8_e5m2: the store's satfinite clamps overflow that torch's cast sends to inf.
+_TRITON_CACHE_DTYPES = {
+    torch.bfloat16: tl.bfloat16,
+    torch.float16: tl.float16,
+    torch.float8_e4m3fn: tl.float8e4nv,
+}
 
 
 @triton.jit
@@ -50,6 +58,11 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    pool_table_ptr=None,  # [n_layers, 6] int64, see bind_pool_store; replaces k/v_out_ptr
+    cache_loc_ptr=None,  # [total_ctx]
+    commit_lens_ptr=None,  # [total_ctx // commit_row_width]
+    commit_row_width=1,
+    CACHE_T: tl.constexpr = None,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -57,24 +70,42 @@ def _fused_norm_rope_kernel_stacked(
     layer_id = tl.program_id(2)
     if ctx_id >= total_ctx or layer_id >= n_layers:
         return
+    if commit_lens_ptr is not None:
+        commit_len = tl.load(commit_lens_ptr + ctx_id // commit_row_width)
+        if ctx_id % commit_row_width >= commit_len:
+            return
 
     position = tl.load(positions_ptr + ctx_id)
     eps = tl.load(eps_ptr + layer_id).to(tl.float32)
     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
     v_base = kv_base + kv_size + head_id * head_dim
-    k_write = (
-        k_out_ptr
-        + layer_id * k_out_stride_layer
-        + ctx_id * k_out_stride_ctx
-        + head_id * k_out_stride_head
-    )
-    v_write = (
-        v_out_ptr
-        + layer_id * v_out_stride_layer
-        + ctx_id * v_out_stride_ctx
-        + head_id * v_out_stride_head
-    )
+    if pool_table_ptr is not None:
+        layer_row = pool_table_ptr + layer_id * 6
+        slot = tl.load(cache_loc_ptr + ctx_id)
+        k_write = (
+            tl.load(layer_row).to(tl.pointer_type(CACHE_T))
+            + slot * tl.load(layer_row + 2)
+            + head_id * tl.load(layer_row + 4)
+        )
+        v_write = (
+            tl.load(layer_row + 1).to(tl.pointer_type(CACHE_T))
+            + slot * tl.load(layer_row + 3)
+            + head_id * tl.load(layer_row + 5)
+        )
+    else:
+        k_write = (
+            k_out_ptr
+            + layer_id * k_out_stride_layer
+            + ctx_id * k_out_stride_ctx
+            + head_id * k_out_stride_head
+        )
+        v_write = (
+            v_out_ptr
+            + layer_id * v_out_stride_layer
+            + ctx_id * v_out_stride_ctx
+            + head_id * v_out_stride_head
+        )
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
@@ -114,13 +145,17 @@ def _fused_norm_rope_kernel_stacked(
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
 
-    tl.store(v_write + offs, v_raw, mask=mask_hd)
-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+    # K rounds to the KV dtype before any narrower cache cast, like the pool write path.
+    cache_t = k_write.dtype.element_ty
+    tl.store(v_write + offs, v_raw.to(cache_t), mask=mask_hd)
+    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype).to(cache_t), mask=mask_half)
     tl.store(
-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
+        k_write + half_rotary_dim + offs,
+        k_rot_second.to(v_raw.dtype).to(cache_t),
+        mask=mask_half,
     )
     mask_pass = (offs >= rotary_dim) & (offs < head_dim)
-    tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
+    tl.store(k_write + offs, k_normed.to(v_raw.dtype).to(cache_t), mask=mask_pass)
 
 
 def _fused_norm_rope_stacked(
@@ -288,6 +323,11 @@ class FusedKVMaterializeHelper:
         self._proj_workspace: Optional[torch.Tensor] = None
         self._k_workspace: Optional[torch.Tensor] = None
         self._v_workspace: Optional[torch.Tensor] = None
+        self._pool_table: Optional[torch.Tensor] = None
+        self._pool_buffers: Optional[Tuple[Tuple[torch.Tensor, torch.Tensor], ...]] = (
+            None
+        )
+        self._cache_dtype: Optional[tl.dtype] = None
 
         kv_weights = []
         k_norm_weights = []
@@ -337,6 +377,53 @@ class FusedKVMaterializeHelper:
         if self.max_position_hint is not None:
             self._ensure_rope_cache(self.max_position_hint)
 
+    def bind_pool_store(
+        self,
+        kv_buffers: List[Tuple[torch.Tensor, torch.Tensor]],
+        cache_dtype: torch.dtype,
+    ) -> None:
+        """Store into these [slots, heads, head_dim] (K, V) buffers, one pair per layer.
+
+        An unsupported shape or dtype leaves ``write_layer_kv`` in charge.
+        The table holds raw addresses; the helper keeps the buffers alive.
+        """
+        self._pool_table = None
+        self._pool_buffers = None
+        row_shape = (self.num_kv_heads, self.head_dim)
+        device_type = torch.device(self.device).type
+        # A dequantizing pool returns fresh tensors, not its storage; their dtype tells.
+        if (
+            len(kv_buffers) != self.n_layers
+            or cache_dtype not in _TRITON_CACHE_DTYPES
+            or not all(
+                buf.dim() == 3
+                and buf.shape[1:] == row_shape
+                and buf.stride(2) == 1
+                and buf.dtype == cache_dtype
+                and buf.device.type == device_type
+                for pair in kv_buffers
+                for buf in pair
+            )
+        ):
+            return
+        self._pool_table = torch.tensor(
+            [
+                [
+                    k.data_ptr(),
+                    v.data_ptr(),
+                    k.stride(0),
+                    v.stride(0),
+                    k.stride(1),
+                    v.stride(1),
+                ]
+                for k, v in kv_buffers
+            ],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._pool_buffers = tuple(kv_buffers)
+        self._cache_dtype = _TRITON_CACHE_DTYPES[cache_dtype]
+
     def _ensure_rope_cache(self, max_position: int) -> torch.Tensor:
         if max_position + 1 > self._reserved_rope_cache_len:
             ensure_cos_sin_cache_length = getattr(
@@ -363,8 +450,7 @@ class FusedKVMaterializeHelper:
             self._workspace_capacity >= total_ctx
             and self._workspace_dtype == dtype
             and self._proj_workspace is not None
-            and self._k_workspace is not None
-            and self._v_workspace is not None
+            and (self._pool_table is not None or self._k_workspace is not None)
         ):
             return
 
@@ -377,12 +463,13 @@ class FusedKVMaterializeHelper:
             dtype=dtype,
             device=self.device,
         )
-        self._k_workspace = torch.empty(
-            (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._v_workspace = torch.empty_like(self._k_workspace)
+        if self._pool_table is None:
+            self._k_workspace = torch.empty(
+                (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
+                dtype=dtype,
+                device=self.device,
+            )
+            self._v_workspace = torch.empty_like(self._k_workspace)
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
@@ -391,8 +478,16 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        cache_loc: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+        commit_row_width: int = 1,
     ) -> None:
-        """Materialize KV cache for all layers using batched projection."""
+        """Materialize KV cache for all layers using batched projection.
+
+        ``cache_loc`` ([total_ctx] int64) is read only after ``bind_pool_store``. With
+        ``commit_lens``, it is a flattened [bs, commit_row_width] window and only the
+        first ``commit_lens[b]`` entries of each row are stored.
+        """
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return
@@ -425,8 +520,6 @@ class FusedKVMaterializeHelper:
 
         self._ensure_workspace(total_ctx, ctx_hidden.dtype)
         assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
 
         proj_out_2d = self._proj_workspace[:total_ctx]
         if self._mm_out_supported:
@@ -439,6 +532,19 @@ class FusedKVMaterializeHelper:
             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+        if self._pool_table is not None:
+            self._store_to_pool(
+                proj_out,
+                positions,
+                cos_sin_cache,
+                cache_loc,
+                commit_lens,
+                commit_row_width,
+            )
+            return
+
+        assert self._k_workspace is not None
+        assert self._v_workspace is not None
         tmp_k = self._k_workspace[:, :total_ctx]
         tmp_v = self._v_workspace[:, :total_ctx]
         cache_k, cache_v = _fused_norm_rope_stacked(
@@ -455,3 +561,46 @@ class FusedKVMaterializeHelper:
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def _store_to_pool(
+        self,
+        proj_out: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        cache_loc: torch.Tensor,
+        commit_lens: Optional[torch.Tensor],
+        commit_row_width: int,
+    ) -> None:
+        total_ctx = proj_out.shape[0]
+        _fused_norm_rope_kernel_stacked[(total_ctx, self.num_kv_heads, self.n_layers)](
+            proj_out,
+            self.k_norm_weights,
+            self.eps_values,
+            cos_sin_cache,
+            positions,
+            None,
+            None,
+            proj_out.stride(0),
+            proj_out.stride(1),
+            self.k_norm_weights.stride(0),
+            cos_sin_cache.stride(0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            total_ctx,
+            self.n_layers,
+            self.num_kv_heads,
+            self.head_dim,
+            self.kv_size,
+            self.rotary_dim,
+            self.rotary_dim // 2,
+            triton.next_power_of_2(self.head_dim),
+            pool_table_ptr=self._pool_table,
+            cache_loc_ptr=cache_loc.contiguous(),
+            commit_lens_ptr=None if commit_lens is None else commit_lens.contiguous(),
+            commit_row_width=commit_row_width,
+            CACHE_T=self._cache_dtype,
+        )

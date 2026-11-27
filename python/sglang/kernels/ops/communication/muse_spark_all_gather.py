@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+_GATHER_WIDTHS = {(9, 0): (2048, 4096, 8192), (10, 3): (4096, 8192)}
+
+
+@cache_once
+def gather_widths() -> tuple[int, ...]:
+    """Output widths the gather serves above ``SMALL_PROJECTION_MAX_TOKENS`` rows."""
+    return _GATHER_WIDTHS.get(torch.cuda.get_device_capability(), ())
 
 
 @cache_once
@@ -47,19 +54,23 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
-def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
-) -> bool:
+def has_multicast_plane(comm: Optional[CustomAllReduceV2]) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
-    if (
-        not isinstance(comm, CustomAllReduceV2)
-        or comm.disabled
-        or not comm.has_multicast
-        or comm.world_size < 2
-    ):
+    return (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+    )
+
+
+def gemm_ag_supported(
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    if not has_multicast_plane(comm):
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
@@ -69,11 +80,7 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
+            or (comm.world_size in (4, 8) and n in gather_widths())
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

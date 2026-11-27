@@ -27,7 +27,11 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
-from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
+from sglang.srt.utils.common import (
+    is_sm90_supported,
+    next_power_of_2,
+    set_weight_attrs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,12 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        self._triton_fuse_swiglu = False
+        # The Triton tile tables are tuned with every route on local experts; under EP a rank
+        # gets num_local / num_experts of them. Hopper only, so other GPUs keep stock lookups.
+        self._ep_scaled_config_lookup = (
+            num_local_experts < num_experts and is_sm90_supported()
+        )
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -191,6 +201,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
+                # The epilogue's asm matches the --use_fast_math silu_and_mul Hopper
+                # builds, and it stores BF16 only.
+                self._triton_fuse_swiglu = (
+                    is_sm90_supported() and self.gate_up_proj.dtype == torch.bfloat16
+                )
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -503,6 +518,14 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(hidden_states.dtype)
 
+    def _config_num_tokens(self, num_tokens: int) -> Optional[int]:
+        """Token count whose tuned routes per expert match this rank's under EP, or None."""
+        # Below 64 tokens the local share falls under the tables' smallest tuned batches.
+        if not self._ep_scaled_config_lookup or num_tokens < 64:
+            return None
+        local = -(-num_tokens * self.num_local_experts // self.num_experts)
+        return max(8, local)
+
     def _forward_triton(
         self,
         hidden_states: torch.Tensor,
@@ -531,6 +554,9 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self._triton_fuse_swiglu,
+            gate_up_concatenated=self._triton_fuse_swiglu,
+            config_num_tokens=self._config_num_tokens(hidden_states.shape[0]),
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +567,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

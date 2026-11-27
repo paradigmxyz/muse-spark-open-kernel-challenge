@@ -1,7 +1,8 @@
 /**
  * \brief Fused post-norm + gated residual + pre-norm for the MuseSpark v1.2 layer boundary.
  *
- * branch: [M, H] bf16, the sublayer output.
+ * branch: [M, H] bf16, the sublayer output;
+ *         rank-major [H / kRankBlock, M, kRankBlock] if kRankBlock > 0.
  * stream: [M, H] fp32, the residual stream.
  * output: [M, H] bf16, pre-norm of the new stream (next sublayer input).
  * new_stream: [M, H] fp32, gate_a * stream + gate_b * post_norm(branch).
@@ -65,26 +66,36 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
 
-}  // namespace device::norm_residual
+// Loads the vector at `idx` of `row`; a row-major `branch` already points at the row.
+// A rank-major branch is an all-gather along dim 0 of [M, kRankBlock] slices, read in place.
+template <int64_t kHidden, int kRankBlock, typename Vec>
+SGL_DEVICE void load_branch_vec(Vec& vec, const bf16_t* branch, int num_rows, int row, int idx) {
+  if constexpr (kRankBlock == 0) {
+    vec.load(branch, idx);
+  } else {
+    static_assert(kHidden % kRankBlock == 0, "rank blocks must tile a row");
+    static_assert(kRankBlock % kVec == 0, "a vector must never cross a rank block");
+    const int col = idx * kVec;
+    const int64_t block_row = static_cast<int64_t>(col / kRankBlock) * num_rows + row;
+    vec.load(branch + block_row * kRankBlock + col % kRankBlock);
+  }
+}
 
-// One CTA per row; the row stays in registers across both RMS reductions.
+// One row of the boundary on the calling block; the row stays in registers across both RMS
+// reductions. `load_branch(vec, p)` yields the thread's branch vector threadIdx.x + p * kNumThreads.
 // `kPrefetchWeights` additionally issues the gate / pre-norm weight loads before
 // the first reduction, so a small-M launch costs one DRAM round trip instead of
 // three; at large M the register cost of that outweighs the latency it hides.
 template <
     int64_t kHidden,
     int kNumThreads,
-    bool kUsePDL,
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
-__global__ void __launch_bounds__(kNumThreads)
-    muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
-  using namespace device;
-  using namespace device::norm_residual;
-
+    bool kGate,
+    typename LoadBranch>
+SGL_DEVICE void boundary_row(const NormResidualParams& params, uint32_t row, LoadBranch load_branch) {
   constexpr int kPacks = kHidden / (kNumThreads * kVec);
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
   constexpr int kPreSlots = kPrefetchWeights ? kPacks : 1;
@@ -93,8 +104,7 @@ __global__ void __launch_bounds__(kNumThreads)
   using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
   using F32Vec = AlignedVector<fp32x2_t, kFPairs>;
 
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * kHidden;
-  const auto branch = static_cast<const bf16_t*>(params.branch) + base;
+  const int64_t base = static_cast<int64_t>(row) * kHidden;
   const auto stream = static_cast<const fp32_t*>(params.stream) + base;
   const auto out = static_cast<bf16_t*>(params.output) + base;
   const auto new_stream = static_cast<fp32_t*>(params.new_stream) + base;
@@ -118,14 +128,12 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
   float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
-    branch_v.load(branch, idx);
+    load_branch(branch_v, p);
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -267,7 +275,35 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
+}
 
+}  // namespace device::norm_residual
+
+// One CTA per row.
+template <
+    int64_t kHidden,
+    int kNumThreads,
+    bool kUsePDL,
+    bool kPrefetchWeights,
+    bool kPostNormIsInputScale,
+    bool kHasRouter,
+    bool kPostWeight,
+    bool kGate,
+    int kRankBlock = 0>
+__global__ void __launch_bounds__(kNumThreads)
+    muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
+  using namespace device;
+  using namespace device::norm_residual;
+  using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
+
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * kHidden;
+  const auto branch = static_cast<const bf16_t*>(params.branch) + (kRankBlock == 0 ? base : 0);
+
+  PDLWaitPrimary<kUsePDL>();
+  boundary_row<kHidden, kNumThreads, kPrefetchWeights, kPostNormIsInputScale, kHasRouter, kPostWeight, kGate>(
+      params, blockIdx.x, [&](BF16Vec& vec, int p) {
+        load_branch_vec<kHidden, kRankBlock>(vec, branch, params.num_rows, blockIdx.x, threadIdx.x + p * kNumThreads);
+      });
   PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -616,9 +652,11 @@ template <
     bool kPrefetchWeights,
     int kClusterSize,
     bool kPostNormIsInputScale,
-    bool kHasRouter>
+    bool kHasRouter,
+    int kRankBlock = 0>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(kRankBlock == 0 || kClusterSize == 1, "only the one-CTA kernel reads rank-major");
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -642,7 +680,11 @@ struct MuseSparkNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    if constexpr (kRankBlock == 0) {
+      TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    } else {
+      TensorMatcher({kHidden / kRankBlock, M, kRankBlock}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    }
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -704,7 +746,8 @@ struct MuseSparkNormResidual {
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
-                    kHasGate>,
+                    kHasGate,
+                    kRankBlock>,
                 params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<

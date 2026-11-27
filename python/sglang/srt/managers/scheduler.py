@@ -483,6 +483,7 @@ class Scheduler(
         # Parse args
         self.server_args = server_args
         self.nccl_port = port_args.nccl_port
+        self.maybe_override_muse_spark_schedule()
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.abort_on_priority_when_disabled = (
@@ -1347,6 +1348,23 @@ class Scheduler(
         self.forward_sleep_time = None
         self._engine_paused = False
         self._deferred_input_requests: List = []
+
+    def maybe_override_muse_spark_schedule(self):
+        """Admit the shortest prefill first and space prefills by decode steps."""
+        schedule = get_schedule()
+        if (
+            envs.SGLANG_ENABLE_MUSE_SPARK_SCHED_TUNE.get()
+            and schedule.schedule_policy == "fcfs"
+            and not schedule.prefill_decode_interval
+            and not schedule.enable_priority_scheduling
+        ):
+            # The prefill adder reads the policy from the config, not from the scheduler.
+            get_context().override(
+                "muse_spark_sched_tune",
+                schedule_policy="shortest-prefill-first",
+                prefill_decode_interval=4,
+                prefill_decode_interval_min_bs=1,
+            )
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size

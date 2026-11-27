@@ -48,6 +48,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
   constexpr uint32_t kNLocal = N / kWorld;
+  static_assert(N % kWorld == 0, "N must divide evenly across TP ranks");
   static_assert(N % kVec == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
   const auto bx = blockIdx.x;
   const auto tx = threadIdx.x;

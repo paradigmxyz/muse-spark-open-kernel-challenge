@@ -39,7 +39,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -48,7 +48,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_npu, is_sm90_supported, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -61,6 +61,9 @@ try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
     _flashinfer_top_k = None
+
+# Every integer up to here round-trips through float32.
+_FP32_EXACT_INT_LIMIT = 1 << 24
 
 
 def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -144,14 +147,42 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    # org_vocab_size, not this rank's shard end: every rank must take the same branch.
+    if (
+        not with_partition
+        and hidden.is_cuda
+        and is_sm90_supported()
+        and int(lm_head.org_vocab_size) <= _FP32_EXACT_INT_LIMIT
+    ):
+        packet = torch.stack((vals.float(), global_ids.float()), dim=-2)
+        gathered_vals, gathered_ids = tensor_model_parallel_all_gather(
+            packet, dim=-1
+        ).unbind(dim=-2)
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
     return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+
+
+def _supports_output_shard(weight: torch.Tensor) -> bool:
+    """Whether a replicated linear can split output columns across the TP group."""
+    parallel = get_parallel()
+    # Column shards need identical rows on every rank; attention DP and CP break that.
+    # The shard helper's fallback is the BF16 GEMM dispatcher; other dtypes stay stock.
+    return (
+        weight.dtype == torch.bfloat16
+        and parallel.tp_size > 1
+        and not parallel.attn_dp_enabled
+        and parallel.attn_cp_size == 1
+        and is_sm90_supported()
+        # Batch invariance needs hidden_norm's kernel at every T, not rank_major_rms.
+        and not get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -561,6 +592,19 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = nn.Linear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
+        self._shard_projection = _supports_output_shard(self.kernel_projection.weight)
+
+    def _project_kernel(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not self._shard_projection:
+            return self.kernel_projection(hidden_states)
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+            replicated_linear_output_shard,
+        )
+
+        projected, _ = replicated_linear_output_shard(
+            hidden_states, self.kernel_projection.weight, get_parallel().tp_group
+        )
+        return projected
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -579,7 +623,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self._project_kernel(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -772,6 +816,12 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        # rank_major_rms applies a plain RMSNorm weight, not Gemma's 1 + weight.
+        self._shard_fc = (
+            not self.quantizable
+            and not use_gemma_norm
+            and _supports_output_shard(self.fc.weight)
+        )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +889,57 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self._shard_fc:
+            return self._project_sharded(target_hidden)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _project_sharded(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
+            all_gather_norm_residual_supported,
+            pooler_all_gather_rms,
+        )
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+            gemm_local,
+            replicated_linear_output_shard,
+        )
+
+        tp_group = get_parallel().tp_group
+        comm = tp_group.ca_comm
+        weight = self.fc.weight
+        if gemm_ag_supported(
+            comm, target_hidden, weight
+        ) and all_gather_norm_residual_supported(
+            comm=comm, num_tokens=target_hidden.shape[0], hidden_size=weight.shape[0]
+        ):
+            # One kernel gathers the rank slices and applies hidden_norm to the rows.
+            local = gemm_local(comm, target_hidden, weight)
+            return pooler_all_gather_rms(
+                comm,
+                local,
+                self.hidden_norm.weight,
+                self.hidden_norm.variance_epsilon,
+            )
+        projected, is_rank_major = replicated_linear_output_shard(
+            target_hidden,
+            weight,
+            tp_group,
+            return_rank_major_above_512=True,
+        )
+        if not is_rank_major:
+            return self.hidden_norm(projected)
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
+            rank_major_rms,
+        )
+
+        return rank_major_rms(
+            projected, self.hidden_norm.weight, self.hidden_norm.variance_epsilon
+        )
 
     @torch.no_grad()
     def forward(

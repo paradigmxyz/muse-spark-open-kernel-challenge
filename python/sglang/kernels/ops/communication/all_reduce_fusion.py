@@ -522,3 +522,157 @@ def moe_finalize_shared_gate_all_reduce(
         shared_gate,
     )
     return out
+
+
+# Muse Spark's finalize (a weight-first RMSNorm per slot, then the score-weighted sum) has its
+# own module: one instance (hidden 4096, top-8, one block per row, FP32 scores) per world size.
+_MUSE_HIDDEN, _MUSE_TOP_K = 4096, 8
+# Rows per launch. Every row's 512-thread block polls its peers, so all of them must be resident
+# at once, and one fits an SM at this kernel's register count: under H200's 132 SMs, and a
+# multiple of every world size so two-shot row ownership stays balanced.
+MUSE_POST_NORM_MAX_ROWS = 128
+# Launches below this many rows push one-shot (one hop). Not measured on H200.
+_MUSE_TWO_SHOT_MIN_ROWS = 32
+
+
+@cache_once
+def _muse_post_norm_module(world_size: int) -> Module:
+    require_cluster_launch_arch()
+    args = make_cpp_args(
+        world_size, _MUSE_HIDDEN, _MUSE_TOP_K, 1, is_arch_support_pdl(), torch.float32
+    )
+    return load_jit(
+        "moe_finalize_post_norm_all_reduce",
+        *args,
+        cuda_files=["distributed/all_reduce_fusion.cuh"],
+        cuda_wrappers=[
+            ("run", f"MoeFinalizeAllReduceKernel<{args}>::run_muse_post_norm")
+        ],
+    )
+
+
+def moe_finalize_post_norm_all_reduce(
+    slot_out: torch.Tensor,
+    slot_ids: torch.Tensor,
+    expert_weights: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    comm: Communicator,
+) -> torch.Tensor:
+    """allreduce(sum_k w[t, k] * RMSNorm(norm_weight * slot_out[t * 8 + k])) over live slots.
+
+    :param slot_out: ``[T * 8, 4096]`` bf16 per-slot expert rows.
+    :param slot_ids: ``[T * 8]`` int32 local expert ids, ``-1`` = slot on another rank.
+    :param expert_weights: ``[T, 8]`` fp32 routing scores.
+    :param norm_weight: ``[4096]`` bf16 weight, applied before the RMS statistics.
+    :param comm: the TP group's push plane; every rank must call with the same ``T``.
+    :returns: a new ``[T, 4096]`` bf16 tensor, reduced across the TP group.
+
+    ``MUSE_POST_NORM_MAX_ROWS`` rows go per launch, each a whole round on the plane; a launch
+    is two-shot from ``_MUSE_TWO_SHOT_MIN_ROWS`` rows up.
+    """
+    num_tokens = expert_weights.shape[0]
+    assert (
+        expert_weights.dtype == torch.float32 and expert_weights.shape[1] == _MUSE_TOP_K
+    )
+    out = torch.empty(
+        num_tokens, _MUSE_HIDDEN, dtype=torch.bfloat16, device=slot_out.device
+    )
+    module = _muse_post_norm_module(comm.world_size)
+    # An empty batch launches nothing: no phase flip on any rank, so they stay in step.
+    for begin in range(0, num_tokens, MUSE_POST_NORM_MAX_ROWS):
+        end = min(begin + MUSE_POST_NORM_MAX_ROWS, num_tokens)
+        module.run(
+            comm,
+            out[begin:end],
+            slot_out[begin * _MUSE_TOP_K : end * _MUSE_TOP_K],
+            slot_ids[begin * _MUSE_TOP_K : end * _MUSE_TOP_K],
+            expert_weights[begin:end],
+            norm_weight,
+            float(norm_eps),
+            end - begin >= _MUSE_TWO_SHOT_MIN_ROWS,
+        )
+    return out
+
+
+_MUSE_STREAM_HIDDEN = 8192
+
+
+@cache_once
+def _muse_attn_boundary_module(
+    world_size: int, num_threads: int, prefetch_weights: bool
+) -> Module:
+    args = make_cpp_args(
+        world_size,
+        _MUSE_STREAM_HIDDEN,
+        num_threads,
+        is_arch_support_pdl(),
+        prefetch_weights,
+    )
+    return load_jit(
+        "attn_all_reduce_muse_boundary",
+        *args,
+        cuda_files=["muse_spark/attn_boundary_all_reduce.cuh"],
+        cuda_wrappers=[("run", f"AttnBoundaryAllReduce<{args}>::run")],
+    )
+
+
+def attn_all_reduce_muse_boundary(
+    partial: torch.Tensor,
+    stream: torch.Tensor,
+    comm: Communicator,
+    *,
+    want_router: bool,
+    post_eps: float,
+    pre_eps: float,
+    post_norm_is_input_scale: bool,
+    post_weight: Optional[torch.Tensor],
+    pre_weight: Optional[torch.Tensor],
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """``fused_norm_residual(all_reduce(partial), stream, ...)`` on the TP group's push plane.
+
+    :param partial: ``[T, 8192]`` bf16, this rank's o_proj output before the all-reduce.
+    :param stream: ``[T, 8192]`` fp32 residual stream.
+    :param comm: the TP group's push plane; every rank must call with the same ``T``.
+    :returns: ``(output, new_stream, router_out)`` as ``fused_norm_residual`` returns them.
+
+    The remaining arguments are ``FusedPostNormResidualPreNorm.jit_kernel_kwargs()`` of the
+    attention boundary: a weightless standard post-norm with a residual gate. Rows go
+    ``MUSE_POST_NORM_MAX_ROWS`` per launch, two-shot from ``_MUSE_TWO_SHOT_MIN_ROWS`` rows up.
+    """
+    assert post_weight is None and not post_norm_is_input_scale
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+        norm_residual_launch_config,
+    )
+
+    num_tokens = partial.shape[0]
+    output = torch.empty_like(partial)
+    new_stream = torch.empty_like(stream)
+    router_out = torch.empty_like(stream) if want_router else None
+    # The standalone kernel's launch config at T rows, not at a launch's: the RMS sums then
+    # associate as they do unfused. Its cluster size is 1 wherever this module builds (SM90).
+    _, num_threads, prefetch_weights = norm_residual_launch_config(
+        _MUSE_STREAM_HIDDEN, num_tokens
+    )
+    module = _muse_attn_boundary_module(comm.world_size, num_threads, prefetch_weights)
+    # An empty batch launches nothing: no phase flip on any rank, so they stay in step.
+    for begin in range(0, num_tokens, MUSE_POST_NORM_MAX_ROWS):
+        end = min(begin + MUSE_POST_NORM_MAX_ROWS, num_tokens)
+        module.run(
+            comm,
+            partial[begin:end],
+            stream[begin:end],
+            output[begin:end],
+            new_stream[begin:end],
+            None if router_out is None else router_out[begin:end],
+            pre_weight,
+            alpha,
+            beta,
+            float(post_eps),
+            float(pre_eps),
+            False,
+            end - begin >= _MUSE_TWO_SHOT_MIN_ROWS,
+        )
+    return output, new_stream, router_out

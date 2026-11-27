@@ -325,6 +325,15 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if (
+        cfg.swa_full_tokens_ratio is None
+        and cfg.enable_hierarchical_cache
+        and get_platform().is_sm90
+    ):
+        # 46 sliding layers keep only a 2048-token window, so the 0.8 fallback starves
+        # the 16 full layers; the SWA pool is still validated against one request.
+        logger.info("Set swa_full_tokens_ratio to 0.3 for Muse Spark with HiCache")
+        overrides["swa_full_tokens_ratio"] = 0.3
     return overrides
 
 

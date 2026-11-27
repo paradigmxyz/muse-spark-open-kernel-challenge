@@ -380,6 +380,7 @@ def fused_moe_kernel(
     FUSE_SUM_ALL_REDUCE: tl.constexpr,
     ROUTER_TOPK: tl.constexpr,
     FUSE_SWIGLU: tl.constexpr = False,
+    GATE_UP_STORAGE_CONCATENATED: tl.constexpr = False,
     USE_GDC: tl.constexpr = False,
     GDC_EARLY: tl.constexpr = False,
     A_OUTPUT_SLICES: tl.constexpr = 1,
@@ -486,6 +487,10 @@ def fused_moe_kernel(
         offs_bn = local_columns % slice_width + output_slice * slice_width
     else:
         offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    if GATE_UP_STORAGE_CONCATENATED:
+        # Output column 2i reads gate row i and column 2i + 1 reads up row i, so a
+        # [gate; up] weight feeds the FUSE_SWIGLU epilogue without being permuted.
+        offs_bn = offs_bn // 2 + (offs_bn % 2) * (N // 2)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     if a_desc is not None:
         assert use_fp8_w8a8 and group_n > 0 and group_k > 0
@@ -642,10 +647,10 @@ def fused_moe_kernel(
         output_column_mask = offs_cn < N
 
     if FUSE_SWIGLU:
-        # W13 rows were interleaved at load time, so gate/up of the same
-        # intermediate channel sit in adjacent (even, odd) columns of this
-        # tile; silu(gate) * up is applied in-register and only the
-        # half-width activation is stored, eliminating intermediate_cache1
+        # W13 rows were interleaved at load time or remapped by the B load, so
+        # gate/up of the same intermediate channel sit in adjacent (even, odd)
+        # columns of this tile; silu(gate) * up is applied in-register and only
+        # the half-width activation is stored, eliminating intermediate_cache1
         # and the standalone activation launch.
         #
         # The asm below is the bit-parity contract with the `silu_and_mul` this
@@ -840,6 +845,7 @@ def invoke_fused_moe_kernel(
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
+    gate_up_concatenated: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -871,6 +877,9 @@ def invoke_fused_moe_kernel(
         assert C.shape[-1] == B.shape[1]
         a_output_slice_width = B.shape[1] // 2
         a_output_slice_k = B.shape[2]
+    assert fuse_swiglu or not gate_up_concatenated
+    # A TMA tile is contiguous weight rows, which cannot alternate gate and up.
+    assert not (gate_up_concatenated and b_use_tma)
 
     if fuse_swiglu:
         # The epilogue assumes an interleaved-gate/up bf16 up-GEMM writing a
@@ -1105,6 +1114,7 @@ def invoke_fused_moe_kernel(
             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
             ROUTER_TOPK=router_topk,
             FUSE_SWIGLU=fuse_swiglu,
+            GATE_UP_STORAGE_CONCATENATED=gate_up_concatenated,
             **pdl_kwargs,
             **config,
         )

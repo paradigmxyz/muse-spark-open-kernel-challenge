@@ -500,7 +500,133 @@ __global__ void __launch_bounds__(kNumThreads)
   if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
 }
 
+// All-gather of bf16 column slices fused with the RMSNorm of each gathered row. Rounds like
+// F.rms_norm: FP32 x * rstd * weight, then once to bf16. Each block owns rows bx, bx + grid, ...
+template <int64_t kHidden, uint32_t kWorld, int kNumThreads, bool kUsePDL>
+__global__ void __launch_bounds__(kNumThreads)
+    muse_spark_pooler_all_gather_rms_kernel(const __grid_constant__ muse_ag_norm::Params params) {
+  using namespace device;
+  using namespace device::norm_residual;
+
+  constexpr int kPacks = kHidden / (kNumThreads * kVec);
+  constexpr int kNumWarps = kNumThreads / kWarpThreads;
+  constexpr uint32_t kNLocal = static_cast<uint32_t>(kHidden) / kWorld;
+  static_assert(kHidden % (kNumThreads * kVec) == 0);
+  static_assert(kHidden % kWorld == 0, "the hidden size must divide across TP ranks");
+  static_assert(kNLocal % kVec == 0, "a vector must never cross a rank block");
+
+  using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
+
+  const auto& norm = params.norm;
+  // Alternates per row: cta::reduce_sum ends without a barrier, so the next row's
+  // partials must not land where a slower warp is still reading.
+  __shared__ float smem[2][kNumWarps];
+
+  BF16Vec weight_v[kPacks];
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    weight_v[p].load(norm.pre_weight, threadIdx.x + p * kNumThreads);
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+  const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
+  const uint32_t half_off = phase * params.half_bytes;
+  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  PDLTriggerSecondary<kUsePDL>();
+
+  const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  int scratch = 0;
+  for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
+    fp32x2_t vals[kPacks][kPairs];
+    uint4 receive_cache[2];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int idx = threadIdx.x + p * kNumThreads;
+      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q) {
+        const auto v = cast<fp32x2_t>(branch_v[q]);
+        vals[p][q] = v;
+        sum_sq = fmaf(v.x, v.x, sum_sq);
+        sum_sq = fmaf(v.y, v.y, sum_sq);
+      }
+    }
+
+    sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem[scratch]);
+    scratch ^= 1;
+    const float rstd = math::rsqrt(sum_sq / kHidden + norm.pre_eps);
+
+    const auto out = static_cast<bf16_t*>(norm.output) + static_cast<int64_t>(row) * kHidden;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      BF16Vec out_v;
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q) {
+        const auto normed = muse_ag_norm::mul_pair(vals[p][q], {rstd, rstd});
+        out_v[q] = cast<bf16x2_t>(muse_ag_norm::mul_pair(normed, cast<fp32x2_t>(weight_v[p][q])));
+      }
+      out_v.store(out, threadIdx.x + p * kNumThreads);
+    }
+  }
+
+  // Every slot this block consumed was reset above; publish the next phase.
+  __syncthreads();
+  if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
+}
+
 using host::distributed::CommunicatorRef;
+
+template <int64_t kHidden, uint32_t kWorld, int kNumThreads, bool kUsePDL>
+struct MuseSparkPoolerAllGatherRms {
+  static constexpr int64_t kNLocal = kHidden / kWorld;
+
+  static void
+  run(CommunicatorRef ref,
+      const tvm::ffi::TensorView local,
+      const tvm::ffi::TensorView weight,
+      const tvm::ffi::TensorView output,
+      double eps) {
+    using namespace host;
+    const auto& push = ref.get()->get_push_obj();
+
+    auto M = SymbolicSize{"num_tokens"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLCUDA>();
+    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device_).verify(weight);
+    TensorMatcher({M, kHidden}).with_dtype<bf16_t>().with_device(device_).verify(output);
+
+    const auto num_rows = static_cast<uint32_t>(M.unwrap());
+    const auto gathered_bytes = int64_t(num_rows) * kHidden * 2;
+    RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
+    RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
+    RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
+    RuntimeCheck(gathered_bytes <= int64_t(push.slot_bytes), "gathered rows exceed the push slot");
+
+    const auto params = muse_ag_norm::Params{
+        .ws_local = push.workspaces[push.rank],
+        .ws_mc = push.mc_workspace,
+        .counter = push.counter,
+        .num_counters = push.num_blocks,
+        .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
+        .rank = push.rank,
+        .num_rows = num_rows,
+        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .norm =
+            NormResidualParams{
+                .output = output.data_ptr(),
+                .pre_weight = weight.data_ptr(),
+                .pre_eps = static_cast<float>(eps),
+            },
+    };
+    LaunchKernel(std::min<uint32_t>(num_rows, push.num_blocks), kNumThreads, device_.unwrap())
+        .config({.use_pdl = kUsePDL})(
+            muse_spark_pooler_all_gather_rms_kernel<kHidden, kWorld, kNumThreads, kUsePDL>, params);
+  }
+};
 
 template <
     int64_t kHidden,
