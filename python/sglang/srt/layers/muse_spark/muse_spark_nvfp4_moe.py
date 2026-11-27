@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.moe import muse_spark_nvfp4_wgs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -125,6 +126,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # A layer served by the Hopper kernel repacks the natural tensors itself and skips Marlin's repack, so only
+        # one copy of its experts stays resident; any other layer proceeds below with its natural tensors intact.
+        if muse_spark_nvfp4_wgs.adopt_layer(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
