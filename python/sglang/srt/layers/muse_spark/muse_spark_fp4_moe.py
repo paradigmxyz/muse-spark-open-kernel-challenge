@@ -536,6 +536,17 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if getattr(self, "okc_w13", None) is not None:
+            from sglang.srt.okc import moe as okc_moe
+
+            return okc_moe.forward(
+                self,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm,
+            )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(

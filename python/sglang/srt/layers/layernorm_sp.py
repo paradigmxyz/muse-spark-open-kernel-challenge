@@ -39,6 +39,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers import muse_spark_sp
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
@@ -73,8 +74,9 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only. Muse Spark
+    on Marlin experts runs SP by token count (``muse_spark_sp``) instead.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +84,9 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if forward_mode != ForwardMode.EXTEND:
+        return False
+    return layernorm_sp_enabled() or muse_spark_sp.runs(num_tokens)
 
 
 class _SPForwardState:
@@ -156,7 +160,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
