@@ -1388,6 +1388,11 @@ __global__ void Marlin(
 
 #pragma unroll
       for (int i = 0; i < thread_m_blocks; i++) {
+        // A 16-row m block that starts past the last valid row holds only padding rows, and
+        // nothing computed for it reaches C or C_tmp, so skip its MMAs. block_num_valid_tokens is
+        // the same in every thread of the threadblock, so the skip is warp-uniform, as mma.sync
+        // requires. Block 0 always runs, so kernels with thread_m_blocks == 1 are unaffected.
+        if (i > 0 && 16 * i >= block_num_valid_tokens) continue;
         if constexpr (m_block_size_8) {
           mma_trans<scalar_t>(frag_a[k2][i], frag_b0, frag_b1, frag_c[i][j][0]);
         } else {

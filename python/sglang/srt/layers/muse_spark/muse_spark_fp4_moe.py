@@ -51,6 +51,41 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Under expert parallelism the Marlin block is sized for an expert that receives
+# this many times the mean number of rows of a local expert.
+_MARLIN_EP_BUSY_EXPERT_FACTOR = 2.0
+
+
+def _smallest_block_size_m(rows_per_expert: float, candidates: tuple) -> int:
+    for block_size_m in candidates:
+        if rows_per_expert / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
+def _marlin_block_size_m(
+    num_tokens: int, topk: int, num_local_experts: int, global_num_experts: int
+) -> int:
+    """Choose the M block size of the Marlin GEMMs from shapes and config."""
+    block_size_m = _smallest_block_size_m(
+        num_tokens * topk / num_local_experts, _MARLIN_BLOCK_SIZE_M_CANDIDATES
+    )
+    if global_num_experts > num_local_experts:
+        # Under expert parallelism only the routes to local experts stay on this
+        # rank, num_local_experts / global_num_experts of them on average, so the
+        # estimate above is too high. Size the block for a busy expert instead.
+        # Block size 8 is a separate kernel instantiation and is not selected by
+        # this rule.
+        busy_expert_rows = (
+            _MARLIN_EP_BUSY_EXPERT_FACTOR * num_tokens * topk / global_num_experts
+        )
+        block_size_m = min(
+            block_size_m,
+            _smallest_block_size_m(
+                busy_expert_rows, _MARLIN_BLOCK_SIZE_M_CANDIDATES[1:]
+            ),
+        )
+    return block_size_m
 
 
 def _resolve_moe_runner_backend():
@@ -387,6 +422,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.map_local_expert_ids import (
+            can_map_local_expert_ids,
+            map_local_expert_ids,
+        )
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
@@ -403,13 +442,20 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            # The single-launch kernel takes int32 CUDA ids and a contiguous 1-D
+            # int32 map on the same device; anything else maps eagerly.
+            if can_map_local_expert_ids(local_topk_ids, expert_map):
+                local_topk_ids = map_local_expert_ids(local_topk_ids, expert_map)
+            else:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(
+            num_tokens, topk, self.num_local_experts, self.global_num_experts
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (

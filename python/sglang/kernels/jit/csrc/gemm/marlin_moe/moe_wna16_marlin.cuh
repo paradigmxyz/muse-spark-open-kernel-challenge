@@ -158,6 +158,12 @@ typedef struct {
 
 constexpr int kSharedMemoryValidityMargin = 512;
 constexpr int kSharedMemoryLaunchReserve = 1024;
+// Routed rows (prob_m * top_k; with expert parallelism this still counts the rows of experts on other ranks) from
+// which the large batch launch configs are ranked by resident threads instead of by block count. Measured on H200
+// with NVFP4 weights, bf16, 32 of 256 experts local and top-k 8: from 4096 rows (48 and 64 row MoE blocks) the 256
+// thread config is 2-5% faster with uniform and with non-uniform routing; at 512 to 1024 rows (32 and 48 row blocks)
+// two 128 thread blocks can be 2% faster.
+constexpr int kResidentThreadRankMinRows = 4096;
 
 int get_scales_cache_size(
     thread_config_t const& th_config,
@@ -523,7 +529,12 @@ exec_config_t determine_exec_config(
   int thread_configs_size = thread_m_blocks > 1 ? sizeof(large_batch_thread_configs) / sizeof(thread_config_t)
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
 
-  int count = 0;
+  // The large batch candidates differ in threads per block, so a large problem ranks them by the threads each keeps
+  // resident on one SM instead of by the block count. On a tie the earlier (higher priority) config wins. Only NVFP4
+  // weights (group size 16) on Hopper were measured, so every other weight format and GPU keeps the block count.
+  const bool rank_by_threads = SGL_CUDA_ARCH == 900 && q_type == host::kFE2M1f && group_size == 16 &&
+                               thread_m_blocks > 1 && prob_m * top_k >= kResidentThreadRankMinRows;
+  int best_score = 0;
   constexpr int device_max_reg_size = 255 * 1024;
   for (int i = 0; i < thread_configs_size; i++) {
     thread_config_t th_config = thread_configs[i];
@@ -594,9 +605,10 @@ exec_config_t determine_exec_config(
       }
     }
 
-    if (allow_count > count) {
-      count = allow_count;
-      exec_cfg = {count, th_config};
+    int score = rank_by_threads ? allow_count * th_config.num_threads : allow_count;
+    if (score > best_score) {
+      best_score = score;
+      exec_cfg = {allow_count, th_config};
     }
   }
 
