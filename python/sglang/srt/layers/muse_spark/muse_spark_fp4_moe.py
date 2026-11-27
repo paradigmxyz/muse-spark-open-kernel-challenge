@@ -51,6 +51,26 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# `moe_align_block_size` rounds every expert's pair list up to `block_size_m`, so
+# a block wider than an expert's real load is computed and thrown away. The
+# heuristic below sizes that block from the pairs per expert, but divides by
+# `num_local_experts` - the expert-parallel slice (32 of 256) - while only
+# `num_local_experts / num_experts` of the routed pairs reach this GPU at all:
+# each token routes to `topk` *distinct* experts out of `num_experts`. The
+# estimate is therefore high by the expert-parallel degree (8x at EP8) and picks
+# a block about 3x too wide on decode shapes. Dividing by the global count fixes
+# the estimate for every degree of expert parallelism. Note `self.num_experts` is
+# itself the *local* count (``self.num_experts = num_local_experts`` above), so
+# the global one has to be named explicitly.
+#
+# The threshold moves with the estimate, and in the opposite direction: a block
+# that holds twice the average leaves one expert's average worth of slack, so an
+# expert that draws more than its share still fits. Filling a block to its
+# average (the shipped 0.9) is exactly where a binomial tail overflows it, and
+# an overflow costs that expert a second read of its whole weight slice. The
+# chosen block is additionally clamped to what the shipped rule would have
+# picked, so no shape in any parallelism configuration computes more padded rows
+# than it does today.
 
 
 def _resolve_moe_runner_backend():
@@ -407,9 +427,45 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+        # Pairs per expert as this GPU actually sees them; the shipped estimate
+        # divides by the expert-parallel slice instead (see the note above the
+        # candidate list). `shipped_block` is what the unmodified rule would pick
+        # and serves as both the lower and the upper bound of the new choice.
+        pairs_per_expert = num_tokens * topk / self.global_num_experts
+        shipped_pairs_per_expert = num_tokens * topk / self.num_local_experts
+        shipped_block = _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
+        for candidate in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if shipped_pairs_per_expert / candidate < 0.9:
+                shipped_block = candidate
                 break
+        # Lower bound: never below the smaller of 16 and the shipped choice, so
+        # every shape stays on a block width the kernel is already proven on.
+        floor = min(shipped_block, 16)
+        # 0.5, not the shipped 0.9: filling a block to the average load overflows
+        # as soon as one expert is busy by its fair share, and an overflow adds a
+        # full second weight read. Half a load per block means one expert's whole
+        # average as slack.
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if block_size_m < floor:
+                continue
+            if pairs_per_expert / block_size_m < 0.5:
+                break
+        # Upper bound: where the two divisors agree (EP1) the corrected estimate
+        # equals the shipped one and the threshold alone would widen the block,
+        # computing *more* padded rows than today. Clamping keeps the change to
+        # removing padding; the clamp is inert at EP8, where it always loosens.
+        block_size_m = min(block_size_m, shipped_block)
+        # Never wider is not the same as never more padding: 16 384 -> 48 at 512
+        # rows turned eight experts holding 49 pairs each from
+        # 8 * ceil(49 / 64) * 64 = 512 aligned rows into
+        # 8 * ceil(49 / 48) * 48 = 768, i.e. +50 % rows and twice the blocks.
+        # The property that survives every routing is divisibility: with
+        # shipped = m * block, ceil(c / block) * block <= ceil(c / shipped) * shipped
+        # for every integer c, so no expert - and no distribution of pairs over
+        # experts - can gain aligned rows. When the ladder would step to a block
+        # that does not divide the shipped one, the shipped block is kept.
+        if shipped_block % block_size_m != 0:
+            block_size_m = shipped_block
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
