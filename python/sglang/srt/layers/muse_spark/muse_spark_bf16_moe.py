@@ -54,7 +54,7 @@ _SWIGLU = 3
 _ROUTING_METHOD_UNUSED = 1
 
 
-def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
+def trtllm_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
     # The TRT-LLM Gen BF16 MoE cubins are SM10x-only.
@@ -188,7 +188,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         """
         if self.use_trtllm or self.use_triton:
             return
-        if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
+        if not trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
@@ -385,6 +385,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        push_ar_comm=None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -397,7 +399,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         if self.use_triton:
             return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                push_ar_comm=push_ar_comm,
+                out=out,
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
@@ -509,6 +516,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        *,
+        push_ar_comm=None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -534,6 +544,24 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        if (
+            push_ar_comm is not None
+            and post_expert_norm is not None
+            and weight is not None
+        ):
+            from sglang.kernels.ops.communication.muse_spark_marlin_finalize_ar import (
+                marlin_finalize_push_ar,
+            )
+
+            return marlin_finalize_push_ar(
+                push_ar_comm,
+                expert_output,
+                topk_scores,
+                local_topk_ids,
+                weight,
+                eps,
+                weight_first,
+            ).to(hidden_states.dtype)
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
@@ -541,6 +569,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
+            out=out if out is not None and out.dtype == expert_output.dtype else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()
@@ -608,4 +638,4 @@ class MuseSpark1xBf16Experts(nn.Module):
         return output.to(hidden_states.dtype)
 
 
-__all__ = ["MuseSpark1xBf16Experts"]
+__all__ = ["MuseSpark1xBf16Experts", "trtllm_bf16_moe_supported"]

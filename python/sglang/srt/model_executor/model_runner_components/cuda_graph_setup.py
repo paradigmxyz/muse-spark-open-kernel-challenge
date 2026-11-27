@@ -19,6 +19,7 @@ from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import NPUGraphRunner
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+from sglang.srt.layers.muse_spark.startup_guard import build_prefill_runner
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -687,7 +688,11 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    prefill_runner = build_prefill_runner(
+        lambda: PrefillCudaGraphRunner(model_runner),
+        is_draft_worker=model_runner.is_draft_worker,
+        model=model_runner.model,
+    )
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem
@@ -734,6 +739,11 @@ def capture_decode_graph(*, model_runner: ModelRunner) -> GraphCapture:
         return no_capture
     if model_runner.device == "cpu" and not get_flags().capture.enable_torch_compile:
         return no_capture
+
+    if not model_runner.is_draft_worker:
+        from sglang.srt.layers.muse_spark import startup_guard
+
+        startup_guard.ensure_decode_startup_checks(model_runner)
 
     tic = time.perf_counter()
     before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)

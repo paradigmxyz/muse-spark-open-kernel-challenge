@@ -24,11 +24,22 @@ if TYPE_CHECKING:
     )
 
 _VEC = 8
+_ag_norm_off_reason: Optional[str] = None
+
+
+def disable_ag_norm_fusion(reason: str) -> None:
+    global _ag_norm_off_reason
+    _ag_norm_off_reason = reason
 
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    from sglang.srt.environ import envs
+
+    major = torch.cuda.get_device_capability()[0]
+    if major >= 10:
+        return True
+    return major == 9 and envs.SGLANG_OPT_MUSE_SPARK_SM90_AG_NORM_FUSION.get()
 
 
 @cache_once
@@ -69,7 +80,8 @@ def all_gather_norm_residual_supported(
     )
 
     if (
-        not isinstance(comm, CustomAllReduceV2)
+        _ag_norm_off_reason is not None
+        or not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
         or not comm.has_multicast
         or comm.world_size < 2

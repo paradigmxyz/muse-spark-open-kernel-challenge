@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -252,6 +253,41 @@ def _split_hicache_size(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _swa_host_shares(
+    hicache_size: int, full_kv_pool: Any, swa_kv_pool: Any, swa_host_ratio: float
+) -> Optional[tuple[float, float]]:
+    """Host shares sized as if the device pool had used swa_host_ratio, or None."""
+    if not swa_host_ratio > 0 or full_kv_pool.size <= 0:
+        return None
+    if any(
+        getattr(p, "host_capacity_bytes", None) is not None
+        for p in (full_kv_pool, swa_kv_pool)
+    ):
+        return None
+    device_ratio = swa_kv_pool.size / full_kv_pool.size
+    if not swa_host_ratio > device_ratio:
+        return None
+
+    def per_token(pool: Any) -> float:
+        size_bytes = pool.get_kv_size_bytes()
+        if isinstance(size_bytes, tuple):
+            return sum(size_bytes) / pool.k_buffer[0].shape[0]
+        return size_bytes / (pool.size + pool.page_size)
+
+    full_bytes = per_token(full_kv_pool) * full_kv_pool.size
+    swa_bytes = per_token(swa_kv_pool) * full_kv_pool.size * swa_host_ratio
+    total = full_bytes + swa_bytes
+    logger.info(
+        "HiCache SWA host split: host ratio %.4f over device ratio %.4f; host "
+        "tiers %.1f%% full / %.1f%% sliding window of --hicache-size",
+        swa_host_ratio,
+        device_ratio,
+        100 * full_bytes / total,
+        100 * swa_bytes / total,
+    )
+    return hicache_size * full_bytes / total, hicache_size * swa_bytes / total
 
 
 def build_pool_entry(
@@ -600,7 +636,13 @@ def build_hybrid_swa_stack(
     if memory.hicache_size > 0 and not _uses_unified_page_envelope_host(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
-        kv_host_size, swa_host_size = _split_hicache_size(
+        shares = _swa_host_shares(
+            memory.hicache_size,
+            full_kv_pool,
+            swa_kv_pool,
+            envs.SGLANG_HICACHE_SWA_HOST_RATIO.get(),
+        )
+        kv_host_size, swa_host_size = shares or _split_hicache_size(
             memory.hicache_size, (full_kv_pool, swa_kv_pool)
         )
 

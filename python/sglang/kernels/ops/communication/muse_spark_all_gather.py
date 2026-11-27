@@ -32,7 +32,21 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
 _VEC = 8
+
+_large_projection_off_reason: Optional[str] = None
+
+
+def disable_large_projection(reason: str) -> None:
+    """Keep the gather to SMALL_PROJECTION_MAX_TOKENS rows on this rank; callers
+    must call it on every rank, before any graph is captured."""
+    global _large_projection_off_reason
+    _large_projection_off_reason = reason
+
+
+def large_projection_off_reason() -> Optional[str]:
+    return _large_projection_off_reason
 
 
 @cache_once
@@ -70,9 +84,11 @@ def gemm_ag_supported(
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
-                comm.world_size in (4, 8)
+                _large_projection_off_reason is None
+                and comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device)
+                in LARGE_PROJECTION_CAPABILITIES
             )
         )
         and weight.shape[1] == k

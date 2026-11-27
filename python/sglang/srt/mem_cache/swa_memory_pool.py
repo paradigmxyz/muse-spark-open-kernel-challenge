@@ -422,3 +422,44 @@ class SWAKVPool(BaseSWAKVPool):
                 swa_kv_cpu=swa_kv_cpu, row_mask=row_mask
             )
             self.swa_kv_pool.load_cpu_copy(swa_kv_cpu, swa_indices)
+
+
+class DFlashSWADraftKVPool(SWAKVPool):
+    """A DFLASH draft's KV on the target's SWA slots (SGLANG_DFLASH_DRAFT_KV_ON_SWA): every draft layer is a window
+    layer of an SWA sub-pool sized like the target's and indexed through the target allocator's full->SWA map; the
+    full sub-pool holds no layers. The draft worker writes by full token id, so writes translate here."""
+
+    def finalize_backing(self, config) -> None:
+        self.swa_kv_pool._finalize_backing_tokens(config.swa_max_total_num_tokens)
+        self.size = int(config.full_max_total_num_tokens)
+        self.size_swa = int(config.swa_max_total_num_tokens)
+
+    def set_kv_buffer(self, layer, loc_info, cache_k, cache_v, k_scale=1.0, v_scale=1.0):
+        loc, swa_loc, _ = unwrap_write_loc(loc_info)
+        if swa_loc is None:
+            swa_loc = self.translate_loc_from_full_to_swa(loc)
+        self.swa_kv_pool.set_kv_buffer(
+            None,
+            swa_loc,
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+            layer_id_override=self.layers_mapping[layer.layer_id][0],
+        )
+
+    def set_kv_buffer_prefix_valid(
+        self, layer, loc_2d, commit_lens, cache_k, cache_v, k_scale=None, v_scale=None
+    ):
+        mapping = self.full_to_swa_index_mapping
+        loc_2d = self.translate_loc_from_full_to_swa(loc_2d.to(mapping.device, torch.int64))
+        self.swa_kv_pool.set_kv_buffer_prefix_valid(
+            layer,
+            loc_2d,
+            commit_lens,
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+            layer_id_override=self.layers_mapping[layer.layer_id][0],
+        )

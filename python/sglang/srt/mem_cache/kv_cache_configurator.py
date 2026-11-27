@@ -66,7 +66,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     select_dsv4_kv_layout,
 )
-from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.mem_cache.draft_kv_budget import (
+    dflash_draft_kv_on_swa,
+    resolve_dflash_draft_cell_size,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -95,7 +98,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.swa_memory_pool import DFlashSWADraftKVPool, SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -1792,6 +1795,8 @@ class KVCacheConfigurator:
         )
         if mtp_pool is not None:
             return mtp_pool
+        if self.is_draft_worker and dflash_draft_kv_on_swa():
+            return self._build_dflash_draft_swa_kv_pool()
 
         # Page-granularity envelope layout for the MHA-shaped (full / SWA) pools,
         # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
@@ -2549,6 +2554,29 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _build_dflash_draft_swa_kv_pool(self) -> KVCache:
+        """The DFLASH draft's KV on the target's SWA slots: all draft layers are window layers of an SWA sub-pool as
+        large as the target's; the target allocator's full->SWA map is registered with the allocator below."""
+        config = self.memory_pool_config
+        start = self.layer_info.start_layer
+        return DFlashSWADraftKVPool(
+            size=self.pool_page_size,
+            size_swa=config.swa_max_total_num_tokens,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=list(range(start, start + self.layer_info.num_effective_layers)),
+            full_attention_layer_ids=[],
+            device=self.device,
+            enable_kv_cache_copy=True,
+            token_to_kv_pool_class=MHATokenToKVPool,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+        )
+
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
         from sglang.srt.configs.model_config import (
             uses_minimax_m3_nvfp4_native_stack,
@@ -2985,6 +3013,11 @@ class KVCacheConfigurator:
                     token_to_kv_pool.register_mapping(
                         swa_allocator.full_to_swa_index_mapping
                     )
+            elif dflash_draft_kv_on_swa():
+                # Resizes refill this tensor in place, so the draft keeps the target's live map.
+                mapping = getattr(token_to_kv_pool_allocator, "full_to_swa_index_mapping", None)
+                assert isinstance(token_to_kv_pool, DFlashSWADraftKVPool) and mapping is not None
+                token_to_kv_pool.register_mapping(mapping)
         return token_to_kv_pool_allocator
 
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:

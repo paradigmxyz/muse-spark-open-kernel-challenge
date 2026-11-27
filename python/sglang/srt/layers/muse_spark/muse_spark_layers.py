@@ -73,6 +73,7 @@ class MuseSpark1xRMSNorm(nn.Module):
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
+        object.__setattr__(self, "_frozen_weight_fp32", None)
         self.gain_center = 1.0
         if residual_id is not None and is_post_norm:
             self.gain_center = calculate_gain_center(
@@ -93,8 +94,12 @@ class MuseSpark1xRMSNorm(nn.Module):
     @torch.no_grad()
     def precompute_effective_weight(self) -> None:
         if self.weight is not None and self.zero_centered_gamma:
+            eff = (self.weight + self.gain_center).detach()
+            object.__setattr__(self, "_frozen_weight", eff)
+            object.__setattr__(self, "_frozen_weight_fp32", eff.float().contiguous())
+        elif self.weight is not None:
             object.__setattr__(
-                self, "_frozen_weight", (self.weight + self.gain_center).detach()
+                self, "_frozen_weight_fp32", self.weight.detach().float().contiguous()
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -102,6 +107,18 @@ class MuseSpark1xRMSNorm(nn.Module):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if (
+            not _is_cpu
+            and x.is_cuda
+            and dtype in (torch.bfloat16, torch.float16)
+            and weight is not None
+            and weight.dtype == dtype
+            and x.shape[-1] == self.hidden_size
+        ):
+            from sgl_kernel import rmsnorm as _sgl_rmsnorm
+
+            x_2d = x.contiguous().view(-1, self.hidden_size)
+            return _sgl_rmsnorm(x_2d, weight, self.eps).view_as(x)
         if (
             _is_cpu
             and x.dtype in (torch.bfloat16, torch.float16)
@@ -114,6 +131,13 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if dtype == torch.float32 and weight is not None and weight.dtype != torch.float32:
+            w_f32 = self._frozen_weight_fp32
+            if w_f32 is None or w_f32.device != x.device:
+                w_f32 = weight.float().contiguous()
+                if not torch.cuda.is_current_stream_capturing():
+                    object.__setattr__(self, "_frozen_weight_fp32", w_f32)
+            return F.rms_norm(x, (self.hidden_size,), w_f32, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 
