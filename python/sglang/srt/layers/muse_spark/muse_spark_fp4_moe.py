@@ -31,10 +31,21 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.muse_spark_wgs.runner import regroup_min_tokens
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -85,6 +96,12 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    # Experts layers built with the Marlin backend in this process.
+    num_marlin_layers = 0
+    # Set at load by MuseSparkNvFp4FusedMoEMethod: the fast MoE's eligibility (its switch and the model
+    # configuration, the same on every rank). Large calls of an eligible layer run as one graph node.
+    _fast_moe_eligible = False
+
     def __init__(
         self,
         *,
@@ -128,9 +145,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set at load by MuseSparkNvFp4FusedMoEMethod when the fast MoE takes this layer.
+        self.fast_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        if self.use_marlin:
+            # The fast MoE logs its per-rank preparation summary once this many layers are prepared.
+            MuseSpark1xFp4Experts.num_marlin_layers += 1
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -538,6 +560,36 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._takes_large_call_node(hidden_states.shape[0]):
+            output = torch.empty(
+                (hidden_states.shape[0], self.hidden_size),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._large_call_node(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, output
+            )
+            return output
+        if self.fast_moe is not None:
+            # Folds the post-expert norm and the top-k sum; the Marlin weights were never built.
+            return self.fast_moe.forward(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_scores,
+                post_expert_norm=post_expert_norm,
+            )
+        return self._marlin_finalized(
+            hidden_states, topk_scores, topk_ids, post_expert_norm
+        )
+
+    def _marlin_finalized(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Stock Marlin's experts and finalize (for _forward_marlin and the large-call node)."""
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -559,6 +611,49 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    def _takes_large_call_node(self, num_tokens: int) -> bool:
+        """Whether this call runs as one eager node of a breakable prefill graph (or eagerly), where the fast MoE
+        regroups its routes by expert. During capture every node is a break that synchronizes all ranks, so this
+        reads only what every rank shares: the fast MoE's eligibility, the token count and the capture mode, never
+        whether this rank's layer took the fast path. Under any other capture the call is not a node."""
+        return (
+            self._fast_moe_eligible
+            and num_tokens >= regroup_min_tokens(self.top_k, self.global_num_experts)
+            and (
+                is_in_breakable_cuda_graph()
+                or not (get_is_capture_mode() or is_in_tc_piecewise_cuda_graph())
+            )
+        )
+
+    def _large_call_capture_stub(
+        self, hidden_states, topk_scores, topk_ids, post_expert_norm, output
+    ) -> None:
+        # Capture pass only: record the output address. Warm-up and replay run the real body.
+        output.zero_()
+
+    def _large_call_impl(
+        self, hidden_states, topk_scores, topk_ids, post_expert_norm, output
+    ) -> None:
+        if self.fast_moe is not None:
+            self.fast_moe.forward_regrouped(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_scores,
+                post_expert_norm=post_expert_norm,
+                out=output,
+            )
+        else:  # this rank keeps stock Marlin for this layer: the stock body, run eagerly
+            output.copy_(
+                self._marlin_finalized(
+                    hidden_states, topk_scores, topk_ids, post_expert_norm
+                )
+            )
+
+    # An eager node of the breakable prefill graph, as the EP MoE's all-to-all (ep_moe/layer.py).
+    _large_call_node = eager_on_graph(capture_stub=_large_call_capture_stub)(
+        _large_call_impl
+    )
 
     def prepare_input(
         self,

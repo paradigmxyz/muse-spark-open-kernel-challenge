@@ -317,6 +317,11 @@ class GroupCoordinator:
 
         # Set rank info
         self.rank = torch.distributed.get_rank()
+        self.gloo_timeout = (
+            None
+            if "mooncake" in torch_distributed_backend
+            else gloo_timeout.total_seconds()
+        )
         # Joiner group ranks are local; shift them into global rank space.
         if rank_offset > 0:
             group_ranks = [[r + rank_offset for r in ranks] for ranks in group_ranks]

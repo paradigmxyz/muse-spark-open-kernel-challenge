@@ -1179,6 +1179,9 @@ class Scheduler(
                 )
             )
             self.kv_cache_allocation_time += time.perf_counter() - tic
+        log_startup_summary = getattr(model_runner.model, "log_startup_summary", None)
+        if log_startup_summary is not None:  # an optional model hook
+            log_startup_summary()
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()

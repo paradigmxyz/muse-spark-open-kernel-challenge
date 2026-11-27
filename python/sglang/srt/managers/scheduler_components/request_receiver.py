@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -203,11 +204,25 @@ class SchedulerRequestReceiver:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
+                size_exchange = None
+                queue = tp_group.mq_broadcaster
+                if (
+                    queue is not None
+                    and queue.supports_size_exchange
+                    and tp_group.gloo_timeout is not None
+                    and get_exec().moe.elastic_ep_backend is None
+                ):
+                    # The local ring carries the byte count. Nonempty payloads
+                    # still use the group's reliable object transport.
+                    size_exchange = partial(
+                        queue.broadcast_size, timeout=tp_group.gloo_timeout
+                    )
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
+                    size_exchange=size_exchange,
                 )
         return recv_reqs
 

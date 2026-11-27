@@ -2026,6 +2026,14 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run Muse Spark's NVFP4 routed experts on layers/moe/muse_spark_wgs (SM90, --moe-runner-backend marlin);
+    # a layer that fails its load-time checks keeps Marlin. While on, online weight updates are refused
+    # for Muse Spark's NVFP4 EP experts on any GPU (all ranks agree); set it to 0 to allow them.
+    SGLANG_ENABLE_MUSE_SPARK_FAST_MOE = EnvBool(True)
+    # In TP prefill passes of 4096 tokens or more, run the MoE pooler and unpooler on token-row shards (all-gather
+    # after each; the expert all-reduce becomes a reduce-scatter) instead of on every rank. 0 keeps stock's path.
+    SGLANG_ENABLE_MUSE_SPARK_ROW_SHARDED_PROJ = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_ROW_SHARDED_BOUNDARIES = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
