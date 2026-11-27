@@ -1,0 +1,18 @@
+{
+  "license": "Apache-2.0; see repository LICENSE",
+  "upstream": "https://github.com/vjeux/okc-2026",
+  "revision": "f35a41ee1c13e316dabbf772830d47b23b453393",
+  "local_origin": "open-kernel-challenge/src/muse at 2eef71d",
+  "changes": [
+    "Serving adapters retain stock collectives, routing and residual boundaries.",
+    "Expert codes and scales use separate packed parameter storage shared across token counts.",
+    "Norm gains use SGLang effective BF16 weights.",
+    "Unused prefill QK, boundary and KV export closure removed.",
+    "Native attention uses common base implementation; prior standalone variant scores do not transfer."
+  ],
+  "retained_algorithms": [
+    "warp-specialized WGMMA grouped expert GEMM",
+    "FP8 tiled prefill attention",
+    "paged decode attention with split reductions"
+  ]
+}

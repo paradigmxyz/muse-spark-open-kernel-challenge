@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import cast
+import math
 
 import torch
 
@@ -96,11 +97,23 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
+        shared = []
+        for wname, wshape, sname, sshape in (
+            ("gate_up_proj", (n, 2 * i, h // 2),
+             "gate_up_proj_weight_scale", (n, 2 * i, h // group)),
+            ("down_proj", (n, h, i // 2),
+             "down_proj_weight_scale", (n, h, i // group)),
+        ):
+            wbytes, sbytes = math.prod(wshape), math.prod(sshape)
+            block = torch.empty(wbytes + sbytes, dtype=torch.uint8)
+            layer.register_parameter(wname, torch.nn.Parameter(
+                block[:wbytes].view(wshape), requires_grad=False))
+            layer.register_parameter(sname, torch.nn.Parameter(
+                block[wbytes:].view(torch.float8_e4m3fn).view(sshape),
+                requires_grad=False))
+            shared.append(block)
+        layer._native_raw_buffers = tuple(shared)
         for name, shape, dtype in (
-            ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
-            ("down_proj", (n, h, i // 2), torch.uint8),
-            ("gate_up_proj_weight_scale", (n, 2 * i, h // group), torch.float8_e4m3fn),
-            ("down_proj_weight_scale", (n, h, i // group), torch.float8_e4m3fn),
             ("gate_up_proj_weight_scale_2", (n, 2), torch.float32),
             ("down_proj_weight_scale_2", (n,), torch.float32),
             ("gate_up_proj_input_scale", (n, 2), torch.float32),
@@ -125,6 +138,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from .native_serving import experts as native_experts
+
+        if native_experts.eligible(layer):
+            native_experts.prepare(layer)
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +154,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if hasattr(layer, "_native_raw_buffers"):
+            del layer._native_raw_buffers
         return result
 
     def process_weights_after_loading(self, layer):

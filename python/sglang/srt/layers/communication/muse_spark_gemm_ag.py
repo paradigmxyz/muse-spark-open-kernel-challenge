@@ -53,6 +53,10 @@ def gemm_local(
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+    from sglang.srt.layers.muse_spark.native_serving.projection import try_rank_unpool
+    local = try_rank_unpool(x, weight, comm.rank, comm.world_size, w_slice)
+    if local is not None:
+        return local
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
 
 

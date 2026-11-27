@@ -238,6 +238,11 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.muse_spark.native_serving.router_rz import try_forward_split2
+
+        native_logits = try_forward_split2(self, hidden_states)
+        if native_logits is not None:
+            return native_logits
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -245,6 +250,10 @@ class MuseSpark1xRouter(nn.Module):
         return acc
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.muse_spark.native_serving.router import try_forward
+        native_logits = try_forward(hidden_states, self.weight)
+        if native_logits is not None:
+            return native_logits
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
@@ -409,6 +418,11 @@ class MuseSpark1xAttention(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
+        from sglang.srt.layers.muse_spark.native_serving.attention import try_forward
+
+        native_output = try_forward(self, positions, hidden_states, forward_batch)
+        if native_output is not None:
+            return native_output
         qkv, _ = self.qkv_proj(hidden_states)
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
@@ -608,6 +622,7 @@ class MuseSpark1xMoE(nn.Module):
                 top_k=self.top_k,
             )
         self.experts.post_expert_norm = post_expert_norm
+        self.experts._native_pre_norm_eps = self.pre_expert_norm.eps
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
@@ -801,6 +816,34 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
+        # On native decode/verify, enqueue routing before the pooler so its
+        # small grid can become resident while the pooler runs on the main stream.
+        route_first = (
+            use_side_stream
+            and not sp_active
+            and not prepare_early
+            and 0 < hidden_states.shape[0] <= 32
+            and getattr(self.experts, "_native_experts_ready", False)
+        )
+        overlap_pre_norm = (
+            route_first and self.nvfp4_checkpoint and ar_workspace is None
+            and self.pre_expert_norm is not None
+        )
+
+        def launch_routing():
+            with torch.cuda.stream(side_stream) if use_side_stream else contextlib.nullcontext():
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
+            return router_logits, topk_scores, topk_ids, packed_topk_ids
+
+        if route_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = launch_routing()
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             expert_input = hidden_states
@@ -823,19 +866,14 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
-        with (
-            torch.cuda.stream(side_stream)
-            if use_side_stream
-            else contextlib.nullcontext()
-        ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
+        if overlap_pre_norm:
+            from sglang.srt.layers.muse_spark.native_serving.build import glue
+
+            expert_input = glue().decode_norm(
+                expert_input, self.pre_expert_norm._get_effective_weight()
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+        if not route_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = launch_routing()
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -862,6 +900,14 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input, topk_scores, topk_ids, router_logits
             )
         if self.nvfp4_checkpoint:
+            if overlap_pre_norm:
+                from sglang.srt.layers.muse_spark.native_serving.experts import run
+
+                return run(
+                    self.experts, expert_input, topk_scores, topk_ids,
+                    self.experts.post_expert_norm, self.pre_expert_norm,
+                    pre_normalized=True,
+                )
             output = self.experts(
                 expert_input,
                 topk_scores,
@@ -1635,6 +1681,24 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xRouter):
+                from sglang.srt.layers.muse_spark.native_serving.router import prepare as prepare_router
+                from sglang.srt.layers.muse_spark.native_serving.router_rz import prepare as prepare_router_rz
+                prepare_router(module.weight)
+                prepare_router_rz(module)
+            if isinstance(module, MuseSpark1xAttention):
+                from sglang.srt.layers.muse_spark.native_serving.projection import prepare_qkv
+                prepare_qkv(module.qkv_proj.weight)
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xMoE) and module.nvfp4_checkpoint:
+                from sglang.srt.layers.muse_spark.native_serving.projection import prepare_pooler, prepare_rank_unpool
+                if module.pre_expert_proj is not None:
+                    prepare_pooler(module.pre_expert_proj.weight)
+                if module.post_expert_proj is not None and module.tp_size == 8:
+                    comm = get_parallel().tp_group.ca_comm
+                    if comm is not None:
+                        prepare_rank_unpool(module.post_expert_proj.weight, comm.rank, comm.world_size)
 
 
 __all__ = [
