@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -59,6 +60,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_lookup import DFlashLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +616,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._lookup = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -682,6 +685,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
 
+        if (
+            get_spec().speculative_dflash_history_lookup
+            and is_cuda()
+            and self.block_size > 1
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            slots = req_to_token_pool.req_to_token.shape[0]
+            self._lookup = DFlashLookup(
+                slots,
+                req_to_token_pool.max_context_len + self.block_size + 1,
+                slots,
+                self.device,
+                int(self.model_runner.model_config.vocab_size),
+            )
+
     def init_attention_backends(self):
         with (
             draft_pp_context(),
@@ -696,6 +714,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
+        if self._lookup is not None:
+            candidates = None
+            if self.selector is not None:
+                candidates = self.selector.top_k
+            elif self._lilicorr_sampling_enabled:
+                candidates = int(self.lilicorr.candidate_topk)
+            self._lookup.warmup(int(self.block_size), candidates)
         target_dp_enabled = get_parallel().attn_dp_enabled
         with (
             draft_pp_context(),
@@ -1130,11 +1155,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         return getattr(self.target_worker, name)
 
     def clear_cache_pool(self):
-        # The target worker owns the shared KV allocator/cache. For the compact
-        # sliding-window path, the draft req->token view is rebuilt from committed
-        # target state before each draft forward, so there is nothing persistent
-        # to flush here.
-        pass
+        if self._lookup is not None:
+            self._lookup.clear()
 
     def _gather_req_to_token_masked(
         self,
@@ -2344,6 +2366,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if self._lookup is not None and not batch.forward_mode.is_idle():
+                self._lookup.reset(
+                    batch.reqs, batch.input_ids, batch.prefix_lens, batch.extend_lens
+                )
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -2811,6 +2837,27 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        if self._lookup is not None:
+            sampling_info = batch.sampling_info
+            greedy = resolve_greedy_mask(
+                bs=bs, sampling_info=sampling_info, device=device
+            )
+            penalizer = getattr(sampling_info, "penalizer_orchestrator", None)
+            if (
+                (penalizer is not None and penalizer.is_required)
+                or getattr(sampling_info, "acc_linear_penalties", None) is not None
+                or getattr(sampling_info, "has_custom_logit_processor", False)
+            ):
+                # These adjustments can depend on verify-step boundaries.
+                greedy.fill_(False)
+            self._lookup.select(
+                batch.req_pool_indices,
+                prefix_lens,
+                draft_tokens,
+                greedy,
+                self._selector_sample,
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2934,6 +2981,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        if self._lookup is not None:
+            self._lookup.commit(
+                batch.req_pool_indices, prefix_lens, out_tokens, commit_lens
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

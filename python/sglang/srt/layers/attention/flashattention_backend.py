@@ -35,7 +35,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
@@ -1437,6 +1437,72 @@ class FlashAttentionBackend(AttentionBackend):
             q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
+
+    def get_fused_qk_store_buffers(self, layer, forward_batch):
+        # The fused QK writer addresses contiguous token rows, not paged strides.
+        if (
+            self.fa_impl_ver != 3
+            or self.is_draft_runner
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_cache_dtype_str == "auto"
+            or self.kv_cache_is_mxfp8
+            or self.token_to_kv_pool.dtype != self.kv_cache_dtype
+            or self.page_size != 1
+            or self.use_mla
+            or layer.is_cross_attention
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or self.fa_skip_kv_cache
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or layer.head_dim != layer.v_head_dim
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            return None
+        pool = self.token_to_kv_pool
+        if type(pool) is SWAKVPool:
+            _, is_swa = pool.layers_mapping[layer.layer_id]
+            if is_swa != (layer.sliding_window_size >= 0):
+                return None
+            pool = pool.swa_kv_pool if is_swa else pool.full_kv_pool
+        if (
+            type(pool) is not MHATokenToKVPool
+            or pool.is_quantized_kv_cache
+            or pool.kv_cache_layout != "nhd"
+            or pool.use_hnd
+        ):
+            return None
+        write_loc = KVWriteLoc.for_layer(
+            forward_batch, layer, swa_loc=self.forward_metadata.swa_out_cache_loc
+        )
+        locations = (
+            write_loc.swa_loc
+            if self.use_sliding_window_kv_pool and layer.sliding_window_size >= 0
+            else write_loc.loc
+        )
+        if locations is None or locations.ndim != 1 or not locations.is_contiguous():
+            return None
+        if locations.dtype not in (torch.int32, torch.int64):
+            return None
+        buffers = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        shape = (layer.tp_k_head_num, layer.head_dim)
+        for buffer in buffers:
+            if (
+                buffer.dtype != self.kv_cache_dtype
+                or buffer.shape[1:] != shape
+                or not buffer.is_contiguous()
+                or buffer.device != locations.device
+            ):
+                return None
+        if buffers[0].shape != buffers[1].shape:
+            return None
+        return (*(buffer.view(buffer.shape[0], -1) for buffer in buffers), locations)
 
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (

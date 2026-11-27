@@ -557,6 +557,8 @@ class LogitsProcessor(nn.Module):
         # means no autotune pass, which must not skip. Placed before the MIS /
         # DLLM / common dispatch so all three LM-head paths are skipped.
         if _autotune_run_lm_head is False:
+            if layernorm_sp.get_flags().sp.marlin:
+                get_forward().set("sp_active", False)
             return LogitsProcessorOutput(next_token_logits=None)
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo

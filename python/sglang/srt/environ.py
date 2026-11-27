@@ -2023,6 +2023,8 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    SGLANG_MUSE_MOE_PORT = EnvStr("1")
+    SGLANG_MUSE_MOE_PREFILL = EnvStr("streaming")
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
