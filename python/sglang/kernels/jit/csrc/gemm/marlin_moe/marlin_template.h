@@ -402,6 +402,10 @@ __global__ void Marlin(
   constexpr int pack_factor = 32 / w_type.size_bits();
   static_assert(thread_m_blocks == 1 || !m_block_size_8);
   constexpr int moe_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
+  // The A-load rewrites below skip 8-row blocks: their kernel sits at the host's
+  // 127 / 128-register threshold between 4 and 3 blocks per SM (which also sets the split
+  // of the FP32 reduction), so it keeps its code.
+  constexpr bool kLeanLoads = !m_block_size_8;
   const int group_size = (!has_act_order && group_blocks == -1) ? prob_k : prob_k / num_groups;
   const int scales_expert_stride = prob_n * prob_k / group_size / (is_8bit_scale ? 16 : 8);
   const int zp_expert_stride =
@@ -575,7 +579,11 @@ __global__ void Marlin(
 
     if (threadIdx.x < moe_block_size) {
       int idx = sh_block_sorted_ids[threadIdx.x];
-      sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
+      if constexpr (kLeanLoads)  // the row's A offset, so the per-stage loads need no multiply
+        sh_rd_block_sorted_ids[threadIdx.x] =
+            static_cast<int>(static_cast<uint32_t>(idx / top_k) * static_cast<uint32_t>(prob_k / 8));
+      else
+        sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
 
       if (mul_topk_weights) {
         idx = idx < prob_m_top_k ? idx : 0;
@@ -864,17 +872,14 @@ __global__ void Marlin(
   // Since the computation of this remapping is non-trivial and, due to our main
   // loop unrolls, all shared memory accesses are static, we simply precompute
   // both transformed reads and writes.
-  int a_sh_wr_trans[a_sh_wr_iters];
+  // Successive write iterations and M sub-tiles are whole multiples of 8 rows apart, so the
+  // XOR swizzle term is unchanged and each offset is the first one plus a constant.
+  static_assert(a_gl_rd_delta_o % 8 == 0 && (threads / a_gl_rd_delta_o) % 8 == 0);
+  const int a_sh_wr_trans0 = transform_a(a_sh_wr);
+  int a_sh_rd_trans0[b_sh_wr_iters];
 #pragma unroll
-  for (int i = 0; i < a_sh_wr_iters; i++)
-    a_sh_wr_trans[i] = transform_a(a_sh_wr_delta * i + a_sh_wr);
-  int a_sh_rd_trans[b_sh_wr_iters][thread_m_blocks];
-#pragma unroll
-  for (int i = 0; i < b_sh_wr_iters; i++) {
-#pragma unroll
-    for (int j = 0; j < thread_m_blocks; j++)
-      a_sh_rd_trans[i][j] = transform_a(a_sh_rd_delta_o * i + a_sh_rd_delta_i * j + a_sh_rd);
-  }
+  for (int i = 0; i < b_sh_wr_iters; i++)
+    a_sh_rd_trans0[i] = transform_a(a_sh_rd_delta_o * i + a_sh_rd);
 
   // Since B-accesses have non-constant stride they have to be computed at
   // runtime; we break dependencies between subsequent accesses with a tile by
@@ -970,6 +975,9 @@ __global__ void Marlin(
   bool should_load_a = true;
   int max_num_stage_groups = ((sh_a_max_row - moe_block_size) / moe_block_size + 1) / stages;
   max_num_stage_groups = max(max_num_stage_groups, 1);
+  // One stage group keeps every shared-memory stage index in the unrolled main loop a constant;
+  // A is then kept across columns only when it fits in `stages` tiles (K <= 4 * thread_k).
+  if constexpr (kLeanLoads) max_num_stage_groups = 1;
   auto fetch_to_shared = [&](int pipe, int a_off, bool pred = true, int pipe_a = 0) {
     if (pred) {
       if (should_load_a) {
@@ -977,10 +985,16 @@ __global__ void Marlin(
 #pragma unroll
         for (int i = 0; i < a_sh_wr_iters; i++) {
           int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
-          int64_t sorted_row = 0;
-          if (!m_block_size_8 || row < 8) sorted_row = sh_rd_block_sorted_ids[row];
-          int64_t true_idx = sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
-          cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx], row < block_num_valid_tokens);
+          const int4* a_src;
+          if constexpr (kLeanLoads) {
+            const uint32_t row_off = sh_rd_block_sorted_ids[row];
+            a_src = &A[row_off + static_cast<uint32_t>(a_gl_rd_col + a_gl_rd_delta_o * a_off)];
+          } else {
+            int64_t sorted_row = 0;
+            if (!m_block_size_8 || row < 8) sorted_row = sh_rd_block_sorted_ids[row];
+            a_src = &A[sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off];
+          }
+          cp_async4_pred(&sh_a_stage[a_sh_wr_trans0 + a_sh_wr_delta * i], a_src, row < block_num_valid_tokens);
         }
       }
 
@@ -1063,7 +1077,7 @@ __global__ void Marlin(
     int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe_a;
 #pragma unroll
     for (int i = 0; i < thread_m_blocks; i++)
-      ldsm<m_block_size_8 ? 2 : 4, scalar_t>(frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
+      ldsm<m_block_size_8 ? 2 : 4, scalar_t>(frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans0[k % b_sh_wr_iters] + a_sh_rd_delta_i * i]);
     int4* sh_b_stage = sh_b + b_sh_stage * pipe;
 
 #pragma unroll
