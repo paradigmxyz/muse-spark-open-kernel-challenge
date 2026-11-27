@@ -1,4 +1,5 @@
 from __future__ import annotations
+# Build comment: flags probe baseline.
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
