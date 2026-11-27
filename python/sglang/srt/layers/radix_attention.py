@@ -119,6 +119,8 @@ class RadixAttention(nn.Module):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         key_value_num_tokens: Optional[int] = None,
+        *,
+        prefill_weight_transfer=None,
         **kwargs,
     ):
         if k is not None:
@@ -151,6 +153,8 @@ class RadixAttention(nn.Module):
                 if return_lse
                 else None
             )
+            if prefill_weight_transfer is not None:
+                kwargs["prefill_weight_transfer"] = prefill_weight_transfer
             self._eager_attention(
                 q,
                 k,
@@ -167,6 +171,18 @@ class RadixAttention(nn.Module):
             if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
+        if prefill_weight_transfer is not None:
+            with prefill_weight_transfer() as workspace:
+                return self.forward(
+                    q,
+                    k,
+                    v,
+                    forward_batch,
+                    save_kv_cache,
+                    key_value_num_tokens,
+                    prefill_kv_workspace=workspace,
+                    **kwargs,
+                )
         real_num_tokens = padded_extend_real_tokens(q, forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
@@ -195,9 +211,26 @@ class RadixAttention(nn.Module):
         key_value_num_tokens: Optional[int] = None,
         idx_output=None,
         lse_output=None,
+        *,
+        prefill_weight_transfer=None,
         **kwargs,
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
+        if prefill_weight_transfer is not None:
+            with prefill_weight_transfer() as workspace:
+                self._eager_attention.run_eager(
+                    q,
+                    k,
+                    v,
+                    output,
+                    save_kv_cache,
+                    key_value_num_tokens,
+                    idx_output,
+                    lse_output,
+                    prefill_kv_workspace=workspace,
+                    **kwargs,
+                )
+            return
         forward_batch = get_forward_batch()
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens

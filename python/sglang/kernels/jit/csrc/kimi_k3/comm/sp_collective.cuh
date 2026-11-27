@@ -183,7 +183,7 @@ __global__ void all_gather_kernel(const __grid_constant__ Params params) {
 // compatibility with CustomAllReduceV2 and make the remote writes visible
 // before any rank leaves the kernel.
 template <uint32_t kWorldSize, bool kUsePDL>
-__global__ void all_gather_direct_kernel(const __grid_constant__ Params params) {
+SGL_DEVICE void all_gather_direct_impl(const Params& params, bool publish) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
 
   // Reserve the window before the PDL wait, signal after it.
@@ -195,15 +195,28 @@ __global__ void all_gather_direct_kernel(const __grid_constant__ Params params) 
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t step = gridDim.x * blockDim.x;
   const uint32_t dst_bias = params.rank * params.local_vecs;
-  for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    device::ptx::st_multimem_16B(vec, params.output_mc, dst_bias + vid);
+  if (publish) {
+    for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
+      vec_t vec;
+      device::ptx::ld_global_16B(vec, params.input, vid);
+      device::ptx::st_multimem_16B(vec, params.output_mc, dst_bias + vid);
+    }
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_rel_acq(/*n=*/1);
+}
+
+template <uint32_t kWorldSize, bool kUsePDL>
+__global__ void all_gather_direct_kernel(const __grid_constant__ Params params) {
+  all_gather_direct_impl<kWorldSize, kUsePDL>(params, true);
+}
+
+// Both the publishing and passive ranks execute both existing barriers.
+template <uint32_t kWorldSize>
+__global__ void all_gather_direct_phase_kernel(const __grid_constant__ Params params, uint32_t first, uint32_t stop) {
+  all_gather_direct_impl<kWorldSize, false>(params, first <= params.rank && params.rank < stop);
 }
 
 // NVLS pull variant: o_proj writes its TP-partial result into multicast-bound
@@ -359,7 +372,7 @@ struct SPCollectiveKernel {
         .enable_pdl(kUsePDL)(sp_collective::all_gather_kernel<kWorldSize, kUsePDL>, params);
   }
 
-  static void all_gather_direct(
+  static sp_collective::Params direct_params(
       CommunicatorRef ref,
       TensorView input,
       TensorView output,
@@ -374,8 +387,37 @@ struct SPCollectiveKernel {
     params.input = static_cast<const uint8_t*>(input.data_ptr());
     params.output = static_cast<uint8_t*>(output.data_ptr());
     params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));
+    return params;
+  }
+
+  static void all_gather_direct(
+      CommunicatorRef ref,
+      TensorView input,
+      TensorView output,
+      int64_t output_mc_ptr,
+      int64_t num_blocks,
+      int64_t block_size) {
+    auto params = direct_params(ref, input, output, output_mc_ptr, num_blocks, block_size);
     host::LaunchKernel(num_blocks, block_size, input.device())
         .enable_pdl(kUsePDL)(sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL>, params);
+  }
+
+  static void all_gather_direct_phase(
+      CommunicatorRef ref,
+      TensorView input,
+      TensorView output,
+      int64_t output_mc_ptr,
+      int64_t num_blocks,
+      int64_t block_size,
+      int64_t first,
+      int64_t stop) {
+    CHECK_HOST(0 <= first && first < stop && stop <= kWorldSize);
+    auto params = direct_params(ref, input, output, output_mc_ptr, num_blocks, block_size);
+    host::LaunchKernel(num_blocks, block_size, input.device())(
+        sp_collective::all_gather_direct_phase_kernel<kWorldSize>,
+        params,
+        static_cast<uint32_t>(first),
+        static_cast<uint32_t>(stop));
   }
 
   static void reduce_scatter_pull(

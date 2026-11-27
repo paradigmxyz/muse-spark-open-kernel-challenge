@@ -616,6 +616,7 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    local_experts: bool = False
 
 
 class Flags(_FlagGroupBase):

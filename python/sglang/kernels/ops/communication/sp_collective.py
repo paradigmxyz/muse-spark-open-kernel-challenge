@@ -145,19 +145,22 @@ def get_fusion_dispatch(
 
 
 @cache_once
-def _jit_module(world_size: int) -> Module:
+def _jit_module(world_size: int, split: bool = False) -> Module:
     args = make_cpp_args(world_size, is_arch_support_pdl())
     cls = f"SPCollectiveKernel<{args}>"
+    names = [
+        "reduce_scatter_res",
+        "reduce_scatter_pull",
+        "all_gather",
+        "all_gather_direct",
+    ]
+    if split:
+        names.append("all_gather_direct_phase")
     return load_jit(
-        "kimi_k3_sp_collective",
+        "kimi_k3_sp_split" if split else "kimi_k3_sp_collective",
         *args,
         cuda_files=["kimi_k3/comm/sp_collective.cuh"],
-        cuda_wrappers=[
-            ("reduce_scatter_res", f"{cls}::reduce_scatter_res"),
-            ("reduce_scatter_pull", f"{cls}::reduce_scatter_pull"),
-            ("all_gather", f"{cls}::all_gather"),
-            ("all_gather_direct", f"{cls}::all_gather_direct"),
-        ],
+        cuda_wrappers=[(name, f"{cls}::{name}") for name in names],
         extra_cuda_cflags=["-O3"],
     )
 

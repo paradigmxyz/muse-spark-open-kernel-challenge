@@ -16,7 +16,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_memory, get_parallel
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,13 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+def write_back_staging_pages() -> int:
+    if not get_context().is_config_namespace_published("memory"):
+        return _WRITE_BACK_STAGING_PAGE_CHUNK
+    pages = get_memory().hicache_write_back_staging_pages
+    return pages if pages > 0 else _WRITE_BACK_STAGING_PAGE_CHUNK
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

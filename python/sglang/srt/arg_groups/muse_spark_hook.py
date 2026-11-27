@@ -16,12 +16,23 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# The launcher also pins SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=0, which
+# is not mirrored: keeping window KV for every cached prompt fills the SWA pool
+# after a few long conversations, and prefix matches need live SWA at the branch
+# point. The entry repeats the global default (True since #34653) so that the
+# start-up line states the value in use. See #50416.
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    # Keep experts local when sequence-parallel prefill is enabled.
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_LOCAL_EXPERTS, True),
+    # Large Muse Spark reductions use the tuned multicast range. Keep the
+    # global workspace default unchanged for other models and honor overrides.
+    # KiB for a 16,384-row wide pass at hidden width 4,096 in BF16.
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB, 16384 * 4096 * 2 // 1024),
 )
 
 

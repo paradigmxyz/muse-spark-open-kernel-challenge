@@ -759,7 +759,7 @@ def assign_req_to_token_pool_func(
         end_offset,
         out_cache_loc,
         req_to_token.shape[1],
-        next_power_of_2(batch_size),
+        max(64, next_power_of_2(batch_size)),
     )
 
 

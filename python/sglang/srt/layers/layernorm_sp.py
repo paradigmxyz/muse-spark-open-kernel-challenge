@@ -35,10 +35,13 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.communication.muse_spark_sp_collectives import available
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
@@ -59,13 +62,17 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
 
 
 def initialize_layernorm_sp(*, model_config) -> None:
-    """Materialize ``flags.sp.enabled``; runs once per worker after distributed
+    """Materialize ``flags.sp``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    sp = get_flags().sp
+    sp.enabled = bool(
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+    )
+    sp.local_experts = bool(
+        sp.enabled and envs.SGLANG_ENABLE_MUSE_SPARK_SP_LOCAL_EXPERTS.get()
     )
 
 
@@ -73,8 +80,56 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def sp_local_experts() -> bool:
+    return get_flags().sp.local_experts
+
+
+def _pynccl_on(tp_group):
+    comm = tp_group.pynccl_comm
+    return contextlib.nullcontext() if comm is None else comm.change_state(enable=True)
+
+
+def sp_all_gather(
+    shard: torch.Tensor, borrowed: bool = False, *, finish_prefetch=None
+) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    shard = shard.contiguous()
+    transport = available(tp_group) if borrowed else None
+    full = transport.gather_rows(shard) if transport is not None else None
+    if finish_prefetch is not None:
+        finish_prefetch()
+    if full is not None:
+        return full
+    output = shard.new_empty((shard.shape[0] * tp_group.world_size, *shard.shape[1:]))
+    with _pynccl_on(tp_group):
+        tp_group.all_gather_into_tensor(output, shard)
+    return output
+
+
+def sp_reduce_scatter(
+    full: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    full = full.contiguous()
+    output = (
+        full.new_empty((full.shape[0] // tp_group.world_size, *full.shape[1:]))
+        if out is None
+        else out
+    )
+    with _pynccl_on(tp_group):
+        tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+
+    ``num_tokens`` is the pass's token count, before the entry scatter. Every
+    in-tree caller passes it, so the entry scatter and the exit gathers take the
+    same decision for one pass. A captured prefill graph decided on its bucket
+    size; a pass and its bucket fall on the same side of the threshold because
+    the threshold is a captured bucket (checked in ``handle_layernorm_sp``).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +137,15 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None:
+        raise ValueError(
+            "runs_sp needs num_tokens (the pass's token count) for an extend pass: "
+            "without it the caller skips --layernorm-sp-min-tokens and, on a pass "
+            "at or under the threshold, disagrees with the entry and exit gathers."
+        )
+    return num_tokens > get_parallel().layernorm_sp_min_tokens
 
 
 class _SPForwardState:
@@ -128,13 +191,17 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+def sp_exit_gather(
+    hidden_states: torch.Tensor, num_tokens: int, borrowed: bool = False
+) -> torch.Tensor:
     """g: all-gather the per-rank shards back to the full sequence along dim 0,
     then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
         return hidden_states[:num_tokens]
+    if sp_local_experts():
+        return sp_all_gather(hidden_states, borrowed=borrowed)[:num_tokens]
     hidden_states = hidden_states.contiguous()
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
@@ -156,7 +223,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,6 +258,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if sp_local_experts():
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -237,7 +306,7 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
-    gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
+    gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens, borrowed=True)
     return linear.quant_method.apply(linear, gathered, bias)
 
 
@@ -280,6 +349,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             group_name=group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
+    if sp_local_experts():
+        return sp_reduce_scatter(full)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output

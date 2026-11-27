@@ -1131,6 +1131,12 @@ class Scheduler(
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
+        if get_exec().kernel.enable_muse_spark_projected_prefill:
+            from sglang.srt.layers.communication.muse_spark_prefill_startup import (
+                prepare_projection_startup,
+            )
+
+            prepare_projection_startup(self.tp_worker.model_runner)
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
@@ -1146,6 +1152,7 @@ class Scheduler(
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner
+        vars(model_runner).pop("_projection_startup", None)
         if model_runner.token_to_kv_pool.post_capture_active:
             kv_cache_builder.prepare_hicache_staging(
                 tp_worker=self.tp_worker,
@@ -5530,7 +5537,7 @@ class Scheduler(
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
-            if empty_cache:
+            if empty_cache and not get_memory().flush_cache_keep_allocator_cache:
                 current_platform.empty_cache()
             # Per-DP-group leader logs once: ranks within a DP group are
             # state-synchronous, but DP groups may diverge.

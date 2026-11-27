@@ -145,6 +145,14 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_write_back_staging_pages: A[
+        int,
+        "Pages each staged HiCache write-back step copies to host for MHA pools (0 keeps 64). Larger steps issue fewer copies and launches, so a long prefill's backup cannot fill the stream's launch queue and block the scheduler until the next forward ends. Staging buffers grow in proportion.",
+    ] = 0
+    flush_cache_keep_allocator_cache: A[
+        bool,
+        "Keep the CUDA caching allocator's free blocks on /flush_cache. Releasing them makes the next large forward wait in cudaMalloc.",
+    ] = False
     hicache_storage_backend: A[
         Optional[str],
         Arg(

@@ -20,14 +20,22 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
 
 
-@triton.jit
+@triton.jit(
+    repr=lambda spec: (
+        "muse_spark_prefill_qkv_fp8"
+        if spec.constants.get("TRANSPORT_FP8")
+        else "muse_spark_verify_qkv_fp8"
+        if spec.constants.get("DENSE_FP8")
+        else "_qk_rms_norm_fwd_kernel"
+    )
+)
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -49,6 +57,8 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    DENSE_FP8: tl.constexpr = False,
+    TRANSPORT_FP8: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -79,7 +89,14 @@ def _qk_rms_norm_fwd_kernel(
     src = token * stride_qkv + head * D
     raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
     x = raw.to(tl.float32)
-    var = tl.sum(tl.where(mask, x * x, 0.0), axis=1) / D
+    squares = tl.where(mask, x * x, 0.0)
+    if TRANSPORT_FP8 and D == 64:
+        groups = tl.reshape(squares, (BLOCK_M, 4, 2, 8))
+        even, odd = tl.split(tl.sum(groups, 3))
+        total = tl.sum(even, 1) + tl.sum(odd, 1)
+    else:
+        total = tl.sum(squares, 1)
+    var = total / D
     rstd = tl.rsqrt(var + eps)
     x = x * rstd[:, None]
 
@@ -102,7 +119,7 @@ def _qk_rms_norm_fwd_kernel(
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
-    if FP8_KV_STORE:
+    if FP8_KV_STORE or DENSE_FP8:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
@@ -120,8 +137,18 @@ def _qk_rms_norm_fwd_kernel(
             V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
         )
 
-    q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
+    q_dst = tl.where(is_q | TRANSPORT_FP8, (token * NUM_Q_HEADS + head) * D, 0)
+    k_dst = tl.where(
+        is_k | TRANSPORT_FP8, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0
+    )
+    if DENSE_FP8:
+        value_mask = mask & is_k[:, None]
+        value = tl.load(
+            QKV + src[:, None] + NUM_KV_HEADS * D + cols[None, :],
+            mask=value_mask,
+            other=0.0,
+        )
+        tl.store(V_CACHE + k_dst[:, None] + cols[None, :], value, mask=value_mask)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
@@ -309,27 +336,50 @@ class FusedQKNorm(BaseFusedOp):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
 
+    def forward_dense_fp8(self, qkv, positions, cos_sin_cache):
+        if (
+            qkv.dtype != torch.bfloat16
+            or not qkv.is_cuda
+            or torch.cuda.get_device_capability(qkv.device) != (9, 0)
+            or (self._head_dim, self._num_q_heads, self._num_kv_heads) != (64, 16, 2)
+            or self.is_torch_compile
+            or get_fused_op_backend() not in (None, KernelBackend.TRITON)
+            or not self.backend_eligible(
+                KernelBackend.TRITON, qkv, positions, cos_sin_cache
+            )
+        ):
+            return None
+        if positions is not None and (
+            not positions.is_contiguous() or not cos_sin_cache.is_contiguous()
+        ):
+            return None
+        value = torch.empty_like(self._v_slice(qkv), dtype=torch.float8_e4m3fn)
+        q, k = self._forward_triton(qkv, positions, cos_sin_cache, value_out=value)
+        return q, k, value
+
     def _forward_triton(
         self,
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        value_out: Optional[torch.Tensor] = None,
+        qk_out=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
-        q_out = torch.empty(
-            tokens,
-            self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
-            device=qkv.device,
-        )
-        k_out = torch.empty(
-            tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
-        )
+        dense_fp8 = value_out is not None
+        if qk_out is None:
+            q_dtype = torch.float8_e4m3fn if fp8_kv or dense_fp8 else qkv.dtype
+            k_dtype = q_dtype if dense_fp8 else qkv.dtype
+            q_out = qkv.new_empty((tokens, self._num_q_heads * d), dtype=q_dtype)
+            k_out = qkv.new_empty((tokens, self._num_kv_heads * d), dtype=k_dtype)
+        else:
+            q_out, k_out = qk_out
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
@@ -338,6 +388,7 @@ class FusedQKNorm(BaseFusedOp):
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
+        v_cache = value_out if dense_fp8 else qkv
         if has_kv:
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
@@ -349,7 +400,7 @@ class FusedQKNorm(BaseFusedOp):
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
             k_cache if has_kv else qkv,
-            v_cache if has_kv else qkv,
+            v_cache,
             cache_loc if has_kv else qkv,
             self._eps,
             qkv.stride(0),
@@ -363,6 +414,8 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            DENSE_FP8=dense_fp8,
+            TRANSPORT_FP8=qk_out is not None,
             num_warps=num_warps,
             **pdl,
         )

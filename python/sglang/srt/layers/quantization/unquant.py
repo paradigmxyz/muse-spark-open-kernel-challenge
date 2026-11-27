@@ -269,6 +269,22 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+# H200 TP8 graph sweep by physical M; unlisted M keeps cuBLAS.
+_BF16_WARP_SPLITK_SM90_TACTICS = {
+    (8, 2304, 8192): (32, 8, 256, 7, 2),
+    (16, 2304, 8192): (32, 16, 256, 6, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2),
+    (32, 2304, 8192): (32, 32, 256, 6, 2),
+    (8, 8192, 1024): (16, 8, 256, 4, 2),
+    (16, 8192, 1024): (16, 16, 256, 3, 2),
+    (8, 1024, 4096): (16, 8, 256, 16, 2),
+    (16, 1024, 4096): (16, 16, 256, 6, 2),
+    (24, 1024, 4096): (16, 16, 256, 8, 2),
+    (32, 1024, 4096): (16, 16, 256, 8, 2),
+}
+_sm90_warp_rows: dict = {}
+_sm90_warp_dropped: dict = {}
+
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -290,6 +306,95 @@ def precompile_splitk_tactics() -> bool:
     return True
 
 
+def _plain_reason(error: Exception) -> str:
+    return "refused"
+
+
+def _sm90_warp_splitk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if bias is not None or weight.ndim != 2 or x.ndim == 0:
+        return None
+    n, k = weight.shape
+    if not k or x.shape[-1] != k:
+        return None
+    key = (x.numel() // k, n, k)
+    row = _sm90_warp_rows.get(key)
+    if (
+        row is None
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_cuda
+        or weight.device != x.device
+        or x.requires_grad
+        or weight.requires_grad
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or (x_ptr := x.data_ptr()) % 32
+        or (weight_ptr := weight.data_ptr()) % 32
+    ):
+        return None
+    if out is None:
+        target = torch.empty((key[0], n), dtype=x.dtype, device=x.device)
+        if target.data_ptr() % 32:
+            return None
+    elif (
+        x.ndim != 2
+        or out.shape != (key[0], n)
+        or out.dtype != torch.bfloat16
+        or out.device != x.device
+        or out.requires_grad
+        or not out.is_contiguous()
+        or (out_ptr := out.data_ptr()) % 32
+        or (out_ptr < x_ptr + 2 * x.numel() and x_ptr < out_ptr + 2 * out.numel())
+        or (
+            out_ptr < weight_ptr + 2 * weight.numel()
+            and weight_ptr < out_ptr + 2 * out.numel()
+        )
+    ):
+        return None
+    else:
+        target = out
+    _run_warp_splitk_dense(
+        x.view(-1, k), weight.T, target, True, _warp_splitk_tactic(*row)
+    )
+    return target if out is not None else target.view(*x.shape[:-1], n)
+
+
+def precompile_warp_splitk_sm90() -> Optional[str]:
+    if not _sm90_warp_rows:
+        return None
+    device = torch.cuda.current_device()
+    for key in list(_sm90_warp_rows):
+        m, n, k = key
+        x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        try:
+            if _sm90_warp_splitk(x, weight, None) is None:
+                _sm90_warp_dropped.setdefault(key, "its operands were refused")
+            torch.cuda.synchronize()
+        except Exception as error:
+            torch.cuda.synchronize()
+            why = _plain_reason(error)
+            _sm90_warp_dropped[key] = why
+        if key in _sm90_warp_dropped:
+            _sm90_warp_rows.pop(key, None)
+    torch.cuda.empty_cache()
+    built = " ".join(f"{m}x{n}x{k}" for m, n, k in _sm90_warp_rows)
+    dropped = "; ".join(
+        f"{m}x{n}x{k} {why}" for (m, n, k), why in _sm90_warp_dropped.items()
+    )
+    line = (
+        f"BF16 warp split-K on cuda:{device}: built {built or 'none'}; "
+        f"on cuBLAS: {dropped or 'none'}"
+    )
+    (logger.warning if dropped else logger.info)(line)
+    return line
+
+
 def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     """Return whether the optional Split-K path should be initialized."""
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
@@ -305,6 +410,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _sm90_warp_rows
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -371,6 +477,26 @@ def initialize_bf16_gemm_config() -> None:
         _warp_splitk_tactic = WarpSplitKTactic
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
+    elif (
+        backend.is_auto()
+        and get_platform().is_sm90
+        and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        try:
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic,
+                run_warp_splitk_dense,
+            )
+        except Exception as error:
+            logger.warning(
+                "BF16 warp split-K unavailable here, using cuBLAS (%s)",
+                _plain_reason(error),
+            )
+        else:
+            _warp_splitk_tactic = WarpSplitKTactic
+            _run_warp_splitk_dense = run_warp_splitk_dense
+            _sm90_warp_rows = dict(_BF16_WARP_SPLITK_SM90_TACTICS)
 
     _BF16_GEMM_BACKEND = backend
 
@@ -425,7 +551,10 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
+    output = _sm90_warp_splitk(x, weight, bias) if _sm90_warp_rows else None
+    if output is not None:
+        pass
+    elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
@@ -595,7 +724,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _sm90_warp_rows
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
@@ -640,6 +773,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if _sm90_warp_rows:
+            written = _sm90_warp_splitk(x, layer.weight, bias, output)
+            if written is not None:
+                return written
         if (
             _enable_bf16_splitk_gemm
             and bias is None

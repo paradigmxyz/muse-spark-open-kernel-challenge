@@ -751,6 +751,10 @@ class GroupCoordinator:
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
         )
+        if not should_use_custom_allreduce and not should_use_pymscclpp_allreduce:
+            block_rows = self._custom_all_reduce_block_rows(input_)
+            if block_rows:
+                return self._all_reduce_in_row_blocks(input_, block_rows)
         if (
             self.pynccl_comm is not None
             and self.is_symmetric_memory_enabled()
@@ -778,6 +782,35 @@ class GroupCoordinator:
         else:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
+
+    def _custom_all_reduce_block_rows(self, input_: torch.Tensor) -> int:
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        ca_comm = self.ca_comm
+        if (
+            not isinstance(ca_comm, CustomAllReduceV2)
+            or input_.dim() != 2
+            or not input_.is_contiguous()
+        ):
+            return 0
+        row_bytes = input_.shape[1] * input_.element_size()
+        if row_bytes % 16 != 0:
+            return 0
+        max_rows = ca_comm.blocked_all_reduce_nbytes() // row_bytes
+        if max_rows == 0 or input_.shape[0] <= max_rows:
+            return 0
+        num_blocks = -(-input_.shape[0] // max_rows)
+        return -(-input_.shape[0] // num_blocks)
+
+    def _all_reduce_in_row_blocks(
+        self, input_: torch.Tensor, block_rows: int
+    ) -> torch.Tensor:
+        for start in range(0, input_.shape[0], block_rows):
+            block = input_[start : start + block_rows]
+            block.copy_(self.ca_comm.custom_all_reduce(block))
+        return input_
 
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """

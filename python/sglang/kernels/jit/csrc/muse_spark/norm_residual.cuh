@@ -45,6 +45,10 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+  const int32_t* fold_orders;
+#else
+#endif
 };
 
 namespace device::norm_residual {
@@ -55,6 +59,10 @@ namespace device::norm_residual {
 // fp32x2_t pairs, so conversions and the bf16 round-trip use the paired
 // cvt forms instead of per-element scalars.
 inline constexpr int kVec = 8;
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+inline constexpr int kOrderWords = 256;
+#else
+#endif
 inline constexpr int kFVec = kMaxVecBytes >= 32 ? kVec : kVec / 2;
 inline constexpr int kFParts = kVec / kFVec;
 inline constexpr int kPairs = kVec / 2;
@@ -89,6 +97,10 @@ __global__ void __launch_bounds__(kNumThreads)
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
   constexpr int kPreSlots = kPrefetchWeights ? kPacks : 1;
   static_assert(kHidden % (kNumThreads * kVec) == 0);
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+  static_assert(kHidden % kOrderWords == 0);
+#else
+#endif
 
   using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
   using F32Vec = AlignedVector<fp32x2_t, kFPairs>;
@@ -124,8 +136,27 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+    const int64_t plane_stride = int64_t{params.num_rows} * kHidden;
+    const int64_t word_index = base + static_cast<int64_t>(idx) * kVec;
+    const uint32_t fold_order = params.fold_orders[word_index / kOrderWords];
+#else
+#endif
     BF16Vec branch_v;
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+    branch_v.load(branch + plane_stride * (fold_order & 7), idx);
+#pragma unroll
+    for (int peer = 1; peer < 8; ++peer) {
+      BF16Vec next;
+      const uint32_t source = (fold_order >> (3 * peer)) & 7;
+      next.load(branch + plane_stride * source, idx);
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q)
+        branch_v[q] = __hadd2(branch_v[q], next[q]);
+    }
+#else
     branch_v.load(branch, idx);
+#endif
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -618,7 +649,11 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+  static_assert(kClusterSize == 1);
+#else
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+#endif
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -632,7 +667,12 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+      ,
+      const tvm::ffi::TensorView fold_orders
+#endif
+  ) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -642,7 +682,13 @@ struct MuseSparkNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+    TensorMatcher({8, M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    const auto order_count = M.unwrap() * (kHidden / device::norm_residual::kOrderWords);
+    TensorMatcher({order_count}).with_dtype<int32_t>().with_device(device_).verify(fold_orders);
+#else
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+#endif
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -687,6 +733,9 @@ struct MuseSparkNormResidual {
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
+#if defined(SGLANG_MUSE_SPARK_REGIONAL_O_FOLD)
+        .fold_orders = static_cast<const int32_t*>(fold_orders.data_ptr()),
+#endif
     };
     const auto device = device_.unwrap();
 
