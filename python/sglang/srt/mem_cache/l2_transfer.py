@@ -56,6 +56,11 @@ class L2TransferEngine:
         self.io_backend = io_backend
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+    def prioritize_device_to_host(self):
+        if device_module is not torch.cuda: return
+        stream = device_module.Stream(priority=-1)
+        stream.wait_stream(self.device_to_host_stream)
+        self.device_to_host_stream = stream
 
     @staticmethod
     def _resolve_device_indices(transfer: L2Transfer) -> torch.Tensor:

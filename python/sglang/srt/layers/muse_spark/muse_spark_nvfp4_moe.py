@@ -1,16 +1,20 @@
 """Muse-specific gated alignment for FlashInfer's TRT-LLM FP4 MoE kernel."""
 
 from __future__ import annotations
+import logging
 
 from typing import cast
 
 import torch
+from sglang.srt.environ import envs
 
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils.common import is_cuda
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -123,11 +127,38 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w13_weight_scale_2", "gate_up_proj_weight_scale_2"),
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
+    def _process_weights_for_moe_w4a16(self, layer):
+        from sglang.kernels.ops.moe import muse_spark_moe_w4a16 as moe_w4a16
+        device = layer.w13_weight.device
+        if not (envs.SGLANG_ENABLE_MUSE_SPARK_MOE_W4A16.get() and is_cuda() and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9 and layer.moe_runner_config.is_gated and layer.params_dtype == torch.bfloat16 and self.quant_config.group_size == 16 and moe_w4a16.shapes_supported(num_local_experts=layer.num_local_experts, hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition, top_k=layer.top_k)): return False
+        torch.cuda.empty_cache()
+        try:
+            moe_w4a16.compile_module()
+            w13 = moe_w4a16.repack(layer.w13_weight, layer.w13_weight_scale, down=False)
+            w2 = moe_w4a16.repack(layer.w2_weight, layer.w2_weight_scale, down=True)
+        except Exception as e:
+            logger.warning("Muse Spark fused W4A16 experts unavailable: %s", e)
+            return False
+        gs13 = layer.w13_weight_scale_2
+        if gs13.dim() == 2: gs13 = gs13[:, 0]
+        for name, value in (("w13_weight", w13), ("w2_weight", w2), ("w13_weight_scale_2", gs13.to(torch.bfloat16).float().contiguous()), ("w2_weight_scale_2", layer.w2_weight_scale_2.to(torch.bfloat16).float()),):
+            setattr(layer, name, torch.nn.Parameter(value, requires_grad=False))
+        del layer.w13_weight_scale, layer.w2_weight_scale
+        moe_w4a16.scratch(device.index or 0)
+        layer._moe_w4a16 = True
+        return True
 
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
+        if self._process_weights_for_moe_w4a16(layer): result = None
+        else: result = super().process_weights_after_loading(layer)
+        from sglang.srt.layers.muse_spark import muse_spark_marlin_prefill
+        try: muse_spark_marlin_prefill.prepare(layer)
+        except Exception as e:
+            layer._fused_w4a16 = False
+            logger.warning("Muse Spark fused prefill experts unavailable: %s", e)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
@@ -136,6 +167,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        from sglang.srt.layers.muse_spark import muse_spark_ep_rebalance
+        muse_spark_ep_rebalance.arm(layer)
         return result
 
     def process_weights_after_loading(self, layer):

@@ -356,6 +356,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    extend_select_index: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +420,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            extend_select_index=forward_batch.logits_select_index,
         )
 
     def compute_dp_attention_metadata(self):
@@ -561,12 +563,17 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
-        hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
-            hidden_states=hidden_states,
-            hidden_states_before_norm=hidden_states_before_norm,
-            input_ids=input_ids,
-            forward_mode=logits_metadata.forward_mode,
+        sp_rows = self._sp_rows_read(
+            input_ids,
+            hidden_states_before_norm,
+            aux_hidden_states,
+            logits_metadata,
+            scoring=token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None,
         )
+        if sp_rows is not None: hidden_states = layernorm_sp.exit_gather_rows(hidden_states, sp_rows)
+        else:
+            hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(hidden_states=hidden_states, hidden_states_before_norm=hidden_states_before_norm, input_ids=input_ids, forward_mode=logits_metadata.forward_mode)
 
         if self.expected_aux_hidden_states is not None:
             self._check_aux_hidden_states(
@@ -612,6 +619,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            rows_pruned=sp_rows is not None,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -663,6 +671,14 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+    def _sp_rows_read(self, input_ids, hidden_states_before_norm, aux_hidden_states, logits_metadata, scoring):
+        if (input_ids is None or not envs.SGLANG_ENABLE_SP_EXIT_GATHER_LOGIT_ROWS.get() or not layernorm_sp.runs_sp(logits_metadata.forward_mode, input_ids.shape[0]) or logits_metadata.extend_return_logprob or scoring or hidden_states_before_norm is not None or self.do_tensor_parallel_all_gather_dp_attn or (logits_metadata.capture_hidden_mode.is_full()
+                and (aux_hidden_states is None or self.keep_last_hidden_states))): return None
+        return self._extend_last_index(logits_metadata)
+    @staticmethod
+    def _extend_last_index(logits_metadata):
+        if logits_metadata.extend_select_index is not None: return logits_metadata.extend_select_index
+        return torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
 
     def _get_pruned_states(
         self,
@@ -670,6 +686,7 @@ class LogitsProcessor(nn.Module):
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        rows_pruned=False,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -719,8 +736,8 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
+            last_index = LogitsProcessor._extend_last_index(logits_metadata)
+            pruned_states = hidden_states if rows_pruned else hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:
@@ -849,6 +866,29 @@ class LogitsProcessor(nn.Module):
             input_logprob_indices,
             token_to_seq_idx,
         )
+    def reads_only_pruned_rows(self, forward_batch, *, has_aux_hidden_states):
+        return (forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED) and forward_batch._original_forward_mode != ForwardMode.IDLE and not self.return_full_logits and forward_batch.token_indices_to_pool is None and forward_batch.multi_item_delimiter_indices is None and not (forward_batch.capture_hidden_mode.is_full() and (not has_aux_hidden_states or self.keep_last_hidden_states)))
+    def pruned_rows_read(self, forward_batch):
+        if forward_batch.return_logprob:
+            metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            if metadata.extend_return_logprob:
+                num_rows = sum(length - min(start, length - 1) for start, length in zip(metadata.extend_logprob_start_lens_cpu, metadata.extend_seq_lens_cpu))
+                if num_rows >= sum(metadata.extend_seq_lens_cpu): return None
+                return self._input_logprob_rows(metadata).to(metadata.extend_seq_lens.device, non_blocking=True)
+        if forward_batch.logits_select_index is not None: return forward_batch.logits_select_index
+        return torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+    @staticmethod
+    def _input_logprob_rows(metadata):
+        spans, offset = [], 0
+        for start, length in zip(metadata.extend_logprob_start_lens_cpu, metadata.extend_seq_lens_cpu):
+            spans.append((offset + min(start, length - 1), offset + length))
+            offset += length
+        rows = torch.empty(sum(end - begin for begin, end in spans), dtype=torch.int64, pin_memory=is_pin_memory_available())
+        filled = 0
+        for begin, end in spans:
+            torch.arange(begin, end, out=rows[filled : filled + end - begin])
+            filled += end - begin
+        return rows
 
     def _get_hidden_states_to_store(
         self,

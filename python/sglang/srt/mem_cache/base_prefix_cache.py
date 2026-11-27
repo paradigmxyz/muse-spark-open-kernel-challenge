@@ -678,6 +678,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def supports_auxiliary_swa(self) -> bool:
         return False
+    def enable_draft_kv_window(self, reach):
+        return None
 
     @property
     def swa_retain_window(self) -> Optional[int]:

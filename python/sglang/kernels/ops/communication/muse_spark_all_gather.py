@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+HOPPER_PROJECTION_MAX_TOKENS = 64
+HOPPER_WIDE_PROJECTION_MAX_TOKENS = 256
 MAX_TOKENS = 512
 _VEC = 8
 
@@ -61,12 +63,15 @@ def gemm_ag_supported(
         or comm.world_size < 2
     ):
         return False
-    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
+    if torch.version.cuda is None or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
-    return (
-        1 <= m <= MAX_TOKENS
+    hopper_tp8 = comm.world_size == 8 and n in (4096, 8192) and torch.cuda.get_device_capability(x.device) == (9, 0)
+    max_rows = 2048
+    wide = hopper_tp8 and HOPPER_PROJECTION_MAX_TOKENS < m <= max_rows
+    ok = (
+        1 <= m <= (max_rows if wide else MAX_TOKENS)
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
@@ -74,13 +79,16 @@ def gemm_ag_supported(
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
             )
+            or (hopper_tp8 and (wide or m <= HOPPER_PROJECTION_MAX_TOKENS))
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and min(m, HOPPER_WIDE_PROJECTION_MAX_TOKENS if wide else m) * n * 2
+        <= comm.max_push_size * (comm.world_size if wide else 1)
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )
+    return ok
 
 
 def all_gather(
@@ -91,7 +99,10 @@ def all_gather(
     c: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
-        comm.obj, local.contiguous(), b, c, out
-    )
+    run = _jit_module(out.shape[1], comm.world_size).run
+    local = local.contiguous()
+    rows = comm.max_push_size * comm.world_size // (out.shape[1] * 2)
+    for i in range(0, out.shape[0], rows):
+        r = slice(i, i + rows)
+        run(comm.obj, local[r], b if b is None else b[r], c if c is None else c[r], out[r])
     return out

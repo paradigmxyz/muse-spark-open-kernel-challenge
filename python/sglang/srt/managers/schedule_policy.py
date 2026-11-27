@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.prefill_budget import SharedSWAPrefillBudget, SWAPrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
@@ -567,6 +568,7 @@ class SchedulePolicy:
             waiting_keys_after = [r.routing_key for r in waiting_queue]
             logger.info(f"waiting_keys_after={waiting_keys_after}")
 
+_RECOMPUTE_HOST_HIT = object()
 
 class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
@@ -605,6 +607,7 @@ def mamba_prefill_chunk_grid() -> int:
 
 
 class PrefillAdder:
+    _logged_host_hit_recompute = False
     def __init__(
         self,
         page_size: int,
@@ -1222,14 +1225,14 @@ class PrefillAdder:
         return req if truncated else None
 
     @contextmanager
-    def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
+    def _lock_node(self, last_node: TreeNode, *, lock_host=False, **lock_kw):
         host_lock_params = (
             self.tree_cache.inc_host_lock_ref(last_node).to_dec_params()
             if lock_host
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
+            lock = self.tree_cache.lock(last_node, **lock_kw)
             try:
                 yield None
             finally:
@@ -1425,20 +1428,32 @@ class PrefillAdder:
                 return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
+        for load_back in (req.needs_host_load_back(), False):
+            result = self._admit_one_req(req, load_back=load_back, max_new=max_new, total_tokens=total_tokens, mamba_gap_reserve=mamba_gap_reserve, has_chunked_req=has_chunked_req, truncation_align_size=truncation_align_size)
+            if result is not _RECOMPUTE_HOST_HIT: return result
+    def _admit_one_req(self, req, *, load_back, max_new, total_tokens, mamba_gap_reserve, has_chunked_req, truncation_align_size):
+        swa_evictable = (self.tree_cache.swa_evictable_size() if load_back and self._has_separate_swa_budget() else None)
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node), (
+            self._lock_node(
+                req.best_match_node, skip_lock_components=(ComponentType.FULL,)
+            )
+            if load_back and isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
+        ):
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
-                host_hit_length=req.host_hit_length,
-                swa_host_hit_length=req.swa_host_hit_length,
+                host_hit_length=req.host_hit_length if load_back else 0,
+                swa_host_hit_length=req.swa_host_hit_length if load_back else 0,
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
             )
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
+                    if swa_evictable is not None and self._recompute_refused_host_hit(req, max_new, total_tokens, swa_evictable): return _RECOMPUTE_HOST_HIT
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
                 return admission
 
@@ -1467,7 +1482,7 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            if req.needs_host_load_back():
+            if load_back:
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
@@ -1588,6 +1603,26 @@ class PrefillAdder:
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
+    def _has_separate_swa_budget(self):
+        budget = self.memory_budget
+        return (isinstance(budget, SWAPrefillBudget) and not isinstance(budget, SharedSWAPrefillBudget) and not budget.req_ring)
+    def _recompute_refused_host_hit(self, req, max_new, total_tokens, swa_evictable_before_pins):
+        budget = self.memory_budget
+        if self.tree_cache.buffer_pipeline is not None or total_tokens >= self.rem_total_tokens: return False
+        pinned = swa_evictable_before_pins - self.tree_cache.swa_evictable_size()
+        best = self.token_to_kv_pool_allocator.size_swa - pinned
+        prefix_len = req.prefix_len + req.host_hit_length
+        chunk_limit = self.rem_chunk_tokens
+        if chunk_limit is not None: chunk_limit -= self._replay_len(req, prefix_len)
+        needed = budget.swa_tokens(budget.ceil_paged_tokens(len(req.full_untruncated_fill_ids) - prefix_len), max_new, chunk_limit=chunk_limit, swa_host_hit_length=req.swa_host_hit_length)
+        if needed < best: return False
+        if needed >= self.token_to_kv_pool_allocator.size_swa and chunk_limit:
+            headroom = budget.swa_tokens(0, max_new, swa_host_hit_length=req.swa_host_hit_length)
+            if best - headroom >= self.page_size: return False
+        if not PrefillAdder._logged_host_hit_recompute:
+            PrefillAdder._logged_host_hit_recompute = True
+            logger.info("Recomputing a host-cached prefix the SWA pool can never load back: " "rid=%s needs %d SWA tokens, pool %d less %d pinned by its load-back", req.rid, needed, self.token_to_kv_pool_allocator.size_swa, pinned)
+        return True
 
     def _select_prefill_admission(
         self,

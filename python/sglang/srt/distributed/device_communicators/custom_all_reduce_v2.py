@@ -44,6 +44,7 @@ from sglang.kernels.ops.communication.all_reduce import (
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.model_runner_components.eager_forward_memory import eager_forward_memory_armed
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -320,6 +321,8 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        on = self.pull_enabled
+        self._pull_local = slabs[self.rank][pull_offset : sem_offset if on else pull_offset]
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -397,6 +400,14 @@ class CustomAllReduceV2:
         if nbytes <= heuristic.two_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         return None
+    def staged_input(self, shape, dtype, min_push_bytes=1 << 62):
+        nbytes = shape[0] * shape[1] * dtype.itemsize
+        if self.disabled or self.override_algo is not None or nbytes % 16 or nbytes > self._pull_local.numel():
+            return None
+        algo, use_graph, _ = self._pick_config(nbytes, self._can_use_graph()) or (None, True, None)
+        push = algo is not None and algo.is_push() and nbytes >= min_push_bytes and self.config.num_mc_blocks
+        if use_graph or not (push or algo == AllReduceAlgo.TWO_SHOT_PULL): return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
 
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""
@@ -474,6 +485,9 @@ class CustomAllReduceV2:
             config = self._pick_config(nbytes, self._can_use_graph())
             assert config is not None, f"No config for {nbytes = }"
             algo, use_graph, use_multicast = config
+            if input.data_ptr() == self._pull_local.data_ptr():
+                algo, use_graph, use_multicast = AllReduceAlgo.TWO_SHOT_PULL, False, self.has_multicast
+        if use_graph and eager_forward_memory_armed() and is_vmm_pointer(input.data_ptr()): input = input.clone()
         graph_params = self._allocate_graph_row(input, nbytes) if use_graph else None
         return custom_all_reduce(
             self.obj,

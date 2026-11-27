@@ -24,6 +24,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_marlin_prefill as large_batch
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
@@ -192,6 +193,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                large_batch.prepare_bf16_weights(self)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -520,6 +522,10 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        if large_batch.bf16_weights_supported(self, hidden_states):
+            weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+            expert_output = large_batch.bf16_weights_expert_outputs(self, hidden_states.contiguous(), local_topk_ids)
+            return fused_post_expert_norm_weighted_sum(expert_output, topk_scores, norm_weight=weight, eps=eps, weight_first=weight_first, apply_norm=post_expert_norm is not None, slot_expert_ids=local_topk_ids).to(hidden_states.dtype)
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -531,6 +537,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self._bf16_weights_gemm_ready,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)

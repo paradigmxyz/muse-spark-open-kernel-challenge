@@ -329,6 +329,13 @@ class FusedKVMaterializeHelper:
             self.n_layers * self.layer_out_dim, -1
         )
         self.flat_kv_weight_t = flat_kv_weight.transpose(0, 1).contiguous()
+        from sglang.srt.environ import envs
+        if envs.SGLANG_ENABLE_GEMM_FIRST_USE_WARMUP.get():
+            from sglang.srt.model_executor.model_runner import warm_gemm_rows
+            w = self.flat_kv_weight_t
+            with torch.inference_mode():
+                warm_gemm_rows(lambda x: torch.mm(x, w), w.shape[0], w.shape[1], w.dtype, w.device)
+            torch.cuda.empty_cache()
         self.k_norm_weights = torch.stack(k_norm_weights).contiguous()
         self.eps_values = torch.tensor(
             eps_values, dtype=torch.float32, device=self.device

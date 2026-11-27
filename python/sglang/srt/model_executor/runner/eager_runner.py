@@ -50,6 +50,7 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.model_runner_components.eager_forward_memory import eager_forward_memory
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
@@ -210,7 +211,7 @@ class EagerRunner(BaseRunner):
     def execute(
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
     ) -> Any:
-        with self.model_context():
+        with self.model_context(), eager_forward_memory():
             mode = forward_batch.forward_mode
             if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
                 # A mixed batch is extend-shaped (decode tails are 1-token

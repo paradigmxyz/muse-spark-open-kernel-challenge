@@ -28,6 +28,11 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.ngram_worker import NGRAMWorker
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
+def dflash_fold_verify_width(cfg):
+	from sglang.srt.runtime_context import attn_dp_enabled_of
+	base = int(cfg.speculative_num_draft_tokens)
+	if base < 2 or attn_dp_enabled_of(cfg) or cfg.speculative_draft_window_size is not None: return base
+	return max(base, 16)
 
 class SpeculativeAlgorithm(Enum):
     """Builtin speculative decoding algorithms. Plugin-registered ones are
@@ -274,6 +279,7 @@ class SpeculativeAlgorithm(Enum):
         cfg = resolving_view(server_args)
         if cfg.speculative_num_draft_tokens is None:
             return None
+        if self.is_dflash() and not cfg.speculative_adaptive: return dflash_fold_verify_width(cfg)
         if not cfg.speculative_adaptive:
             return cfg.speculative_num_draft_tokens
 

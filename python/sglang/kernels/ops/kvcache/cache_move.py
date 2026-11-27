@@ -10,7 +10,7 @@ if _is_cpu:
     from sgl_kernel import copy_all_layer_kv_cache_cpu
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_size"])
 def set_kv_buffer_prefix_valid_tiled(
     src_k_ptr,
     src_v_ptr,
@@ -76,7 +76,7 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     return tl.where(val < -FP8_MAX, -FP8_MAX, val).to(DTYPE)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_size"])
 def set_kv_buffer_prefix_valid_tiled_fp8(
     src_k_ptr,
     src_v_ptr,

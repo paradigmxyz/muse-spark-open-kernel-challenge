@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -65,6 +66,50 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+import triton
+import triton.language as tl
+def plan_num_splits(q_lens, k_lens, qhead_per_kvhead, num_kv_heads, num_sms, sm_margin, head_dim):
+	tiles = [(num_kv_heads * math.ceil(q * qhead_per_kvhead / 192), math.ceil(k / 160),
+		max(1, math.ceil((k - q / 2) / 160))) for q, k in zip(q_lens, k_lens) if q > 0]
+	if not tiles: return None
+	work = 1.1 * sum(m * n for m, n, _ in tiles)
+	def cost(splits, grid):
+		per_sm, units, total = max(1, math.ceil(work / grid)), 0, 0
+		for m, n, n_mean in tiles:
+			s = max(1, min(1 if splits <= 1 else max(1, min(splits, math.ceil(n / per_sm))), n_mean))
+			units += m * s
+			total += m * (n_mean + 3.0 * s)
+		return math.ceil(units / num_sms) * total / units + 0.55 * max(0, grid - units) / num_sms
+	own, splits = num_sms - sm_margin, 1
+	mb, nb = num_kv_heads * math.ceil(max(q_lens) * qhead_per_kvhead / 192), math.ceil(max(k_lens) / 160)
+	if mb < 0.8 * own and nb > 4:
+		eff = [mb * s / own / math.ceil(mb * s / own) for s in range(1, min(128, own, nb) + 1)]
+		splits = next(s for s, e in enumerate(eff, 1) if e >= 0.85 * max(eff))
+	best, best_time, best_grid = None, 0.93 * cost(splits, own), 0
+	for cap in (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16):
+		if cap * sum(q_lens) * qhead_per_kvhead * num_kv_heads * head_dim * 4 > 64 << 20: break
+		grid = max(num_sms, math.ceil(work / max(1, math.ceil(max(n for _, n, _ in tiles) / cap))))
+		t = cost(cap, grid)
+		if t < best_time: best, best_time, best_grid = cap, t, grid
+	return best and (best, num_sms - best_grid)
+@triton.jit(do_not_specialize=["n"])
+def _gather_kv_kernel(ks, vs, kd, vd, locs, n, W: tl.constexpr):
+    r = tl.program_id(0) * 128 + tl.arange(0, 128)
+    m = (r < n)[:, None]
+    s = tl.load(locs + r, r < n).to(tl.int64)[:, None] * W + tl.arange(0, W)
+    d = r.to(tl.int64)[:, None] * W + tl.arange(0, W)
+    tl.store(kd + d, tl.load(ks + s, m), m)
+    tl.store(vd + d, tl.load(vs + s, m), m)
+def _gather_kv(key_cache, value_cache, locs, layer):
+	k, v = key_cache.view(key_cache.shape[0], -1), value_cache.view(value_cache.shape[0], -1)
+	if (b := k.shape[1] * k.element_size()) < 4 or b & (b - 1) or b != v.shape[1] * v.element_size():
+		k, v = k.index_select(0, locs), v.index_select(0, locs)
+	else:
+		n = len(locs)
+		ko, vo = k.new_empty(n, k.shape[1]), v.new_empty(n, v.shape[1])
+		_gather_kv_kernel[(triton.cdiv(n, 128),)](*(x.view(torch.int32) for x in (k, v, ko, vo)), locs, n, W=b // 4)
+		k, v = ko, vo
+	return k.view(-1, layer.tp_k_head_num, layer.head_dim), v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -112,6 +157,9 @@ class FlashAttentionMetadata:
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
     rel_bias_prep_cache: Optional[dict] = None
+    contiguous_kv_locs: Optional[torch.Tensor | bool] = None
+    extend_split_plan: Optional[tuple | bool] = None
+    contiguous_window_kv: Optional[dict] = None
 
     # Encoder metadata
     # Cumulative sequence lengths for encoder key
@@ -351,6 +399,11 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._is_sm90 = device_capability[0] == 9
+        self._split_kv_sm_margin = -torch.cuda.get_device_properties().multi_processor_count if (self.fa_impl_ver == 3 and self.num_splits == 0 and self._is_sm90 and self.kv_cache_dtype_str.startswith("fp8") and self.head_dim == 64) else 0
+        if (self._split_kv_sm_margin and self.page_size == 1 and (b := self.num_kv_heads * self.head_dim * self.kv_cache_dtype.itemsize) >= 4 and not b & (b - 1)):
+            z = torch.zeros(b // 4, dtype=torch.int32, device=self.device)
+            _gather_kv_kernel[(1,)](z, z, z.clone(), z.clone(), z[:1], 1, W=b // 4)
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -370,6 +423,7 @@ class FlashAttentionBackend(AttentionBackend):
             and get_memory().disable_radix_cache
             and not self.use_mla
         )
+        self.verify_reads_same_step_kv = not self.use_mla and not self.fa_skip_kv_cache
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.
@@ -1438,9 +1492,10 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != torch.bfloat16 and not (allow_fp8 and self.kv_cache_dtype == torch.float8_e4m3fn
+                and not self.kv_cache_is_mxfp8 and layer.k_scale is None and layer.v_scale is None)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1472,6 +1527,74 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+    def _extend_split_plan(self, forward_batch, metadata, layer, max_seqlen_q, window_size, use_cascade_attn):
+        margin = self._split_kv_sm_margin
+        if tuple(window_size) != (-1, -1):
+            return 1 if margin and not use_cascade_attn and self._window_extend_one_split(forward_batch, layer) else (self.num_splits), 0
+        if not margin or use_cascade_attn: return self.num_splits, 0
+        sm_margin = margin if max_seqlen_q >= 384 else 0
+        if metadata.extend_split_plan is None:
+            metadata.extend_split_plan = (not forward_batch.forward_mode.is_target_verify() and metadata is not self.full_cg_prefill_metadata and forward_batch.extend_seq_lens_cpu is not None and forward_batch.seq_lens_cpu is not None and not torch.cuda.is_current_stream_capturing() and plan_num_splits(list(forward_batch.extend_seq_lens_cpu), forward_batch.seq_lens_cpu.tolist(),
+                    layer.tp_q_head_num // layer.tp_k_head_num, layer.tp_k_head_num, -margin, sm_margin, layer.v_head_dim)) or False
+        return metadata.extend_split_plan or (self.num_splits, sm_margin)
+    def _window_extend_one_split(self, forward_batch, layer):
+        return (not forward_batch.forward_mode.is_target_verify() and forward_batch.extend_num_tokens is not None and 3 * layer.tp_k_head_num * -(-forward_batch.extend_num_tokens * (layer.tp_q_head_num // layer.tp_k_head_num) // 192) >= -self._split_kv_sm_margin)
+    def _contiguous_kv_locs(self, forward_batch, metadata, layer):
+        num_k_rows = forward_batch.seq_lens_sum
+        if num_k_rows is not None and num_k_rows * (layer.tp_k_head_num * layer.head_dim + layer.tp_v_head_num * layer.v_head_dim) * self.kv_cache_dtype.itemsize > 64 << 20: return None
+        if metadata.contiguous_kv_locs is None:
+            metadata.contiguous_kv_locs = not (self.fa_impl_ver != 3 or not self._is_sm90 or self.page_size != 1 or metadata.max_seq_len_q < 8192 or num_k_rows is None or num_k_rows > self.max_context_len or torch.cuda.is_current_stream_capturing() or metadata is self.full_cg_prefill_metadata)
+        locs = metadata.contiguous_kv_locs
+        if locs is True:
+            cu_k = metadata.cu_seqlens_k
+            rows = torch.arange(num_k_rows, device=cu_k.device, dtype=torch.int32)
+            reqs = torch.searchsorted(cu_k[1:], rows, right=True, out_int32=True)
+            locs = metadata.contiguous_kv_locs = metadata.page_table[reqs, rows - cu_k[reqs]]
+        return None if locs is False else locs
+    def _window_kv(self, forward_batch, metadata, layer, page_table, window_size, max_seqlen_q):
+        if window_size[0] < 0: return None
+        if (window_size[1] or metadata.swa_spec_metadata is not None or forward_batch.seq_lens_cpu is None or forward_batch.extend_seq_lens_cpu is None or self._extend_split_plan(forward_batch, metadata, layer, max_seqlen_q, window_size, False) != (1, 0)):
+            return False
+        c = metadata.contiguous_window_kv = metadata.contiguous_window_kv or {}
+        if (key := (window_size[0], page_table.data_ptr())) not in c:
+            seq = forward_batch.seq_lens_cpu.tolist()
+            k0 = [max(0, s - e - window_size[0]) for s, e in zip(seq, forward_batch.extend_seq_lens_cpu)]
+            n = [s - k for s, k in zip(seq, k0)]
+            dev = page_table.device
+            cu = torch.tensor([0] + n).cumsum(0).int().to(dev, non_blocking=True)
+            r = torch.arange(sum(n), device=dev, dtype=torch.int32)
+            b = torch.searchsorted(cu[1:], r, right=True, out_int32=True)
+            c[key] = page_table[b, r - cu[b] + torch.tensor(k0, dtype=torch.int32).to(dev, non_blocking=True)[b]], cu, max(n)
+        return c[key]
+    def forward_extend_last_rows(self, q, k, v, layer, forward_batch, save_kv_cache=True):
+        metadata = self.forward_metadata
+        if (self.use_mla or self.fa_impl_ver != 3 or self.kv_cache_is_mxfp8 or self.fa_skip_kv_cache or metadata is None or metadata is self.full_cg_prefill_metadata or metadata.page_table is None or metadata.cache_seqlens_int32 is None or metadata.image_token_ranges is not None or metadata.swa_spec_metadata is not None or forward_batch.forward_mode != ForwardMode.EXTEND
+                or is_cp_active(forward_batch) or forward_batch.extend_seq_lens_cpu is None or layer.is_cross_attention or layer.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL) or (layer.sliding_window_size is not None and layer.sliding_window_size > -1) or (self.local_attn_builder is not None and self.local_attn_builder.applies(layer, metadata))
+                or len(forward_batch.extend_seq_lens_cpu) != metadata.cache_seqlens_int32.shape[0]): return None
+        qpk = layer.tp_q_head_num // layer.tp_k_head_num
+        num_splits, sm_margin = self._extend_split_plan(forward_batch, metadata, layer, metadata.max_seq_len_q, (-1, -1), False)
+        if num_splits != 1 and (num_splits or layer.tp_k_head_num * -(-metadata.max_seq_len_q * qpk // 192) < (-self._split_kv_sm_margin or torch.cuda.get_device_properties().multi_processor_count) - sm_margin):
+            return None
+        if k is not None and save_kv_cache:
+            self.token_to_kv_pool.set_kv_buffer(layer, KVWriteLoc.for_layer(forward_batch, layer, swa_loc=metadata.swa_out_cache_loc if self.use_sliding_window_kv_pool else None), k.view(-1, layer.tp_k_head_num, layer.qk_head_dim), v.view(-1, layer.tp_v_head_num, layer.v_head_dim), layer.k_scale, layer.v_scale)
+        rows, end, block_rows = [], 0, []
+        for n in map(int, forward_batch.extend_seq_lens_cpu):
+            end += n
+            r = (n - 1) % 384 + 1
+            rows += range(end - r, end)
+            block_rows.append(r)
+        row_index = torch.tensor(rows, dtype=torch.int64).to(q.device, non_blocking=True)
+        cu_seqlens_q = torch.tensor([0] + block_rows).cumsum(0).int().to(q.device, non_blocking=True)
+        q, _, _, k_descale, v_descale = self.prepare_paged_mha_query(q.reshape(-1, layer.tp_q_head_num * layer.head_dim)[row_index], None, None, layer, logical_batch_size=forward_batch.batch_size, kv_head_num=layer.tp_k_head_num, is_prefill=True)
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        out = flash_attn_with_kvcache(q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), k_cache=key_cache, v_cache=value_cache, page_table=metadata.page_table, cache_seqlens=metadata.cache_seqlens_int32, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max(max(block_rows), 64 // qpk + 1), softmax_scale=layer.scaling,
+            causal=True, softcap=layer.logit_cap, num_splits=1, sm_margin=sm_margin, ver=self.fa_impl_ver, k_descale=k_descale, v_descale=v_descale)
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)[(cu_seqlens_q[1:] - 1).long()]
+    def store_extend_kv(self, k, v, layer, forward_batch):
+        if self.use_mla or self.fa_skip_kv_cache or self.kv_cache_is_mxfp8 or is_cp_active(forward_batch): return False
+        self.token_to_kv_pool.set_kv_buffer(layer, KVWriteLoc.for_layer(forward_batch, layer, swa_loc=self.forward_metadata.swa_out_cache_loc), k.view(-1, layer.tp_k_head_num, layer.qk_head_dim), v.view(-1, layer.tp_v_head_num, layer.v_head_dim), layer.k_scale, layer.v_scale)
+        self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        return True
 
     def forward_extend(
         self,
@@ -1785,6 +1908,10 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (causal and not (use_local_attn or use_cascade_attn or return_lse or kwargs) and q.shape[0] == forward_batch.extend_num_tokens and (kv_locs := self._contiguous_kv_locs(forward_batch, metadata, layer)) is not None and (w := self._window_kv(forward_batch, metadata, layer, page_table, window_size, max_seqlen_q)) is not False):
+                locs, cu_k, max_k = w or (kv_locs, cu_seqlens_k, page_table.shape[1])
+                result = flash_attn_varlen_func(q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), k=(kv := _gather_kv(key_cache, value_cache, locs, layer))[0], v=kv[1], cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_k, max_seqlen_q=max_seqlen_q, max_seqlen_k=max_k, softmax_scale=layer.scaling, causal=True, window_size=window_size, softcap=layer.logit_cap,
+                    num_splits=1 if w else self.num_splits, sm_margin=0 if w else self._split_kv_sm_margin, out=_fa_out)
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -1800,7 +1927,9 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=(plan := self._extend_split_plan(
+                        forward_batch, metadata, layer, max_seqlen_q, window_size, use_cascade_attn))[0],
+                    sm_margin=plan[1],
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
@@ -554,12 +555,16 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        tail_len = batch.extend_lens[-1]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_len
         batch.seq_lens = seq_lens
+        tail_cols = fresh.long()[:, None] + torch.arange(tail_len, dtype=torch.int64, device=fresh.device)
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        out_cache_loc[-n * tail_len :] = (
+            self.req_to_token[idx.long()[:, None], tail_cols]
+            .reshape(-1)
+            .to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
 
@@ -573,11 +578,25 @@ class FutureMap:
                 self.new_seq_lens_cpu_pinned.copy_(
                     self.new_seq_lens_buf, non_blocking=True
                 )
+            if getattr(batch, "defer_mixed_tails_cpu", False):
+                copied = torch.get_device_module(self.device).Event()
+                copied.record(self.fwd_prepare_d2h_stream)
+                batch.finish_mixed_tails_cpu = partial(self._finish_mixed_tails_cpu, batch, copied, n, tail_len)
+                return
             self.fwd_prepare_d2h_stream.synchronize()
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
+        self._set_mixed_tails_cpu(batch, fresh_cpu, n, tail_len)
+    def _finish_mixed_tails_cpu(self, batch, copied, n, tail_len):
+        copied.synchronize()
+        fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
+        self._set_mixed_tails_cpu(batch, fresh_cpu, n, tail_len)
+        batch.finish_mixed_tails_cpu = None
+        return batch.seq_lens_cpu, batch.seq_lens_sum, batch.prefix_lens, n, tail_len
+    @staticmethod
+    def _set_mixed_tails_cpu(batch, fresh_cpu, n, tail_len):
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_len
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

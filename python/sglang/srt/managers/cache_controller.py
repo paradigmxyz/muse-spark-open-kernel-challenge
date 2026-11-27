@@ -293,6 +293,7 @@ class PrefetchOperation(StorageOperation):
 
 
 class HiCacheController:
+    _write_fence_mark = None
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -818,6 +819,7 @@ class HiCacheController:
         self._stop_storage_threads()
 
         self.write_queue.clear()
+        self._write_fence_mark = None
         self.load_queue.clear()
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
@@ -881,16 +883,55 @@ class HiCacheController:
         )
         self.start_writing()
         return host_indices
+    def mark_write_fence(self):
+        if not self.write_queue or self.write_fence_stream is None: return
+        forward_done = device_module.Event()
+        forward_done.record(self.write_fence_stream)
+        current_done = device_module.Event()
+        current_done.record()
+        self._write_fence_mark = (len(self.write_queue), self.write_queue[-1], forward_done, current_done,)
+    def _take_write_fence_mark(self):
+        mark, self._write_fence_mark = self._write_fence_mark, None
+        if mark is None: return None
+        num_early, last_early = mark[0], mark[1]
+        if len(self.write_queue) < num_early or self.write_queue[num_early - 1] is not last_early: return None
+        return mark
 
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
+            self._write_fence_mark = None
             return
 
-        op = CacheOperation.merge_ops(self.write_queue)
-        host_indices, device_indices, pool_transfers = self._move_write_operation(op)
+        mark = self._take_write_fence_mark()
+        if mark is None:
+            ops = list(self.write_queue)
+            self.write_queue.clear()
+            self._submit_write(ops, fence=True)
+            return
+        num_early, _, forward_done, current_done = mark
+        early_ops = self.write_queue[:num_early]
+        late_ops = self.write_queue[num_early:]
         self.write_queue.clear()
+        stream = self.l2_transfer_engine.device_to_host_stream
+        stream.wait_event(forward_done)
+        stream.wait_event(current_done)
+        for op in early_ops:
+            pools = op.pool_transfers or ()
+            for t in (op.host_indices, op.device_indices, *[x for p in pools for x in (p.host_indices, p.device_indices)]):
+                if t is not None and t.is_cuda: t.record_stream(stream)
+        with device_module.stream(stream): self._submit_write(early_ops, fence=False)
+        if late_ops:
+            self._submit_write(late_ops, fence=True)
+            late, ack = self.ack_write_queue.pop(), self.ack_write_queue.pop()
+            pools = dict(ack.num_tokens_by_pool or {})
+            for pool, n in (late.num_tokens_by_pool or {}).items(): pools[pool] = pools.get(pool, 0) + n
+            ack = ack._replace(finish_event=late.finish_event, node_ids=ack.node_ids + late.node_ids, num_tokens=ack.num_tokens + late.num_tokens, num_tokens_by_pool=pools, num_bytes=ack.num_bytes + late.num_bytes)
+            self.ack_write_queue.append(ack)
+    def _submit_write(self, ops, fence):
+        op = CacheOperation.merge_ops(ops)
+        host_indices, device_indices, pool_transfers = self._move_write_operation(op)
 
-        if self.write_fence_stream is not None:
+        if fence and self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an

@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.common import free_swa_out_of_window_slots
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -241,6 +242,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         self.draft_swa_window = params.draft_swa_window
+        self.draft_kv_window: Optional[int] = None
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
@@ -1160,6 +1162,44 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+    def enable_draft_kv_window(self, reach):
+        from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
+        if self.disable: return reach
+        if not (self.is_swa_enabled and not self.is_mamba_enabled and not self.enable_session_radix_cache and self.linker is None and not self.enable_storage and isinstance(self.tree_core, RustUnifiedTreeCore) and reach <= self.swa_retain_window): return None
+        self.draft_kv_window = 2 * self.swa_retain_window
+        return self.draft_kv_window
+    def _bound_by_draft_kv(self, req, token_ids, cache_len, is_finished, insert_params):
+        page = self.page_size
+        keep = ceil_align(max(self.swa_retain_window, page), page)
+        absent_end = req.draft_kv_absent_end
+        def evict(end):
+            if end > 0:
+                free_swa_out_of_window_slots(req, end + keep, sliding_window_size=self.swa_retain_window, page_size=page, req_to_token_pool=self.req_to_token_pool, token_to_kv_pool_allocator=self.token_to_kv_pool_allocator)
+            e = req.kv.get_evicted_seqlen(ComponentType.SWA)
+            insert_params.set_evicted_seqlen(ComponentType.SWA, e)
+            return e
+        evicted = evict(absent_end if is_finished else min(absent_end, len(token_ids) - 1 - keep))
+        protected = req.kv.cache_protected_len
+        if evicted < absent_end: cache_len = min(cache_len, max(evicted, protected))
+        start = max(evicted, protected)
+        if cache_len > start:
+            key = RadixKey(token_ids[:cache_len], req.extra_key, is_bigram=self.tree_core.is_eagle, cache_salt=req.cache_salt)
+            tombstones = self.tree_core.swa_tombstone_ranges(key, start, cache_len)
+            if tombstones:
+                floor = len(req.origin_input_ids) + len(req.output_ids) - ceil_align(max(self.draft_kv_window, keep), page)
+                top = (floor if is_finished else min(floor, len(token_ids) - 1 - keep)) // page * page
+                cover = max((min(hi, top) for lo, hi in tombstones if lo < top), default=0) // page * page
+                if cover > evicted:
+                    evicted = evict(cover)
+                    start = max(evicted, protected)
+                    tombstones = [(max(lo, start), hi) for lo, hi in tombstones if hi > start]
+                if tombstones:
+                    cache_len = max(protected, min(lo for lo, _ in tombstones) // page * page)
+                    if not is_finished and top > evicted: evict(top)
+        if req.swa_branching_seqlen is not None and cache_len < req.swa_branching_seqlen:
+            req.swa_branching_seqlen = None
+            insert_params.swa_branching_seqlen = None
+        return cache_len
 
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
@@ -1200,6 +1240,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
+        if self.draft_kv_window is not None:
+            effective_cache_len = self._bound_by_draft_kv(req, token_ids, effective_cache_len, is_finished, insert_params)
 
         radix_key = RadixKey(
             token_ids[:effective_cache_len],

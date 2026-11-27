@@ -21,13 +21,17 @@ def _small_copy_kernel(
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
         if field == i:
+            size = sizes[i] // 2 - 1
+            col = cols[i] // 2 - 1
             src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
+                source_strides[i][0] // 2 - 1
+                + offsets // col * (source_strides[i][1] // 2 - 1)
+                + offsets % col * (source_strides[i][2] // 2 - 1)
             )
             dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
+                dest_strides[i][0] // 2 - 1
+                + offsets // col * (dest_strides[i][1] // 2 - 1)
+                + offsets % col * (dest_strides[i][2] // 2 - 1)
             )
             src = sources[i]
             dst = destinations[i]
@@ -43,8 +47,11 @@ def _small_copy_kernel(
             elif BIT_WIDTHS[i] == 64:
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            values = tl.load(src + src_offset, offsets < size, other=0)
+            tl.store(dst + dst_offset, values, offsets < size)
+def _base(t, n):
+	b = t if t.data_ptr() % 16 == 0 or not n else t.as_strided((), (), 0)
+	return (b, 3 if b is t else 2 * t.storage_offset() + 3) if b.data_ptr() % 16 == 0 else None
 
 
 def try_small_copy(dsts, srcs):
@@ -67,6 +74,7 @@ def try_small_copy(dsts, srcs):
         return False
     sizes, cols, src_strides, dst_strides, bit_widths = [], [], [], [], []
     src_ranges, dst_ranges = [], []
+    ptrs = []
     for dst, src in zip(dsts, srcs):
         if (
             dst.dtype not in supported
@@ -95,9 +103,13 @@ def try_small_copy(dsts, srcs):
         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
             return False
         sizes.append(n)
-        cols.append(c)
-        src_strides.append(ss)
-        dst_strides.append(ds)
+        # Triton specializes tuple ints and pointer alignment; odd codes 2v+3 and aligned bases: one variant.
+        pb = [_base(src, n), _base(dst, n)]
+        if None in pb: return False
+        ptrs += [pb[0][0], pb[1][0]]
+        cols.append(2 * c + 3)
+        src_strides.append((pb[0][1], 2 * ss[0] + 3, 2 * ss[1] + 3))
+        dst_strides.append((pb[1][1], 2 * ds[0] + 3, 2 * ds[1] + 3))
         bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
             first = tensor.data_ptr()
@@ -124,9 +136,9 @@ def try_small_copy(dsts, srcs):
     largest = max(sizes)
     if largest:
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
-            tuple(srcs),
-            tuple(dsts),
-            tuple(sizes),
+            tuple(ptrs[::2]),
+            tuple(ptrs[1::2]),
+            tuple(2 * x + 3 for x in sizes),
             tuple(cols),
             tuple(src_strides),
             tuple(dst_strides),

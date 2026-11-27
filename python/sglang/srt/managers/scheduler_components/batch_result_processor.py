@@ -513,6 +513,23 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+    def process_batch_result_folded_verify(self, batch: ScheduleBatch, result: GenerationBatchResult):
+        import copy
+        import dataclasses
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        if result.copy_done is not None: result.copy_done.synchronize()
+        num_new = len(batch.reqs) - len(batch.decoding_reqs)
+        prefill_batch = copy.copy(batch)
+        prefill_batch.reqs = batch.reqs[:num_new]
+        prefill_batch.decoding_reqs = None
+        prefill_batch.forward_mode = ForwardMode.EXTEND
+        self.process_batch_result_prefill(prefill_batch, dataclasses.replace(result, next_token_ids=result.next_token_ids[:num_new], accept_lens=None, copy_done=None))
+        decode_batch = copy.copy(batch)
+        decode_batch.reqs = batch.decoding_reqs
+        decode_batch.decoding_reqs = None
+        decode_batch.forward_mode = ForwardMode.DECODE
+        decode_batch.prefill_stats = None
+        self.process_batch_result_decode(decode_batch, dataclasses.replace(result, next_token_ids=result.next_token_ids[num_new:], copy_done=None, routed_experts_output=None, indexer_topk_output=None, auxiliary_host_output=None))
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()
