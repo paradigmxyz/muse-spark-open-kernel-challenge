@@ -78,6 +78,7 @@ class MemoryPoolConfig:
     full_max_total_num_tokens: Optional[int] = None
     swa_max_total_num_tokens: Optional[int] = None
     unified_memory_pool_bytes: Optional[int] = None
+    dflash_draft_in_swa_slots: bool = False
 
     # DSV4 compressed-attention pool sizes (target only; draft workers leave at 0).
     c4_max_total_num_tokens: int = 0
@@ -114,6 +115,45 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     if cell_size is None or int(cell_size) <= 0:
         return 0
     return int(cell_size) * get_parallel().attn_dcp_size
+
+
+def dflash_draft_in_swa_slots(kvc: KVCacheConfigurator) -> bool:
+    """Whether the DFLASH draft keeps one KV row per SWA slot of the target, not one per full token."""
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+    )
+
+    if not kvc.dflash_draft_cell_size_per_token or not kvc.spec_algorithm.is_dflash():
+        return False
+    if (
+        kvc.sliding_window_size is None
+        or not kvc.layer_info.full_attention_layer_ids
+        or kvc.use_mla_backend
+        or kvc.mambaish_config is not None
+        or kvc.kv_shard_spec is not None
+        or kvc.pp_size > 1
+        or kvc.attn_dp_size > 1
+        or get_memory().enable_unified_memory
+        or get_memory().enable_page_major_kv_layout
+        or get_memory().hicache_storage_backend is not None
+        or get_memory().enable_unified_cache_external_linker
+        or get_parallel().attn_dcp_size > 1
+        or get_disagg().disaggregation_mode != "null"
+        or get_spec().speculative_draft_window_size is not None
+        or get_spec().speculative_draft_attention_backend != "fa4"
+        # HiCache restores a sidecar's layers only up to the target's layer count.
+        or kvc.spec_aux_config.dflash_draft_num_layers
+        > kvc.layer_info.num_effective_layers
+        # Page sizes above 1 are not tested with this pool.
+        or kvc.page_size != 1
+    ):
+        return False
+    draft = kvc.spec_aux_config.draft_model_config.hf_config
+    return (
+        set(get_dflash_layer_types(draft) or ()) == {"sliding_attention"}
+        and get_dflash_attention_sliding_window_size(draft) <= kvc.sliding_window_size
+    )
 
 
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
@@ -759,6 +799,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._swa_draft_cell_size = 0
+        self._draft_in_swa_slots = dflash_draft_in_swa_slots(kvc)
+        if self._draft_in_swa_slots:
+            self._swa_draft_cell_size, self._draft_cell_size = self._draft_cell_size, 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -781,7 +825,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (
+            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            + self._swa_draft_cell_size
+        )
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -902,6 +949,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 if self._enable_unified_memory
                 else None
             ),
+            dflash_draft_in_swa_slots=self._draft_in_swa_slots,
         )
 
     def calculate_pool_sizes(
@@ -982,14 +1030,23 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             window=kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
         )
+        prefix_tails = get_schedule().swa_prefix_tails or 0
+        self._swa_cap = ceil_align(
+            self._swa_cap + prefix_tails * (kvc.sliding_window_size + kvc.page_size),
+            kvc.page_size,
+        )
 
     @staticmethod
     def is_applicable(kvc: KVCacheConfigurator) -> bool:
-        """True when a radix-disabled hybrid SWA cache can be sized from
+        """True when a hybrid SWA cache can be sized from
         explicit max requests."""
         if get_schedule().max_running_requests is None:
             return False
-        if not get_memory().disable_radix_cache:
+        if not get_memory().disable_radix_cache and (
+            get_schedule().swa_prefix_tails is None
+            or _operator_swa_full_tokens_ratio() is not None
+            or get_memory().enable_unified_memory
+        ):
             return False
         # The cap holds at most one prefill chunk per batch in flight; an
         # unchunked prefill writes the whole prompt into the SWA pool.
@@ -1007,6 +1064,10 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     ) -> MemoryPoolConfig:
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
+        if self._keeps_ratio_sizing(
+            swa_tokens, int(available_bytes // self._cell_size), page_size
+        ):
+            return super().calculate_pool_sizes(available_bytes, page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
         if self._enable_unified_memory and self._draft_pool_bytes_per_token() > 0:
             full_tokens = self._max_unified_full_tokens(
@@ -1026,8 +1087,8 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
                 f"SWA pool cap ({swa_tokens} tokens, "
                 f"{fixed_swa_bytes / (1 << 30):.2f} GiB) leaves no room for the full "
                 f"KV pool within the available {available_bytes / (1 << 30):.2f} GiB. "
-                f"Reduce --max-running-requests, lower SGLANG_SWA_EVICTION_INTERVAL, "
-                f"or increase --mem-fraction-static."
+                f"Reduce --max-running-requests or --swa-prefix-tails, lower "
+                f"SGLANG_SWA_EVICTION_INTERVAL, or increase --mem-fraction-static."
             )
         return self._make_pool_config(full_tokens, swa_tokens)
 
@@ -1037,8 +1098,21 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         # Constrained max_total goes to the full pool; SWA stays at its cap.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
+        if self._keeps_ratio_sizing(swa_tokens, full_tokens, page_size):
+            return super().calculate_pool_sizes_from_max_tokens(
+                max_total_num_tokens, page_size
+            )
         return self._make_pool_config(
             full_tokens, min(swa_tokens, max_total_num_tokens)
+        )
+
+    def _keeps_ratio_sizing(
+        self, swa_tokens: int, ratio_full_tokens: int, page_size: int
+    ) -> bool:
+        # True when the ratio split gives SWA no more slots than the cap: the cap may move slots to the full pool only.
+        full_tokens = ratio_full_tokens // page_size * page_size
+        return not get_memory().disable_radix_cache and swa_tokens >= (
+            int(full_tokens * self._swa_full_tokens_ratio) // page_size * page_size
         )
 
 

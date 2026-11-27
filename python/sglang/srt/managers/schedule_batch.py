@@ -2493,6 +2493,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    mix_running_batch: Optional[ScheduleBatch] = None
+    bind_tail_lens_cpu: Optional[Any] = None
 
     # For split prefill
     split_index: int = 0
@@ -3264,8 +3266,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
-        self.forward_mode = ForwardMode.MIXED
+    def mix_with_running(self, running_batch: ScheduleBatch, tail_len: int = 1):
+        if tail_len == 1:
+            self.forward_mode = ForwardMode.MIXED
+        else:
+            self.mix_running_batch = running_batch
         running_bs = running_batch.batch_size()
 
         # Same invariant as convert_decode_to_extend: the caller ran
@@ -3290,20 +3295,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
             )
+            steps = torch.arange(tail_len, device=tail_base.device)
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
-                tail_base,
+                running_batch.req_pool_indices.long().repeat_interleave(tail_len),
+                (tail_base[:, None] + steps).flatten(),
             ].to(self.out_cache_loc.dtype)
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
             running_seq_lens_cpu = torch.tensor(
                 [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
-            )
+            ) + (tail_len - 1)
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
             else:
@@ -3349,18 +3355,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
             # Spec seq_lens sit at the committed base (bonus token pending);
-            # this step commits it, so tails carry base + 1 or attention drops the row.
+            # this step writes the tail: base + tail_len, or attention drops the row.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + tail_len
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [tail_len] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + tail_len * running_bs
         # TODO (lianmin): Revisit this. It should be seq_len - 1
+        # A block tail starts at its end: no input logprob is computed for it.
         self.extend_logprob_start_lens = (
-            self.extend_logprob_start_lens + [0] * running_bs
+            self.extend_logprob_start_lens
+            + [tail_len if tail_len > 1 else 0] * running_bs
         )
         self.is_prefill_only = False
 
@@ -3735,6 +3743,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        self.mix_running_batch = None
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
         # Decode embeds the last output token via embed_tokens; clear the stale
@@ -4010,6 +4019,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
+            mix_running_batch=self.mix_running_batch,
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

@@ -76,8 +76,26 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _hopper_cluster_size_for_num_tokens(num_tokens: int) -> int:
+    return 8 if 0 < num_tokens <= 32 else 1
+
+
+@cache_once
+def _device_capability(device_index: int) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, device: Optional[torch.device] = None
+) -> int:
+    index = torch.cuda.current_device() if device is None else device.index
+    capability = _device_capability(index)
+    if capability[0] >= 10:
+        cluster_size = cluster_size_for_num_tokens(num_tokens)
+    elif capability == (9, 0):
+        cluster_size = _hopper_cluster_size_for_num_tokens(num_tokens)
+    else:
+        return 1
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,15 +202,17 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            _cluster_size_for_shape(hidden_size, m, device=branch.device)
+            if not pre_norm_bf16
             else 1
         )
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
+    # Hopper: 132 SMs, one CTA each; rows past them wait a wave the prefetch lengthens (H200).
+    if m > 132 and _device_capability(branch.device.index) == (9, 0):
+        prefetch_weights = False
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
             num_threads,

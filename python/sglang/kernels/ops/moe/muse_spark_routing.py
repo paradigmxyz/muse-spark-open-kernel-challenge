@@ -37,6 +37,25 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 
 @triton.jit
+def _router_halves_sum_kernel(x_ptr, out_ptr, E: tl.constexpr):
+    # A dependent launch: the routing kernel behind and this one overlap the GEMM in front.
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.extra.cuda.gdc_wait()
+    x = x_ptr + tl.program_id(0) * 2 * E + tl.arange(0, E)
+    tl.store(
+        out_ptr + tl.program_id(0) * E + tl.arange(0, E), tl.load(x) + tl.load(x + E)
+    )
+
+
+def sum_router_halves(logits: torch.Tensor) -> torch.Tensor:
+    """``logits[:, :E] + logits[:, E:]`` of a split router's [T, 2E] FP32 GEMM output (SM90)."""
+    t, e = logits.shape[0], logits.shape[1] // 2
+    out = logits.new_empty(t, e)
+    _router_halves_sum_kernel[(t,)](logits, out, E=e, launch_pdl=True, num_warps=2)
+    return out
+
+
+@triton.jit
 def _compute_normalized_scores(
     gating_scores,
     expert_mask,

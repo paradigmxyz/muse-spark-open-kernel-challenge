@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sglang.srt.arg_groups import model_override_base
@@ -325,7 +326,54 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    # The replica takes (tp - 1) / tp of the table a rank (2.7 GiB at TP 8) out of the KV pool at an equal
+    # memory fraction; SGLANG_ENABLE_EMBED_REPLICATION=0 keeps the shard. A tied LM head needs the shard.
+    replicate = envs.SGLANG_ENABLE_EMBED_REPLICATION
+    text = getattr(hf_config, "text_config", None)
+    tied = getattr(text, "tie_word_embeddings", False)
+    if not tied and not replicate.is_set() and _marlin_layout(cfg):
+        replicate.set(True)
+    logger.info(
+        "Muse Spark input embedding on every TP rank, no all-reduce: %s",
+        replicate.get(),
+    )
     return overrides
+
+
+def _marlin_layout(cfg: Any, nvlink: bool = True) -> bool:
+    # Single-node NVFP4 TP = EP on Hopper: Marlin experts run SP prefill (see ``handle_layernorm_sp``).
+    return (
+        get_platform().is_sm90
+        and cfg.quantization == "modelopt_fp4"
+        and cfg.moe_runner_backend == "marlin"
+        and cfg.moe_a2a_backend == "none"
+        and (cfg.tp_size, cfg.ep_size) in ((4, 4), (8, 8))
+        and cfg.nnodes == 1
+        and cfg.pp_size == 1
+        and not attn_dp_enabled_of(cfg)
+        and cfg.speculative_algorithm in (None, "DFLASH")
+        and cfg.disaggregation_mode != "decode"
+        and (not nvlink or _tp_gpus_full_nvlink(cfg))
+    )
+
+
+def _tp_gpus_full_nvlink(cfg: Any) -> bool:
+    # Custom all-reduce's NVML test over every DP replica's TP GPUs; NVML needs no CUDA context.
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+        is_full_nvlink,
+    )
+
+    try:
+        n = cfg.dp_size * cfg.tp_size
+        gpu_ids = [cfg.base_gpu_id + i * cfg.gpu_id_step for i in range(n)]
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible:
+            device_ids = list(map(int, visible.split(",")))
+            gpu_ids = [device_ids[gpu_id] for gpu_id in gpu_ids]
+        return is_full_nvlink(gpu_ids, n)
+    except Exception as e:
+        logger.warning("CUDA_VISIBLE_DEVICES/NVML (%r): embed replica, balancer off", e)
+        return False
 
 
 @register_model_override_predicate(

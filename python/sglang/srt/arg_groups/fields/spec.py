@@ -65,7 +65,8 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_num_draft_tokens: A[
         Optional[int],
-        "The number of tokens sampled from the draft model in Speculative Decoding.",
+        "The number of tokens sampled from the draft model in Speculative Decoding. DFLASH prompt lookup "
+        "may verify up to 4 blocks of this size per request in one step.",
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],

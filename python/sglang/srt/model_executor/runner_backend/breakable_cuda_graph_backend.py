@@ -26,6 +26,7 @@ import torch
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
@@ -42,11 +43,12 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
     get_or_create_global_graph_memory_pool,
+    graph_pool_borrow_enabled,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils import empty_device_cache, get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -55,6 +57,12 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _logprob_borrow_span_bytes(vocab_size: int) -> int:
+    # An input-logprob chunk borrows three [rows, vocab] fp32 matrices from one free run;
+    # the margin is measured: the span is what Muse Spark's largest warm-up reserved.
+    return 12 * envs.SGLANG_LOGPROB_CHUNK_SIZE.get() * vocab_size + (2346 << 20)
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
@@ -110,6 +118,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             finally:
                 self._capture_stream = None
 
+    def _raise_precarve_for_logprob_borrow(self) -> None:
+        precarve = self._precarve
+        if precarve.minted or precarve.nbytes <= 0 or not graph_pool_borrow_enabled():
+            return
+        if not self._model_runner.token_to_kv_pool.post_capture_active:
+            return
+        vocab_size = self._model_runner.model_config.vocab_size
+        precarve.nbytes = max(precarve.nbytes, _logprob_borrow_span_bytes(vocab_size))
+
     def capture_one(
         self,
         shape_key: ShapeKey,
@@ -134,9 +151,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             )
             if capacity_rows is None:
                 capacity_rows = size
-            self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
-            )
+            like = self._alloc_full_buffer(warmup_out, 0)
+            if not self._debug_eager:
+                warmup_out = None
+            empty_device_cache(self._device_module)
+            self._shared_output_buffer = self._alloc_full_buffer(like, capacity_rows)
         buffer = self._shared_output_buffer
         with (
             graph_pool_capture_scope(),
@@ -147,6 +166,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 barrier_fn=self._tp_group.barrier,
             ),
         ):
+            self._raise_precarve_for_logprob_borrow()
             self._precarve.mint()
             if self._debug_eager:
                 # The whole forward runs as one eager break that writes the

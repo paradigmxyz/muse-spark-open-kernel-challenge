@@ -1567,6 +1567,7 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2027,12 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Repack Muse Spark's NVFP4 Marlin experts on Hopper for the fused decode and wgmma kernels; False keeps Marlin's.
+    SGLANG_ENABLE_MUSE_SPARK_DECODE_MOE = EnvBool(True)
+    # Rebalance Muse Spark's Marlin and BF16 experts across ranks (TP = EP, Hopper); online weight updates need it off.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_BALANCER = EnvBool(True)
+    # In the symm-mem range o_proj pushes its inputs to the row owners: not bitwise the fused op; copies 1 GB of shards.
+    SGLANG_ENABLE_MUSE_SPARK_SP_INPUT_EXCHANGE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -246,9 +246,10 @@ class Parallel(msgspec.Struct):
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "TP4/EP4 or TP8/EP8 and NVLink/NVSwitch. Muse Spark runs its experts either "
+        "with the FlashInfer TRT-LLM MoE runner behind FlashInfer A2A or MegaMoE, or "
+        "with the Marlin MoE runner over all-gathered tokens; with Marlin, prefills "
+        "of up to 512 tokens stay on the non-SP path.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,

@@ -5,7 +5,7 @@
 #
 # TEMPORARY COPY. FlashInfer ships this kernel (``run_warp_splitk_dense``, also
 # reachable through ``flashinfer.gemm.bf16_gemm_sm100`` with the cute-dsl
-# runners), but its ``validate_inputs`` only accepts a bf16 ``out``. The one
+# runners), but its ``validate_inputs`` only accepts a bf16 ``out``. One
 # functional difference here is an FP32 output path, which K3's merged MoE
 # front projection needs to keep router-logit precision. Delete this module
 # and call FlashInfer's kernel from ``cutedsl_bf16_gemm.py`` once a FlashInfer
@@ -30,11 +30,16 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
+# Third difference: compiled kernels persist on disk.
+_AOT = get_jit_cache("warp_splitk", source_paths=(__file__,), enable_tvm_ffi=False)
 _MMA_SHAPE = (16, 8, 16)
 _COMPUTE_WARPS = 4
 _A_LOADER_WARPS = 2
 _A_LOADER_THREADS = _A_LOADER_WARPS * 32
-_MAX_M = 32
+# 32 in FlashInfer: this copy's second difference.
+_MAX_M = 256
 # Ring depth cap: cold-read bandwidth saturates around 12 stages (96 KB in
 # flight), so deeper rings only enlarge the tactic space.
 _MAX_STAGES = 16
@@ -42,7 +47,7 @@ _MAX_STAGES = 16
 # code size stay proportionate (64 tiles of 256 elements = K 16384).
 _MAX_K_TILES = 64
 _SUPPORTED_OUTPUT_TILES = (16, 32)
-_SUPPORTED_TOKEN_TILES = (8, 16, 32)
+_SUPPORTED_TOKEN_TILES = (8, 16, 24, 32, 40, 48)  # 24, 40, 48: a fourth difference
 _SUPPORTED_K_TILES = (128, 256)
 _SUPPORTED_B_LOADER_WARPS = (1, 2)
 _SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
@@ -56,10 +61,12 @@ _MAILBOX_PADDED_GROUP_VALUES = 34
 
 # Pad each mailbox group by two FP32 words to reduce bank conflicts.
 def _partial_offset(feature, token, token_tile: int):
-    group_rows = _MAILBOX_GROUP_VALUES // token_tile
+    group_rows = _MAILBOX_GROUP_VALUES // token_tile or 1
     return (
         (feature % group_rows) * token_tile
-        + (feature // group_rows) * _MAILBOX_PADDED_GROUP_VALUES
+        + (feature // group_rows)
+        * (group_rows * token_tile * _MAILBOX_PADDED_GROUP_VALUES)
+        // _MAILBOX_GROUP_VALUES
         + token
     )
 
@@ -821,7 +828,10 @@ def _compile(
             )
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream(device).cuda_stream)
-        return cute_ext.compile(kernel, *tensors, stream)
+        key = (device, dtype, out_dtype, m, n, k, tactic, use_pdl, has_bias)
+        if key not in _AOT:
+            _AOT[key] = cute_ext.compile(kernel, *tensors, stream)
+        return _AOT[key]
 
 
 def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=None):

@@ -22,6 +22,13 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.moe.nvfp4_moe_wgmma import (
+    nvfp4_moe_wgmma_block_m,
+    nvfp4_moe_wgmma_experts,
+    nvfp4_moe_wgmma_load,
+    nvfp4_moe_wgmma_supported,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
@@ -72,6 +79,27 @@ def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
     return True
 
 
+def _wgmma_experts(*, hidden_states, w1, w2, topk_output, moe_runner_config):
+    from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+    local_ids = topk_output.topk_ids
+    sorted_ids, expert_ids, num_padded = moe_align_block_size(
+        local_ids,
+        nvfp4_moe_wgmma_block_m(local_ids.shape[0]),
+        w1.shape[0],
+        ignore_invalid_expert=True,
+    )
+    return nvfp4_moe_wgmma_experts(
+        hidden_states,
+        top_k=local_ids.shape[1],
+        sorted_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_padded=num_padded,
+        experts=(w1, w2),
+        intermediate_size=w2.shape[2],
+    )
+
+
 def _triton_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
@@ -90,6 +118,8 @@ def _triton_bf16_moe_supported(device: torch.device) -> bool:
 
 class MuseSpark1xBf16Experts(nn.Module):
     """Local BF16 expert weights, run by TRT-LLM or by the PyTorch loop."""
+
+    _wgmma_build_failed = False
 
     def __init__(
         self,
@@ -125,6 +155,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        # Why an online weight update must fail: set when the expert balancer moves these experts.
+        self._weight_update_error: Optional[str] = None
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -162,6 +194,8 @@ class MuseSpark1xBf16Experts(nn.Module):
                 "shuffled for TRT-LLM, and per-expert loading needs the "
                 "checkpoint layout"
             )
+        if self.use_triton and self._weight_update_error:
+            raise RuntimeError(self._weight_update_error)
         local_id = expert_id - self.local_expert_offset
         if not 0 <= local_id < self.num_local_experts:
             return
@@ -178,6 +212,20 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         target.copy_(loaded_weight)
 
+    def set_decode_replicas(self, replicas) -> None:
+        assert replicas is None  # BF16 experts have no spare slots
+
+    def expert_tensors(self) -> list[torch.Tensor]:
+        """Per-expert tensors (leading dim = local expert slot) moved between EP ranks."""
+        return [self.down_proj.data, self.gate_up_proj.data]
+
+    def reject_online_weight_updates(self, reason: str, *, opt_out: str) -> None:
+        """``opt_out``: the env setting that lifts the rejection."""
+        self._weight_update_error = (
+            f"Online weight updates are not supported: {reason}. Restart with "
+            f"{opt_out} to use online weight updates."
+        )
+
     @torch.no_grad()
     def prepare_trtllm_weights(self, post_expert_norm: Optional[nn.Module]) -> None:
         """Shuffle the weights into BlockMajorK and bind the finalize op.
@@ -192,6 +240,30 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                sizes = dict(
+                    hidden_size=self.expert_hidden_size,
+                    intermediate_size=self.intermediate_size,
+                )
+                self.use_wgmma = (
+                    torch.cuda.get_device_capability(self.gate_up_proj.device) == (9, 0)
+                    and self.gate_up_proj.dtype == torch.bfloat16
+                    and envs.SGLANG_ENABLE_MUSE_SPARK_DECODE_MOE.get()
+                    and nvfp4_moe_wgmma_supported(**sizes)
+                    and not self._wgmma_build_failed
+                )
+                if self.use_wgmma:
+                    try:
+                        nvfp4_moe_wgmma_load(**sizes, bf16=True)
+                    except Exception as e:
+                        if envs.SGLANG_CRASH_ON_JIT_COMPILE.get():
+                            raise
+                        # Unlike the NVFP4 layout no EP rank needs to hear of it: Triton's kernel reads
+                        # the same weights and gives the same bits.
+                        logger.warning_once(
+                            f"Muse Spark's BF16 wgmma MoE kernel did not build, Triton's runs: {e!r}"
+                        )
+                        self.use_wgmma = False
+                        MuseSpark1xBf16Experts._wgmma_build_failed = True
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -520,6 +592,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        wgmma = self.use_wgmma and hidden_states.shape[0] >= 512
+        if wgmma:
+            fused_experts = _wgmma_experts
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -541,6 +616,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if wgmma else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

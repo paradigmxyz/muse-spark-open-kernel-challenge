@@ -98,7 +98,11 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        from sglang.srt.arg_groups.overrides import _marlin_layout
+
+        if cfg.moe_runner_backend == "marlin" and not _marlin_layout(cfg, nvlink=False):
+            raise ValueError("Marlin SP prefill needs one Hopper node, not PD decode.")
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -153,7 +157,13 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        if moe_runner_backend == "marlin":
+            if enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none and no MegaMoE."
+                )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -162,12 +172,12 @@ def validate_layernorm_sp(
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, MegaMoE, or the Marlin runner."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend not in ("flashinfer_trtllm", "marlin"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
             )
     if attn_dp_enabled:
         raise ValueError(

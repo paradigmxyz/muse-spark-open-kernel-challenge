@@ -45,8 +45,8 @@ class Heuristic(NamedTuple):
     disables that algo.
 
     The field order below is the positional layout of the table rows
-    (``1shot_push, 1shot_pull, 2shot_pull, mc``); ``two_shot_push_threshold``
-    is set by keyword, see ``_sm100_configs``.
+    (``1shot_push, 1shot_pull, 2shot_pull, mc, 2shot_push``); ``_sm100_configs``
+    sets ``two_shot_push_threshold`` by keyword.
     """
 
     one_shot_push_threshold: int
@@ -304,9 +304,16 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
         ),
+        # Graph: 2-shot push below 2 MB with the in-place pull's rank-order sum, multicast from there; measured on H200.
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            graph=(
+                128.0 * KB,
+                128.0 * KB,
+                32.00 * MB,
+                Range(2 * MB, 128 * MB),
+                2 * MB - 1,
+            ),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
         ),
     }

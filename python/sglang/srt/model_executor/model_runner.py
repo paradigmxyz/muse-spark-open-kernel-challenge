@@ -93,6 +93,9 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.muse_spark.muse_spark_expert_balancer import (
+    ExpertBalancedModel,
+)
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
@@ -722,6 +725,7 @@ class ModelRunner:
         if self.is_draft_worker:
             disable_routed_experts_capture_for_draft(self.model)
         self.maybe_init_expert_backup_client()
+        self.init_expert_balancer()
         self.remote_instance_weight_transporter.maybe_register_and_publish_weight_info()
         self.layer_info: ModelLayerInfo = resolve_layer_indices(
             model=self.model,
@@ -808,6 +812,14 @@ class ModelRunner:
             return
         self._token_oracle_manager = install_token_oracle_from_env(
             vocab_size=self.model_config.vocab_size,
+        )
+
+    def init_expert_balancer(self):
+        """Bind the expert balancer of a model that relocates its own experts."""
+        self.expert_balancer = (
+            self.model.expert_balancer
+            if isinstance(self.model, ExpertBalancedModel)
+            else None
         )
 
     def maybe_init_expert_backup_client(self):
@@ -1896,6 +1908,8 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if self.expert_balancer is not None:
+            self.expert_balancer.on_forward_pass_end()
 
         if dumper.may_enable:
             dumper.step()

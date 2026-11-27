@@ -429,6 +429,17 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+        # Mamba trees and caches whose matches give back a window are left as they
+        # were: there the next turn needs other state, and nothing was measured.
+        if (
+            tree_cache.supports_swa()
+            and not tree_cache.supports_mamba()
+            and not tree_cache.swa_reprefill_tail_tokens(req)
+        ):
+            # A next turn that does not repeat the output needs the prompt-end window.
+            tree_cache.touch_prefix(
+                _req_radix_key(tree_cache, req, req.origin_input_ids)
+            )
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)

@@ -1507,6 +1507,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=self.static_draft_hidden_states[:num_tokens],
         )
 
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        sp = get_flags().sp
+        first = output[0] if isinstance(output, (tuple, list)) else output
+        if not (sp.enabled and torch.is_tensor(first)):
+            return None
+        return max(first.shape[0], sp.min_tokens - 1)
+
     def capture_prepare(self, num_tokens: int) -> tuple[ForwardBatch, AttentionBackend]:
         """Build a dummy prefill ForwardBatch for capture/warmup at this shape.
 

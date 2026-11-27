@@ -157,6 +157,7 @@ def _jit_module(world_size: int) -> Module:
             ("reduce_scatter_pull", f"{cls}::reduce_scatter_pull"),
             ("all_gather", f"{cls}::all_gather"),
             ("all_gather_direct", f"{cls}::all_gather_direct"),
+            ("push_columns", f"{cls}::push_columns"),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -336,3 +337,7 @@ def all_gather_direct(
         tuning.block_size,
     )
     return output
+
+
+def push_columns(world_size: int, *args) -> None:
+    _jit_module(world_size).push_columns(*args)

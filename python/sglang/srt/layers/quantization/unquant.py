@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
 import logging
+import math
+import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +38,7 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
+    get_parallel,
     get_platform,
 )
 from sglang.srt.utils import (
@@ -136,6 +140,9 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+_enable_sm90_bf16_warp_splitk_gemm = False
+# (m, n, k, out dtype) whose SM90 warp split-K kernel is compiled; only these route.
+_sm90_bf16_warp_splitk_compiled: Set[Tuple[int, int, int, torch.dtype]] = set()
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -269,6 +276,51 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+SM90_BF16_WARP_SPLITK_MAX_M = 256
+# Hopper tactics (output_tile, token_tile, k_tile, stages, b_loader_warps, pdl):
+# per-M best of an H200 sweep under CUDA graph replay with cold weights. Re-tune when the kernel changes.
+_SM90_BF16_WARP_SPLITK_TUNED_TACTICS = {
+    # MuseSpark TP8 qkvg.
+    (8, 2304, 8192): (16, 8, 256, 7, 1, True),
+    (16, 2304, 8192): (32, 16, 256, 9, 2, True),
+    (24, 2304, 8192): (32, 24, 256, 7, 2, True),
+    (32, 2304, 8192): (32, 32, 256, 6, 2, True),
+    # MuseSpark TP8 o_proj.
+    (8, 8192, 1024): (32, 8, 128, 8, 2, True),
+    (16, 8192, 1024): (32, 16, 128, 7, 1, True),
+    (24, 8192, 1024): (32, 24, 128, 5, 2, True),
+    (32, 8192, 1024): (32, 32, 128, 4, 2, True),
+    **{(m, 2304, 8192): (32, m, 256, 5, 2, True) for m in (40, 48)},
+    **{(m, 8192, 1024): (32, m, 128, 3, 2, True) for m in (40, 48)},
+    # MuseSpark TP8 pooler slice; from 32 tokens tuned as a pair with the router's FP32 GEMM beside it.
+    (8, 512, 8192): (16, 8, 256, 12, 2, True),
+    (16, 512, 8192): (16, 8, 256, 16, 2, True),
+    (24, 512, 8192): (16, 24, 256, 7, 1, True),
+    (32, 512, 8192): (16, 32, 256, 7, 2, True),
+    **{(m, 512, 8192): (16, 32, 256, 6, 2, True) for m in range(40, 65, 8)},
+    # MuseSpark TP8 unpooler slice.
+    (8, 1024, 4096): (16, 8, 256, 16, 2, True),
+    (16, 1024, 4096): (16, 16, 256, 12, 2, True),
+    (24, 1024, 4096): (16, 16, 256, 7, 2, True),
+    (32, 1024, 4096): (16, 16, 256, 7, 2, True),
+    **{(m, 1024, 4096): (16, 32, 256, 7, 2, True) for m in range(40, 65, 8)},
+    **{(m, 1024, 4096): (32, 32, 256, 5, 2, True) for m in range(72, 129, 8)},
+}
+# By output dtype. FP32 is the split-BF16 router [hi; lo], tuned in the same pair sweep (no pooler entry from 72 tokens).
+# Prefill graphs of these sizes take them too; a sequence-parallel rank has bucket / 8 rows.
+_SM90_BF16_WARP_SPLITK_TACTICS = {
+    torch.bfloat16: _SM90_BF16_WARP_SPLITK_TUNED_TACTICS,
+    torch.float32: {
+        **_SM90_BF16_WARP_SPLITK_TUNED_TACTICS,
+        (24, 512, 8192): (16, 16, 256, 13, 2, True),
+        (32, 512, 8192): (16, 16, 256, 10, 2, True),
+        **{
+            (m, 512, 8192): (32, 32, 256, 4 if m < 136 else 6, 2, True)
+            for m in range(72, 257, 8)
+        },
+    },
+}
+
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -295,6 +347,111 @@ def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
 
 
+def _should_enable_sm90_bf16_warp_splitk_gemm(backend: Bf16GemmBackend) -> bool:
+    return (
+        backend.is_auto()
+        and get_platform().is_sm90
+        # Batch-invariant mode replaces aten::mm; this kernel's split-K order depends on the M bucket.
+        and not get_exec().deterministic.enable_deterministic_inference
+        and importlib.util.find_spec("cutlass") is not None
+    )
+
+
+def use_sm90_bf16_warp_splitk_gemm(
+    m: int, n: int, k: int, out_dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    """Whether an ``[m, k] x [n, k]^T`` BF16 GEMM runs the SM90 warp split-K kernel (compiled shape, graph capture)."""
+    shape = (m, n, k, out_dtype)
+    return (
+        shape in _sm90_bf16_warp_splitk_compiled
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
+def sm90_bf16_warp_splitk_operands_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # The kernel reads packed, 32-byte aligned operands through DLPack, which rejects requires_grad.
+    return all(
+        t.dtype == torch.bfloat16
+        and t.is_contiguous()
+        and t.data_ptr() % 32 == 0
+        and not t.requires_grad
+        for t in (x, weight)
+    )
+
+
+def _sm90_bf16_warp_splitk_applies(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> bool:
+    if (
+        not _sm90_bf16_warp_splitk_compiled
+        or torch.compiler.is_compiling()
+        or bias is not None
+        or weight.dim() != 2
+        or x.dim() == 0
+        or x.shape[-1] != weight.shape[1]
+    ):
+        return False
+    n, k = weight.shape
+    return use_sm90_bf16_warp_splitk_gemm(
+        math.prod(x.shape[:-1]), n, k
+    ) and sm90_bf16_warp_splitk_operands_ok(x, weight)
+
+
+def sm90_bf16_warp_splitk_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    # ``x @ weight.T`` with FP32 accumulation; the vendored copy, not FlashInfer's: FP32 output and M above 32.
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        run_warp_splitk_dense,
+    )
+
+    n, k = weight.shape
+    x_2d = x.view(-1, k)
+    *tactic, pdl = _SM90_BF16_WARP_SPLITK_TACTICS[out_dtype][(x_2d.shape[0], n, k)]
+    out = torch.empty((x_2d.shape[0], n), dtype=out_dtype, device=x.device)
+    run_warp_splitk_dense(
+        a=x_2d, b=weight.t(), out=out, pdl=pdl, tactic=WarpSplitKTactic(*tactic)
+    )
+    return out.view(*x.shape[:-1], n)
+
+
+def precompile_sm90_bf16_warp_splitk_gemms(
+    gemms: Iterable[Tuple[int, int, int, torch.dtype]],
+) -> Set[Tuple[int, int, int, torch.dtype]]:
+    # Compiles and admits each listed GEMM with a tuned tactic; call after loading: graph capture can't compile.
+    if not _enable_sm90_bf16_warp_splitk_gemm:
+        return set()
+    from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+
+    if cuda_graph_fully_disabled():
+        return set()
+    targets = {
+        (m, n, k, out_dtype)
+        for m, n, k, out_dtype in gemms
+        if (m, n, k) in _SM90_BF16_WARP_SPLITK_TACTICS.get(out_dtype, ())
+    }
+    if not targets:
+        return targets
+    start = time.perf_counter()
+    device = torch.cuda.current_device()
+    # Each rank compiles its share of one order first; the kernels' disk cache then hands it the rest.
+    order = sorted(targets, key=str)
+    parallel = get_parallel()
+    for m, n, k, out_dtype in order[parallel.tp_rank :: parallel.tp_size] + order:
+        x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        sm90_bf16_warp_splitk_gemm(x, weight, out_dtype=out_dtype)
+        _sm90_bf16_warp_splitk_compiled.add((m, n, k, out_dtype))
+    torch.cuda.synchronize()
+    logger.info(
+        "Compiled %d SM90 BF16 warp split-K GEMMs in %.1f s",
+        len(targets),
+        time.perf_counter() - start,
+    )
+    return targets
+
+
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -305,6 +462,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _enable_sm90_bf16_warp_splitk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -372,6 +530,11 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    _enable_sm90_bf16_warp_splitk_gemm = _should_enable_sm90_bf16_warp_splitk_gemm(
+        backend
+    )
+    _sm90_bf16_warp_splitk_compiled.clear()
+
     _BF16_GEMM_BACKEND = backend
 
 
@@ -425,7 +588,9 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
+    if _sm90_bf16_warp_splitk_applies(x, weight, bias):
+        output = sm90_bf16_warp_splitk_gemm(x, weight)
+    elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
@@ -593,6 +758,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
             if _is_gfx95 and _prefer_triton_a16w16(x, layer.weight):
                 return _aiter_triton_a16w16(x, layer.weight, bias, dtype=x.dtype)
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
+
+        elif _sm90_bf16_warp_splitk_applies(x, layer.weight, bias):
+            return sm90_bf16_warp_splitk_gemm(x, layer.weight)
 
         elif (
             (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())

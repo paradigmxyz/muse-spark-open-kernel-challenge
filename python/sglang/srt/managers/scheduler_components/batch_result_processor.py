@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -949,6 +949,29 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
+    def process_mixed_verify_rows(
+        self, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> Tuple[ScheduleBatch, GenerationBatchResult]:
+        """Settle the rows a prefill forward verified; returns the prefill rows' view."""
+        if result.copy_done is not None:
+            result.copy_done.synchronize()
+        running_batch = batch.mix_running_batch
+        num_prefill = len(batch.reqs) - len(running_batch.reqs)
+        running_batch.forward_iter = batch.forward_iter
+        self.process_batch_result_decode(
+            running_batch,
+            replace(
+                result,
+                logits_output=LogitsProcessorOutput(next_token_logits=None),
+                next_token_ids=result.next_token_ids[num_prefill:],
+                auxiliary_host_output=None,
+            ),
+        )
+        prefill_batch = replace(batch, reqs=batch.reqs[:num_prefill])
+        return prefill_batch, replace(
+            result, next_token_ids=result.next_token_ids[:num_prefill], accept_lens=None
+        )
+
     def process_batch_result_decode(
         self,
         batch: ScheduleBatch,
@@ -1159,6 +1182,10 @@ class SchedulerBatchResultProcessor:
         # accepted_ids is already a per-req list; non-spec logprobs are flat, so
         # the scalar logprob still needs wrapping.
         if not batch.spec_algorithm.is_none():
+            if len(next_token_logprobs) < len(batch.reqs):
+                asks = [r.return_logprob for r in batch.reqs]
+                assert len(next_token_logprobs) == sum(asks)
+                i = sum(asks[:i])
             accepted_logprobs = next_token_logprobs[i]
             accepted_ids = next_token_id
             max_accept = len(accepted_logprobs)

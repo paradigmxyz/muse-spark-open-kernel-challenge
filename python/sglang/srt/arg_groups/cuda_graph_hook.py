@@ -497,6 +497,34 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
     return capture_sizes
 
 
+def _is_muse_spark(server_args: Any) -> bool:
+    cfg = resolving_view(server_args)
+    return (
+        cfg.model_path.lower() not in ("none", "dummy")
+        and parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE
+        and model_config_of(server_args).hf_config.architectures[0]
+        == "MuseSparkForConditionalGeneration"
+    )
+
+
+def muse_spark_prefill_cuda_graph_batch_sizes(server_args: Any, sizes: list):
+    """Muse Spark's prefill capture sizes, made from the default ``sizes``; any other
+    model, and a list that ends below 1792, keeps ``sizes``."""
+    if not sizes or sizes[-1] < 1792 or not _is_muse_spark(server_args):
+        return sizes
+    # Stock's 64 step carried on to 1,536 (stock steps 256 from 1,024): a forward's time follows its padded size.
+    mid = list(range(576, 1537, 64))
+    top = sizes[-1]
+    return (
+        [s for s in sizes if s <= 512]
+        + mid
+        + [s for s in sizes if 1792 <= s <= 14336]
+        # A 1024 step from here: it trades padding for capture time and KV pool.
+        + list(range(15360, top, 1024))
+        + ([top] if top > 14336 else [])
+    )
+
+
 def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     """
     Generate the list of batch sizes for CUDA graph capture based on max_bs.
@@ -523,6 +551,8 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
             + list(range(72, 257, 8))
             + list(range(272, max_bs + 1, 16))
         )
+        if _is_muse_spark(server_args):
+            capture_bs = sorted(capture_bs + list(range(9, 32, 2)))
 
     capture_bs = [bs for bs in capture_bs if bs <= max_bs]
 

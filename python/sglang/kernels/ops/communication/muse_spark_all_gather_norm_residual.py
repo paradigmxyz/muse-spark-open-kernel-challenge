@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _device_capability,
     norm_residual_launch_config,
 )
 
@@ -26,9 +27,15 @@ if TYPE_CHECKING:
 _VEC = 8
 
 
-@cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+# Hopper's norm-residual clusters win only up to 32 rows (muse_spark_norm_residual_jit.py).
+_HOPPER_MAX_TOKENS = 32
+
+
+def _supports_fusion(num_tokens: int, device: torch.device) -> bool:
+    capability = _device_capability(device.index)
+    return capability[0] >= 10 or (
+        capability == (9, 0) and num_tokens <= _HOPPER_MAX_TOKENS
+    )
 
 
 @cache_once
@@ -78,7 +85,7 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_fusion(num_tokens, comm.device):
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(

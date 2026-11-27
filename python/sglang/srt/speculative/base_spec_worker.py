@@ -386,6 +386,12 @@ class BaseSpecWorker(ABC):
         """
         pass
 
+    @property
+    def mixed_tail_len(self) -> int:
+        """Tokens a running request brings into a mixed prefill batch: its bonus token.
+        A worker that returns a whole block gates each batch in `can_mix_verify`."""
+        return 1
+
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.
 

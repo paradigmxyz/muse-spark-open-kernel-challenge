@@ -191,6 +191,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         self._post_norm_is_input_scale = post_norm_is_input_scale
         self._use_residual_gate = use_residual_gate
         self._hidden_size = post_norm.hidden_size
+        self.stage_output = None
 
     def backend_eligible(
         self,
@@ -455,6 +456,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            output=self.stage_output and self.stage_output(branch),
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

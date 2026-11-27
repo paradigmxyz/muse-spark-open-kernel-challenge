@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -20,6 +22,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -66,6 +69,24 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_with_kvcache,
 )
 
+logger = logging.getLogger(__name__)
+
+_EXTEND_MAX_SPLITS = 16
+
+
+# Sequences in one fp8_prefill_sm90 call: measured 1.10x over FA3 or better up to 8, 1.07x at 15.
+# 4 is the scratch's spare tiles, one a sequence; wider calls are timed above and were never served.
+_PREFILL_MAX_SEQS = 4
+
+
+# FA3 runs one tile per SM at a time: s splits take ceil(tiles * s / sms) rounds over keys / s. Measured on H200:
+# a round costs ~512 keys to start (1024 favors fewer splits); no extend of 100+ tokens gained past 14.
+def _extend_num_splits(*, tiles: int, keys: int, sms: int) -> int:
+    return min(
+        range(1, _EXTEND_MAX_SPLITS + 1),
+        key=lambda s: -(-tiles * s // sms) * (keys / s + 1024),
+    )
+
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
@@ -108,6 +129,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    num_splits: int = 0
+    swa_split: int = 0
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -153,6 +176,7 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    _extend_split_sms: Optional[int] = None
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -351,6 +375,19 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        # SMs for an extend's FA3 tiles when the split count is ours to choose, else None.
+        # Measured for Hopper's FP8 kernel at 16 heads of 64 over 2 KV heads in one-token pages.
+        self._extend_split_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and self.num_splits == 0
+            and device_capability[0] == 9
+            and (self.page_size, self.head_dim) == (1, 64)
+            and (self.num_attention_heads, self.num_kv_heads) == (16, 2)
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            else None
+        )
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -434,6 +471,149 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    _window_verify = None
+    _full_verify = None
+    # None while FA3 runs a prefill's full-attention layers; the 128-key tiles its scratch holds.
+    _prefill_attn = None
+    _prefill_tiles = 0
+
+    def _load_verify_kernels(self) -> None:
+        """Load the FP8 verify kernels for a target verify's layers; FA3 keeps those it cannot."""
+        shape = (
+            self._extend_split_sms,
+            self.sliding_window_size,
+            self.page_size,
+            self.head_dim,
+            self.num_attention_heads,
+            self.num_kv_heads,
+            self.speculative_num_draft_tokens,
+        )
+        # Proven on H200 (132 SMs, FP8 cache) for a 2,047-key window in one-token pages,
+        # 16 heads of 64 over 2 KV heads and blocks of 8; and for Triton 3.8.0's lowering
+        # (its 168 registers a thread put 3 programs of the full kernel on an SM).
+        proven = (132, 2047, 1, 64, 16, 2, 8)
+        for full in (False, True):
+            name = "full" if full else "window"
+            if full:  # no window in its shape
+                shape, proven = shape[:1] + shape[2:], proven[:1] + proven[2:]
+            if shape != proven:
+                continue
+            try:
+                import triton
+
+                from sglang.kernels.ops.attention import fp8_window_verify as kernel
+
+                if triton.__version__ != "3.8.0":
+                    raise RuntimeError(f"triton {triton.__version__}")
+                ws, variants = kernel.load(self.device, full=full)
+                if full:
+                    self._full_verify = functools.partial(kernel.fp8_full_verify, ws=ws)
+                else:
+                    self._window_verify = functools.partial(
+                        kernel.fp8_window_verify, ws=ws, left=shape[1]
+                    )
+                logger.info("%s verify kernel: on, %d variants", name, variants)
+            except Exception as e:
+                logger.info("%s verify kernel: off: %r", name, e)
+
+    def _load_prefill_attn(self) -> None:
+        shape = self._extend_split_sms, self.page_size, self.head_dim
+        shape += self.num_attention_heads, self.num_kv_heads
+        try:
+            # Proven on H200 only (132 SMs as on H100, FP8 cache in one-token pages) for 16 heads of 64 over 2 KV heads.
+            if shape != (132, 1, 64, 16, 2):
+                return
+            from sglang.kernels.ops.attention import fp8_prefill_sm90 as kernel
+
+            kernel.fp8_prefill_sm90_load()
+            scratch = kernel.fp8_prefill_sm90_scratch(
+                max_keys=self.max_context_len * 9 // 8,
+                max_seqs=_PREFILL_MAX_SEQS,
+                device=self.device,
+            )
+            self._prefill_attn = functools.partial(
+                kernel.fp8_prefill_sm90, scratch=scratch
+            )
+            self._prefill_tiles = scratch.shape[0]
+            logger.info("prefill attention kernel: on, %d MiB", scratch.numel() >> 20)
+        except Exception as e:
+            if envs.SGLANG_CRASH_ON_JIT_COMPILE.get():
+                raise
+            logger.info("prefill attention kernel: off: %r", e)
+
+    def _prefill_attn_takes(self, forward_batch: ForwardBatch) -> bool:
+        new = forward_batch.extend_seq_lens_cpu
+        cached = forward_batch.extend_prefix_lens_cpu
+        if new is None or cached is None or len(new) > _PREFILL_MAX_SEQS:
+            return False
+        # Mixed chunks add a running request's verify block as a sequence that short: the kernel is proven on prompts.
+        if min(new, default=0) <= (self.speculative_num_draft_tokens or 0):
+            return False
+        # FA3's query tiles as _set_extend_split_schedule counts them: above 4 per SM FA3 splits no keys.
+        tiles = self.num_kv_heads * sum(
+            -(-n * self.num_attention_heads // (192 * self.num_kv_heads)) for n in new
+        )
+        # The scratch's layout: 128 keys a tile, a sequence starts a new tile.
+        staged = sum(-(-(n + prefix) // 128) for n, prefix in zip(new, cached))
+        return tiles > 4 * self._extend_split_sms and staged <= self._prefill_tiles
+
+    @property
+    def supports_chained_verify_rows(self) -> bool:
+        # Verify metadata is per row, and a layer stores its KV before any row reads; checked for FA3.
+        return self.fa_impl_ver == 3
+
+    def _set_extend_split_schedule(
+        self, metadata: FlashAttentionMetadata, forward_batch: ForwardBatch
+    ) -> None:
+        sms = self._extend_split_sms
+        if (
+            sms is None
+            or self._get_scheduler_metadata is None
+            or self._disable_scheduler_metadata_precompute
+        ):
+            return
+        # 192: rows of (token, query head) per KV head in FA3's Hopper query tile for head_dim <= 96.
+        tiles = self.num_kv_heads * sum(
+            -(-n * self.num_attention_heads // (192 * self.num_kv_heads))
+            for n in forward_batch.extend_seq_lens_cpu
+        )
+        # A window bounds the keys: a split pays only while each (tile, split) has an SM.
+        metadata.swa_split = int(2 * tiles > sms)
+        # A forward that 16 splits cannot spread over every SM keeps FA3's own finer split;
+        # measured on H200: splits gain up to four rounds of tiles and not at six.
+        if _EXTEND_MAX_SPLITS * tiles < sms or tiles > 4 * sms:
+            return
+        keys = [
+            prefix + n
+            for n, prefix in zip(
+                forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu
+            )
+        ]
+        # The count is chosen as if every row were as long as the longest. Measured on H200 with a row under 3% of it,
+        # FA3's own schedule is faster, and with 13 rows at a sixth: the cut is a quarter.
+        if 4 * min(keys) < max(keys):
+            return
+        num_splits = _extend_num_splits(tiles=tiles, keys=max(keys), sms=sms)
+        # Full-attention layers only. An extend appends no keys in the FA3 call: rows are cache_seqlens long.
+        metadata.scheduler_metadata = self._get_scheduler_metadata(
+            batch_size=forward_batch.batch_size,
+            max_seqlen_q=metadata.max_seq_len_q,
+            max_seqlen_k=metadata.max_seq_len_k,
+            num_heads=self.num_attention_heads,
+            num_heads_k=self.num_kv_heads,
+            headdim=self.head_dim,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            qkv_dtype=self.kv_cache_dtype,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            page_size=self.page_size,
+            causal=True,
+            has_softcap=self.has_softcap,
+            num_splits=num_splits,
+            # FA3 sizes splits for one tile per SM; this margin gives every row num_splits.
+            sm_margin=-(1 << 20),
+        )
+        metadata.num_splits = num_splits
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1211,6 +1391,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.cu_seqlens_q = torch.nn.functional.pad(
                     torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
                 )
+                self._set_extend_split_schedule(metadata, forward_batch)
             else:
                 # max_seq_len_q reaches the kernel -- needs the real host max,
                 # not the static max_seq_len_k bound.
@@ -1785,7 +1966,92 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                (verify := self._window_verify if is_swa_layer else self._full_verify)
+                is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and causal
+                and window_size
+                == ((self.sliding_window_size, 0) if is_swa_layer else (-1, -1))
+                and not (use_local_attn or use_cascade_attn or return_lse)
+                and not layer.logit_cap
+                and not forward_batch.spec_algorithm.supports_ragged_verify()
+                and not kwargs
+                and max_seqlen_q == 8
+                and q.shape[0] == 8 * cache_seqlens.shape[0] <= 256
+                and page_table.stride(1) == 1
+                and key_cache.is_contiguous()
+                and value_cache.is_contiguous()
+                and layer.tp_q_head_num == self.num_attention_heads
+            ):
+                # The proven call: whole blocks of 8, no extras; dense cache rows (slot s is read at s x 128 bytes);
+                # at most 32 rows (the full kernel plans over one warp of row lengths; more is stock's FA3 call).
+                heads = (-1, layer.tp_q_head_num, layer.head_dim)
+                result = verify(
+                    q.contiguous().view(heads),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    q.new_empty(q.shape[0], *heads[1:], dtype=torch.bfloat16)
+                    if _fa_out is None
+                    else _fa_out,
+                    scale=layer.scaling,
+                )
+            elif (
+                self._prefill_attn is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not forward_batch.forward_mode.is_mixed()
+                and not is_swa_layer
+                and causal
+                and not (use_local_attn or use_cascade_attn or return_lse)
+                and not layer.logit_cap
+                # The kernel takes no cache descales and checks no tensor: its dtypes and shapes are checked here.
+                and not kwargs
+                and q.dtype == torch.float8_e4m3fn
+                and (_fa_out is None or _fa_out.dtype == torch.bfloat16)
+                and (_fa_out is None or _fa_out.is_contiguous())
+                and (_fa_out is None or _fa_out.shape[0] == q.shape[0])
+                and (layer.tp_q_head_num, layer.head_dim, layer.v_head_dim)
+                == (self.num_attention_heads, self.head_dim, self.head_dim)
+                # It addresses row b of the table at b x width and slot s of a cache at s x 128 bytes.
+                and page_table.is_contiguous()
+                and key_cache.is_contiguous()
+                and value_cache.is_contiguous()
+                and key_cache.shape[1:]
+                == value_cache.shape[1:]
+                == (1, self.num_kv_heads, self.head_dim)
+                and self._prefill_attn_takes(forward_batch)
+                and len(forward_batch.extend_seq_lens_cpu)
+                == cache_seqlens.shape[0]
+                == page_table.shape[0]
+                == cu_seqlens_q.shape[0] - 1
+            ):
+                q16 = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                kv = key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q
+                result = self._prefill_attn(
+                    q16,
+                    *kv,
+                    out=torch.empty_like(q16, dtype=torch.bfloat16)
+                    if _fa_out is None
+                    else _fa_out,
+                    softmax_scale=layer.scaling,
+                )
             else:
+                sched_meta = None
+                num_splits = (is_swa_layer and metadata.swa_split) or self.num_splits
+                # An eager extend's own schedule, for full-attention layers; a captured call cannot take it.
+                if (
+                    metadata.scheduler_metadata is not None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and not (use_cascade_attn or use_local_attn or is_swa_layer)
+                    and causal
+                    and layer.head_dim == self.head_dim
+                ):
+                    # FA3 sizes its split accumulators from this count: below the schedule's, it writes past them.
+                    assert metadata.num_splits > 0
+                    sched_meta = metadata.scheduler_metadata
+                    num_splits = metadata.num_splits
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,7 +2066,8 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
+                    scheduler_metadata=sched_meta,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2459,6 +2726,9 @@ class FlashAttentionBackend(AttentionBackend):
             )
         else:
             self._sched_meta_buf = None
+        if not self.is_draft_runner:
+            self._load_verify_kernels()
+            self._load_prefill_attn()
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (

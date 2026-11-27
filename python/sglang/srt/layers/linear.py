@@ -245,6 +245,8 @@ class LinearBase(torch.nn.Module):
     # VocabParallelEmbedding and FusedMoE carry the same default.
     scheme = None
     tp_group: GroupCoordinator | _LogicalGroup | _ReplicatedGroup | None = None
+    sp_collective: Optional[layernorm_sp.SpCollective] = None
+    sp_input_exchange: Optional[layernorm_sp.MatmulInputExchange] = None
 
     def __init__(
         self,

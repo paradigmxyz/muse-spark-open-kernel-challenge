@@ -490,6 +490,8 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self.num_verify_tokens = 0
+        self._verify_logits: Optional[torch.Tensor] = None
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -627,6 +629,15 @@ class LogitsProcessor(nn.Module):
         last_hidden_states_to_store = self._get_last_hidden_states_to_store(
             hidden_states, aux_hidden_states, logits_metadata
         )
+        if self.num_verify_tokens:
+            end = sum(logits_metadata.extend_seq_lens_cpu)
+            self._verify_logits = self._get_logits(
+                hidden_states[end - self.num_verify_tokens : end],
+                lm_head,
+                logits_metadata,
+                use_logits_buffer=False,
+                defer_gather=True,
+            )
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
@@ -957,6 +968,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
+        defer_gather: bool = False,
     ) -> torch.Tensor:
         """Get logits from hidden_states.
 
@@ -1011,9 +1023,8 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                defer_gather or logits_metadata.forward_mode.is_target_verify()
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1032,6 +1043,9 @@ class LogitsProcessor(nn.Module):
             ):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
+            elif defer_gather:
+                # The batch's own multimem gather follows without a cross-rank sync.
+                logits = get_parallel().tp_group.all_gather(logits, dim=-1)
             else:
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
@@ -1092,6 +1106,14 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         )
+
+    def take_verify_logits(self) -> torch.Tensor:
+        """The last forward's verify logits, a vocab shard if deferred; disarms."""
+        logits, self._verify_logits = self._verify_logits, None
+        self.num_verify_tokens = 0
+        if logits is None:
+            raise RuntimeError("The forward kept no logits for its verify tokens.")
+        return logits
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
