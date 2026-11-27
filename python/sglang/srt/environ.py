@@ -2023,6 +2023,10 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # One lossless NVFP4 layout for the Hopper routed-expert path.
+    SGLANG_MUSE_OKC_MOE = EnvBool(False)
+    # The prefill consumer on that same layout (T > 384); needs SGLANG_MUSE_OKC_MOE.
+    SGLANG_MUSE_OKC_PREFILL = EnvBool(False)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)

@@ -125,6 +125,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.kernels.ops.moe.okc_moe_integration import try_prepare
+
+        from sglang.srt.environ import envs
+
+        if try_prepare(layer, envs.SGLANG_MUSE_OKC_MOE.get(), envs.SGLANG_MUSE_OKC_PREFILL.get()):
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -139,6 +145,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         return result
 
     def process_weights_after_loading(self, layer):
+        from sglang.kernels.ops.moe.okc_moe_status import finish_layer
+
+        result = self._process_weights_after_loading_impl(layer)
+        finish_layer(layer)
+        return result
+
+    def _process_weights_after_loading_impl(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
