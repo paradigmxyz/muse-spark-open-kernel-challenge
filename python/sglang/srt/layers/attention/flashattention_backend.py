@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -108,6 +109,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    swa_scheduler_metadata: torch.Tensor = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -146,6 +148,10 @@ class FlashAttentionBackend(AttentionBackend):
     - When server init, init_cuda_graph_state will be called first and then init_cuda_graph_capture will be called.
     - For each forward batch, init_replay_cuda_graph will be called first and then replay the graph.
     """
+
+    _fp8_prepare_scale = None
+    _verify_scheduler_metadata = False
+    _verify_fused_fp8_kv_write = False
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
@@ -379,6 +385,36 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._init_fp8_mha_prepare(device_capability)
+        self._verify_scheduler_metadata = (
+            self._fp8_prepare_scale is not None
+            and self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and envs.SGLANG_ENABLE_MUSE_SPARK_FA3_VERIFY_METADATA.get()
+        )
+
+    def _init_fp8_mha_prepare(self, capability) -> None:
+        # Validated GQA geometry. Other attention shapes keep the stock writer
+        # and per-layer FA3 scheduler, including head_dim=128 language models.
+        self._fp8_prepare_scale = None
+        self._verify_fused_fp8_kv_write = False
+        if (
+            tuple(capability) == (9, 0)
+            and envs.SGLANG_ENABLE_MUSE_SPARK_FA3_FP8_KV_WRITE.get()
+            and self.fa_impl_ver == 3
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.use_mla
+            and self.head_dim == 64
+            and self.num_kv_heads in (2, 4, 8, 16)
+            and self.num_attention_heads == 8 * self.num_kv_heads
+        ):
+            self._fp8_prepare_scale = torch.ones(
+                1, dtype=torch.float32, device=self.device
+            )
+            self._verify_fused_fp8_kv_write = (
+                envs.SGLANG_ENABLE_MUSE_SPARK_FA3_FP8_KV_WRITE.get()
+            )
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -435,6 +471,49 @@ class FlashAttentionBackend(AttentionBackend):
             num_splits=self.num_splits,
         )
 
+    def _set_verify_scheduler_metadata(self, metadata, forward_batch) -> None:
+        # One FA3 split plan per verify step and window type instead of one per
+        # layer; the arguments repeat what flash_attn_with_kvcache derives.
+        if not (
+            self._verify_scheduler_metadata
+            and forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        ):
+            return
+
+        def plan(table, window_left):
+            max_seqlen_k = table.shape[1] * self.page_size
+            return self._get_scheduler_metadata(
+                batch_size=metadata.cache_seqlens_int32.shape[0],
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=max_seqlen_k,
+                num_heads=self.num_attention_heads,
+                num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim,
+                cache_seqlens=metadata.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=metadata.cu_seqlens_q,
+                page_size=self.page_size,
+                causal=True,
+                # FA3 treats a window covering the whole table as plain causal.
+                window_size=(
+                    (window_left, 0)
+                    if 0 <= window_left < max_seqlen_k - 1
+                    else (-1, -1)
+                ),
+                has_softcap=self.has_softcap,
+                num_splits=self.num_splits,
+            )
+
+        metadata.scheduler_metadata = plan(metadata.page_table, -1)
+        if self.sliding_window_size is not None and self.sliding_window_size > -1:
+            table = metadata.swa_page_table
+            metadata.swa_scheduler_metadata = plan(
+                metadata.page_table if table is None else table,
+                self.sliding_window_size,
+            )
+
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
             raise ValueError(
@@ -476,6 +555,8 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # Recorded in the verify graph, so each replay re-plans from live lengths.
+        self._set_verify_scheduler_metadata(self.forward_metadata, forward_batch)
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -1368,6 +1449,7 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        self._set_verify_scheduler_metadata(metadata, forward_batch)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1438,9 +1520,23 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            not (
+                self.kv_cache_dtype == torch.bfloat16
+                or (
+                    allow_fp8
+                    and self.kv_cache_dtype == torch.float8_e4m3fn
+                    and self.fa_impl_ver == 3
+                    and self.kv_cache_dtype_str != "auto"
+                    and not self.kv_cache_is_mxfp8
+                    and layer.head_dim == layer.v_head_dim == 64
+                    and layer.tp_k_head_num in (2, 4, 8, 16)
+                    and layer.tp_q_head_num == 8 * layer.tp_k_head_num
+                    and layer.k_scale is None
+                    and layer.v_scale is None
+                )
+            )
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1463,13 +1559,23 @@ class FlashAttentionBackend(AttentionBackend):
         )
         if locations is None:
             return None
-        buffers = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if allow_fp8 and self.kv_cache_dtype == torch.float8_e4m3fn:
+            get_buffers = getattr(self.token_to_kv_pool, "get_kv_write_buffers", None)
+            buffers = get_buffers(layer.layer_id) if get_buffers is not None else None
+            if buffers is None:
+                return None
+        else:
+            buffers = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         shapes = (
             (layer.tp_k_head_num, layer.head_dim),
             (layer.tp_v_head_num, layer.v_head_dim),
         )
         for buffer, shape in zip(buffers, shapes):
-            if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
+            if (
+                buffer.dtype != self.kv_cache_dtype
+                or buffer.shape[1:] != shape
+                or buffer.stride()[-2:] != (shape[-1], 1)
+            ):
                 return None
         return (*buffers, locations)
 
@@ -1500,6 +1606,48 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+
+        # Keep norm/RoPE in their captured producer. Fuse the three FP8 casts
+        # with the physical KV write inside the existing attention boundary.
+        if (
+            save_kv_cache
+            and self._fp8_prepare_scale is not None
+            and (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                or (
+                    self._verify_fused_fp8_kv_write
+                    and forward_batch.forward_mode.is_target_verify()
+                )
+            )
+            and q_rope is None
+            and k_rope is None
+            and k is not None
+            and v is not None
+            and k.shape[0] > 0
+            and q.shape[0] == k.shape[0] == v.shape[0]
+            and layer.head_dim == layer.v_head_dim
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        ):
+            buffers = self.get_fused_kv_write_buffers(
+                layer, forward_batch, allow_fp8=True
+            )
+            if buffers is not None and buffers[2].numel() >= k.shape[0]:
+                from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+                    fused_fp8_qkv_kv_cache,
+                )
+
+                key_cache, value_cache, locations = buffers
+                q = fused_fp8_qkv_kv_cache(
+                    q,
+                    k,
+                    v,
+                    key_cache,
+                    value_cache,
+                    locations[: k.shape[0]],
+                    self._fp8_prepare_scale,
+                    self._fp8_prepare_scale,
+                )
+                save_kv_cache = False
 
         if k is not None:
             assert v is not None
@@ -1786,6 +1934,26 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                sched_meta = None
+                if (
+                    self._verify_scheduler_metadata
+                    and forward_batch.forward_mode.is_target_verify()
+                    and causal
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and (layer.logit_cap > 0) == self.has_softcap
+                    and layer.tp_q_head_num == self.num_attention_heads
+                    and layer.tp_k_head_num == layer.tp_v_head_num == self.num_kv_heads
+                    and layer.head_dim == layer.v_head_dim == self.head_dim
+                ):
+                    if not is_swa_layer:
+                        sched_meta = metadata.scheduler_metadata
+                    elif (
+                        layer.sliding_window_size == self.sliding_window_size
+                        and metadata.swa_spec_metadata is None
+                    ):
+                        sched_meta = metadata.swa_scheduler_metadata
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1803,6 +1971,7 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
 

@@ -414,6 +414,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        # deferred_argmax all-gathers the same rank-ordered maxima to every rank.
+        self._skip_gathered_greedy_sync = (
+            envs.SGLANG_ENABLE_MUSE_SPARK_SKIP_GATHERED_GREEDY_SYNC.get()
+            and is_cuda()
+            and torch.cuda.get_device_capability(self.gpu_id) == (9, 0)
+        )
         check_simulate_acc_token_mode()
 
         # DP drafts use per-DP attention TP, independent of idle peers. CP
@@ -1074,6 +1080,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_position_hint=self.target_worker.model_runner.model_config.context_len
                 + int(self.block_size),
             )
+            self._warm_fused_kv_helper()
             if get_parallel().tp_rank == 0:
                 logger.info(
                     "DFLASH fused KV materialization enabled. "
@@ -1089,6 +1096,27 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+
+    def _warm_fused_kv_helper(self) -> None:
+        # The norm/RoPE kernel specializes total_ctx as 1, divisible by 16 or
+        # other, and positions on alignment; compile all six before health.
+        if (
+            not envs.SGLANG_ENABLE_MUSE_SPARK_STARTUP_JIT_WARMUP.get()
+            or not is_cuda()
+            or torch.cuda.get_device_capability(self.device) != (9, 0)
+        ):
+            return
+        helper = self._fused_kv_helper
+        weight = helper.flat_kv_weight_t
+        hidden = torch.zeros(
+            (16, weight.shape[0]), dtype=weight.dtype, device=self.device
+        )
+        positions = torch.zeros(17, dtype=torch.int64, device=self.device)
+        for rows in (16, 1, 3):
+            for offset in (0, 1):
+                helper.materialize(
+                    hidden[:rows], positions[offset : offset + rows], lambda *_: None
+                )
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -2223,10 +2251,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         else:
+            gathered = target_predict is not None and self._skip_gathered_greedy_sync
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if not gathered:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (

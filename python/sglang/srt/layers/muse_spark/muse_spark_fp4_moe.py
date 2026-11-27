@@ -26,9 +26,16 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import (
+    MarlinNvfp4MoeWeights,
+    PostExpertNorm,
+    nvfp4_w4a16_moe,
+    nvfp4_w4a16_moe_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -51,15 +58,27 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Captured wide leads captured Marlin from 3,072 tokens on Hopper, including sparse
+# local routes. Smaller calls retain the narrow kernel or stock Marlin.
+_WIDE_MIN_TOKENS = 3072
 
 
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
-    if not backend.is_auto():
-        return backend
-    if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
-        return MoeRunnerBackend.MARLIN
-    return MoeRunnerBackend.FLASHINFER_TRTLLM
+    if backend.is_auto():
+        if not (is_cuda() and (8, 0) <= get_device_capability() < (10, 0)):
+            return MoeRunnerBackend.FLASHINFER_TRTLLM
+        backend = MoeRunnerBackend.MARLIN
+    # nvfp4_w4a16 shares Marlin's weights and keeps Marlin for every call its
+    # optimized kernel does not take, so SM90 runs marlin and auto through it.
+    if (
+        backend is MoeRunnerBackend.MARLIN
+        and is_cuda()
+        and get_device_capability() == (9, 0)
+        and not envs.SGLANG_FORCE_MUSE_SPARK_MARLIN_MOE.get()
+    ):
+        return MoeRunnerBackend.NVFP4_W4A16
+    return backend
 
 
 class _DirectDispatcher:
@@ -84,6 +103,9 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    moe_runner_backend = MoeRunnerBackend.MARLIN
+    _borrow = None
 
     def __init__(
         self,
@@ -158,6 +180,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm: Optional[nn.Module] = None
         self._post_expert_norm_eps = 1e-8
         self._post_expert_norm_weight_first = True
+        self._wide_warmed = False
+        self._wide_ok = False
         self._fused_finalize_op = (
             None
             if self.use_marlin
@@ -399,7 +423,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk = topk_ids.shape[1]
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
-        expert_map = self._expert_map
+        expert_map, weights = self._slot_routes()
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
@@ -453,10 +477,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
-            self.w13_weight,
+            weights.w13,
             None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
+            weights.w13_scale,
+            weights.w13_global_scale,
             None,
             None,
             None,
@@ -489,10 +513,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
-            self.w2_weight,
+            weights.w2,
             None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
+            weights.w2_scale,
+            weights.w2_global_scale,
             None,
             None,
             None,
@@ -517,6 +541,139 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _slot_routes(self) -> tuple[Optional[torch.Tensor], MarlinNvfp4MoeWeights]:
+        """Global-to-local mapping and the canonical expert weights."""
+        return self._expert_map, MarlinNvfp4MoeWeights(
+            w13=self.w13_weight,
+            w13_scale=self.w13_weight_scale,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2=self.w2_weight,
+            w2_scale=self.w2_weight_scale,
+            w2_global_scale=self.w2_weight_scale_2,
+        )
+
+    def _wide_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Local routes through the wide kernel, selected by ``_takes_wide``.
+
+        The launch uses fixed table capacity; each CTA checks the device padded count.
+        Allocation shapes and launch dimensions never depend on route values.
+        """
+        from sglang.kernels.ops.moe.kawaii_wide_moe import _TOKENS, wide_fc
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, hidden_size = hidden_states.shape
+        topk = topk_ids.shape[1]
+        expert_map, weights = self._slot_routes()
+        borrowed = None
+        if self._borrow is not None and self._borrow[0].supports(topk_ids):
+            manager, index = self._borrow
+            local_topk_ids, final_ids, borrowed, plan = manager.plan(
+                topk_ids.to(torch.int32).contiguous()
+            )
+            manager.copy(index, plan)
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
+            local_topk_ids = local_topk_ids.contiguous()
+            final_ids = local_topk_ids
+        # Remote slots are dropped before alignment, so no tile is spent on them.
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids,
+            _TOKENS,
+            weights.w13.shape[0],
+            ignore_invalid_expert=True,
+        )
+        # Indexed by token * topk + slot, like Marlin's caches; remote slots stay unwritten.
+        act = torch.empty(
+            (num_tokens * topk, self.intermediate_size_per_partition),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        outputs = torch.empty(
+            (num_tokens * topk, hidden_size),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        launches = [(weights, (sorted_token_ids, expert_ids, num_tokens_post_padded))]
+        if borrowed is not None:
+            launches.append((manager.scratch, borrowed))
+        for w, routes in launches:
+            fc1 = (w.w13, w.w13_scale, w.w13_global_scale)
+            wide_fc(True, *fc1, hidden_states, *routes, act, topk)
+            fc2 = (w.w2, w.w2_scale, w.w2_global_scale)
+            wide_fc(False, *fc2, act, *routes, outputs, topk)
+        return outputs.view(num_tokens, topk, hidden_size), final_ids
+
+    def _warm_wide(self) -> None:
+        """Compile both wide projections on this rank, whatever its routes will be.
+
+        Captures need both specializations ready, including on ranks whose warmup
+        routes contain no local expert.
+        """
+        from sglang.kernels.ops.moe.kawaii_wide_moe import wide_fc_warm
+
+        _, weights = self._slot_routes()
+        self._wide_ok = wide_fc_warm(
+            True, weights.w13, weights.w13_scale, weights.w13_global_scale
+        ) and wide_fc_warm(False, weights.w2, weights.w2_scale, weights.w2_global_scale)
+        self._wide_warmed = True
+
+    def _takes_wide(self, num_tokens: int) -> bool:
+        """Decided from shapes and static config alone, so a captured graph keeps one path."""
+        return (
+            num_tokens >= _WIDE_MIN_TOKENS
+            and self.moe_runner_backend.is_nvfp4_w4a16()
+            and self._wide_ok
+            and is_cuda()
+            and get_device_capability() == (9, 0)
+        )
+
+    def _expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-slot expert outputs: the wide kernel for a large forward, else stock Marlin."""
+        if self._takes_wide(hidden_states.shape[0]):
+            return self._wide_expert_outputs(hidden_states, topk_ids)
+        return self._marlin_expert_outputs(hidden_states, topk_scores, topk_ids)
+
+    def _forward_nvfp4_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """The nvfp4_w4a16 op's output, or None when stock Marlin keeps the call."""
+        expert_map, weights = self._slot_routes()
+        op_inputs = dict(
+            hidden_states=hidden_states,
+            topk_weights=topk_scores,
+            topk_ids=topk_ids,
+            weights=weights,
+            expert_map=expert_map,
+            norm=PostExpertNorm(
+                weight=self._post_expert_norm_weight,
+                eps=self._post_expert_norm_eps,
+                weight_first=self._post_expert_norm_weight_first,
+            ),
+        )
+        if not nvfp4_w4a16_moe_supported(**op_inputs):
+            return None
+        return nvfp4_w4a16_moe(**op_inputs)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,11 +695,19 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if self.moe_runner_backend.is_nvfp4_w4a16():
+            # A rank's first eager forward, of whatever size, compiles the wide kernel.
+            if not self._wide_warmed and not torch.cuda.is_current_stream_capturing():
+                self._warm_wide()
+            # The op folds the weighted post-expert norm into its combine.
+            output = self._forward_nvfp4_w4a16(hidden_states, topk_scores, topk_ids)
+            if output is not None:
+                return output
+        expert_outputs, local_topk_ids = self._expert_outputs(
+            hidden_states, topk_scores, topk_ids
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

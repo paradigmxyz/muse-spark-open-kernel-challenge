@@ -184,12 +184,16 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
-        cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
-        )
+        sm = torch.cuda.get_device_capability(branch.device)
+        if sm == (9, 0) and hidden_size == 8192 and 1 <= m <= 16 and not pre_norm_bf16:
+            # Measured with the BF16-rounded residual moments; larger rows keep stock.
+            cluster_size = 8
+        else:
+            cluster_size = (
+                _cluster_size_for_shape(hidden_size, m)
+                if sm[0] >= 10 and not pre_norm_bf16
+                else 1
+            )
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

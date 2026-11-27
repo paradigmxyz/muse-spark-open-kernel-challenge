@@ -122,6 +122,11 @@ class MoeRunner:
                 self.runner_core = MarlinLoraRunnerCore(config)
             else:
                 self.runner_core = None  # Marlin only supports fused path
+                if runner_backend.is_nvfp4_w4a16():
+                    # Register the nvfp4_w4a16 fused func before the pool lookup.
+                    from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                        nvfp4_w4a16,
+                    )
         elif (
             runner_backend.is_flashinfer_trtllm()
             or runner_backend.is_flashinfer_trtllm_routed()

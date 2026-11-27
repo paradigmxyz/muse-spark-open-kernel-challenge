@@ -150,6 +150,14 @@ _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
 
 register_kernel(
     KernelSpec(
+        op="gemm.fixed_bf16_gemm",
+        backend=KernelBackend.CUBLASLT,
+        target="sglang.kernels.ops.gemm.cublaslt_fixed:fixed_gemm",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.dual_gemm_swiglu",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.cutedsl_dual_gemm:dual_gemm_swiglu",

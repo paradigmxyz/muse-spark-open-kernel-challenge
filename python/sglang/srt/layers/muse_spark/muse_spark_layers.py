@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import functools
 import math
 from typing import Optional, Tuple, Union
 
@@ -10,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import rmsnorm as jit_rmsnorm
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -20,6 +22,22 @@ from sglang.srt.layers.linear import (
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
+
+
+@functools.cache
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
+
+
+def muse_spark_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Muse projections use measured Lt choices; other GEMMs keep stock dispatch."""
+    from sglang.srt.layers.quantization.unquant import (
+        _try_fixed_gemm,
+        bf16_gemm_dispatch,
+    )
+
+    output = _try_fixed_gemm(x, weight, None)
+    return bf16_gemm_dispatch(x, weight, None) if output is None else output
 
 
 class GainCenterType(enum.Enum):
@@ -70,6 +88,11 @@ class MuseSpark1xRMSNorm(nn.Module):
         self.has_weight = has_weight
         self.zero_centered_gamma = zero_centered_gamma
         self.weight = nn.Parameter(torch.empty(hidden_size)) if has_weight else None
+        # Measured Hopper range: narrower reductions can favor Torch at prefill sizes.
+        self.jit_hidden_supported = (
+            has_weight and 2048 <= hidden_size <= 8192 and hidden_size % 2048 == 0
+        )
+        self._jit_device = None
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
@@ -114,6 +137,32 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            self.jit_hidden_supported
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[-1:] == (self.hidden_size,)
+            and weight.dtype == x.dtype
+            and x.is_contiguous()
+            and weight.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and _is_sm90(x.device.index)
+            and (
+                self._jit_device == x.device
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            out = torch.empty_like(x)
+            jit_rmsnorm(
+                x.view(-1, self.hidden_size),
+                weight,
+                out.view(-1, self.hidden_size),
+                self.eps,
+            )
+            self._jit_device = x.device
+            return out
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

@@ -37,10 +37,19 @@ def _warps_per_block(num_tokens: int) -> int:
 
 @cache_once
 def _jit_module(
-    topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
+    topk: int,
+    experts_per_lane: int,
+    norm_mode: int,
+    warps_per_block: int,
+    has_lo: bool = False,
 ) -> Module:
     args = make_cpp_args(
-        topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
+        topk,
+        experts_per_lane,
+        norm_mode,
+        warps_per_block,
+        is_arch_support_pdl(),
+        has_lo,
     )
     return load_jit(
         "muse_spark_routing",
@@ -70,9 +79,11 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    gating_lo: Optional[torch.Tensor] = None,  # added to gating_output, same strides
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
+    assert gating_output.dim() == 2 and gating_output.stride(-1) == 1
     assert gating_output.dtype == torch.float32
+    assert gating_lo is None or gating_lo.stride() == gating_output.stride()
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts and bias.is_contiguous()
 
@@ -98,9 +109,11 @@ def fused_muse_spark_routing_jit(
         _experts_per_lane(num_experts),
         norm_mode,
         _warps_per_block(num_tokens),
+        gating_lo is not None,
     )
     module.fused_muse_spark_routing(
         gating_output,
+        gating_lo,
         bias_f32,
         topk_weights_view,
         topk_ids_view,

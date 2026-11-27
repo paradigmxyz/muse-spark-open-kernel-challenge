@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -48,7 +49,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -687,6 +688,11 @@ class DFlashDraftModel(nn.Module):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
         self.config = config
+        self._prefill_fc_sharding = (
+            envs.SGLANG_ENABLE_DFLASH_PREFILL_FC_SHARDING.get()
+            and is_cuda()
+            and torch.cuda.get_device_capability() == (9, 0)
+        )
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -839,9 +845,25 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if (
+            self._prefill_fc_sharding
+            and not self.quantizable
+            and target_hidden.shape[0] >= 4096
+            and target_hidden.is_cuda
+            and target_hidden.dtype == self.fc.weight.dtype == torch.bfloat16
+            and self.fc.bias is None
+            and (group := get_parallel().tp_group).world_size in (2, 4, 8)
+            and self.fc.out_features % group.world_size == 0
+        ):
+            # Gather output features before the full-width norm. Small-row GEMMs
+            # use different accumulation choices, so keep their stock projection.
+            width = self.fc.out_features // group.world_size
+            weight = self.fc.weight.narrow(0, group.rank_in_group * width, width)
+            projected = group.all_gather(F.linear(target_hidden, weight), dim=-1)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

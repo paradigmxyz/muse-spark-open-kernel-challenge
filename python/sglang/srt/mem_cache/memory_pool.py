@@ -2888,6 +2888,20 @@ class MHATokenToKVPool(KVCache):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def get_kv_write_buffers(self, layer_id: int):
+        """Plain writable storage, without the prefix-read readiness wait.
+
+        New-token writes may overlap prefix loads, as in set_kv_buffer. The
+        attention reader still calls get_kv_buffer before consuming the pool.
+        Quantized formats require their own writer and scale handling.
+        """
+        if (
+            type(self).set_kv_buffer is not MHATokenToKVPool.set_kv_buffer
+            or self.is_quantized_kv_cache
+        ):
+            return None
+        return self._get_key_buffer(layer_id), self._get_value_buffer(layer_id)
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,

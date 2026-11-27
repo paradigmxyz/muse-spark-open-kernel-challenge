@@ -730,6 +730,16 @@ class ModelRunner:
             draft_model_idx=self.draft_model_idx,
         )
         self.maybe_apply_post_load_model_transforms()
+        if envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_BORROW.get():
+            from sglang.srt.layers.muse_spark.muse_spark_expert_borrow import (
+                maybe_create_expert_borrow,
+            )
+
+            maybe_create_expert_borrow(
+                model=self.model,
+                is_draft_worker=self.is_draft_worker,
+                group=get_parallel().moe_ep_group,
+            )
         self.maybe_init_lora_manager()
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()

@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels.fused_op import register_fused_op
+from sglang.kernels.ops.moe.nvfp4_w4a16_moe import (
+    MarlinNvfp4MoeWeights,
+    Nvfp4W4A16MoeOp,
+    PostExpertNorm,
+)
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
@@ -217,7 +223,15 @@ def situ_and_mul_masked_post_quant(
     )
 
 
-__all__ = ["situ_and_mul_masked_post_quant", "moe_align_block_size", "topk_softmax"]
+__all__ = [
+    "MarlinNvfp4MoeWeights",
+    "PostExpertNorm",
+    "nvfp4_w4a16_moe",
+    "nvfp4_w4a16_moe_supported",
+    "situ_and_mul_masked_post_quant",
+    "moe_align_block_size",
+    "topk_softmax",
+]
 
 
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);
@@ -350,3 +364,48 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+
+_NVFP4_W4A16_MOE = register_fused_op(Nvfp4W4A16MoeOp(), __name__, "_NVFP4_W4A16_MOE")
+
+
+def nvfp4_w4a16_moe_supported(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    weights: MarlinNvfp4MoeWeights,
+    expert_map: Optional[torch.Tensor] = None,
+    norm: Optional[PostExpertNorm] = None,
+    routed_scaling_factor: float = 1.0,
+) -> bool:
+    """Whether an optimized NVFP4 W4A16 MoE backend takes this call."""
+    return _NVFP4_W4A16_MOE.supports(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        weights=weights,
+        expert_map=expert_map,
+        norm=norm,
+        routed_scaling_factor=routed_scaling_factor,
+    )
+
+
+def nvfp4_w4a16_moe(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    weights: MarlinNvfp4MoeWeights,
+    expert_map: Optional[torch.Tensor] = None,
+    norm: Optional[PostExpertNorm] = None,
+    routed_scaling_factor: float = 1.0,
+) -> torch.Tensor:
+    """Routed NVFP4 W4A16 experts; contract in ``ops.moe.nvfp4_w4a16_moe``."""
+    return _NVFP4_W4A16_MOE(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        weights=weights,
+        expert_map=expert_map,
+        norm=norm,
+        routed_scaling_factor=routed_scaling_factor,
+    )

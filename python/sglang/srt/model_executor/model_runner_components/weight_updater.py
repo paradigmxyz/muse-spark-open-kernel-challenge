@@ -309,7 +309,19 @@ class WeightUpdater:
         )
         return bucket.reconstruct_tensors()
 
+    def prepare_weight_update(self: WeightUpdater) -> Optional[str]:
+        # Restoring quantized storage is unsafe for some captured model caches.
+        # Ordinary load-time restrictions must not change stock session behavior.
+        for module in self.get_model().modules():
+            error = getattr(module, "_weight_update_session_error", None)
+            if error is not None:
+                return error
+        return None
+
     def begin_weight_update(self: WeightUpdater) -> None:
+        error = self.prepare_weight_update()
+        if error is not None:
+            raise RuntimeError(error)
         DefaultModelLoader.restore_weights_before_loading(
             self.get_model(), torch.device(self.device)
         )

@@ -418,6 +418,11 @@ __global__ void __launch_bounds__(kNumThreads)
   using namespace device::norm_residual;
   using namespace device::norm_residual_cluster;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  constexpr bool kRoundedMoments = true;
+#else
+  constexpr bool kRoundedMoments = false;
+#endif
   constexpr int kTotalThreads = kNumThreads * kClusterSize;
   constexpr int kPacks = kHidden / (kTotalThreads * kVec);
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
@@ -445,9 +450,15 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool has_pre_weight = params.has_pre_weight;
 
   __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  // Independent storage/barrier: the second exchange never reuses a live phase.
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> rounded_reduction;
   if (threadIdx.x == 0) {
     ptx::mbar_init(&reduction.barrier, 1);
     ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    if constexpr (kRoundedMoments) {
+      ptx::mbar_init(&rounded_reduction.barrier, 1);
+      ptx::mbar_arrive_expect_tx(&rounded_reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -539,12 +550,14 @@ __global__ void __launch_bounds__(kNumThreads)
       beta_values[pack][pair] = beta_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
-      cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
-      cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
-      scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
-      scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      if constexpr (!kRoundedMoments) {
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+        cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
+        cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
+        scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
+        scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      }
     }
   }
   // ---- PDL: Trigger next kernel here to increase overlap
@@ -554,7 +567,45 @@ __global__ void __launch_bounds__(kNumThreads)
   ptx::cluster_wait();
   dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
   const float post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  // The new residual stream: the rounded, post-normed branch added to the residual.
+  const auto residual_update = [&](int pack, int pair) {
+    auto normed = values[pack][pair];
+    normed.x *= post_rstd;
+    normed.y *= post_rstd;
+    if constexpr (!kPostNormIsInputScale && kPostWeight) {
+      const auto weight = post_w[pack][pair];
+      normed.x *= weight.x;
+      normed.y *= weight.y;
+    }
+    normed = round_bf16(normed);
+    const auto beta_value = beta_values[pack][pair];
+    const auto residual = residual_terms[pack][pair];
+    return fp32x2_t{
+        fmaf(beta_value.x, normed.x, residual.x),
+        fmaf(beta_value.y, normed.y, residual.y),
+    };
+  };
+  float pre_sum;
+  if constexpr (kRoundedMoments) {
+    // Stock SM90 normalizes the rounded branch before the residual update.
+    // Expanding unrounded moments across that BF16 boundary is not equivalent.
+    pre_sum = 0.0f;
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        const auto updated = residual_update(pack, pair);
+        values[pack][pair] = updated;
+        pre_sum = fmaf(updated.x, updated.x, pre_sum);
+        pre_sum = fmaf(updated.y, updated.y, pre_sum);
+      }
+    }
+    float unused0 = 0.0f, unused1 = 0.0f, unused2 = 0.0f;
+    local_reduce(pre_sum, unused0, unused1, unused2, rounded_reduction);
+    dsmem_reduce(pre_sum, unused0, unused1, unused2, rounded_reduction, cluster_rank);
+  } else {
+    pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  }
   const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
 
 #pragma unroll
@@ -574,21 +625,7 @@ __global__ void __launch_bounds__(kNumThreads)
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
       const int lane = pair % kFPairs;
-      auto normed = values[pack][pair];
-      normed.x *= post_rstd;
-      normed.y *= post_rstd;
-      if constexpr (!kPostNormIsInputScale && kPostWeight) {
-        const auto weight = post_w[pack][pair];
-        normed.x *= weight.x;
-        normed.y *= weight.y;
-      }
-      normed = round_bf16(normed);
-      const auto beta_value = beta_values[pack][pair];
-      const auto residual = residual_terms[pack][pair];
-      const fp32x2_t updated = {
-          fmaf(beta_value.x, normed.x, residual.x),
-          fmaf(beta_value.y, normed.y, residual.y),
-      };
+      const fp32x2_t updated = kRoundedMoments ? values[pack][pair] : residual_update(pack, pair);
       new_stream_values[part][lane] = updated;
       fp32x2_t normalized = {updated.x * pre_rstd, updated.y * pre_rstd};
       if (has_pre_weight) {

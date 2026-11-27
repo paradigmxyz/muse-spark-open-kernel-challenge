@@ -111,6 +111,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.KDA: "forward_kda",
     KernelBackend.CAKE: "forward_cake",
     KernelBackend.PLUGIN: "forward_plugin",
+    KernelBackend.CUBLASLT: "forward_cublaslt",
     KernelBackend.FLASHINFER: "forward_flashinfer",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
     KernelBackend.AITER: "forward_aiter",
@@ -437,6 +438,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_plugin(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no plugin backend")
+
+    def forward_cublaslt(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no cublaslt backend")
 
     def forward_flashinfer(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no flashinfer backend")
