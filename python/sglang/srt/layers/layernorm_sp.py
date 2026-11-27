@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -45,6 +46,8 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -128,19 +131,37 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    """g: all-gather the per-rank shards back to the full sequence along dim 0,
-    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+def sp_all_gather(hidden_states: torch.Tensor) -> torch.Tensor:
+    """All-gather the per-rank shards along dim 0, keeping the padded length."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
-        return hidden_states[:num_tokens]
+        return hidden_states
     hidden_states = hidden_states.contiguous()
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
     tp_group.all_gather_into_tensor(output, hidden_states)
-    return output[:num_tokens]
+    return output
+
+
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Sum padded ``[M_pad, ...]`` partials across TP; keep this rank's shard."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return hidden_states
+    output = hidden_states.new_empty(
+        (hidden_states.shape[0] // tp_size, *hidden_states.shape[1:])
+    )
+    tp_group.reduce_scatter_tensor(output, hidden_states.contiguous())
+    return output
+
+
+def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """g: all-gather the per-rank shards back to the full sequence along dim 0,
+    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+    return sp_all_gather(hidden_states)[:num_tokens]
 
 
 def maybe_exit_gather(
@@ -184,16 +205,24 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, padded_tokens: Optional[int] = None) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell, the Torch symmetric-memory path
+    from ``_sp_fused_min_tokens`` padded tokens on Hopper, and opts out
+    elsewhere; other models keep the Torch symmetric-memory path. Both require
+    an unquantized, bias-free bf16/fp16 linear. The decision depends only on
+    layer properties and the padded token count, so it is identical across TP
+    ranks.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_disable_fused_matmul", False)
         or linear.bias is not None
+    ):
+        return False
+    if padded_tokens is not None and padded_tokens < getattr(
+        linear, "_sp_fused_min_tokens", 0
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -201,6 +230,45 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+# Bytes of Torch's per-group symmetric-memory workspace reserved by this module,
+# and the groups whose workspace a captured CUDA graph already addresses.
+_symm_mem_reserved_bytes: dict = {}
+_symm_mem_frozen_groups: set = set()
+_symm_mem_failed_groups: set = set()
+
+
+def _torch_symm_mem_workspace_ready(group_name: str, nbytes: int) -> bool:
+    """Whether Torch's fused op can run without growing its workspace in capture.
+
+    Torch re-allocates the shared workspace when an op needs more bytes. That
+    raises during graph capture, and after capture it would free memory that
+    captured graphs still address. So grow it only in eager mode before the
+    first captured use; otherwise the caller takes the NCCL path. All TP ranks
+    run the same forwards, so they take the same branch.
+    """
+    if group_name in _symm_mem_failed_groups:
+        return False
+    capturing = torch.cuda.is_current_stream_capturing()
+    if nbytes <= _symm_mem_reserved_bytes.get(group_name, 0):
+        if capturing:
+            _symm_mem_frozen_groups.add(group_name)
+        return True
+    if capturing or group_name in _symm_mem_frozen_groups:
+        return False
+    try:
+        from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+        get_symm_mem_workspace(group_name, min_size=nbytes)
+    except Exception as e:
+        logger.warning(
+            "Torch symmetric memory is unavailable for SP (%s); using NCCL.", e
+        )
+        _symm_mem_failed_groups.add(group_name)
+        return False
+    _symm_mem_reserved_bytes[group_name] = nbytes
+    return True
 
 
 def column_parallel_g_matmul(
@@ -214,7 +282,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    tp_group = get_parallel().tp_group
+    if sp_fused_matmul_eligible(linear, input_parallel.shape[0] * tp_group.world_size):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -226,17 +295,22 @@ def column_parallel_g_matmul(
             return all_gather_matmul(
                 input_parallel.contiguous(),
                 linear.weight,
-                get_parallel().tp_group.device_group,
+                tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
-        group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        group_name = tp_group.device_group.group_name
+        shard = input_parallel.contiguous()
+        # Torch stages this rank's input shard in the workspace.
+        if _torch_symm_mem_workspace_ready(
+            group_name, shard.numel() * shard.element_size()
+        ):
+            _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                shard,
+                [linear.weight.t()],
+                gather_dim=0,
+                group_name=group_name,
+            )
+            return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -256,7 +330,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
@@ -272,13 +346,16 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 workspace=sp_collective_gemm_workspace,
             )
         group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
-        )
+        # Torch double-buffers one [padded / tp, N] output chunk in the workspace.
+        chunk_bytes = (padded // tp_size) * linear.weight.shape[0] * x.element_size()
+        if _torch_symm_mem_workspace_ready(group_name, 2 * chunk_bytes):
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x,
+                linear.weight.t(),
+                "sum",
+                scatter_dim=0,
+                group_name=group_name,
+            )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)

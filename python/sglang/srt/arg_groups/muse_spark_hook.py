@@ -22,6 +22,8 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Same graph-input values as the default fill, with fewer host steps per replay.
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
 )
 
 
