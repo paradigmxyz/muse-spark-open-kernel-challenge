@@ -17,6 +17,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -29,12 +31,17 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +58,158 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+@triton.jit
+def _map_to_local_experts_kernel(ids_ptr, map_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0)
+    local = tl.load(map_ptr + tl.maximum(ids, 0), mask=mask, other=-1)
+    tl.store(out_ptr + offs, tl.where(ids < 0, -1, local), mask=mask)
+
+
+def _map_to_local_experts(topk_ids: torch.Tensor, expert_map: torch.Tensor) -> torch.Tensor:
+    """Global to local expert ids: -1 for other ranks' experts, and -1 stays -1.
+
+    One launch instead of the clamp, gather, compare and where that
+    _map_topk_ids_to_local_experts takes.
+    """
+    ids = topk_ids.contiguous()
+    out = torch.empty_like(ids)
+    n = ids.numel()
+    if n:
+        block = 1024
+        _map_to_local_experts_kernel[(triton.cdiv(n, block),)](
+            ids, expert_map, out, n, BLOCK=block
+        )
+    return out
+
+
+# A verify step of many tokens can route most of them to one popular expert; at
+# the block size its peers need, Marlin then re-reads that expert's weights once
+# per 16-row block. Experts with more than this many blocks' worth of rows run
+# in a second Marlin pass with 64-row blocks instead.
+_HOT_EXPERT_MIN_BLOCKS = 4
+_HOT_EXPERT_BLOCK_SIZE_M = 64
+# The split pays a split kernel, a second align and two more GEMM launches every
+# step (about 14 us on H200 when no expert is hot), and its pass runs after the
+# main one, so it only pays off once a step has enough routes for one expert to
+# collect many blocks of rows (measured on H200: from about 2048 routes). The
+# split kernel is one Triton program, which bounds the routes it takes.
+_HOT_EXPERT_SPLIT_ROUTES = (2048, 8192)  # top-k routes per step the split runs for
+
+# Large prefill batches: Marlin expands the FP4 weights again for every block of
+# at most 64 rows, so at thousands of rows per expert it stays far below the
+# tensor-core rate. From this many tokens the experts' weights are expanded to
+# BF16 once per batch (a few at a time, in a scratch buffer) and every expert
+# runs one dense cuBLAS GEMM instead. Measured on H200 for one EP8 rank of
+# Muse (32 local experts): 1.2x at 8K tokens, 1.9x at 16K, break-even near 5.4K.
+# All of its buffers live in a workspace reserved at load (see marlin_nvfp4_dequant.py).
+_DENSE_PREFILL_MIN_TOKENS = 6144
+# Experts in the wgs layout (SGLANG_MUSE_WGS_MOE): up to this many tokens the
+# persistent wgmma kernel runs (in launches of at most 768 tokens, each streaming
+# the active experts' weights once); above it the dense BF16 path does, whose
+# expansion and GEMM launches cost about as much as five such launches on H200.
+# With 384-token launches (SGLANG_MUSE_WGS_LARGE_LAUNCH=0) the crossover is lower.
+_WGS_MOE_MAX_TOKENS = 3072 if envs.SGLANG_MUSE_WGS_LARGE_LAUNCH.get() else 1536
+
+
+def _dense_row_blocks(
+    experts: list[int], offsets: list[int], block: int
+) -> list[tuple[int, int, list[tuple[int, int, int]]]]:
+    """Cut the rows of ``experts`` (contiguous, expert ``e`` owning rows
+    ``offsets[e]:offsets[e + 1]``) into blocks of at most ``block`` rows, between
+    experts where possible: ``(lo, hi, [(index in experts, a, b)])`` with each
+    expert's rows ``[a, b)`` counted from ``lo``."""
+    blocks = []
+    lo, parts = offsets[experts[0]], []
+    for i, e in enumerate(experts):
+        a, b = offsets[e], offsets[e + 1]
+        if parts and b - lo > block:
+            blocks.append((lo, a, parts))
+            lo, parts = a, []
+        while b - lo > block:  # an expert with more rows than a block
+            parts.append((i, a - lo, block))
+            blocks.append((lo, lo + block, parts))
+            lo, parts = lo + block, []
+            a = lo
+        parts.append((i, a - lo, b - lo))
+    blocks.append((lo, offsets[experts[-1] + 1], parts))
+    return blocks
+
+
+@triton.jit
+def _split_hot_experts_kernel(
+    ids_ptr, cold_ptr, hot_ptr, count_ptr, n, threshold, BLOCK: tl.constexpr, BINS: tl.constexpr
+):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=-1)
+    # Bin 0 collects the routes to other ranks' experts (-1).
+    tl.store(count_ptr + tl.arange(0, BINS), tl.histogram(ids + 1, BINS))
+    tl.debug_barrier()
+    count = tl.load(count_ptr + ids + 1, mask=mask, other=0)
+    hot = (ids >= 0) & (count > threshold)
+    tl.store(cold_ptr + offs, tl.where(hot, -1, ids), mask=mask)
+    tl.store(hot_ptr + offs, tl.where(hot, ids, -1), mask=mask)
+
+
+def _split_hot_experts(
+    local_ids: torch.Tensor, num_local_experts: int, threshold: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Local ids split into (cold, hot) copies, -1 where the other copy holds the route.
+
+    An expert is hot when more than ``threshold`` routes reach it.
+    """
+    n = local_ids.numel()
+    cold = torch.empty_like(local_ids)
+    hot = torch.empty_like(local_ids)
+    bins = triton.next_power_of_2(num_local_experts + 1)
+    count = torch.empty((bins,), dtype=torch.int32, device=local_ids.device)
+    _split_hot_experts_kernel[(1,)](
+        local_ids,
+        cold,
+        hot,
+        count,
+        n,
+        threshold,
+        BLOCK=triton.next_power_of_2(n),
+        BINS=bins,
+        num_warps=8,
+    )
+    return cold, hot
+
+
+def _pre_expert_rms_norm(x: torch.Tensor, norm: nn.Module) -> torch.Tensor:
+    """``norm(x)`` for a plain RMSNorm, through SGLang's fused kernel when it applies.
+
+    Same formula as the module's F.rms_norm (FP32 statistics, x * rstd * weight
+    rounded once), one row per block instead of PyTorch's generic norm kernel.
+    """
+    from sglang.srt.layers.muse_spark.muse_spark_layers import (
+        MuseSpark1xRMSNorm,
+        MuseSpark1xRMSNormWithInputScale,
+    )
+
+    weight = getattr(norm, "_get_effective_weight", lambda: None)()
+    if (
+        type(norm) is MuseSpark1xRMSNorm
+        and not isinstance(norm, MuseSpark1xRMSNormWithInputScale)
+        and weight is not None
+        and is_cuda()
+        and x.is_cuda
+        and x.dim() == 2
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == x.dtype
+        and x.shape[-1] == weight.shape[0]
+        and x.is_contiguous()
+        and x.shape[0] > 0
+    ):
+        from sgl_kernel import rmsnorm
+
+        return rmsnorm(x, weight.contiguous(), norm.eps)
+    return norm(x)
 
 
 def _resolve_moe_runner_backend():
@@ -389,9 +548,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -400,10 +556,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
+        rot_layout = getattr(self, "marlin_fp4_rot_layout", False)
+        fast_scales = getattr(self, "marlin_nvfp4_fast_scales", False)
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = _map_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
@@ -411,32 +569,52 @@ class MuseSpark1xFp4Experts(nn.Module):
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
-            )
-
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
-                )
-            )
-        else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+        align_num_experts = (
+            self.global_num_experts if expert_map is not None else self.num_local_experts
+        )
+        routes = num_tokens * topk
+        passes = [(local_topk_ids, block_size_m)]
+        if (
+            block_size_m < _HOT_EXPERT_BLOCK_SIZE_M
+            and _HOT_EXPERT_SPLIT_ROUTES[0] <= routes <= _HOT_EXPERT_SPLIT_ROUTES[1]
+        ):
+            cold_ids, hot_ids = _split_hot_experts(
                 local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                self.num_local_experts,
+                _HOT_EXPERT_MIN_BLOCKS * block_size_m,
             )
+            passes = [(cold_ids, block_size_m), (hot_ids, _HOT_EXPERT_BLOCK_SIZE_M)]
+
+        aligned = []
+        for pass_ids, pass_block_size_m in passes:
+            if num_tokens == 1 and topk <= 32 and expert_map is None:
+                from sglang.kernels.ops.moe.moe_align_single_token import (
+                    moe_align_single_token,
+                )
+
+                aligned.append(
+                    moe_align_single_token(
+                        pass_ids, pass_block_size_m, return_inactive_prefix_count=True
+                    )
+                )
+            else:
+                aligned.append(
+                    moe_align_block_size(
+                        pass_ids,
+                        pass_block_size_m,
+                        align_num_experts,
+                        return_inactive_prefix_count=expert_map is None,
+                    )
+                )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Marlin resets every lock it takes, so the zeroed workspace that
+        # prepare_moe_nvfp4_layer_for_marlin made at load is reused instead of
+        # allocating and zeroing one per call.
+        workspace = getattr(self, "workspace", None)
+        if workspace is None or workspace.device != hidden_states.device:
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -450,72 +628,296 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        )
+        # The passes route disjoint rows, so each writes its own rows of the caches.
+        for (_, pass_block_size_m), (sorted_token_ids, expert_ids, num_post_padded) in zip(
+            passes, aligned
+        ):
+            moe_wna16_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_post_padded,
+                topk_weights,
+                moe_block_size=pass_block_size_m,
+                top_k=topk,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens,
+                size_n=gemm1_n,
+                size_k=size_k,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+                fp4_rot_layout=rot_layout,
+                nvfp4_fast_scales=fast_scales,
+            )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        for (_, pass_block_size_m), (sorted_token_ids, expert_ids, num_post_padded) in zip(
+            passes, aligned
+        ):
+            moe_wna16_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_post_padded,
+                topk_weights,
+                moe_block_size=pass_block_size_m,
+                top_k=1,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens * topk,
+                size_n=size_k,
+                size_k=size_n,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+                fp4_rot_layout=rot_layout,
+                nvfp4_fast_scales=fast_scales,
+            )
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
+
+    def _use_dense_prefill_experts(self, hidden_states: torch.Tensor) -> bool:
+        min_tokens = (
+            _WGS_MOE_MAX_TOKENS + 1
+            if getattr(self, "muse_wgs_layout", False)
+            else _DENSE_PREFILL_MIN_TOKENS
+        )
+        if not (
+            hidden_states.shape[0] >= min_tokens
+            and hidden_states.dtype == torch.bfloat16
+            and envs.SGLANG_MUSE_DENSE_PREFILL_MOE.get()
+        ):
+            return False
+        # The dense path reads the per-expert row counts on the host, so inside
+        # a CUDA graph it only runs as an eager break of a breakable prefill graph.
+        return (
+            not torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+        )
+
+    def _expand_experts(
+        self,
+        weight: torch.Tensor,
+        scales: Optional[torch.Tensor],
+        experts_dev: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Write the BF16 weights ``[N, K]`` (before the global scale) of the experts
+        ``experts_dev`` into ``out`` ``[len(experts_dev), N, K]``.
+
+        ``scales`` is None for the wgs layout, whose pieces carry their scales."""
+        from sglang.kernels.ops.moe.marlin_nvfp4_dequant import marlin_nvfp4_dequant
+        from sglang.kernels.ops.moe.muse_nvfp4_wgs_moe import wgs_dequant
+
+        if scales is None:
+            wgs_dequant(weight, experts_dev, out, interleaved=weight is self.wgs_w13)
+        else:
+            marlin_nvfp4_dequant(
+                weight,
+                scales,
+                experts_dev,
+                out,
+                size_k=out.shape[2],
+                size_n=out.shape[1],
+                rot_layout=getattr(self, "marlin_fp4_rot_layout", False),
+                fast_scales=getattr(self, "marlin_nvfp4_fast_scales", False),
+            )
+
+    def _dense_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Expert outputs of a large batch from dense BF16 GEMMs.
+
+        The outputs are allocated here, inside a captured prefill graph segment
+        like the Marlin path's caches, and filled by an eager break.
+        """
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        expert_outputs = hidden_states.new_empty((num_tokens, topk, size_k))
+        local_topk_ids = torch.empty(
+            (num_tokens, topk), dtype=torch.int32, device=hidden_states.device
+        )
+        self._dense_expert_outputs_into(
+            hidden_states, topk_ids, expert_outputs, local_topk_ids
+        )
+        return expert_outputs, local_topk_ids
+
+    @eager_on_graph
+    def _dense_expert_outputs_into(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_outputs: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+    ) -> None:
+        """Fill ``expert_outputs`` ([tokens, top-k, hidden]) and ``local_topk_ids``.
+
+        Each expert's weights are expanded once per batch with Marlin's exact
+        BF16 values; its rows go through a cuBLAS GEMM with an FP32 accumulator.
+        The BF16 results then get Marlin's epilogue (times the expert's BF16
+        global scale), fused into the SiLU-and-mul after the first GEMM and into
+        the scatter back to route slots after the second. Outputs match the
+        Marlin path up to the order of the FP32 additions, and the buffers stay
+        smaller than Marlin's per-slot caches. Slots routed to other ranks are
+        left unwritten; the finalize skips them, as on the Marlin path.
+        """
+        from sglang.kernels.ops.moe.marlin_nvfp4_dequant import (
+            DENSE_BLOCK_ROWS,
+            DENSE_EXPERTS_PER_EXPANSION,
+            dense_prefill_workspace,
+            dense_scaled_scatter,
+            dense_scaled_silu_and_mul,
+        )
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        num_experts = self.num_local_experts
+        device = hidden_states.device
+
+        ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            ids = _map_to_local_experts(ids, self._expert_map)
+        local_topk_ids.copy_(ids)
+
+        # Local route slots grouped by expert; other ranks' slots sort last.
+        key = local_topk_ids.view(-1).long()
+        key = torch.where(key >= 0, key, num_experts)
+        order = torch.argsort(key, stable=True)
+        counts = torch.bincount(key, minlength=num_experts + 1)[:num_experts].tolist()
+        offsets = [0]
+        for c in counts:
+            offsets.append(offsets[-1] + c)
+        rows = offsets[-1]
+        if rows == 0:
+            return
+        slots = order[:rows]
+        row_experts = key.index_select(0, slots).to(torch.int32)
+        experts = [e for e in range(num_experts) if counts[e]]
+        experts_dev = torch.tensor(experts, dtype=torch.int32, device=device)
+        if getattr(self, "muse_wgs_layout", False):
+            # The wgs-layout expansion gives exact e2m1 * e4m3 values: raw global scales.
+            w13, s13, gs13 = self.wgs_w13, None, self.wgs_gs13_bf16
+            w2, s2, gs2 = self.wgs_w2, None, self.wgs_gs2_bf16
+        else:
+            w13, s13, gs13 = (
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2.view(-1),
+            )
+            w2, s2, gs2 = (
+                self.w2_weight,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2.view(-1),
+            )
+        out = expert_outputs.view(num_tokens * topk, size_k)
+
+        # Every buffer is a view of the workspace reserved at load: the expanded
+        # weights of a group of experts, then one block of rows at a time.
+        group, block = DENSE_EXPERTS_PER_EXPANSION, DENSE_BLOCK_ROWS
+        workspace = dense_prefill_workspace(device, size_k, size_n)
+        n13, n2 = group * 2 * size_n * size_k, group * size_k * size_n
+        w13_dense = workspace[:n13].view(group, 2 * size_n, size_k)
+        w2_dense = workspace[n13 : n13 + n2].view(group, size_k, size_n)
+        rows_ws = workspace[n13 + n2 :]
+        res_width = max(2 * size_n, size_k)
+        x_buf = rows_ws[: block * size_k].view(block, size_k)
+        res_buf = rows_ws[block * size_k : block * (size_k + res_width)]
+        act_buf = rows_ws[
+            block * (size_k + res_width) : block * (size_k + res_width + size_n)
+        ].view(block, size_n)
+        token_of_slot = slots // topk
+
+        reduced = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        try:
+            for start in range(0, len(experts), group):
+                chunk = experts[start : start + group]
+                chunk_dev = experts_dev[start : start + len(chunk)]
+                self._expand_experts(w13, s13, chunk_dev, w13_dense[: len(chunk)])
+                self._expand_experts(w2, s2, chunk_dev, w2_dense[: len(chunk)])
+                for lo, hi, parts in _dense_row_blocks(chunk, offsets, block):
+                    n = hi - lo
+                    x = x_buf[:n]
+                    torch.index_select(hidden_states, 0, token_of_slot[lo:hi], out=x)
+                    gate_up = res_buf[: n * 2 * size_n].view(n, 2 * size_n)
+                    for i, a, b in parts:
+                        torch.mm(x[a:b], w13_dense[i].t(), out=gate_up[a:b])
+                    act = act_buf[:n]
+                    dense_scaled_silu_and_mul(gate_up, act, gs13, row_experts[lo:hi])
+                    # The down results take the gate/up results' place (consumed above).
+                    down = res_buf[: n * size_k].view(n, size_k)
+                    for i, a, b in parts:
+                        torch.mm(act[a:b], w2_dense[i].t(), out=down[a:b])
+                    dense_scaled_scatter(down, out, gs2, row_experts[lo:hi], slots[lo:hi])
+        finally:
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = reduced
+
+    def _wgs_experts(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Experts, post-expert norm and weighted sum in one persistent kernel per
+        launch (wgs layout); global expert ids, this rank's experts only."""
+        from sglang.kernels.ops.moe.muse_nvfp4_wgs_moe import wgs_moe
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self._post_expert_norm_weight is None or not self._post_expert_norm_weight_first:
+            raise ValueError(
+                "The wgs-layout NVFP4 experts apply the post-expert norm as an input "
+                "scale (MuseSpark1xRMSNormWithInputScale with a weight); set "
+                "SGLANG_MUSE_WGS_MOE=0 for other norms."
+            )
+        return wgs_moe(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            w13=self.wgs_w13,
+            w2=self.wgs_w2,
+            gs13=self.wgs_gs13,
+            gs2=self.wgs_gs2,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            local_start=self.local_expert_offset,
+        )
 
     def _forward_marlin(
         self,
@@ -537,10 +939,21 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+            hidden_states = _pre_expert_rms_norm(hidden_states, pre_expert_norm)
+        if getattr(self, "muse_wgs_layout", False) and not self._use_dense_prefill_experts(
+            hidden_states
+        ):
+            return self._wgs_experts(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
+        if self._use_dense_prefill_experts(hidden_states):
+            expert_outputs, local_topk_ids = self._dense_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:

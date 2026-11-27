@@ -73,8 +73,10 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and at
+    least the model's minimum batch (set_sp_min_tokens) when ``num_tokens``,
+    the replicated token count of the forward, is given.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +84,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= _sp_state.min_tokens)
+    )
 
 
 class _SPForwardState:
@@ -94,9 +100,16 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    # Smallest prefill batch that runs SP; below it the collectives' latency
+    # outweighs the sharding. Every caller of runs_sp passes the same count.
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
+
+
+def set_sp_min_tokens(min_tokens: int) -> None:
+    _sp_state.min_tokens = min_tokens
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -156,7 +169,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -193,6 +206,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_plain_collectives", False)
         or linear.bias is not None
     ):
         return False

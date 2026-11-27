@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -67,6 +68,14 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+# Target-verify steps compute FA3's tile-scheduling metadata once per step (one
+# tensor per attention window) instead of in every layer's call; set
+# SGLANG_FA3_VERIFY_SCHEDULER_METADATA=0 to schedule inside each call again.
+_PRECOMPUTE_VERIFY_SCHEDULER_METADATA = (
+    os.environ.get("SGLANG_FA3_VERIFY_SCHEDULER_METADATA", "1") != "0"
+)
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -108,6 +117,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # Target verify: the same, per attention window ((-1, -1) and the SWA window)
+    verify_scheduler_metadata: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -190,6 +201,13 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
+        # Unit KV scale for the fused FP8 K/V write, made once: building it per
+        # call would add a fill kernel per layer to every captured graph.
+        self._unit_kv_scale = (
+            torch.ones(1, dtype=torch.float32, device=self.device)
+            if self.kv_cache_dtype == torch.float8_e4m3fn
+            else None
+        )
         self.page_size = model_runner.page_size
         # Static page-table width (upper bound). The device-side page-table build
         # sizes to this constant, so no runtime host max is needed.
@@ -434,6 +452,53 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _compute_verify_scheduler_metadata(
+        self, metadata: FlashAttentionMetadata, batch_size: int
+    ) -> Optional[dict]:
+        """FA3 scheduling metadata for a linear target-verify step, per window.
+
+        Uses the arguments forward_extend's flash_attn_with_kvcache call passes
+        (FA3 derives max_seqlen_k from the page table), so every layer is
+        scheduled exactly as FA3 would schedule it on its own. None when the
+        verify path takes arguments this does not model.
+        """
+        if (
+            not _PRECOMPUTE_VERIFY_SCHEDULER_METADATA
+            or self._get_scheduler_metadata is None
+            or self.use_mla
+            or self.fa_impl_ver != 3
+            or self._disable_scheduler_metadata_precompute
+            or self.topk > 1
+            or self.local_attn_builder is not None
+            or self.is_prefill_aware_swa
+            or metadata.page_table is None
+            or metadata.cu_seqlens_q is None
+        ):
+            return None
+        windows = [(-1, -1)]
+        if self.has_swa:
+            windows.append((self.sliding_window_size, 0))
+        max_seqlen_k = metadata.page_table.shape[1] * self.page_size
+        return {
+            window: self._get_scheduler_metadata(
+                batch_size=batch_size,
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=max_seqlen_k,
+                num_heads=self.num_attention_heads,
+                num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim,
+                cache_seqlens=metadata.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=metadata.cu_seqlens_q,
+                page_size=self.page_size,
+                causal=True,
+                window_size=window,
+                has_softcap=self.has_softcap,
+                num_splits=self.num_splits,
+            )
+            for window in windows
+        }
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1081,6 +1146,10 @@ class FlashAttentionBackend(AttentionBackend):
                 ]
 
                 self._maybe_init_local_attn_metadata(metadata, device)
+                if ragged_layout is None:
+                    metadata.verify_scheduler_metadata = (
+                        self._compute_verify_scheduler_metadata(metadata, batch_size)
+                    )
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
@@ -1438,6 +1507,142 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def fused_verify_attention_inputs(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[tuple]:
+        """Per-layer inputs of a fused verify attention kernel that writes the
+        block's K/V itself: (k_cache, v_cache, page_table, cache_seqlens (keys
+        including the block), write locations, q_len, page_size). None when this
+        batch or layer needs the general path: the cache conditions are those of
+        _write_fp8_kv_fused (unscaled FP8 cache, no index translation)."""
+        metadata = self.forward_metadata
+        if (
+            metadata is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or self.topk > 1
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or self.fa_impl_ver != 3
+            or self._unit_kv_scale is None
+            or self.use_mla
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.is_cross_attention
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or self.fa_skip_kv_cache
+            or getattr(self.token_to_kv_pool, "is_quantized_kv_cache", False)
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or metadata.local_attn_metadata is not None
+            or metadata.swa_spec_metadata is not None
+        ):
+            return None
+        is_swa = layer.sliding_window_size >= 0 and self.use_sliding_window_kv_pool
+        page_table = metadata.swa_page_table if is_swa else metadata.page_table
+        write_loc = KVWriteLoc.for_layer(
+            forward_batch, layer, swa_loc=metadata.swa_out_cache_loc
+        )
+        locations = write_loc.swa_loc if is_swa else write_loc.loc
+        q_len = self.speculative_num_draft_tokens
+        cache_seqlens = metadata.cache_seqlens_int32
+        if (
+            page_table is None
+            or locations is None
+            or cache_seqlens is None
+            or page_table.dtype != torch.int32
+            or cache_seqlens.dtype != torch.int32
+            or locations.dtype != torch.int64
+            or locations.shape[0] != page_table.shape[0] * q_len
+            or cache_seqlens.shape[0] != page_table.shape[0]
+        ):
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+            return None
+        return (
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            locations,
+            q_len,
+            self.page_size,
+        )
+
+    def _write_fp8_kv_fused(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        is_prefill: bool,
+    ) -> Optional[torch.Tensor]:
+        """Write K/V to an unscaled FP8 cache, and cast q to FP8, in one kernel.
+
+        Otherwise q, K and V are each cast by their own kernel and the cache is
+        written by a fourth. Without KV scales both paths round the same values
+        the same way, so the cache and the FP8 q are identical. Returns the q to
+        attend with, or None to fall back to set_kv_buffer.
+        """
+        if (
+            self._unit_kv_scale is None
+            or self.use_mla
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.is_cross_attention
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or layer.head_dim != layer.v_head_dim
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or self.fa_skip_kv_cache
+            or getattr(self.token_to_kv_pool, "is_quantized_kv_cache", False)
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            or k.dtype not in (torch.bfloat16, torch.float16)
+            or q.dtype != k.dtype
+            or k.shape[0] == 0
+        ):
+            return None
+        write_loc = KVWriteLoc.for_layer(
+            forward_batch,
+            layer,
+            swa_loc=self.forward_metadata.swa_out_cache_loc,
+        )
+        locations = (
+            write_loc.swa_loc
+            if self.use_sliding_window_kv_pool and layer.sliding_window_size >= 0
+            else write_loc.loc
+        )
+        if locations is None or locations.shape[0] != k.shape[0]:
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+            return None
+        from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+            fused_fp8_qkv_kv_cache,
+        )
+
+        # The same condition under which prepare_paged_mha_query casts q.
+        cast_q = layer.head_dim <= 256 and (not is_prefill or self.fa_impl_ver != 4)
+        num_tokens = k.shape[0]
+        q_fp8 = fused_fp8_qkv_kv_cache(
+            q.reshape(num_tokens, -1) if cast_q else None,
+            k.reshape(num_tokens, -1),
+            v.reshape(num_tokens, -1),
+            k_cache,
+            v_cache,
+            locations,
+            self._unit_kv_scale,
+            self._unit_kv_scale,
+        )
+        return q_fp8.view(q.shape) if cast_q else q
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
@@ -1533,20 +1738,30 @@ class FlashAttentionBackend(AttentionBackend):
                         forward_batch, layer, k, v, swa_loc=swa_loc
                     )
                 else:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
-                        k,
-                        v,
-                        k_scale,
-                        v_scale,
+                    fused_q = self._write_fp8_kv_fused(
+                        q, k, v, layer, forward_batch, is_prefill=True
                     )
+                    if fused_q is not None:
+                        q = fused_q
+                    else:
+                        k_scale = (
+                            k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
+                        )
+                        v_scale = (
+                            v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
+                        )
+                        self.token_to_kv_pool.set_kv_buffer(
+                            layer,
+                            KVWriteLoc.for_layer(
+                                forward_batch,
+                                layer,
+                                swa_loc=self.forward_metadata.swa_out_cache_loc,
+                            ),
+                            k,
+                            v,
+                            k_scale,
+                            v_scale,
+                        )
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
@@ -1786,6 +2001,20 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                verify_sched = None
+                if (
+                    metadata.verify_scheduler_metadata is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and metadata.swa_spec_metadata is None
+                ):
+                    verify_sched = metadata.verify_scheduler_metadata.get(
+                        tuple(window_size)
+                    )
+                if verify_sched is not None:
+                    kwargs["scheduler_metadata"] = verify_sched
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -2097,7 +2326,16 @@ class FlashAttentionBackend(AttentionBackend):
         if k is not None:
             assert v is not None
             if save_kv_cache:
-                if not self.use_mla:
+                fused_q = (
+                    None
+                    if self.use_mla
+                    else self._write_fp8_kv_fused(
+                        q, k, v, layer, forward_batch, is_prefill=False
+                    )
+                )
+                if fused_q is not None:
+                    q = fused_q
+                elif not self.use_mla:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
                     self.token_to_kv_pool.set_kv_buffer(
@@ -2840,6 +3078,10 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                         :num_tokens
                     ]
+                # Captured tensors: replay refills them in place.
+                metadata.verify_scheduler_metadata = (
+                    self._compute_verify_scheduler_metadata(metadata, bs)
+                )
                 self.target_verify_metadata[bs] = metadata
             else:
                 # Target Verify topk>1: two (or three with SWA) metadata objects
@@ -3186,11 +3428,15 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k left unset -- unread here (the verify scheduler
+                # metadata takes its bound from the page table).
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                if metadata.verify_scheduler_metadata:
+                    fresh = self._compute_verify_scheduler_metadata(metadata, bs)
+                    for window, captured in metadata.verify_scheduler_metadata.items():
+                        captured.copy_(fresh[window])
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

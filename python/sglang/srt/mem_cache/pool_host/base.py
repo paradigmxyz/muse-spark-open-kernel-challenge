@@ -27,7 +27,9 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back round (each round: one relayout kernel, then the
+# copies to host). 1024 pages of page_size 1 are ~3.5 MiB for 16 MHA layers.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

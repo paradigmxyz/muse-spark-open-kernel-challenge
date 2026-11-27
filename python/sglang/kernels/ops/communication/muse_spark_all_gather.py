@@ -23,6 +23,8 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 
+from sglang.srt.environ import envs
+
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
@@ -31,6 +33,11 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+# GPUs where the sharded projection also wins above SMALL_PROJECTION_MAX_TOKENS
+# tokens (multicast over NVSwitch): GB300 (SM103) and H100/H200 (SM90).
+LARGE_PROJECTION_ARCHS = ((10, 3),) + (
+    ((9, 0),) if envs.SGLANG_MUSE_SM90_SHARDED_PROJECTIONS.get() else ()
+)
 MAX_TOKENS = 512
 _VEC = 8
 
@@ -72,7 +79,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in LARGE_PROJECTION_ARCHS
             )
         )
         and weight.shape[1] == k

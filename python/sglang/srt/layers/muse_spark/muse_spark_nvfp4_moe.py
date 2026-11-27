@@ -6,11 +6,24 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+
+def _release_storage(tensors) -> None:
+    """Free the memory of tensors that own their whole storage now, even while
+    other references to the tensor objects are still alive."""
+    for t in tensors:
+        storage = t.untyped_storage()
+        if t.storage_offset() == 0 and storage.nbytes() == t.numel() * t.element_size():
+            try:
+                storage.resize_(0)
+            except RuntimeError:  # not resizable (e.g. borrowed memory): left to refcounting
+                pass
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,7 +137,110 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _use_wgs_layout(layer) -> bool:
+        """The wgs-layout kernel serves 32 local experts of width 4096 (8-way expert
+        parallelism, no expert TP) on SM90 with BF16 activations, and decodes the FP8
+        group scales exactly only when all of them are positive normal values."""
+        if not envs.SGLANG_MUSE_WGS_MOE.get():
+            return False
+        if getattr(layer, "params_dtype", None) != torch.bfloat16:
+            return False
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+            return False
+        w13, w2 = layer.gate_up_proj, layer.down_proj
+        if not (
+            w13.dim() == 3
+            and w13.shape[0] == 32
+            and tuple(w13.shape[1:]) == (8192, 2048)
+            and tuple(w2.shape) == (32, 4096, 2048)
+            and layer.gate_up_proj_weight_scale.dtype == torch.float8_e4m3fn
+            and tuple(layer.gate_up_proj_weight_scale.shape) == (32, 8192, 256)
+            and tuple(layer.down_proj_weight_scale.shape) == (32, 4096, 256)
+        ):
+            return False
+        from sglang.kernels.ops.moe.muse_nvfp4_wgs_moe import scales_allow_wgs
+
+        return scales_allow_wgs(
+            layer.gate_up_proj_weight_scale.data, layer.down_proj_weight_scale.data
+        )
+
+    def _process_weights_for_wgs_layout(self, layer):
+        """Repack the checkpoint experts into the wgs layout (bit and byte permutations
+        only) instead of Marlin's; see kernels/ops/moe/muse_nvfp4_wgs_moe.py."""
+        from sglang.kernels.ops.moe.muse_nvfp4_wgs_moe import (
+            pack_wgs_experts,
+            reserve_scratch,
+            scale_lut,
+            warm_up,
+        )
+
+        size_n, size_k = layer.gate_up_proj.shape[1] // 2, layer.gate_up_proj.shape[2] * 2
+        s13 = layer.gate_up_proj_weight_scale.data
+        s2 = layer.down_proj_weight_scale.data
+        wgs_w13 = pack_wgs_experts(
+            layer.gate_up_proj.data, s13, interleave_gate_up=True
+        )
+        wgs_w2 = pack_wgs_experts(layer.down_proj.data, s2, interleave_gate_up=False)
+        # One global scale per w13 as on Marlin: the gate's. The up projection then
+        # carries a constant gain per expert, which the post-expert RMSNorm cancels.
+        gs13 = layer.gate_up_proj_weight_scale_2.data[:, 0].float().contiguous()
+        gs2 = layer.down_proj_weight_scale_2.data.float().reshape(-1).contiguous()
+        checkpoint = []
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            if name in layer._parameters:
+                checkpoint.append(layer._parameters.pop(name))
+            elif hasattr(layer, name):
+                checkpoint.append(getattr(layer, name))
+                delattr(layer, name)
+        # Return the checkpoint copies' blocks to the driver before the next layer
+        # allocates its wgs tensors (codes and scales together, so larger than any
+        # one of the freed blocks): left in the caching allocator, the freed blocks
+        # get split by later allocations and the remainders stay stranded for the
+        # server's lifetime (~13 GB on one EP8 rank), all taken from the KV pool.
+        # Dropping the parameters does not free them when the loader stages the
+        # module for this hook (stage_module_for_post_load holds every registered
+        # tensor until the hook returns), so release their storage explicitly.
+        del s13, s2
+        _release_storage(checkpoint)
+        del checkpoint
+        torch.cuda.empty_cache()
+        layer.wgs_w13 = wgs_w13
+        layer.wgs_w2 = wgs_w2
+        layer.wgs_gs13 = gs13
+        layer.wgs_gs2 = gs2
+        layer.wgs_gs13_bf16 = gs13.to(torch.bfloat16)
+        layer.wgs_gs2_bf16 = gs2.to(torch.bfloat16)
+        layer.muse_wgs_layout = True
+        # Build the kernels and the per-device tables now, outside any graph capture.
+        scale_lut(wgs_w13.device)
+        reserve_scratch(wgs_w13.device)
+        warm_up()
+        if envs.SGLANG_MUSE_DENSE_PREFILL_MOE.get():
+            from sglang.kernels.ops.moe.marlin_nvfp4_dequant import (
+                _jit_dense_epilogue_module,
+                dense_prefill_workspace,
+            )
+
+            _jit_dense_epilogue_module()
+            # Reserved now, so the KV pool is sized around it.
+            dense_prefill_workspace(wgs_w13.device, size_k, size_n)
+
     def _process_weights_for_marlin(self, layer):
+        if self._use_wgs_layout(layer):
+            return self._process_weights_for_wgs_layout(layer)
+        native13 = getattr(layer, "gate_up_proj", None)  # [E, 2N, K / 2] packed E2M1
+        dense_sizes = (
+            (native13.shape[2] * 2, native13.shape[1] // 2)
+            if native13 is not None and native13.dim() == 3
+            else None
+        )
+        del native13
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +252,48 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # The expert GEMMs are bound by instruction issue at decode sizes on
+        # H100/H200: rearranging the FP4 words once here lets the kernel build
+        # each bf16x2 from a rotation and a mask (9 ALU ops per 8 weights
+        # instead of 15), with bit-identical weights and outputs.
+        if (
+            envs.SGLANG_MARLIN_FP4_ROT_LAYOUT.get()
+            and getattr(layer, "params_dtype", None) == torch.bfloat16
+        ):
+            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+                marlin_fp4_to_rot_layout,
+                marlin_nvfp4_scales_can_use_fast_layout,
+                marlin_nvfp4_scales_to_fast_layout,
+            )
+
+            marlin_fp4_to_rot_layout(layer.w13_weight.data)
+            marlin_fp4_to_rot_layout(layer.w2_weight.data)
+            layer.marlin_fp4_rot_layout = True
+            # Likewise the FP8 group scales (3 ops per 4 scales instead of 8),
+            # when all of them are of normal size; else the standard decode.
+            scales = (layer.w13_weight_scale.data, layer.w2_weight_scale.data)
+            if all(marlin_nvfp4_scales_can_use_fast_layout(t) for t in scales):
+                for t in scales:
+                    marlin_nvfp4_scales_to_fast_layout(t)
+                layer.marlin_nvfp4_fast_scales = True
+        if (
+            envs.SGLANG_MUSE_DENSE_PREFILL_MOE.get()
+            and getattr(layer, "params_dtype", None) == torch.bfloat16
+        ):
+            from sglang.kernels.ops.moe.marlin_nvfp4_dequant import (
+                dense_prefill_workspace,
+                warm_up_dense_expert_kernels,
+            )
+
+            # Build the large-prefill kernels while the model loads rather than
+            # in the middle of the first long prompt, and reserve their workspace
+            # now, so the KV pool is sized around it.
+            warm_up_dense_expert_kernels(
+                rot_layout=getattr(layer, "marlin_fp4_rot_layout", False),
+                fast_scales=getattr(layer, "marlin_nvfp4_fast_scales", False),
+            )
+            if dense_sizes is not None:
+                dense_prefill_workspace(layer.w13_weight.device, *dense_sizes)
         return result
 
     def process_weights_after_loading(self, layer):

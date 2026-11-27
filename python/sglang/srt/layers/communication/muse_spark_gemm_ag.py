@@ -17,6 +17,11 @@ import torch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
+    gemm_ag_supported,
+)
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +59,82 @@ def gemm_local(
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+
+
+# Largest batch whose column slices still go through the multicast gather, MAX_TOKENS
+# rows per launch (the push slot reserved at model construction): a short prefill batch
+# is latency bound, and one multicast store per slice beats an NCCL ring pass.
+MULTICAST_GATHER_MAX_TOKENS = 2048
+
+
+def _gemm_ag_in_row_blocks(
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``gemm_ag`` for MAX_TOKENS < M <= MULTICAST_GATHER_MAX_TOKENS rows: one sliced
+    GEMM, then the gather over MAX_TOKENS rows at a time. None where it does not apply."""
+    num_rows = x.shape[0]
+    if not (
+        envs.SGLANG_MUSE_SHARD_PREFILL_PROJECTIONS.get()
+        and x.dim() == 2
+        and MAX_TOKENS < num_rows <= MULTICAST_GATHER_MAX_TOKENS
+        and gemm_ag_supported(comm, x[:MAX_TOKENS], weight)
+    ):
+        return None
+    local = gemm_local(comm, x, weight)
+    out = torch.empty(num_rows, weight.shape[0], dtype=x.dtype, device=x.device)
+    for start in range(0, num_rows, MAX_TOKENS):
+        end = min(num_rows, start + MAX_TOKENS)
+        all_gather(comm, local[start:end], out[start:end])
+    return out
+
+
+def gemm_sharded_gather(
+    tp_group, x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` for a replicated ``weight`` [N, K] at prefill sizes.
+
+    Above MAX_TOKENS rows the multicast gather does not apply and every rank
+    would otherwise run the whole projection: here each rank multiplies its
+    block of M / world rows by the whole weight and the row blocks are
+    all-gathered over the TP group. The gathered buffer is the result itself;
+    a split by columns would need a layout copy of the whole result after the
+    collective. Returns None where it does not apply (then run the full GEMM).
+    """
+    # Short batches: column slices over the multicast gather, as at decode sizes.
+    gathered = _gemm_ag_in_row_blocks(getattr(tp_group, "ca_comm", None), x, weight)
+    if gathered is not None:
+        return gathered
+    world = getattr(tp_group, "world_size", 1)
+    if (
+        world not in (4, 8)
+        or not envs.SGLANG_MUSE_SHARD_PREFILL_PROJECTIONS.get()
+        or x.dim() != 2
+        or x.shape[0] <= MAX_TOKENS
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.shape[1] != x.shape[1]
+    ):
+        return None
+    # Prefill graphs are breakable graphs captured under graph_capture(), where
+    # the all-gather is capturable like the attention all-reduce; skip any
+    # other capture.
+    if torch.cuda.is_current_stream_capturing() and not is_in_breakable_cuda_graph():
+        return None
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    m = x.shape[0]
+    m_local = -(-m // world)
+    rank = tp_group.rank_in_group
+    block = x[rank * m_local : (rank + 1) * m_local]
+    if block.shape[0] != m_local:
+        # The collective takes equal blocks: the last ranks pad theirs with zero
+        # rows when world does not divide M.
+        padded = x.new_zeros(m_local, x.shape[1])
+        padded[: block.shape[0]] = block
+        block = padded
+    local = bf16_gemm_dispatch(block.contiguous(), weight, None)
+    out = tp_group.all_gather(local, dim=0)
+    return out if out.shape[0] == m else out[:m]
 
 
 def gemm_ag(
