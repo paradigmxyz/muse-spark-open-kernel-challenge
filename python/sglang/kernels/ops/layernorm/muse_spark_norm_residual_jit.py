@@ -66,6 +66,56 @@ def cluster_size_for_num_tokens(num_tokens: int) -> int:
     return 1
 
 
+# Hopper: clusters of up to 8 CTAs are portable there. A few-row launch leaves most
+# SMs idle and is one CTA's serial walk over a wide row, so split each row over as
+# many CTAs as keep the grid within about one CTA per SM (132 on H100 / H200),
+# or two per SM up to 64 rows.
+_HOPPER_MAX_ROW_CTAS = 8
+_HOPPER_MAX_GRID = 128
+_HOPPER_MAX_CTA_THREADS = 512
+PAIR_MIN_TOKENS = 512
+
+
+def hopper_row_ctas_for_num_tokens(hidden_size, num_tokens):
+    """CTAs per row of the row-split kernel on sm_90 (1 = the one-CTA kernel)."""
+    row_ctas = _HOPPER_MAX_ROW_CTAS
+    max_grid = _HOPPER_MAX_GRID * (2 if num_tokens <= 64 else 1)
+    while row_ctas > 1 and (
+        num_tokens * row_ctas > max_grid
+        or _cluster_num_threads(hidden_size, row_ctas) is None
+    ):
+        row_ctas //= 2
+    return row_ctas
+
+
+def hopper_row_split_threads(hidden_size, row_ctas):
+    """(threads per CTA, elements per thread) of a row split over ``row_ctas`` CTAs.
+
+    A few-row launch is bound by one thread's serial walk over its elements, so
+    every thread takes a single vectorized access: 4 elements where that keeps the
+    CTA within ``_HOPPER_MAX_CTA_THREADS`` threads, else 8 (2 measured slower).
+    """
+    for vec in (_VEC // 2, _VEC):
+        num_threads = hidden_size // (row_ctas * vec)
+        if (
+            hidden_size % (row_ctas * vec * 32) == 0
+            and num_threads <= _HOPPER_MAX_CTA_THREADS
+        ):
+            return num_threads, vec
+    return _cluster_num_threads(hidden_size, row_ctas), _VEC
+
+
+def hopper_one_cta_config(
+    hidden_size, num_tokens
+):
+    """(threads, prefetch weights, elements per access) of the one-CTA kernel on
+    sm_90 for 65 to 384 rows, where 4-element accesses with the weight loads issued
+    up front measured faster than the general config; else None."""
+    if not 65 <= num_tokens <= 384 or hidden_size % (512 * (_VEC // 2)) != 0:
+        return None
+    return 512, True, _VEC // 2
+
+
 def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     if cluster_size == 1:
         return None
@@ -87,6 +137,8 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
+    if torch.cuda.get_device_capability()[0] == 9 and hidden_size % 8192 == 0:
+        return 1, 1024, True  # Hopper: one CTA per row, one vector per thread
     cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
@@ -116,6 +168,9 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    row_split: bool,
+    vec: int = _VEC,
+    pair_build: int = 0,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,10 +178,20 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        row_split,
+        vec,
+    )
+    # The pair's two launches are builds of their own; others keep their module.
+    extra = (
+        {"extra_cuda_cflags": [f"-DSGL_NORM_RESIDUAL_PAIR={pair_build}"]}
+        if pair_build
+        else {}
     )
     return load_jit(
         "muse_spark_norm_residual",
         *args,
+        *([f"pair{pair_build}"] if pair_build else []),
+        **extra,
         cuda_files=["muse_spark/norm_residual.cuh"],
         cuda_wrappers=[
             ("run_std", f"MuseSparkNormResidual<{args}, false, false>::run"),
@@ -154,6 +219,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    pair: Optional[tuple] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -190,8 +256,12 @@ def fused_norm_residual(
             if supports_clusters and not pre_norm_bf16
             else 1
         )
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        if major == 9:
+            cluster_size = hopper_row_ctas_for_num_tokens(hidden_size, m)
 
     assert cluster_size is not None
+    row_split = cluster_size == 1 or (auto_cluster and major == 9)
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
@@ -201,9 +271,28 @@ def fused_norm_residual(
     else:
         if launch_config is not None:
             raise ValueError("launch_config only applies to cluster_size=1")
-        if pre_norm_bf16:
+        if pre_norm_bf16 and not row_split:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    vec = _VEC
+    if row_split and cluster_size > 1:
+        num_threads, vec = hopper_row_split_threads(hidden_size, cluster_size)
+    elif auto_cluster and launch_config is None and major == 9:
+        one_cta = hopper_one_cta_config(hidden_size, m)
+        if one_cta is not None and not (pair and m >= 192):
+            num_threads, prefetch_weights, vec = one_cta
+    # The pair's build (1 or 2) and its tensors: one-CTA launches only.
+    pair = pair or ()
+    if pair and not (auto_cluster and launch_config is None and cluster_size == 1):
+        raise ValueError("pair needs norm_residual_pair_supported")
+    module = _jit_module(
+        hidden_size,
+        num_threads,
+        prefetch_weights,
+        cluster_size,
+        row_split,
+        vec,
+        *pair[:1],
+    )
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")
@@ -222,5 +311,34 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        *pair[1:],
     )
     return output, new_stream_out, router_out
+
+
+def norm_residual_pair_supported(
+    branch, stream, first, second
+):
+    """Whether a layer's two boundaries (their ``jit_kernel_kwargs()``) can run as
+    the pair: ``fused_norm_residual`` with ``pair=(1, branch, alpha, beta, rstd)``
+    for the first, then ``pair=(2, ...)`` for the second, on the old stream."""
+    hidden = branch.shape[-1]
+    return (
+        branch.dim() == 2
+        and branch.shape[0] > PAIR_MIN_TOKENS
+        and branch.dtype == torch.bfloat16
+        and stream.dtype == torch.float32
+        and stream.shape == branch.shape
+        and branch.is_contiguous()
+        and stream.is_contiguous()
+        and first["post_weight"] is None
+        and not first["post_norm_is_input_scale"]
+        and all(
+            gate is not None and gate.dim() == 1 and gate.numel() == hidden
+            for kwargs in (first, second)
+            for gate in (kwargs["alpha"], kwargs["beta"])
+        )
+        and branch.is_cuda
+        and torch.cuda.get_device_capability(branch.device)[0] == 9
+        and hopper_row_ctas_for_num_tokens(hidden, branch.shape[0]) == 1
+    )

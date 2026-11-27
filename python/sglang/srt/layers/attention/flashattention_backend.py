@@ -66,6 +66,47 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_with_kvcache,
 )
 
+import logging
+from typing import Callable, Tuple
+
+from sglang.kernels.ops.attention.split_kv_paged_attention import (
+    split_kv_attention_supported,
+    split_kv_paged_attention,
+)
+from sglang.kernels.ops.kvcache.hicache import _jit_hicache_module
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _query_heads(q: torch.Tensor, layer: RadixAttention) -> torch.Tensor:
+    """q as [tokens, heads, head_dim], a view (rows may keep their stride)."""
+    if q.dim() == 2:
+        return q.view(q.shape[0], layer.tp_q_head_num, layer.head_dim)
+    return q
+
+
+# Dense-KV extend (_plan_dense_kv) assumes FA3's FP8 tiles on SM90: 192 query rows (head
+# dims up to 64), one tile per SM at a time. Another tile size would only cost speed.
+_DENSE_KV_TILE_ROWS = 192
+_DENSE_KV_MAX_HEAD_DIM = 64
+_DENSE_KV_MIN_ROWS = 8192
+_DENSE_KV_MIN_QUERY_KEY_PAIRS = 30_000_000
+_DENSE_KV_MIN_EXTEND_TOKENS = 512
+_DENSE_KV_MAX_BYTES = 256 << 20
+_DENSE_KV_OWN_CALL_ROUNDS = 4
+_DENSE_KV_SMALL_SHARE = 8
+_DENSE_KV_MAX_SMALL = 4
+_SWA_DENSE_MIN_TOKENS = 4096
+
+
+def _bf16_out(out, shape, device) -> torch.Tensor:
+    if out is None or out.dtype != torch.bfloat16 or tuple(out.shape) != shape or not out.is_contiguous():
+        out = torch.empty(shape, dtype=torch.bfloat16, device=device)
+    return out
+
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
@@ -127,6 +168,11 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+
+    # _plan_dense_kv's groups: (first request, requests, new tokens and keys of each, front).
+    dense_kv_plan: Optional[Tuple[Tuple[int, int, int, int, int], ...]] = None
+    # A large single-request extend's (new tokens, keys): _swa_dense_attention.
+    swa_dense: Optional[tuple] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -371,6 +417,29 @@ class FlashAttentionBackend(AttentionBackend):
             and not self.use_mla
         )
 
+        fa3_fp8_hopper = (
+            self.fa_impl_ver == 3
+            and not self.use_mla
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and device_capability[0] == 9
+        )
+        # The split-KV kernel's split count follows batch size: deterministic inference keeps FA3.
+        self._split_kv_attention_available = fa3_fp8_hopper and not deterministic
+
+        self._dense_kv_available = (
+            fa3_fp8_hopper
+            and self.page_size == 1
+            and self.num_splits == 0
+            and not self.fa_skip_kv_cache
+            and self.head_dim <= _DENSE_KV_MAX_HEAD_DIM
+        )
+        self._dense_kv_num_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self._dense_kv_available
+            else 0
+        )
+
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.
         # A stale precomputed buffer can lead to an OOB read in the split-KV
@@ -433,6 +502,63 @@ class FlashAttentionBackend(AttentionBackend):
             causal=True,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
+        )
+
+    _split_kv_attention_available: bool = False
+    _dense_kv_available: bool = False
+    _dense_kv_num_sms: int = 0
+
+    def _layer_takes_split_kv(self, layer: RadixAttention) -> bool:
+        """The split-KV kernel is opt-in per attention layer, so models that do
+        not ask for it keep FA3 whatever the cache dtype and GPU."""
+        return self._split_kv_attention_available and getattr(
+            layer, "split_kv_verify", False
+        )
+
+    def _use_split_kv_attention(
+        self,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        max_seqlen_q: int,
+        *extra_inputs,
+    ) -> bool:
+        """Whether a causal verify call over the paged cache goes to the
+        split-KV kernel instead of FA3: a layer that opted in
+        (``RadixAttention.split_kv_verify``), an FP8 cache on Hopper (FA3's
+        page-size-1 path gathers rows per KV head there), plain self-attention
+        (no softcap, per-head scales or extra inputs such as sinks) and shapes
+        the kernel takes. The kernel takes the query unquantized (rounding it to
+        FP8 as prepare_paged_mha_query does) or already in FP8."""
+        if not self._layer_takes_split_kv(layer) or any(
+            x is not None for x in extra_inputs
+        ):
+            return False
+        if (
+            layer.logit_cap != 0
+            or layer.is_cross_attention
+            or layer.head_dim != layer.v_head_dim
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+        ):
+            return False
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        return split_kv_attention_supported(
+            _query_heads(q, layer), key_cache, value_cache, max_seqlen_q
+        )
+
+    def fuses_out_norm_gate(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether this layer's attention in this batch can apply ``out_norm_gate``
+        in its kernel: target verify, where the split-KV kernel may run (other
+        paths apply it after attention). Tree drafts (topk > 1) take the
+        cascade and SWA-spec FA3 paths, so they keep the model's own epilogue."""
+        return (
+            self._layer_takes_split_kv(layer)
+            and forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and not layer.is_cross_attention
+            and get_tc_piecewise_forward_context() is None
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -1368,7 +1494,251 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.forward_mode == ForwardMode.EXTEND:
+            metadata.dense_kv_plan = self._plan_dense_kv(
+                forward_batch, seq_lens_cpu, metadata
+            )
         self.forward_metadata = metadata
+
+    def _plan_dense_kv(
+        self, forward_batch: ForwardBatch, seq_lens_cpu, metadata=None
+    ) -> Optional[Tuple[Tuple[int, int, int, int, int], ...]]:
+        """Dense-KV schedule of a large EXTEND, or None (paged call)."""
+        if (
+            not self._dense_kv_available
+            or self._kv_shard_pool is not None
+            or forward_batch.encoder_lens is not None
+            or seq_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+            or getattr(forward_batch, "dcp_kv_mask", None) is not None
+            or is_cp_active(forward_batch)
+        ):
+            return None
+        batch = forward_batch.batch_size
+        new = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        lens = [int(x) for x in seq_lens_cpu.tolist()]
+        if batch <= 0 or len(new) != batch or len(lens) != batch:
+            return None
+        pairs = [n * k for n, k in zip(new, lens)]
+        row_bytes = 2 * self.num_kv_heads * self.head_dim
+        if min(new) <= 0 or any(n > k for n, k in zip(new, lens)):
+            return None
+        if metadata is not None and batch == 1 and new[0] >= _SWA_DENSE_MIN_TOKENS:
+            metadata.swa_dense = (new[0], lens[0])
+        if (
+            sum(lens) < _DENSE_KV_MIN_ROWS
+            or sum(lens) * row_bytes > _DENSE_KV_MAX_BYTES
+            or sum(pairs) < _DENSE_KV_MIN_QUERY_KEY_PAIRS
+        ):
+            return None
+        num_sms = self._dense_kv_num_sms
+        tiles = [self.num_attention_heads * -(-n // _DENSE_KV_TILE_ROWS) for n in new]
+        if min(new) == max(new) and min(lens) == max(lens):
+            if new[0] < _DENSE_KV_MIN_EXTEND_TOKENS or sum(tiles) < num_sms:
+                return None
+            front = self._dense_kv_front_tokens(new[0], lens[0]) if batch == 1 else 0
+            return ((0, batch, new[0], lens[0], front),)
+        groups, small, small_pairs = [], 0, 0
+        for b in range(batch):
+            if tiles[b] >= _DENSE_KV_OWN_CALL_ROUNDS * num_sms:
+                front = self._dense_kv_front_tokens(new[b], lens[b])
+            else:
+                front, small, small_pairs = -1, small + 1, small_pairs + pairs[b]
+            groups.append((b, 1, new[b], lens[b], front))
+        if (
+            small == batch
+            or small > _DENSE_KV_MAX_SMALL
+            or small_pairs * _DENSE_KV_SMALL_SHARE > sum(pairs)
+        ):
+            return None
+        return tuple(groups)
+
+    def _swa_rows(self, plan, key_cache, value_cache, page_table, window) -> Optional[list]:
+        """Copies of the keys and values one large request's window reaches, or None."""
+        n, k = plan
+        # The first query's window: the keys the paged call reads, bit for bit.
+        keep = n + min(k - n, window[0])
+        width = key_cache[0].numel()
+        src = [c.view(torch.uint8).view(-1, width) for c in (key_cache, value_cache)]
+        index = page_table[0, k - keep : k]
+        rows = [c.new_empty((keep, width)) for c in src]
+        # Destination rows 0..keep-1: a cached ramp.
+        ramp = getattr(self, "_swa_ramp", None)
+        if ramp is None or len(ramp) < keep or ramp.dtype != index.dtype or ramp.device != index.device:
+            ramp = torch.arange(keep, dtype=index.dtype, device=index.device)
+            if not torch.cuda.is_current_stream_capturing():
+                self._swa_ramp = ramp
+        try:
+            _jit_hicache_module(element_size=width, unroll=4, block_quota=264).launch_one(
+                *rows, ramp[:keep], *src, index
+            )
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception:
+            self._dense_kv_available = False  # the paged call from here on
+            logger.warning("Dense window copy unavailable; using paged attention.", exc_info=True)
+            return None
+        return rows
+
+    def _swa_dense_attention(self, layer, q, rows, window, out, extra_kwargs) -> torch.Tensor:
+        """A sliding-window extend over _swa_rows' copies: FA3 fixed-length, packed query tiles."""
+        heads, kv, dim = layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim
+        n, keep = len(q), len(rows[0])
+        out = _bf16_out(out, (n, heads, dim), q.device)
+        flash_attn_with_kvcache(
+            q=q.contiguous().view(1, n, heads, dim),
+            k_cache=rows[0].view(q.dtype).view(1, keep, kv, dim),
+            v_cache=rows[1].view(q.dtype).view(1, keep, kv, dim),
+            softmax_scale=layer.scaling,
+            causal=True,
+            window_size=window,
+            softcap=layer.logit_cap,
+            num_splits=1,
+            pack_gqa=True,
+            out=out.view(1, n, heads, dim),
+            ver=3,
+            **{name: scale[:1] for name, scale in extra_kwargs.items()},
+        )
+        return out
+
+    def _dense_kv_front_tokens(self, q_len: int, seq_len: int) -> int:
+        """Leading queries that run as a key-split call of their own (0: none)."""
+        num_sms, heads = self._dense_kv_num_sms, self.num_attention_heads
+        if num_sms <= 0 or heads <= 0 or seq_len - q_len < q_len:
+            return 0
+        tiles = heads * -(-q_len // _DENSE_KV_TILE_ROWS)
+        rounds, last_round = divmod(tiles, num_sms)
+        if rounds == 0 or last_round == 0 or 3 * last_round > 2 * num_sms:
+            return 0
+        front = q_len - ((rounds * num_sms) // heads) * _DENSE_KV_TILE_ROWS
+        return front if 0 < front <= q_len // 4 else 0
+
+    def _dense_kv_rows(
+        self,
+        layer: RadixAttention,
+        plan: Tuple[Tuple[int, int, int, int, int], ...],
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: Optional[torch.Tensor],
+        extra_kwargs: dict,
+    ) -> Optional[list]:
+        """Contiguous copies of each planned call's keys and values, or None."""
+        first, requests = plan[-1][:2]
+        if not (
+            self._dense_kv_available
+            and getattr(layer, "dense_kv_extend", False)
+            and q.shape[0] == sum(group[1] * group[2] for group in plan)
+            and q.dtype == key_cache.dtype == value_cache.dtype
+            and q.dtype == torch.float8_e4m3fn
+            and layer.tp_q_head_num == self.num_attention_heads
+            and layer.head_dim == layer.v_head_dim == self.head_dim
+            and layer.tp_k_head_num == layer.tp_v_head_num
+            and layer.tp_k_head_num * layer.head_dim % 128 == 0
+            and key_cache.dim() == 4
+            and key_cache.shape[1] == 1
+            and key_cache.is_contiguous()
+            and value_cache.is_contiguous()
+            and page_table is not None
+            and page_table.dim() == 2
+            and page_table.shape[0] >= first + requests
+            and page_table.shape[1] >= max(group[3] for group in plan)
+            and not (set(extra_kwargs) - {"k_descale", "v_descale"})
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        n = layer.tp_k_head_num * layer.head_dim
+        src = [c.view(torch.uint8).view(-1, n) for c in (key_cache, value_cache)]
+        kv_rows = []
+        for first, requests, _, seq_len, _ in plan:
+            index = page_table[first : first + requests, :seq_len].reshape(-1)
+            rows = [c.new_empty((len(index), n)) for c in src]
+            try:
+                _jit_hicache_module(element_size=n, unroll=4, block_quota=264).launch_one(
+                    *rows, torch.arange(len(index), dtype=index.dtype, device=index.device), *src, index
+                )
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except Exception:
+                self._dense_kv_available = False
+                logger.warning("Dense KV copy unavailable; using paged attention.", exc_info=True)
+                return None
+            kv_rows.append([r.view(q.dtype) for r in rows])
+        return kv_rows
+
+    def _dense_kv_attention(
+        self,
+        layer: RadixAttention,
+        plan: Tuple[Tuple[int, int, int, int, int], ...],
+        q: torch.Tensor,
+        kv_rows: list,
+        out: Optional[torch.Tensor],
+        extra_kwargs: dict,
+    ) -> torch.Tensor:
+        """Causal extend over _dense_kv_rows' copies: FA3 fixed-length."""
+        heads, dim = layer.tp_q_head_num, layer.head_dim
+        out_shape = (q.shape[0], heads, dim)
+        out = _bf16_out(out, out_shape, q.device)
+        q = q.contiguous().view(out_shape)
+        row = 0
+        for (first, requests, q_len, seq_len, front), (k_rows, v_rows) in zip(
+            plan, kv_rows
+        ):
+            rows = slice(row, row + requests * q_len)
+            row = rows.stop
+            q4 = q[rows].view(requests, q_len, heads, dim)
+            out4 = out[rows].view(requests, q_len, heads, dim)
+            k4 = k_rows.view(requests, seq_len, layer.tp_k_head_num, dim)
+            v4 = v_rows.view(requests, seq_len, layer.tp_v_head_num, dim)
+            scales = {
+                name: scale[first : first + requests]
+                for name, scale in extra_kwargs.items()
+            }
+
+            def attend(start: int, stop: int, num_splits: int, pack_gqa) -> None:
+                last = seq_len - (q_len - stop)
+                flash_attn_with_kvcache(
+                    q=q4[:, start:stop],
+                    k_cache=k4[:, :last],
+                    v_cache=v4[:, :last],
+                    softmax_scale=layer.scaling,
+                    causal=True,
+                    softcap=layer.logit_cap,
+                    num_splits=num_splits,
+                    pack_gqa=pack_gqa,
+                    out=out4[:, start:stop],
+                    ver=3,
+                    **scales,
+                )
+
+            if front < 0:
+                # A small request: FA3 picks the key split.
+                attend(0, q_len, 0, None)
+                continue
+            # One query head per tile, no key split; then the front rows as a small request.
+            attend(front, q_len, 1, False)
+            if front:
+                attend(0, front, 0, None)
+        return out
+
+    def _get_layer_cache_loc(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Return a self-attention layer's cache locations in the index space of
+        its sub-pool (the sliding-window one for an SWA layer of a hybrid pool),
+        for callers that write the KV cache themselves."""
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = self.token_to_kv_pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                swa_loc = self.forward_metadata.swa_out_cache_loc
+                assert (
+                    swa_loc is not None
+                    and swa_loc.shape[0] >= forward_batch.out_cache_loc.shape[0]
+                ), "SWA write locs missing or shorter than out_cache_loc"
+                return swa_loc[: forward_batch.out_cache_loc.shape[0]]
+        return forward_batch.out_cache_loc
 
     def get_paged_mha_kv_cache(
         self,
@@ -1493,11 +1863,23 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        out_norm_gate: Optional[Tuple[torch.Tensor, float, Callable]] = None,
+        qk_norm: Optional[tuple] = None,
     ):
+        if qk_norm is not None:
+            # (fn, *args): the layer left its Q/K norm to this prefill graph break, on live rows.
+            q, normed_k, save_kv_cache = qk_norm[0](
+                q.shape[0], forward_batch, save_kv_cache, *qk_norm[1:]
+            )
+            if normed_k is not None:
+                k = normed_k.view(-1, layer.tp_k_head_num, layer.head_dim)
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
             raise NotImplementedError("MLA extend does not return an LSE.")
+        if return_lse and out_norm_gate is not None:
+            raise ValueError("out_norm_gate does not return an LSE.")
+        norm_gate_pending = out_norm_gate is not None
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
 
@@ -1591,6 +1973,16 @@ class FlashAttentionBackend(AttentionBackend):
             forward_batch.forward_mode.is_target_verify()
             and self.topk > 1
             and not is_swa_layer
+        )
+        use_split_kv = (
+            forward_batch.forward_mode.is_target_verify()
+            and causal
+            and not (cp_active or self.fa_skip_kv_cache or use_local_attn)
+            and not (use_cascade_attn or return_lse)
+            and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+            and self._use_split_kv_attention(
+                layer, q, metadata.max_seq_len_q, sinks, score_mod, rel_bias
+            )
         )
 
         kwargs = {}
@@ -1785,6 +2177,69 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif use_split_kv:
+                result = split_kv_paged_attention(
+                    _query_heads(q, layer),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    layer.scaling,
+                    max_keys=self.max_context_len,
+                    window_left=window_size[0],
+                    out=_fa_out,
+                    out_norm_gate=out_norm_gate[:2] if norm_gate_pending else None,
+                )
+                norm_gate_pending = False
+            elif (
+                metadata.dense_kv_plan is not None
+                and causal
+                and not (is_swa_layer or use_local_attn or layer.is_cross_attention)
+                and not (use_cascade_attn or return_lse)
+                and (
+                    kv_rows := self._dense_kv_rows(
+                        layer,
+                        metadata.dense_kv_plan,
+                        q,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        kwargs,
+                    )
+                )
+                is not None
+            ):
+                result = self._dense_kv_attention(
+                    layer, metadata.dense_kv_plan, q, kv_rows, _fa_out, kwargs
+                )
+            elif (
+                metadata.swa_dense is not None
+                and self._dense_kv_available
+                and getattr(layer, "swa_dense_extend", False)
+                and is_swa_layer
+                and causal
+                and window_size[0] >= 0
+                and metadata.swa_spec_metadata is None
+                and not (use_local_attn or layer.is_cross_attention)
+                and not (use_cascade_attn or return_lse)
+                and q.shape[0] == metadata.swa_dense[0]
+                and q.dtype == key_cache.dtype == value_cache.dtype == torch.float8_e4m3fn
+                and layer.head_dim == layer.v_head_dim
+                and layer.tp_k_head_num == layer.tp_v_head_num
+                and layer.tp_k_head_num * layer.head_dim % 128 == 0
+                and key_cache.dim() == 4
+                and key_cache.shape[1] == 1
+                and key_cache.is_contiguous()
+                and value_cache.is_contiguous()
+                and page_table.dim() == 2
+                and page_table.shape[1] >= metadata.swa_dense[1]
+                and not (set(kwargs) - {"k_descale", "v_descale"})
+                and not torch.cuda.is_current_stream_capturing()
+                and (kv_rows := self._swa_rows(metadata.swa_dense, key_cache, value_cache, page_table, window_size))
+            ):
+                result = self._swa_dense_attention(layer, q, kv_rows, window_size, _fa_out, kwargs)
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -2062,6 +2517,8 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if norm_gate_pending:
+            o = out_norm_gate[2](o, out_norm_gate[0])
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")

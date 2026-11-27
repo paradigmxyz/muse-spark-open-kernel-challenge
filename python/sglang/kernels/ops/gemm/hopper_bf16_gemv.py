@@ -95,3 +95,117 @@ def hopper_bf16_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     module = _jit_hopper_bf16_gemv_module(w.shape[0], w.shape[1])
     module.run(x, w, out)
     return out
+
+
+import functools
+
+from sglang.kernels.jit.utils import parallel_compile
+from sglang.srt.utils import get_device_core_count
+
+# Hopper decode-sized bf16 GEMM (see csrc/gemm/hopper_bf16_gemv.cuh), up to 16 rows.
+DECODE_GEMM_MAX_M = 16
+
+
+@cache_once
+def _is_sm90(device_index):
+    return torch.version.hip is None and torch.cuda.get_device_capability(
+        device_index
+    ) == (9, 0)
+
+
+def _decode_gemm_config(
+    m, n, k
+):
+    """(row_tiles, token_tiles, warps, k_slices, depth) for ``[m, k] @ [n, k]^T``
+    with m <= 16, or None.
+
+    A CTA owns row_tiles * 16 weight rows and token_tiles 8-token tiles; its warps
+    interleave along K in steps of k_slices 32-wide slices. With under 100 CTAs
+    (an H200 has 132 SMs) each CTA runs 32 warps (16 for two token tiles,
+    whose partial sums take twice the shared memory) to pull an SM's share of DRAM
+    bandwidth; otherwise 16 warps for one token tile and 8 for two, which leaves
+    room on each SM for kernels running beside the GEMM (the MoE router on its side
+    stream). Short K halves the warps (down to 4) until each streams at least two
+    steps; up to 8 warps keep two steps in flight (depth 2)."""
+    if not 1 <= m <= DECODE_GEMM_MAX_M or n % 16:
+        return None
+    token_tiles = (m + 7) // 8
+    row_tiles = 2 if n >= 2048 and n % 32 == 0 else 1
+    k_slices = 2
+    ctas = n // (16 * row_tiles)
+    # A grid of up to one CTA per SM also takes 32 warps at 3 to 8 rows, where their
+    # reads gain more than the kernels beside them lose (measured on H200).
+    if ctas < 100 or (3 <= m <= 8 and ctas <= get_device_core_count()):
+        warps = 32 // token_tiles
+    else:
+        warps = 16 // token_tiles
+    while warps > 4 and k < 2 * warps * 32 * k_slices:
+        warps //= 2
+    if k % (warps * 32 * k_slices):
+        return None
+    depth = 2 if warps <= 8 else 1
+    return row_tiles, token_tiles, warps, k_slices, depth
+
+
+@cache_once
+def _jit_hopper_bf16_decode_gemm_module(
+    row_tiles, token_tiles, warps, slices, depth
+):
+    args = make_cpp_args(
+        row_tiles, token_tiles, warps, slices, depth, is_arch_support_pdl()
+    )
+    return load_jit(
+        "hopper_bf16_decode_gemm",
+        *args,
+        cuda_files=["gemm/hopper_bf16_gemv.cuh"],
+        cuda_wrappers=[("run", f"sglang::HopperBf16DecodeGemmKernel<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+@cache_once
+def _jit_decode_gemm_modules(n, k):
+    """Build the module of every row count for ``[n, k]`` weights when the first
+    is used: a server's graph captures do not run every row count (a one-token
+    prefill runs eagerly, on one row), and a build must not land in a request."""
+    configs = {_decode_gemm_config(m, n, k) for m in range(1, DECODE_GEMM_MAX_M + 1)}
+    parallel_compile(
+        functools.partial(_jit_hopper_bf16_decode_gemm_module, *config)
+        for config in configs - {None}
+    )
+
+
+def can_use_hopper_bf16_decode_gemm(x, w):
+    """Whether :func:`hopper_bf16_decode_gemm` serves ``x @ w.T`` (2D ``x``, Hopper only)."""
+    return (
+        x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and x.is_cuda
+        and w.dim() == 2
+        and x.shape[1] == w.shape[1]
+        and w.is_contiguous()
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and w.data_ptr() % 16 == 0
+        and not (x.requires_grad or w.requires_grad)
+        and not torch.compiler.is_compiling()
+        and _is_sm90(
+            x.device.index
+            if x.device.index is not None
+            else torch.cuda.current_device()
+        )
+        and _decode_gemm_config(x.shape[0], w.shape[0], w.shape[1]) is not None
+    )
+
+
+def hopper_bf16_decode_gemm(x, w):
+    """y[M, N] = x[M, K] @ w[N, K]^T for M <= 16, all bf16, fp32 accumulation.
+
+    Call :func:`can_use_hopper_bf16_decode_gemm` first."""
+    out = torch.empty((x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device)
+    _jit_decode_gemm_modules(w.shape[0], w.shape[1])
+    config = _decode_gemm_config(x.shape[0], w.shape[0], w.shape[1])
+    _jit_hopper_bf16_decode_gemm_module(*config).run(x, w, out)
+    return out

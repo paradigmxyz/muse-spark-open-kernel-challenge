@@ -31,18 +31,23 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+# Row limit of the gather; it also sizes the reserved push slots.
+MAX_TOKENS = 1023
 _VEC = 8
 
 
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
+    wrappers = [("run", f"MuseSparkAllGather<{args}>::run")]
+    # run_norm's kernel gives a row N / 8 threads: whole rows of whole warps in a 1,024-thread block.
+    if n >= 256 and 1024 % (n // _VEC) == 0:
+        wrappers.append(("run_norm", f"MuseSparkAllGather<{args}>::run_norm"))
     return load_jit(
         "muse_spark_all_gather",
         *args,
         cuda_files=["muse_spark/all_gather.cuh"],
-        cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
+        cuda_wrappers=wrappers,
         extra_cuda_cflags=["-O3"],
     )
 
@@ -72,7 +77,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in ((9, 0), (10, 3))
             )
         )
         and weight.shape[1] == k
@@ -89,8 +94,12 @@ def all_gather(
     out: torch.Tensor,
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
+    norm: Optional[tuple] = None,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
+    if norm is not None:  # (weight, eps): the rows' RMS norm; fp32 ``local``
+        _jit_module(out.shape[1], comm.world_size).run_norm(comm.obj, local, norm[0], out, float(norm[1]))
+        return out
     _jit_module(out.shape[1], comm.world_size).run(
         comm.obj, local.contiguous(), b, c, out
     )

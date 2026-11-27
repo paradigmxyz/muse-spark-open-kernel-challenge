@@ -120,18 +120,20 @@ struct MultiCastImpl {
   }
 
   SGL_DEVICE MultiCastImpl(const AllReducePullParams<kWorldSize>& params, uint32_t vec_offset = 0)
-      : m_multicast_ptr(reinterpret_cast<V*>(params.ws.mc_workspace) + vec_offset) {}
+      : m_multicast_ptr((V*)(params.ws.mc_workspace) + vec_offset), m_out((void*)params.graph_params) {}
 
   SGL_DEVICE void load_reduce(V& vec, uint32_t vid) const {
     device::ptx::ld_multimem_16B(vec, m_multicast_ptr, vid);
   }
 
   SGL_DEVICE void store_multi(const V& val, uint32_t vid) const {
+    if (m_out) return val.store(m_out, vid);  // "rs": the shard's sum stays on this rank
     return device::ptx::st_multimem_16B(val, m_multicast_ptr, vid);
   }
 
  private:
   V* m_multicast_ptr;
+  void* m_out;
 };
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
@@ -169,6 +171,18 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     vec_t vec;
     vec.load(params.input, vid);
     Lamport::clear_pos_zero(vec.data());
+#if SGL_ARCH_HOPPER_OR_GREATER  // multimem needs sm_90, as in ptx.cuh
+    if (params.ws.mc_workspace != nullptr) {
+      // One multicast store fills this rank's slot on every rank; relaxed at system scope like the
+      // unicast stores (ptx::st_multimem_16B is weak), because the peers poll for it.
+      const auto val = *(const float4*)(&vec);
+      const auto addr = params.ws.mc_workspace + epoch.slot_offset(r) + uint64_t(vid) * 16;
+      asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
+                   :
+                   : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(addr));
+      continue;
+    }
+#endif
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -382,6 +396,34 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+// Sum of this rank's shard over the ranks that sent a term (their mask byte is set; 16 bytes per
+// 64 vectors); rank p's terms are at p * shard of graph_params[r]. Launched without PDL, behind
+// this rank's own stores, so the opening barrier puts every rank's stores before the loads.
+// part 1 / 2: the vectors before / from `split` as two launches in that order; 1 opens, 2 closes.
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void masked_scatter_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params, uint32_t part, uint32_t split) {
+  using namespace device;
+  using vec_t = AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
+  const auto r = params.rank;
+  const auto shard = params.num_vecs / kWorldSize;
+  const auto mask = (const uint8_t*)(params.graph_params[kWorldSize + r]);
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), r, part ? 1u : 2u};
+  if (part != 2) barrier.arrive_rel_acq(0);
+  __syncthreads();
+  for (auto j = (part == 2 ? split : 0) + tid; j < (part == 1 ? split : shard); j += num_threads) {
+    const auto vid = r * shard + j;
+    vec_t vecs[kWorldSize] = {};
+#pragma unroll
+    for (uint32_t p = 0; p < kWorldSize; ++p)  // only the ranks with a route of this row sent one
+      if (mask[vid / 64 * 16 + p]) vecs[p].load(params.graph_params[r], p * shard + j);
+    reduce_vec(vecs).store(params.output, vid);
+  }
+  __syncthreads();
+  if (part != 1) barrier.arrive_rel_acq(part ? 0 : 1);
+}
+
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -426,7 +468,10 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
+    const auto masked = algo.rfind("scatter", 0) == 0;  // "scatterA3": the first 3/8 of a rank's rows, "scatterB3" the rest
+    const auto part = !masked || algo.size() < 9 ? 0u : algo[7] == 'A' ? 1u : 2u;
+    const auto rs = algo == "rs";
+    CHECK_HOST(masked || rs || algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
     const auto num_elems_int64 = in.numel();
@@ -466,8 +511,12 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    // No output tensor: the masked scatter sums into `in`, "rs" into graph_params, and 2shot_pull
+    // is in place in graph mode or (multicast) on this rank's pull workspace.
+    const auto in_ws = use_multicast && in.data_ptr() == pull.workspaces[pull.rank];
+    CHECK_HOST(!masked || use_graph);
+    CHECK_HOST(!rs || (use_graph && in_ws));
+    const auto is_inplace = masked || rs || ((use_graph || in_ws) && algo == "2shot_pull");
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -482,6 +531,7 @@ struct AllReduceKernel {
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (dst == src) return;
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
@@ -504,7 +554,12 @@ struct AllReduceKernel {
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
     using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
-    if (algo == "1shot_pull") {
+    if (masked) {
+      LaunchKernel(num_blocks, 1024u, stream)(masked_scatter_kernel<T, kWorldSize, kUsePDL>, params, part, part ? num_vecs / kWorldSize / 8 * (algo[8] - '0') : 0u);
+    } else if (rs) {
+      LaunchKernel(comm.get_pull_multicast_blocks(), 512u, stream)
+          .enable_pdl(kUsePDL)(all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>, params);
+    } else if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
       if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());

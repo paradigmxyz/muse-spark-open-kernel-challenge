@@ -81,6 +81,192 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+import functools
+import logging
+
+from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+    nvfp4_marlin_process_scales,
+)
+
+logger = logging.getLogger(__name__)
+
+# Bit j of a split-layout word is bit _FP4_SPLIT_SOURCE_BITS[j] of Marlin's word (fp4_split.cuh).
+_FP4_SPLIT_SOURCE_BITS = (
+    0, 1, 2, 7, 8, 9, 10, 15, 14, 3, 20, 21, 22, 11, 28, 29,
+    16, 17, 18, 23, 24, 25, 26, 31, 30, 19, 4, 5, 6, 27, 12, 13,
+)  # fmt: skip
+
+
+def _to_int32_words(words):
+    return ((words ^ 0x80000000) - 0x80000000).to(torch.int32)
+
+
+def _marlin_fp4_to_split_layout(weight):
+    """Permute the bits of each word of Marlin-packed NVFP4 weights into the
+    split layout, in place (one expert at a time to bound the temporaries)."""
+    masks: dict[int, int] = {}
+    for dst, src in enumerate(_FP4_SPLIT_SOURCE_BITS):
+        masks[dst - src] = masks.get(dst - src, 0) | (1 << dst)
+    words = weight.data.view(torch.int32).view(weight.shape[0], -1)
+    for e in range(words.shape[0]):
+        w = words[e].to(torch.int64) & 0xFFFFFFFF
+        out = torch.zeros_like(w)
+        for shift, mask in masks.items():
+            out |= ((w << shift) if shift >= 0 else (w >> -shift)) & mask
+        words[e].copy_(_to_int32_words(out))
+
+
+def _marlin_fp4_scales_are_normal(scale):
+    """Whether every Marlin NVFP4 block scale is an E4M3 normal (>= 2^-6):
+    nvfp4_marlin_process_scales sets the top bit of exactly those."""
+    return bool((scale.data.view(torch.uint8) >= 0x80).all())
+
+
+def _marlin_fp4_scales_to_compact(scale):
+    """Move Marlin's NVFP4 block scales to the compact layout, in place: the
+    7 low bits of byte i of each word go to bits 10:4, 17:11, 26:20 and
+    1:0,31:27 for i = 0..3 (fp4_split.cuh). Every byte must have its top bit
+    set (_marlin_fp4_scales_are_normal), so nothing is lost."""
+    words = scale.data.view(torch.int32).view(scale.shape[0], -1)
+    for e in range(words.shape[0]):
+        w = words[e].to(torch.int64) & 0xFFFFFFFF
+        c = [(w >> (8 * i)) & 0x7F for i in range(4)]
+        out = (c[0] << 4) | (c[1] << 11) | (c[2] << 20)
+        out |= ((c[3] << 27) & 0xFFFFFFFF) | (c[3] >> 5)
+        words[e].copy_(_to_int32_words(out))
+
+
+@functools.lru_cache(maxsize=1)
+def _hopper_expert_kernels_build():
+    """Build the Hopper NVFP4 expert kernels (stream, one-pass and
+    prefill-sized), once per process, and say whether they all did."""
+    from sglang.kernels.jit.utils import parallel_compile
+    from sglang.kernels.ops.moe import muse_spark_nvfp4_onepass_moe as onepass
+    from sglang.kernels.ops.moe import muse_spark_nvfp4_prefill_gemm as prefill
+    from sglang.kernels.ops.moe import muse_spark_nvfp4_stream_moe as stream
+
+    try:
+        parallel_compile(
+            [
+                stream.prepare_stream_module,
+                prefill.prepare_prefill_module,
+                onepass.prepare_onepass_module,
+            ]
+        )
+    except Exception:
+        logger.warning(
+            "The Hopper NVFP4 expert kernels do not build on this system; the "
+            "experts keep Marlin's weight layout and kernel.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _fp4_split_layout_applies(layer):
+    """Repack only supported Hopper EP layers with BF16 activations and normal
+    E4M3 block scales. Build every split kernel before changing the layout:
+    Marlin cannot read it. Zero/subnormal scales retain the Marlin path;
+    checking the permuted checkpoint scales gives the exact decision.
+    """
+    from sglang.kernels.ops.moe.muse_spark_nvfp4_onepass_moe import (
+        onepass_layer_supported,
+    )
+    from sglang.kernels.ops.moe.muse_spark_nvfp4_prefill_gemm import (
+        nvfp4_prefill_supported,
+    )
+
+    weight = layer.w13_weight  # [experts, 2 * intermediate, hidden / 2] bytes
+    shape = (weight.device, 2 * weight.shape[2], weight.shape[1] // 2, weight.shape[0])
+    return (
+        layer.params_dtype == torch.bfloat16
+        and getattr(layer, "_expert_map", None) is not None
+        and layer.moe_runner_config.is_gated
+        and onepass_layer_supported(*shape)
+        and nvfp4_prefill_supported(*shape)
+        and _hopper_expert_kernels_build()
+        and all(
+            _marlin_fp4_scales_are_normal(
+                nvfp4_marlin_process_scales(scale[e].to(layer.params_dtype))
+            )
+            for scale in (layer.w13_weight_scale.data, layer.w2_weight_scale.data)
+            for e in range(scale.shape[0])
+        )
+    )
+
+
+def _interleave_gate_up_rows(tensor):
+    """Reorder ``[experts, gate rows + up rows, ...]`` in place to gate rows
+    8b..8b+7 followed by up rows 8b..8b+7 for each b: the output-column order
+    in which an MMA fragment holds both operands of ``silu(gate) * up`` in one
+    thread, so the first expert projection can apply the activation as it
+    writes."""
+    half = tensor.shape[1] // 2
+    assert tensor.shape[1] == 2 * half and half % 8 == 0
+    rows = torch.arange(half, device=tensor.device).view(-1, 8)
+    order = torch.cat([rows, rows + half], dim=1).reshape(-1)
+    raw = tensor.view(torch.uint8)  # one expert at a time to bound the temporaries
+    for e in range(raw.shape[0]):
+        raw[e].copy_(raw[e].index_select(0, order))
+
+
+def _use_fp4_split_layout(layer, applies):
+    """Repack Marlin's NVFP4 experts, whose gate and up rows were interleaved
+    ahead of Marlin's packing, into the split weight and compact scale layouts
+    when ``_fp4_split_layout_applies`` said so."""
+    layer.fp4_split_layout = applies
+    if not applies:
+        return
+    if not (
+        _marlin_fp4_scales_are_normal(layer.w13_weight_scale)
+        and _marlin_fp4_scales_are_normal(layer.w2_weight_scale)
+    ):
+        raise RuntimeError(
+            "NVFP4 Marlin experts: gate and up rows were interleaved for the "
+            "split layout, but the repacked block scales do not qualify for it."
+        )
+    _marlin_fp4_to_split_layout(layer.w13_weight)
+    _marlin_fp4_to_split_layout(layer.w2_weight)
+    _marlin_fp4_scales_to_compact(layer.w13_weight_scale)
+    _marlin_fp4_scales_to_compact(layer.w2_weight_scale)
+    _share_fp4_weights(layer)
+
+
+def _share_fp4_weights(layer):
+    """Collective: the experts' tensors move to symmetric memory (``steal_peers``: every
+    rank's mapped copy)."""
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_v2
+    from sglang.srt.runtime_context import get_parallel
+
+    comm = getattr(get_parallel().tp_group, "ca_comm", None)
+    if not getattr(comm, "pull_enabled", 0) or comm.world_size != 8:
+        return
+    names = ("w13_weight", "w13_weight_scale", "w13_weight_scale_2")
+    params = [getattr(layer, k) for k in names + tuple(k.replace("13", "2") for k in names)]
+    # A global scale is repeated into a row of 8: the fetch kernel copies 16-byte chunks.
+    sizes = [p.nbytes * (8 if p.dim() == 1 else 1) for p in params]
+    mem = custom_all_reduce_v2._allocate_symmetric_memory(sum(sizes), comm.device, comm.group)
+    _SHARED.append(mem)
+    layer.steal_peers = []
+    off = 0
+    for p, size in zip(params, sizes):
+        bufs = [mem[1].get_buffer(i, [size], torch.uint8, off) for i in range(8)]
+        own = bufs[comm.rank].view(p.dtype)
+        if p.dim() == 1:
+            own.view(-1, 8).copy_(p.data[:, None])
+        else:
+            p.data = own.view(p.shape).copy_(p.data)
+        layer.steal_peers.append((torch.tensor([b.data_ptr() for b in bufs]), p))
+        off += size
+    # Return the replaced tensors to the driver now: cached until the load ends, they would be
+    # a second copy of every shared layer's experts.
+    torch.cuda.empty_cache()
+
+
+_SHARED = []
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -127,7 +313,17 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        # Decided on the checkpoint layout, before the repack: the split layout's first projection
+        # also applies SwiGLU, for which gate and up rows are interleaved ahead of Marlin's
+        # packing. Under megamoe the base hook builds that backend's weights instead of Marlin's.
+        fp4_split = (
+            not get_moe_a2a_backend().is_megamoe() and _fp4_split_layout_applies(layer)
+        )
+        if fp4_split:
+            _interleave_gate_up_rows(layer.w13_weight.data)
+            _interleave_gate_up_rows(layer.w13_weight_scale.data)
         result = super().process_weights_after_loading(layer)
+        _use_fp4_split_layout(layer, fp4_split)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.

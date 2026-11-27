@@ -20,6 +20,17 @@ from sglang.srt.layers.linear import (
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
+from sglang.srt.utils import is_cuda
+
+_is_cuda = is_cuda()
+
+if _is_cuda:
+    from sgl_kernel import rmsnorm
+
+    from sglang.kernels.ops.layernorm.muse_spark_rms_norm_rows import (
+        rms_norm_rows,
+        rms_norm_rows_supported,
+    )
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +125,22 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            _is_cuda
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight is not None
+            and weight.dtype == x.dtype
+            and x.shape[-1] == self.hidden_size
+            and x.is_contiguous()
+            and torch.cuda.get_device_capability(x.device)[0] == 9
+        ):
+            # Hopper: one fused kernel per call. Other GPUs keep F.rms_norm.
+            x_2d = x.view(-1, self.hidden_size)
+            if rms_norm_rows_supported(x_2d, weight):
+                # Each row is split over a cluster of CTAs.
+                return rms_norm_rows(x_2d, weight, self.eps).view(x.shape)
+            return rmsnorm(x_2d, weight, self.eps).view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

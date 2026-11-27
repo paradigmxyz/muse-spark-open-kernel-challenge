@@ -839,9 +839,24 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        tp = get_parallel()
+        if (
+            self.quantizable
+            or tp.tp_size == 1
+            or tp.attn_dp_enabled
+            or self.fc.out_features % tp.tp_size
+        ):
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
+        else:
+            # Every rank holds the whole projection and the same input: each computes
+            # its share of the output columns and gathers the rest.
+            n = self.fc.out_features // tp.tp_size
+            w = self.fc.weight[tp.tp_rank * n : (tp.tp_rank + 1) * n]
+            projected = tensor_model_parallel_all_gather(
+                F.linear(target_hidden, w), dim=-1
+            )
         return self.hidden_norm(projected)
 
     @torch.no_grad()

@@ -81,6 +81,8 @@ struct RoutingParams {
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
   int num_tokens;
   int num_experts;
+  bool pairs;  // gating_output's last 2E columns: expert e's logit is the sum of 2e and 2e + 1
+  int token_base;  // this launch's first row in the forward (num_valid_tokens counts the forward's rows)
   int64_t stride_gm;
   int64_t stride_wm;
   int64_t stride_im;
@@ -111,7 +113,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+  if (params.num_valid_tokens != nullptr && token + params.token_base >= *params.num_valid_tokens) {
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
@@ -132,7 +134,11 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      // Pairs: one fp32 add per expert, as the router's forward_split2 adds its two products.
+      const auto p = (const float4*)(row + (params.pairs ? 2 * base : base));
+      g = params.pairs ? make_float4(p[0].x + p[0].y, p[0].z + p[0].w, p[1].x + p[1].y, p[1].z + p[1].w) : p[0];
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -285,20 +291,25 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,
+    int64_t token_base) {
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
   SymbolicSize T{"num_tokens"};
   SymbolicSize E{"num_experts"};
+  SymbolicSize G{"gating_columns"};
   SymbolicSize K{"topk"};
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, G}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
-  TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
-  TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+  // Rows of a wider buffer are fine: the kernel writes by row stride.
+  SymbolicSize SW{"weights_stride"};
+  SymbolicSize SI{"ids_stride"};
+  TensorMatcher({T, K}).with_strides({SW, 1}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
+  TensorMatcher({T, K}).with_strides({SI, 1}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
 
   const int num_tokens = static_cast<int>(T.unwrap());
   const int num_experts = static_cast<int>(E.unwrap());
@@ -322,6 +333,8 @@ void fused_muse_spark_routing(
       .num_valid_tokens = nullptr,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
+      .pairs = G.unwrap() != E.unwrap(),
+      .token_base = int(token_base),
       .stride_gm = gating_output.stride(0),
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
@@ -331,6 +344,11 @@ void fused_muse_spark_routing(
       .division_eps = static_cast<float>(division_eps),
   };
 
+  // More columns than experts: the last 2E are pairs.
+  if (const auto extra = G.unwrap() - 2 * num_experts; G.unwrap() != num_experts) {
+    RuntimeCheck(extra >= 0 && extra % 4 == 0, "pairs: the last 2E columns");
+    params.gating_output += extra;
+  }
   if (packed_topk_ids.has_value()) {
     const auto& packed = packed_topk_ids.value();
     TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(packed);

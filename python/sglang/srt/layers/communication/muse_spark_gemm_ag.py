@@ -53,6 +53,18 @@ def gemm_local(
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+    x = x.contiguous()
+    from sglang.kernels.ops.gemm.hopper_bf16_gemv import (
+        can_use_hopper_bf16_decode_gemm,
+        hopper_bf16_decode_gemm,
+    )
+    from sglang.srt.layers.muse_spark.muse_spark_projection import _warp_splitk_gemm
+
+    out = _warp_splitk_gemm(x, w_slice)
+    if out is not None:
+        return out
+    if can_use_hopper_bf16_decode_gemm(x, w_slice):
+        return hopper_bf16_decode_gemm(x, w_slice)
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
 
 
