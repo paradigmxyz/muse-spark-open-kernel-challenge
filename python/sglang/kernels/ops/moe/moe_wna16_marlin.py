@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    weight_layout: int = 0,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -32,10 +33,14 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    if weight_layout not in (0, 1):
+        raise ValueError("Unknown Marlin weight layout")
+    native = weight_layout == 1
     return load_jit(
-        "moe_wna16_marlin",
+        "moe_wna16_marlin_native" if native else "moe_wna16_marlin",
         *args,
-        cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        cuda_files=["gemm/marlin_moe/moe_wna16_marlin_native.cuh" if native
+                    else "gemm/marlin_moe/moe_wna16_marlin.cuh"],
         cuda_wrappers=[
             (
                 "moe_wna16_marlin_gemm",
@@ -57,7 +62,7 @@ def moe_wna16_marlin_gemm(
     c_or_none: Optional[torch.Tensor],
     b_q_weight: torch.Tensor,
     b_bias_or_none: Optional[torch.Tensor],
-    b_scales: torch.Tensor,
+    b_scales: Optional[torch.Tensor],
     global_scale_or_none: Optional[torch.Tensor],
     b_zeros_or_none: Optional[torch.Tensor],
     g_idx_or_none: Optional[torch.Tensor],
@@ -82,6 +87,8 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    selected_block_size: Optional[torch.Tensor] = None,
+    weight_layout: int = 0,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,7 +102,12 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    Adaptive alignment publishes its selected 32- or 48/64-row block size
+    in ``selected_block_size``. The host launches both compiled block sizes
+    using one output and one scratch allocation sized for the fallback.
     """
+    if weight_layout not in (0, 1):
+        raise ValueError("Unknown Marlin weight layout")
     device = a.device
 
     # Allocate output if not provided
@@ -125,7 +137,17 @@ def moe_wna16_marlin_gemm(
     has_bias = b_bias_or_none is not None
 
     # Derive num_groups and group_size from b_scales
-    num_groups = b_scales.size(1)
+    if weight_layout == 1:
+        if (a.dtype != torch.bfloat16 or size_k != 4096 or size_n not in (8192,4096)
+            or tuple(b_q_weight.shape) != (32,size_n//128,64,4608)
+            or b_q_weight.dtype != torch.uint8 or not b_q_weight.is_contiguous()
+            or b_scales is not None or has_act_order or has_zp or has_bias or is_ep
+            or not is_k_full or use_atomic_add or not use_fp32_reduce or is_zp_float):
+            raise ValueError("Native Marlin requires explicit stored BF16 group16 NVFP4")
+        b_scales = torch.empty(0,device=device,dtype=torch.uint8)
+        num_groups = 256
+    else:
+        num_groups = b_scales.size(1)
     if has_act_order:
         if is_k_full:
             group_size = size_k // num_groups
@@ -163,15 +185,13 @@ def moe_wna16_marlin_gemm(
     b_zeros_t = _or_empty(b_zeros_or_none, device, a.dtype)
     b_bias_t = _or_empty(b_bias_or_none, device, a.dtype)
     global_scale_t = _or_empty(global_scale_or_none, device, a.dtype)
+    selected_block_size_t = _or_empty(selected_block_size, device, torch.int32)
 
-    module = _jit_moe_wna16_marlin_module(
-        a.dtype,
-        is_ep,
-        has_bias,
-        expert_ids_are_sorted and not is_ep,
-        zero_inactive_output,
-        has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
-    )
+    flags = (a.dtype, is_ep, has_bias, expert_ids_are_sorted and not is_ep,
+             zero_inactive_output, has_inactive_prefix_count and expert_ids_are_sorted and not is_ep)
+    # Layout0 retains the original six template/cache arguments.
+    module = (_jit_moe_wna16_marlin_module(*flags, weight_layout=1) if weight_layout
+              else _jit_moe_wna16_marlin_module(*flags))
     module.moe_wna16_marlin_gemm(
         a,
         c,
@@ -206,6 +226,7 @@ def moe_wna16_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        selected_block_size_t,
     )
 
     return c

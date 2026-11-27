@@ -132,6 +132,10 @@ class SpecTpSync:
     def enabled(self, site: SpecTpSyncSite) -> bool:
         return site in self._sites
 
+    def already_synchronized_by(self, group) -> bool:
+        """Whether a preceding collective used this exact TP group."""
+        return group is not None and group is self._tp_group
+
     def sync(self, site: SpecTpSyncSite, values: torch.Tensor) -> torch.Tensor:
         if site in self._sites:
             self._tp_group.broadcast(values, src=0)

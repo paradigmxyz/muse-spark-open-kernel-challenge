@@ -779,6 +779,50 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def can_use_native_reduce_scatter_for_sp(self, input_: torch.Tensor) -> bool:
+        """Keep custom AR policies; admit native RS only for large TP8 NCCL fallback."""
+        # Do not expose byte-size backend predicates to Dynamo's symbolic shapes.
+        if torch.compiler.is_compiling():
+            return False
+        if (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or torch.is_grad_enabled()
+            or input_.requires_grad
+        ):
+            return False
+        if (
+            self.world_size != 8
+            or not is_cuda()
+            or input_.device.type != "cuda"
+            or input_.dtype != torch.bfloat16
+            or input_.ndim != 2
+            or input_.shape[0] == 0
+            or input_.shape[0] % self.world_size != 0
+            or not input_.is_contiguous()
+        ):
+            return False
+        ca_comm = self.ca_comm
+        if ca_comm is None or ca_comm.disabled:
+            return False
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        if not isinstance(ca_comm, CustomAllReduceV2):
+            return False
+        if input_.numel() * input_.element_size() <= ca_comm.max_size:
+            return False
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or not pynccl_comm.available:
+            return False
+        if self.is_symmetric_memory_enabled():
+            return False
+        if self._can_use_flashinfer_allreduce(input_):
+            return False
+        # This preserves CA/QR/MSCClpp/symmetric-memory/PCIe-IPC dispatch.
+        # After the guards above, None means the existing in-place NCCL fallback.
+        return self._resolve_outplace_all_reduce_method(input_) in (None, "pynccl")
+
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)

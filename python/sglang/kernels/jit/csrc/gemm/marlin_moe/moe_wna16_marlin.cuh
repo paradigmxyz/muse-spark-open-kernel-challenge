@@ -466,6 +466,9 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+  NVFP4_GET_IF(host::kFE2M1f)
+#else
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
@@ -481,6 +484,7 @@ MarlinFuncPtr get_marlin_kernel(
     }
     MXFP4_GET_IF(host::kFE2M1f)
   }
+#endif
 
   return kernel;
 }
@@ -648,7 +652,8 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    const int32_t* selected_block_size) {
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
 
@@ -871,7 +876,7 @@ void marlin_mm(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
-      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem);
+      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem, selected_block_size);
   // clang-format on
 }
 
@@ -919,7 +924,8 @@ void moe_wna16_marlin_gemm(
     int64_t group_size,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    tvm::ffi::TensorView selected_block_size) {
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
@@ -939,6 +945,13 @@ void moe_wna16_marlin_gemm(
   RuntimeCheck(a.size(0) == size_m, "Shape mismatch: a.size(0) = ", a.size(0), ", size_m = ", size_m);
   RuntimeCheck(a.size(1) == size_k, "Shape mismatch: a.size(1) = ", a.size(1), ", size_k = ", size_k);
 
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+  static_assert(std::is_same_v<scalar_t, nv_bfloat16> && !kIsEP && !kHasBias);
+  RuntimeCheck(size_k == 4096 && (size_n == 8192 || size_n == 4096), "Native Marlin shape");
+  RuntimeCheck(b_q_type == kFE2M1f && num_groups == 256 && group_size == 16 &&
+      !has_act_order && !has_zp && !is_zp_float && is_k_full &&
+      !use_atomic_add && use_fp32_reduce, "Native Marlin requires stored BF16 group16 NVFP4");
+#else
   // Verify B
   RuntimeCheck(
       size_k % device::marlin::tile_size == 0,
@@ -963,6 +976,7 @@ void moe_wna16_marlin_gemm(
   int64_t actual_size_n = (b_q_weight.size(2) / device::marlin::tile_size) * pack_factor;
   RuntimeCheck(size_n == actual_size_n, "size_n = ", size_n, ", actual_size_n = ", actual_size_n);
 
+#endif
   // Verify device and strides
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
@@ -970,9 +984,24 @@ void moe_wna16_marlin_gemm(
   if constexpr (kHasInactivePrefixCount) {
     TensorMatcher({2}).with_dtype<int32_t>().with_device(device).ensure_alignment(8).verify(num_tokens_post_padded);
   }
+  const int32_t* selected = nullptr;
+  if (selected_block_size.numel() != 0) {
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(selected_block_size);
+    RuntimeCheck(
+        kHasInactivePrefixCount && !kZeroInactiveOutput && !kHasBias &&
+            std::is_same_v<scalar_t, nv_bfloat16> && b_q_type == kFE2M1f && group_size == 16 &&
+            !has_act_order && !has_zp && !use_atomic_add && use_fp32_reduce &&
+            (moe_block_size == 48 || moe_block_size == 64),
+        "Adaptive block size requires sorted group-16 BF16 NVFP4 and a fallback of 48 or 64");
+    selected = static_cast<const int32_t*>(selected_block_size.data_ptr());
+  }
 
   device.verify(b_q_weight.device());
   RuntimeCheck(b_q_weight.is_contiguous(), "b_q_weight is not contiguous");
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+  TensorMatcher({32, size_n / 128, 64, 4608}).with_dtype<uint8_t>().with_device(device).ensure_alignment(16).verify(b_q_weight);
+  TensorMatcher({32}).with_dtype<scalar_t>().with_device(device).verify(global_scale);
+#endif
 
   device.verify(b_scales.device());
   RuntimeCheck(b_scales.is_contiguous(), "b_scales is not contiguous");
@@ -995,12 +1024,16 @@ void moe_wna16_marlin_gemm(
 
   // Alloc c_tmp: SKIP, done in Python
 
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+  RuntimeCheck(b_scales.numel() == 0, "Native SF is embedded in packed B");
+#else
   // Detect groupsize: b_scales rank and dims
   RuntimeCheck(b_scales.dim() == 3, "b_scales rank = ", b_scales.dim(), " is not 3");
   RuntimeCheck(b_scales.size(2) == size_n, "b_scales dim 2 = ", b_scales.size(2), " is not size_n = ", size_n);
   RuntimeCheck(
       b_scales.size(1) == num_groups, "b_scales dim 1 = ", b_scales.size(1), " is not num_groups = ", num_groups);
 
+#endif
   // Validate g_idx, perm (Optional unwrap done in Python; empty tensors when absent)
   if (g_idx.size(g_idx.dim() - 1) > 0 && perm.size(perm.dim() - 1) > 0) {
     device.verify(g_idx.device());
@@ -1115,8 +1148,9 @@ void moe_wna16_marlin_gemm(
       device::marlin::min_thread_n);
 
   int64_t max_n_tiles = size_n / device::marlin::min_thread_n;
+  const int64_t min_block_size = selected != nullptr ? 32 : moe_block_size;
   int64_t min_workspace_size =
-      std::min(max_n_tiles * (sorted_token_ids.size(0) / moe_block_size), static_cast<int64_t>(sms) * 4);
+      std::min(max_n_tiles * (sorted_token_ids.size(0) / min_block_size), static_cast<int64_t>(sms) * 4);
   RuntimeCheck(
       workspace.size(0) >= min_workspace_size,
       "workspace.numel = ",
@@ -1127,14 +1161,20 @@ void moe_wna16_marlin_gemm(
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
 
-  device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+  const auto launch = [&](int block_size) {
+    device::marlin_moe::
+        marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),
           c_tmp.data_ptr(),
           b_bias.data_ptr(),
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+          // Non-read bookkeeping base stays within the real packed allocation.
+          b_q_weight.data_ptr(),
+#else
           b_scales.data_ptr(),
+#endif
           global_scale.data_ptr(),
           b_zeros.data_ptr(),
           g_idx.data_ptr(),
@@ -1144,7 +1184,7 @@ void moe_wna16_marlin_gemm(
           expert_ids.data_ptr(),
           num_tokens_post_padded.data_ptr(),
           topk_weights.data_ptr(),
-          static_cast<int>(moe_block_size),
+          block_size,
           static_cast<int>(top_k),
           mul_topk_weights,
           is_ep,
@@ -1166,7 +1206,11 @@ void moe_wna16_marlin_gemm(
           sms,
           use_atomic_add,
           use_fp32_reduce,
-          is_zp_float);
+          is_zp_float,
+          selected);
+  };
+  if (selected != nullptr) launch(32);
+  launch(static_cast<int>(moe_block_size));
 }
 
 }  // namespace sglang

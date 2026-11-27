@@ -25,6 +25,9 @@
 #include "../marlin/marlin.cuh"
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+#include "native_marlin_tile_loader.cuh"
+#endif
 
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)                                        \
   static_assert(                                                                         \
@@ -355,7 +358,8 @@ __global__ void Marlin(
     bool has_bias,
     bool use_atomic_add,   // whether to use atomic add to reduce
     bool use_fp32_reduce,  // whether to use fp32 global reduce
-    int max_shared_mem) {
+    int max_shared_mem,
+    const int32_t* __restrict__ selected_block_size) {
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
   // `thread_n_blocks`). Stripes are defined as shown in the 3x3 matrix 5 SM
@@ -402,6 +406,9 @@ __global__ void Marlin(
   constexpr int pack_factor = 32 / w_type.size_bits();
   static_assert(thread_m_blocks == 1 || !m_block_size_8);
   constexpr int moe_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
+  // Both launches share the same aligned routes, output and reduction scratch.
+  // Reject the unselected tile before reading the tables or touching scratch.
+  if (selected_block_size != nullptr && __ldg(selected_block_size) != moe_block_size) return;
   const int group_size = (!has_act_order && group_blocks == -1) ? prob_k : prob_k / num_groups;
   const int scales_expert_stride = prob_n * prob_k / group_size / (is_8bit_scale ? 16 : 8);
   const int zp_expert_stride =
@@ -989,7 +996,18 @@ __global__ void Marlin(
       for (int i = 0; i < b_sh_wr_iters; i++) {
 #pragma unroll
         for (int j = 0; j < b_thread_vecs; j++) {
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+          // Logical index excludes expert offset; helper selects packed expert.
+          const auto vec = static_cast<uint32_t>(B_ptr[i] - B + j);
+          auto* dst = &sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j];
+          const auto* packed = reinterpret_cast<const uint8_t*>(B);
+          if (prob_n == 8192)
+            muse_native_marlin::fetch_b_to_shared<8192>(dst, packed, expert_id, vec);
+          else
+            muse_native_marlin::fetch_b_to_shared<4096>(dst, packed, expert_id, vec);
+#else
           cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j], B_ptr[i] + j + B_expert_off);
+#endif
         }
 
         B_ptr[i] += b_gl_rd_delta_o;
@@ -1013,7 +1031,16 @@ __global__ void Marlin(
           int4* sh_s_stage = sh_s + s_sh_stage * pipe;
           if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
             if (s_sh_wr_pred) {
+#if defined(SGLANG_MARLIN_NATIVE_LAYOUT)
+              auto* dst = &sh_s_stage[s_sh_wr];
+              const auto* packed = reinterpret_cast<const uint8_t*>(B);
+              if (prob_n == 8192)
+                muse_native_marlin::fetch_sf_to_shared<8192>(dst, packed, expert_id, s_gl_rd);
+              else
+                muse_native_marlin::fetch_sf_to_shared<4096>(dst, packed, expert_id, s_gl_rd);
+#else
               cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
+#endif
             }
             s_gl_rd += s_gl_rd_delta * s_tb_groups;
           }

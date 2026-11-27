@@ -143,6 +143,29 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar for a partial sum: reduce ``[M_pad, h]`` over the TP group and keep
+    this rank's ``[M_pad / tp, h]`` token shard.
+
+    Preserve existing custom, deterministic and compiled all-reduce paths.
+    Large TP8 NCCL fallback may use native reduce-scatter to produce only the
+    token shard. Its floating reduction order may differ from all-reduce.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    full = full.contiguous()
+    if tp_group.can_use_native_reduce_scatter_for_sp(full):
+        output = full.new_empty((full.shape[0] // tp_size, *full.shape[1:]))
+        tp_group.reduce_scatter_tensor(output, full)
+        return output
+    reduced = tp_group.all_reduce(full)
+    rows = reduced.shape[0] // tp_size
+    start = tp_group.rank_in_group * rows
+    return reduced[start : start + rows]
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -175,13 +198,116 @@ def maybe_exit_gather(
 # enable_symm_mem_for_group is a deprecated no-op), so we only import the module
 # to register the torch.ops.symm_mem namespace the probe checks. NVLink/NVSwitch.
 try:
-    import torch.distributed._symmetric_memory  # noqa: F401
+    import torch.distributed._symmetric_memory as _torch_symm_mem
 
     _HAS_TORCH_SYMM_MEM_FUSED = hasattr(
         torch.ops.symm_mem, "fused_matmul_reduce_scatter"
     ) and hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
 except Exception:
+    _torch_symm_mem = None
     _HAS_TORCH_SYMM_MEM_FUSED = False
+
+
+# Admit the first measured full chunk by its per-rank input geometry.
+_MUSE_HOPPER_SP_QKV_BYTES = 32 * 1024 * 1024
+
+
+def prepare_muse_hopper_sp_qkv(runner) -> int:
+    """Rendezvous once before KV sizing and retain captured workspace storage."""
+    if runner.is_draft_worker or not layernorm_sp_enabled():
+        return 0
+    architectures = runner.model_config.hf_config.architectures
+    if not architectures or not is_muse_spark_architecture(architectures[0]):
+        return 0
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    from sglang.srt.models.muse_spark import MuseSpark1xModel
+    from sglang.srt.runtime_context import get_exec
+
+    parallel = get_parallel()
+    execution = get_exec()
+    if (
+        parallel.tp_size != 8
+        or parallel.attn_tp_size != 8
+        or parallel.moe_ep_size != 8
+        or parallel.nnodes != 1
+        or parallel.pp_size != 1
+        or execution.graph.cuda_graph_config.prefill.backend != "breakable"
+        or execution.graph.enable_torch_compile
+        or execution.features.enable_memory_saver
+        or execution.overlap.enable_two_batch_overlap
+        or execution.overlap.enable_single_batch_overlap
+        or execution.deterministic.enable_deterministic_inference
+    ):
+        return 0
+
+    tp = parallel.tp_group
+    chunk_rows = runner.server_args.chunked_prefill_size or 0
+    shard_rows, remainder = divmod(chunk_rows, parallel.tp_size)
+    if remainder or shard_rows * 8192 * 2 != _MUSE_HOPPER_SP_QKV_BYTES:
+        return 0
+
+    linears = [
+        layer.self_attn.qkv_proj
+        for module in runner.model.modules()
+        if type(module) is MuseSpark1xModel
+        for layer in module.layers
+    ]
+    # These attributes are local to the worker or installed Torch build. Vote
+    # on them before any rank enters the symmetric-memory rendezvous.
+    local_ok = (
+        runner.device == "cuda"
+        and tp.world_size == 8
+        and envs.SGLANG_MUSE_SPARK_HOPPER_SP_QKV.get()
+        and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        and _torch_symm_mem is not None
+        and _HAS_TORCH_SYMM_MEM_FUSED
+        and not getattr(_torch_symm_mem, "_is_test_mode", False)
+        and callable(getattr(_torch_symm_mem, "get_symm_mem_workspace", None))
+        and callable(getattr(_torch_symm_mem, "get_backend", None))
+        and isinstance(getattr(_torch_symm_mem, "_group_name_to_workspace_tensor", None), dict)
+    )
+    if local_ok:
+        try:
+            op = torch.ops.symm_mem.fused_all_gather_matmul
+            local_ok = (
+                torch.cuda.get_device_capability(tp.device) == (9, 0)
+                and any(arg.name == "return_A" for arg in op.default._schema.arguments)
+            )
+        except (AttributeError, RuntimeError):
+            local_ok = False
+    local_ok = local_ok and bool(linears) and all(
+        linear.bias is None
+        and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        and linear.weight.shape == (2304, 8192)
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.device == tp.device
+        and linear.weight.is_contiguous()
+        for linear in linears
+    )
+    ready = [None] * tp.world_size
+    torch.distributed.all_gather_object(ready, len(linears) if local_ok else 0, group=tp.cpu_group)
+    if not ready[0] or any(count != ready[0] for count in ready):
+        return 0
+
+    group_name = tp.device_group.group_name
+    with torch.cuda.device(tp.device):
+        # The first rendezvous blocks and cannot execute during CUDA capture.
+        _torch_symm_mem.get_symm_mem_workspace(group_name, min_size=_MUSE_HOPPER_SP_QKV_BYTES)
+        owner = _torch_symm_mem._group_name_to_workspace_tensor[group_name]
+        local_ok = _torch_symm_mem.get_backend(tp.device) == "CUDA"
+    torch.distributed.all_gather_object(ready, local_ok, group=tp.cpu_group)
+    if not all(ready):
+        return 0
+
+    # Keep captured workspace addresses alive with the model. This TP group
+    # has no other Muse Hopper Torch SP workspace users. The only admitted
+    # QKV shape always requests the reserved extent, so it cannot resize it.
+    state = (group_name, shard_rows, owner)
+    for linear in linears:
+        linear._muse_hopper_sp_qkv = state
+    return len(linears)
 
 
 def sp_fused_matmul_eligible(linear) -> bool:
@@ -190,11 +316,16 @@ def sp_fused_matmul_eligible(linear) -> bool:
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
+    Linears that must round like the all-reduce skip the Torch path, which
+    splits the GEMM per token shard.
     """
-    if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
-    ):
+    if getattr(linear, "_sp_use_cutlass", False):
+        fused = True
+    else:
+        fused = _HAS_TORCH_SYMM_MEM_FUSED and not getattr(
+            linear, "_sp_match_all_reduce", False
+        )
+    if not fused or linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -214,6 +345,31 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    state = getattr(linear, "_muse_hopper_sp_qkv", None)
+    if state is not None:
+        group_name, shard_rows, owner = state
+        if (
+            num_tokens == 8 * shard_rows
+            and input_parallel.shape == (shard_rows, 8192)
+            and input_parallel.dtype == torch.bfloat16
+            and input_parallel.device == owner.device
+            and bias is None
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+        ):
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+                disable_current_segment_exec_reuse,
+            )
+
+            disable_current_segment_exec_reuse()
+            _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                input_parallel.contiguous(),
+                [linear.weight.t()],
+                gather_dim=0,
+                group_name=group_name,
+                return_A=False,
+            )
+            return outputs[0]
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -280,6 +436,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             group_name=group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
+    if getattr(linear, "_sp_match_all_reduce", False):
+        return sp_reduce_scatter(full)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output

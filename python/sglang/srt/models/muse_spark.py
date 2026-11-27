@@ -70,6 +70,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
@@ -106,6 +107,8 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+# Both architectures can exchange BF16 column slices with multicast stores.
+_PROJECTION_SPLIT_CAPABILITIES = ((9, 0), (10, 3))
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -221,28 +224,36 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        self._split2_weight = None
+        self._split2_key = None
+
+    def invalidate_split2(self) -> None:
+        self._split2_weight = None
         self._split2_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
-        w = self.weight.data
-        key = (w.data_ptr(), w.shape, w._version)
+        w = self.weight.detach()
+        # Inference tensors have no version counter. Checkpoint loaders also
+        # write through param.data, so they explicitly invalidate this cache.
+        version = None if w.is_inference() else w._version
+        key = (w.data_ptr(), w.shape, version)
         if self._split2_key == key:
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        # Keep the two independent dot products in adjacent output columns.
+        # One GEMM reads the input once and produces both FP32 halves.
+        self._split2_weight = torch.cat((hi.T, lo.T), dim=1)
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        hi, lo = torch.mm(x, self._split2_weight, out_dtype=torch.float32).chunk(
+            2, dim=1
+        )
+        return hi + lo
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -547,12 +558,11 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in _PROJECTION_SPLIT_CAPABILITIES
         ):
             ca_comm = get_parallel().tp_group.ca_comm
-            reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
-            )
+            for n in (self.expert_hidden_size, self.hidden_size):
+                reserve_projection_workspace(ca_comm, n)
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -609,6 +619,15 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        # The NVFP4 checkpoint also keeps BF16 expert layers. A Marlin
+        # deployment runs those through their normal BF16 backend after the
+        # token gather, rather than assuming SM100 TRT-LLM dispatched weights.
+        # Bind this before weight preparation: use_trtllm starts False even
+        # on devices where preparation will later enable it.
+        self.uses_gathered_sp_experts = self.uses_marlin_experts or (
+            isinstance(self.experts, MuseSpark1xBf16Experts)
+            and get_moe_runner_backend().is_marlin()
+        )
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -617,6 +636,10 @@ class MuseSpark1xMoE(nn.Module):
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
         self.sp_dispatcher = dispatcher
+
+    @property
+    def uses_marlin_experts(self) -> bool:
+        return self.nvfp4_checkpoint and getattr(self.experts, "use_marlin", False)
 
     def set_finalize_ar_workspace(self, workspace) -> None:
         """Bind the model-scoped decode finalize/all-reduce workspace."""
@@ -788,12 +811,13 @@ class MuseSpark1xMoE(nn.Module):
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
         sp_active = getattr(get_forward(), "sp_active", False)
+        use_marlin = self.uses_marlin_experts
         prepare_early = (
             self.nvfp4_checkpoint
             # Measured to help up to 128 tokens (decode c<=128); untested above.
             and hidden_states.shape[0] <= 128
             and not sp_active
-            and not getattr(self.experts, "use_marlin", False)
+            and not use_marlin
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
@@ -811,7 +835,8 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in _PROJECTION_SPLIT_CAPABILITIES
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -823,6 +848,7 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        pre_expert_norm = self.pre_expert_norm
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,9 +859,23 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            routing = self._routing_op()(
+                None, router_logits, self.top_k, True, want_packed=not use_marlin
             )
+        if use_marlin:
+            # Marlin consumes full-precision routing scores and separate IDs.
+            topk_scores, topk_ids = routing
+            packed_topk_ids = None
+        else:
+            topk_scores, topk_ids, packed_topk_ids = routing
+        joined_sp = (
+            use_marlin and sp_active and self._joined_sp_expert_gather(expert_input)
+        )
+        if use_marlin and (not sp_active or joined_sp) and pre_expert_norm is not None:
+            # Independent of router logits: overlap with the side-stream top-k
+            # before joining it, preserving the same BF16 norm and input.
+            expert_input = pre_expert_norm(expert_input)
+            pre_expert_norm = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -859,7 +899,7 @@ class MuseSpark1xMoE(nn.Module):
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
         if getattr(get_forward(), "sp_active", False):
             return self._forward_sp_experts(
-                expert_input, topk_scores, topk_ids, router_logits
+                expert_input, topk_scores, topk_ids, router_logits, joined=joined_sp
             )
         if self.nvfp4_checkpoint:
             output = self.experts(
@@ -867,7 +907,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
@@ -885,15 +925,31 @@ class MuseSpark1xMoE(nn.Module):
             )
         return output
 
+    def _joined_sp_expert_gather(self, activation: torch.Tensor) -> bool:
+        # Collective selection follows shape and model geometry shared by all ranks.
+        return (
+            isinstance(self.experts, MuseSpark1xFp4Experts)
+            and self.uses_gathered_sp_experts
+            and not self.use_megamoe
+            and self.tp_size == 8
+            and activation.is_cuda
+            and activation.dtype == torch.bfloat16
+            and activation.shape[1] == 4096
+            and self.top_k == 8
+            and 512 <= layernorm_sp.sp_num_tokens() <= 16384
+        )
+
     def _forward_sp_experts(
         self,
         expert_input: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor,
+        *,
+        joined: bool = False,
     ) -> torch.Tensor:
         """Return combined source-token shards, before the nonlinear FFN tail."""
-        if self.pre_expert_norm is not None:
+        if self.pre_expert_norm is not None and not joined:
             expert_input = self.pre_expert_norm(expert_input)
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
@@ -904,6 +960,10 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
+            )
+        if self.uses_gathered_sp_experts:
+            return self._forward_sp_gathered_experts(
+                expert_input, topk_scores, topk_ids, joined=joined
             )
         if self.sp_dispatcher is None:
             raise RuntimeError(
@@ -916,6 +976,48 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+    def _forward_sp_gathered_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        joined: bool = False,
+    ) -> torch.Tensor:
+        """Run local experts on every real token and keep the reduced shard.
+
+        Marlin deployments use this for both NVFP4 and BF16 checkpoint layers.
+        Calling the ordinary expert forward preserves its prepared backend,
+        per-expert norm and local routing. The same non-SP all-reduce is then
+        applied exactly once before retaining this rank's token shard.
+        """
+        num_tokens = layernorm_sp.sp_num_tokens()
+        shard_rows = expert_input.shape[0]
+        top_k = topk_ids.shape[1]
+        route_fields = (topk_scores.float().view(torch.int32), topk_ids.to(torch.int32))
+        if joined:
+            # The receive stride is shared by BF16 activations and both route views.
+            activation_words = expert_input.shape[1] // 2
+            send = torch.cat((expert_input.contiguous().view(torch.int32), *route_fields), dim=1)
+            received = layernorm_sp.sp_exit_gather(send, num_tokens)
+            hidden_states = received[:, :activation_words].view(torch.bfloat16)
+            routes = received[:, activation_words:]
+        else:
+            hidden_states = layernorm_sp.sp_exit_gather(expert_input, num_tokens)
+            routes = layernorm_sp.sp_exit_gather(torch.cat(route_fields, dim=1), num_tokens)
+        scores = routes[:, :top_k].view(torch.float32)
+        ids = routes[:, top_k:]
+        if not getattr(self.experts, "_native_weight_storage_ready", False):
+            hidden_states = hidden_states.contiguous()
+            scores, ids = scores.contiguous(), ids.contiguous()
+        output = self.experts(hidden_states, scores, ids, self.experts.post_expert_norm)
+        tp_group = get_parallel().tp_group
+        padded = shard_rows * tp_group.world_size
+        if padded != num_tokens:
+            # Padding rows hold no tokens; keep them zero in the shards.
+            output = F.pad(output, (0, 0, 0, padded - num_tokens))
+        return layernorm_sp.sp_reduce_scatter(output)
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1005,6 +1107,21 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and envs.SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION.get()
         ):
             self.mlp.set_unpool_gather_boundary(self._fused_ffn_boundary)
+
+    def set_sp_collectives(self, use_cutlass: bool) -> None:
+        """Pick the LayerNorm SP collectives of this layer's participant linears.
+
+        Scope CUTLASS collectives to Muse; leave the generic Qwen SP path
+        unchanged. Decode never calls the SP participant hooks. Without CUTLASS
+        the reduce-scatters reuse the all-reduce they replace, so routing sees
+        the same post-attention residual as without SP.
+        """
+        linears = [self.self_attn.qkv_proj, self.self_attn.o_proj]
+        if not self.is_moe_layer:
+            linears.extend([self.mlp.gate_up_proj, self.mlp.down_proj])
+        for linear in linears:
+            linear._sp_use_cutlass = use_cutlass
+            linear._sp_match_all_reduce = not use_cutlass
 
     def forward(
         self,
@@ -1159,15 +1276,16 @@ class MuseSpark1xModel(nn.Module):
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
         if layernorm_sp.layernorm_sp_enabled():
-            # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
-            # path unchanged. Decode never calls the SP participant hooks.
+            # The CUTLASS collectives need Blackwell; other GPUs use NCCL.
+            use_cutlass = get_device_capability()[0] == 10
             for layer in self.layers:
-                linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
-                if not layer.is_moe_layer:
-                    linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
-                for linear in linears:
-                    linear._sp_use_cutlass = True
-            moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+                layer.set_sp_collectives(use_cutlass)
+            # Marlin deployments gather NVFP4 and BF16 expert token shards.
+            moe_layers = [
+                layer.mlp
+                for layer in self.layers
+                if layer.is_moe_layer and not layer.mlp.uses_gathered_sp_experts
+            ]
             if moe_layers and not getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False
             ):
@@ -1521,6 +1639,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         return True
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if getattr(self,"_native_weight_storage_active",False):
+            raise RuntimeError("Native resident weights do not support reload")
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xRouter):
+                module.invalidate_split2()
         params = dict(self.named_parameters())
         params.update(
             {name: value for name, value in self.named_buffers() if name not in params}
@@ -1627,6 +1750,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+            elif isinstance(module, MuseSpark1xRouter):
+                module.invalidate_split2()
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (

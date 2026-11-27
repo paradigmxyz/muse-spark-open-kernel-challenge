@@ -16,20 +16,24 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <type_traits>
+
+#include "local_expert_ids.cuh"
 
 namespace sglang {
 
+template <typename ExpertIds>
 struct AlignSingleTokenParams {
-  const int32_t* __restrict__ topk_ids;  // [1, topk]
-  int32_t* __restrict__ sorted_ids;      // [topk * block_size]
-  int32_t* __restrict__ expert_ids;      // [topk]
-  int32_t* __restrict__ num_post;        // [1] or [2]
+  ExpertIds topk_ids;                 // [1, topk]
+  int32_t* __restrict__ sorted_ids;   // [topk * block_size]
+  int32_t* __restrict__ expert_ids;   // [topk]
+  int32_t* __restrict__ num_post;     // [1] or [2]
   uint32_t topk;
   uint32_t block_size;
 };
 
-template <bool kUsePDL, bool kWriteInactivePrefixCount = false>
-__global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_constant__ params) {
+template <bool kUsePDL, bool kWriteInactivePrefixCount, typename ExpertIds>
+__global__ void align_single_token_kernel(const AlignSingleTokenParams<ExpertIds> __grid_constant__ params) {
   using namespace device;
   const uint32_t lane = threadIdx.x;  // one warp
   const uint32_t topk = params.topk;
@@ -37,7 +41,14 @@ __global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_co
 
   PDLWaitPrimary<kUsePDL>();
 
-  int32_t my_id = (lane < topk) ? params.topk_ids[lane] : INT32_MAX;
+  int32_t my_id = INT32_MAX;
+  if (lane < topk) {
+    if constexpr (std::is_pointer_v<ExpertIds>) {
+      my_id = params.topk_ids[lane];
+    } else {
+      my_id = params.topk_ids.template load_and_store<true>(lane);
+    }
+  }
 
   // Rank of my expert id among the topk (ids are distinct for one token;
   // tie-break on lane keeps this robust anyway).
@@ -75,8 +86,6 @@ __global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_co
 
 template <bool kUsePDL, bool kWriteInactivePrefixCount = false>
 struct AlignSingleTokenKernel {
-  static constexpr auto kernel = align_single_token_kernel<kUsePDL, kWriteInactivePrefixCount>;
-
   static void
   run(const tvm::ffi::TensorView topk_ids,
       const tvm::ffi::TensorView sorted_ids,
@@ -99,7 +108,7 @@ struct AlignSingleTokenKernel {
     RuntimeCheck(One_.unwrap() == 1, "moe_align_single_token requires M == 1");
     RuntimeCheck(topk <= 32, "moe_align_single_token requires topk <= 32");
 
-    const auto params = AlignSingleTokenParams{
+    const auto params = AlignSingleTokenParams<const int32_t*>{
         .topk_ids = static_cast<const int32_t*>(topk_ids.data_ptr()),
         .sorted_ids = static_cast<int32_t*>(sorted_ids.data_ptr()),
         .expert_ids = static_cast<int32_t*>(expert_ids.data_ptr()),
@@ -108,6 +117,42 @@ struct AlignSingleTokenKernel {
         .block_size = static_cast<uint32_t>(block_size),
     };
 
+    constexpr auto kernel = align_single_token_kernel<kUsePDL, kWriteInactivePrefixCount, const int32_t*>;
+    LaunchKernel(dim3(1), 32, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+  }
+};
+
+template <typename T, bool kUsePDL>
+struct AlignLocalSingleTokenKernel {
+  static void run(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView local_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_post,
+      int32_t block_size,
+      int32_t local_start,
+      int32_t local_count) {
+    using namespace host;
+    using ExpertIds = moe::LocalExpertIds<T>;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    const auto ids = ExpertIds::make(topk_ids, local_ids, local_start, local_count, device);
+    const auto topk = topk_ids.size(1);
+    RuntimeCheck(
+        topk_ids.size(0) == 1 && topk > 0 && topk <= 32 && block_size > 0,
+        "Expected one token with 1 to 32 experts and a positive block size");
+    moe::check_local_align_outputs(sorted_ids, expert_ids, num_post, topk * block_size, block_size, device);
+
+    const auto params = AlignSingleTokenParams<ExpertIds>{
+        .topk_ids = ids,
+        .sorted_ids = static_cast<int32_t*>(sorted_ids.data_ptr()),
+        .expert_ids = static_cast<int32_t*>(expert_ids.data_ptr()),
+        .num_post = static_cast<int32_t*>(num_post.data_ptr()),
+        .topk = ids.topk,
+        .block_size = static_cast<uint32_t>(block_size),
+    };
+    constexpr auto kernel = align_single_token_kernel<kUsePDL, true, ExpertIds>;
     LaunchKernel(dim3(1), 32, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
 };

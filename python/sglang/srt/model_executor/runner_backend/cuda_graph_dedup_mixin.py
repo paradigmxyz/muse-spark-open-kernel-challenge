@@ -218,10 +218,12 @@ class DedupedCudaGraphRegistry:
         assert cuda_rt is not None
         checkCudaErrors(cuda_rt.cudaGraphExecDestroy(graph_exec))
 
-    def register(self, captured_graph) -> DedupedCudaGraph:
+    def register(self, captured_graph, *, allow_exec_reuse: bool = True) -> DedupedCudaGraph:
         assert not self.sealed
         raw_graph = captured_graph.raw_cuda_graph()
-        signature = graph_signature(raw_graph)
+        # Raw graphs on this path get private executables and retain the same
+        # registry lifetime. Normal topology signatures begin with a tuple.
+        signature = graph_signature(raw_graph) if allow_exec_reuse else (None, object())
         graph = DedupedCudaGraph(raw_graph, captured_graph, self)
 
         group = self.groups.get(signature)

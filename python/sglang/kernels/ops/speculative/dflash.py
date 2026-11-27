@@ -6,6 +6,87 @@ import triton.language as tl
 
 
 @triton.jit
+def _selector_pack_topk(
+    values,
+    indices,
+    packed,
+    ROWS: tl.constexpr,
+    OFFSET: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = index < ROWS * TOPK
+    score = tl.load(values + index, mask=valid, other=0)
+    token_id = tl.load(indices + index, mask=valid, other=0).to(tl.int32) + OFFSET
+    address = index + index // TOPK * TOPK
+    tl.store(packed + address, score, mask=valid)
+    tl.store(packed + address + TOPK, token_id.to(tl.float32), mask=valid)
+
+
+@triton.jit
+def _selector_unpack_topk_scores(
+    gathered,
+    scores,
+    ROWS: tl.constexpr,
+    WORLD: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = index < ROWS * WORLD * TOPK
+    row = index // (WORLD * TOPK)
+    rank = index // TOPK % WORLD
+    local = index % TOPK
+    score = tl.load(
+        gathered + (rank * ROWS + row) * (2 * TOPK) + local, mask=valid, other=0
+    )
+    tl.store(scores + index, score, mask=valid)
+
+
+@triton.jit
+def _selector_unpack_topk_ids(
+    gathered,
+    selection,
+    tokens,
+    ROWS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = index < ROWS * TOPK
+    selected = tl.load(selection + index, mask=valid, other=0).to(tl.int32)
+    rank, local = selected // TOPK, selected % TOPK
+    address = (rank * ROWS + index // TOPK) * (2 * TOPK) + TOPK + local
+    token_id = tl.load(gathered + address, mask=valid, other=0)
+    tl.store(tokens + index, token_id.to(tl.int64), mask=valid)
+
+
+def selector_packed_topk(
+    values: torch.Tensor, indices: torch.Tensor, offset: int, tp_group
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Merge TP candidates when their global IDs are exactly representable in FP32."""
+    rows, topk = values.shape
+    world = tp_group.world_size
+    packed = torch.empty((rows, 2 * topk), device=values.device, dtype=torch.float32)
+    _selector_pack_topk[(triton.cdiv(rows * topk, 128),)](
+        values, indices, packed, rows, offset, topk, 128, num_warps=4
+    )
+    gathered = tp_group.all_gather(packed, dim=0)
+    # The same row-major, rank-ordered FP32 score matrix keeps torch.topk tie order.
+    scores = torch.empty((rows, world * topk), device=values.device, dtype=torch.float32)
+    _selector_unpack_topk_scores[(triton.cdiv(rows * world * topk, 256),)](
+        gathered, scores, rows, world, topk, 256, num_warps=4
+    )
+    top_values, selection = torch.topk(scores, topk, dim=-1)
+    tokens = torch.empty_like(selection)
+    _selector_unpack_topk_ids[(triton.cdiv(rows * topk, 128),)](
+        gathered, selection, tokens, rows, topk, 128, num_warps=4
+    )
+    return tokens, top_values
+
+
+@triton.jit
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,
@@ -257,6 +338,9 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    candidate_out_ptr,
+    anchor_ptr,
+    anchor_stride: tl.constexpr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
 ):
@@ -266,6 +350,13 @@ def _selector_walk_kernel(
     offsets = tl.arange(0, top_k)
     temperature = tl.load(temperatures_ptr + row)
     greedy = tl.load(greedy_ptr + row) != 0
+    if anchor_ptr is not None:
+        block_start = row * (slots + 1)
+        anchor = tl.load(anchor_ptr + row * anchor_stride)
+        tl.store(tokens_ptr + block_start, anchor)
+        token_start = block_start + 1
+    else:
+        token_start = row * slots
     previous = 0
     for slot in range(slots):
         base = (row * slots + slot) * top_k
@@ -290,7 +381,13 @@ def _selector_walk_kernel(
             )
             index = tl.minimum(index, top_k - 1)
         tl.store(q_ptr + base + offsets, probabilities)
-        tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
+        if candidate_out_ptr is not None:
+            candidates = tl.load(candidate_ptr + base + offsets)
+            tl.store(candidate_out_ptr + base + offsets, candidates)
+            token = tl.sum(tl.where(offsets == index, candidates, 0), axis=0)
+        else:
+            token = tl.load(candidate_ptr + base + index)
+        tl.store(tokens_ptr + token_start + slot, token)
         previous = index
 
 
@@ -301,12 +398,29 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    out=None,
+    anchor_token_ids=None,
 ):
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    if anchor_token_ids is not None:
+        assert out is not None
+        assert anchor_token_ids.shape == (batch,)
+        assert anchor_token_ids.dtype == torch.int64
+        assert anchor_token_ids.device == scores.device
+    if out is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+        q_rows = torch.empty(
+            (batch, slots, top_k), dtype=torch.float32, device=scores.device
+        )
+        candidate_out = None
+    else:
+        tokens, q_rows, candidate_out = out
+        token_width = slots + int(anchor_token_ids is not None)
+        assert tokens.shape == (batch, token_width) and tokens.dtype == torch.int64
+        assert q_rows.shape == (batch, slots, top_k) and q_rows.dtype == torch.float32
+        assert candidate_out.shape == candidate_ids.shape
+        assert candidate_out.dtype == candidate_ids.dtype
+        assert all(t.is_contiguous() and t.device == scores.device for t in out)
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -315,10 +429,15 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        candidate_out,
+        anchor_token_ids,
+        anchor_stride=anchor_token_ids.stride(0) if anchor_token_ids is not None else 0,
         slots=slots,
         top_k=top_k,
         num_warps=1,
     )
+    if anchor_token_ids is not None:
+        tokens = tokens[:, 1:]
     return tokens, q_rows
 
 

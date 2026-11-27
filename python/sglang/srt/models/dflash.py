@@ -12,11 +12,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (
+    selector_packed_topk,
+    selector_walk_triton,
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -49,7 +53,7 @@ from sglang.srt.speculative.dflash_utils import (
     parse_dflash_draft_config,
 )
 from sglang.srt.utils import is_npu, set_weight_attrs
-from sglang.srt.utils.common import get_compiler_backend
+from sglang.srt.utils.common import get_compiler_backend, is_sm90_supported
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 _is_npu = is_npu()
@@ -110,6 +114,7 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    packed_tp: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -127,10 +132,10 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    tp = get_parallel().tp_size == 1
+    tp_size = get_parallel().tp_size
     num_org = (
         int(lm_head.org_vocab_size)
-        if tp
+        if tp_size == 1
         else int(lm_head.shard_indices.num_org_elements)
     )
     logits = _project_candidate_logits(
@@ -141,9 +146,28 @@ def candidate_topk(
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
         vals, ids = _radix_topk(logits, k)
-    if tp:
+    if tp_size == 1:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    offset = int(lm_head.shard_indices.org_vocab_start_index)
+    if (
+        packed_tp
+        and not with_partition
+        and not use_quant_head
+        and tp_size == 8
+        and k == 16
+        and vals.shape[0] > 0
+        and vals.is_cuda
+        and vals.dtype == torch.bfloat16
+        and is_sm90_supported()
+        and 0 < getattr(lm_head, "num_embeddings_padded", 0) <= 1 << 24
+    ):
+        # All ranks use the same head layout and TP size. The projection is
+        # cropped to the original vocab, so every global ID fits the bound.
+        packed_ids, packed_vals = selector_packed_topk(
+            vals.float().contiguous(), ids.contiguous(), offset, get_tp_group()
+        )
+        return packed_ids, packed_vals, None
+    global_ids = ids.long() + offset
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
@@ -1207,10 +1231,14 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        anchor_token_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
-        serves greedy and sampling batches alike."""
+        serves greedy and sampling batches alike. With anchor_token_ids, the
+        caller's token output holds the full verify block, including the anchor
+        in column 0. The returned token view still contains only the proposals."""
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -1218,6 +1246,8 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                out=out,
+                anchor_token_ids=anchor_token_ids,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -1258,6 +1288,22 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
+        if anchor_token_ids is not None:
+            assert out is not None
+            assert anchor_token_ids.shape == (candidate_ids.shape[0],)
+            assert anchor_token_ids.dtype == torch.int64
+            assert anchor_token_ids.device == scores.device
+        if out is not None:
+            out_tokens, out_q_rows, out_candidates = out
+            if anchor_token_ids is not None:
+                assert out_tokens.shape == (candidate_ids.shape[0], scores.shape[1] + 1)
+                assert out_tokens.dtype == torch.int64
+                out_tokens[:, 0].copy_(anchor_token_ids)
+                out_tokens = out_tokens[:, 1:]
+            out_tokens.copy_(tokens)
+            out_q_rows.copy_(q_rows)
+            out_candidates.copy_(candidate_ids)
+            return out_tokens, out_q_rows
         return tokens, q_rows
 
 
@@ -1291,13 +1337,13 @@ class DFlash2DraftModel(DFlashDraftModel):
         return logits
 
     def compute_candidates(
-        self, hidden: torch.Tensor
+        self, hidden: torch.Tensor, *, packed_tp: bool = False
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden, self.lm_head, self.candidate_selector.top_k, packed_tp=packed_tp
         )
         return ids, self._transform_unary_logits(vals)
 

@@ -123,6 +123,12 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
         )
 
+    def _native_storage_scope(self, stream=None, *, prepare=False):
+        from sglang.kernels.ops.moe.muse_spark_native_prefill._storage import model_session
+
+        model = self._cuda_graph_runner.model_runner.model
+        return model_session(model,stream,prepare=prepare)
+
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
@@ -130,7 +136,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         try:
-            yield
+            with self._native_storage_scope(stream,prepare=True):
+                yield
         finally:
             self._capture_stream = None
 
@@ -228,7 +235,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
-        with graph_pool_replay_scope():
+        with graph_pool_replay_scope(), self._native_storage_scope():
             self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 
