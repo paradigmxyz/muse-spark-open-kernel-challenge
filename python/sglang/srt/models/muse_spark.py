@@ -47,7 +47,7 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, muse_fast
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -1071,6 +1071,7 @@ class MuseSpark1xModel(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        muse_fast.check_config(config)
         self.config = config
         self.operator_dtype = config.dtype
         self.residual_dtype = torch.float32
@@ -1205,6 +1206,17 @@ class MuseSpark1xModel(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if muse_fast.enabled():
+            from sglang.srt.layers.muse_fast import prefill, verify
+
+            if verify.supported(forward_batch):
+                return verify.forward(
+                    self, input_ids, positions, forward_batch, input_embeds
+                )
+            if prefill.supported(forward_batch):
+                return prefill.forward(
+                    self, input_ids, positions, forward_batch, input_embeds
+                )
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
@@ -1635,6 +1647,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        if muse_fast.enabled():
+            from sglang.srt.layers.muse_fast.weights import prepare_model
+
+            prepare_model(self)
 
 
 __all__ = [
