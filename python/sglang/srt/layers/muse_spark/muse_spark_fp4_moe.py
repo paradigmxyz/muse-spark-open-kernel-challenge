@@ -538,6 +538,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc_state = getattr(self, "okc_state", None)
+        if okc_state is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if not self._post_expert_norm_weight_first:
+                raise ValueError("okc NVFP4 MoE kernels implement the weight-first post-expert norm only")
+            local_start = self.local_expert_offset if self._expert_map is not None else 0
+            from sglang.srt.layers.moe import okc_nvfp4
+
+            return okc_nvfp4.forward(
+                okc_state,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                local_start,
+                self.num_local_experts,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -646,13 +665,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
-            return self._forward_marlin(
+            output = self._forward_marlin(
                 hidden_states,
                 topk_scores,
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
             )
+            # The caller skips its all-reduce when it passes a workspace.
+            if ar_workspace is not None:
+                torch.distributed.all_reduce(output, group=ar_workspace.group)
+            return output
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
