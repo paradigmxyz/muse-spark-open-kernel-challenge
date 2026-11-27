@@ -47,6 +47,18 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+# SM90 pays the [M, N] gather inline (no cluster boundary to defer it into);
+# measured on H200 TP8, the 8192-wide gather outgrows the GEMM saving past 64 rows.
+_SM90_MAX_TOKENS = {4096: MAX_TOKENS, 8192: 64}
+
+
+def _sm90_max_tokens(world_size: int, n: int, device: torch.device) -> int:
+    """Largest M that Hopper TP4/8 runs as slice GEMM + all-gather; 0 off that path."""
+    if world_size in (4, 8) and torch.cuda.get_device_capability(device) == (9, 0):
+        return _SM90_MAX_TOKENS.get(n, 0)
+    return 0
+
+
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
@@ -69,6 +81,7 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
+            or m <= _sm90_max_tokens(world_size=comm.world_size, n=n, device=x.device)
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)

@@ -435,6 +435,17 @@ for _bk in ("torch", "triton", "helion"):
         )
     )
 del _bk
+# Muse Spark's fused 8-token verify attention on Hopper, selected per call by the attention layer.
+for _fn in ("verify_attention_sliding", "verify_attention_full"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.muse_spark_{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.muse_spark_verify_attention:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda((9, 0), (9, 0))}),
+        )
+    )
+del _fn
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),
@@ -555,6 +566,17 @@ register_kernel(
         # MmaMXF8Op assembles only for SM120 / SM121.
         capabilities=frozenset(
             {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.mha_q8kv8_prefill_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.mha_q8kv8_prefill_sm90:MhaQ8Kv8PrefillSm90",
+        # wgmma: sm_90a only.
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
         ),
     )
 )

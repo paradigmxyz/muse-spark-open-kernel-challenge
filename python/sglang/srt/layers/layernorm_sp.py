@@ -35,16 +35,22 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
+    get_resources,
+    max_prefill_buffer_tokens,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, ceil_div, get_cuda_graph_max_batch_size
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -73,8 +79,18 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than --layernorm-sp-min-tokens tokens (0 admits every pass).
+
+    ``num_tokens`` is the pass's token count, before the entry scatter. Every
+    in-tree caller passes it, so the entry scatter, the layer-boundary entry and
+    the exit gathers take the same decision for one pass. In a captured prefill
+    graph the entry decides on the bucket size while the exit gather outside
+    the graph sees the real count; they agree because the threshold is a
+    captured bucket (checked at resolution, ``handle_layernorm_sp``). A caller
+    that asks only about decode / verify passes may omit the count: those
+    never run SP. An extend pass without it raises.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +98,15 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None:
+        raise ValueError(
+            "runs_sp needs num_tokens (the pass's token count) for an extend pass: "
+            "without it the caller skips --layernorm-sp-min-tokens and, on a pass "
+            "at or under the threshold, disagrees with the entry and exit gathers."
+        )
+    return num_tokens > get_parallel().layernorm_sp_min_tokens
 
 
 class _SPForwardState:
@@ -156,7 +180,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,12 +211,16 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS or, on the Marlin MoE runner, Torch's fused ops
+    where start-up admits them and the plain NCCL collectives below elsewhere
+    (``_sp_use_nccl``); other models keep the Torch symmetric-memory path.
+    Both fused paths require an unquantized, bias-free bf16/fp16 linear. The
+    decision depends only on static layer properties and is identical across
+    TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_use_nccl", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
@@ -211,7 +239,8 @@ def column_parallel_g_matmul(
     The input is this rank's sequence shard ``[M_pad/tp, K]``; all-gather it back
     to the full sequence, matmul, and narrow to the real token count (recorded at
     the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
-    tile-gated all-gather; other models retain their existing implementation.
+    tile-gated all-gather, or on Marlin Torch's fused all-gather matmul; other
+    models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
     if sp_fused_matmul_eligible(linear):
@@ -241,6 +270,144 @@ def column_parallel_g_matmul(
     return linear.quant_method.apply(linear, gathered, bias)
 
 
+def use_fused_sp_matmuls(
+    column_linears, column_switch, row_linears, row_switch
+) -> None:
+    """Put the column participants on torch's fused all-gather matmul and the
+    row participants on its fused matmul reduce-scatter, each set on every TP
+    rank or on none; once per process, after loading.
+
+    Both ops take the group's one symmetric workspace, which torch replaces
+    when a call needs more (and refuses to grow under capture): graphs captured
+    before a replacement read freed memory. So it is allocated once, for the
+    larger request at the largest pass (the chunked-prefill budget or the
+    largest capture bucket; no budget, no op), then each op runs once at that
+    pass. One vote, before any collective, covers per op what each rank can
+    check alone: its switch (an env field), the op, the participants and the
+    allocations made ahead of the call.
+    """
+    buffers = get_resources().buffers
+    if "sp_fused_matmuls" in buffers:
+        return
+    tp_group = get_parallel().tp_group
+    max_tokens = max_prefill_buffer_tokens()
+    capture_tokens = get_exec().graph.cuda_graph_config.prefill.bs
+    if max_tokens and capture_tokens:
+        max_tokens = max(max_tokens, get_cuda_graph_max_batch_size(max(capture_tokens)))
+    rows = ceil_div(max_tokens, tp_group.world_size)
+    group_name = tp_group.device_group.group_name
+    for linear in column_linears + row_linears:
+        linear._sp_use_nccl = False
+    # torch's symmetric requests: the gather's input shard, the scatter's two
+    # output chunks (double-buffered).
+    gather_w, scatter_w = column_linears[0].weight, row_linears[0].weight
+    gather_bytes = rows * gather_w.shape[1] * gather_w.element_size()
+    scatter_bytes = 2 * rows * scatter_w.shape[0] * scatter_w.element_size()
+    gather = _stage_fused_op(
+        kind="all-gather matmul",
+        linears=column_linears,
+        switch=column_switch,
+        max_tokens=max_tokens,
+        a_shape=(rows, gather_w.shape[1]),
+        payload_bytes=gather_bytes,
+    )
+    scatter = _stage_fused_op(
+        kind="matmul reduce-scatter",
+        linears=row_linears,
+        switch=row_switch,
+        max_tokens=max_tokens,
+        a_shape=(rows * tp_group.world_size, scatter_w.shape[1]),
+        payload_bytes=scatter_bytes,
+    )
+    vote = torch.tensor(
+        [gather is not None, scatter is not None], dtype=torch.int32, device="cpu"
+    )
+    torch.distributed.all_reduce(
+        vote, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    gather_fused, scatter_fused = map(bool, vote.tolist())
+    workspace_bytes = max(
+        gather_bytes if gather_fused else 0, scatter_bytes if scatter_fused else 0
+    )
+    # The scatter's request is the larger one here, so its warm-up allocates the
+    # shared workspace and a failure there names its switch.
+    if scatter_fused:
+        _warm_up_fused_op(
+            kind="matmul reduce-scatter",
+            switch=row_switch,
+            workspace_bytes=workspace_bytes,
+            call=lambda: torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                scatter[0], scatter[1], "sum", scatter_dim=0, group_name=group_name
+            ),
+        )
+    if gather_fused:
+        _warm_up_fused_op(
+            kind="all-gather matmul",
+            switch=column_switch,
+            workspace_bytes=workspace_bytes,
+            call=lambda: torch.ops.symm_mem.fused_all_gather_matmul(
+                gather[0], [gather[1]], gather_dim=0, group_name=group_name
+            ),
+        )
+    buffers["sp_fused_matmuls"] = (gather_fused, scatter_fused)
+    for kind, linears, fused in (
+        ("all-gather", column_linears, gather_fused),
+        ("reduce-scatter", row_linears, scatter_fused),
+    ):
+        for linear in linears:
+            linear._sp_use_nccl = not fused
+        logger.info(
+            "LayerNorm SP: %d participants %s %s",
+            len(linears),
+            kind,
+            f"in torch's fused op ({max_tokens} tokens)" if fused else "through NCCL",
+        )
+
+
+def _stage_fused_op(*, kind, linears, switch, max_tokens, a_shape, payload_bytes):
+    """This rank's readiness for one fused op: zero operands for its warm-up,
+    staged with a try of the op's symmetric payload, or None."""
+    if not (
+        switch.get() and max_tokens > 0 and all(map(sp_fused_matmul_eligible, linears))
+    ):
+        return None
+    tp_group = get_parallel().tp_group
+    weight, device = linears[0].weight, tp_group.device
+    group_name = tp_group.device_group.group_name
+    try:
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        a = torch.zeros(a_shape, dtype=weight.dtype, device=device)
+        weight_t = torch.zeros(weight.shape, dtype=weight.dtype, device=device).t()
+        _SymmetricMemory.empty_strided_p2p(
+            (payload_bytes,), [1], torch.uint8, device, group_name
+        )
+        return a, weight_t
+    except Exception as e:
+        logger.warning("Fused %s unavailable: %r", kind, e)
+        return None
+
+
+def _warm_up_fused_op(*, kind, switch, workspace_bytes, call) -> None:
+    # Past the vote every rank is in the op's rendezvous or GPU barriers, where
+    # a failure cannot be agreed on: no fallback, start-up fails.
+    tp_group = get_parallel().tp_group
+    try:
+        from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+        # Sized for both ops before either runs: a later, larger request would
+        # replace it under graphs already warmed or captured.
+        get_symm_mem_workspace(
+            tp_group.device_group.group_name, min_size=workspace_bytes
+        )
+        call()
+        torch.cuda.synchronize(tp_group.device)
+    except Exception as e:
+        raise RuntimeError(
+            f"Fused {kind} failed; {switch.name}=0 turns it off."
+        ) from e
+
+
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
     """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
 
@@ -248,7 +415,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     TP group along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. The token
     dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
-    multicast reduce-scatter epilogue; other models retain their existing path.
+    multicast reduce-scatter epilogue, or on Marlin Torch's fused matmul
+    reduce-scatter; other models retain their existing path.
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
@@ -281,5 +449,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
         )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
+    # Muse Spark on Marlin gets here with BF16 partials; what that means for precision:
+    # see MuseSpark1xMoE._forward_sp_experts_by_ownership. Other callers' dtypes vary.
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output

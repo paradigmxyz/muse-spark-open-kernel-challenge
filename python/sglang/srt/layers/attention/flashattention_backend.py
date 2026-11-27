@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.mha_q8kv8_prefill_sm90 import (
+    MhaQ8Kv8PrefillSm90,
+    device_kernel as q8kv8_prefill_device_kernel,
+    supports_device as q8kv8_prefill_supports_device,
+)
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -20,6 +26,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -201,6 +208,29 @@ class FlashAttentionBackend(AttentionBackend):
         # seq_lens_cpu / seq_lens_sum D2H sync is ever needed.
         self.needs_cpu_seq_lens = False
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        # The Hopper FP8 paged prefill kernel (mha_q8kv8_prefill_sm90) replaces
+        # FA3 on extend for the full-attention layers it covers.
+        self.q8kv8_prefill_enabled = (
+            envs.SGLANG_ENABLE_MHA_Q8KV8_PREFILL_SM90.get()
+            and fa_impl_ver == 3
+            and not skip_prefill
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.page_size == 1
+            and not self.use_mla
+            and q8kv8_prefill_supports_device(torch.device(self.device))
+            # The target model only: a draft runner gets no kernel and no scratch.
+            and not model_runner.is_draft_worker
+            # Unified pools interleave layers in each token row; the kernel reads
+            # packed [rows, kv_heads * head_dim] K/V.
+            and not get_memory().enable_unified_memory
+        )
+        # Built here, not on first use: the scratch then exists before graph
+        # capture, where a post-capture KV sizing counts it.
+        self._q8kv8_prefill: Optional[MhaQ8Kv8PrefillSm90] = (
+            self._build_q8kv8_prefill(model_runner.model)
+            if self.q8kv8_prefill_enabled
+            else None
+        )
         self.kv_index_translator = model_runner.kv_index_translator
         self.skip_prefill = skip_prefill
         self.attn_cp_size = get_parallel().attn_cp_size
@@ -1473,6 +1503,114 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    @staticmethod
+    def _q8kv8_prefill_geometry(layer: RadixAttention) -> bool:
+        return (
+            layer.head_dim == MhaQ8Kv8PrefillSm90.HEAD_DIM
+            and layer.v_head_dim == MhaQ8Kv8PrefillSm90.HEAD_DIM
+            and layer.tp_k_head_num == MhaQ8Kv8PrefillSm90.NUM_KV_HEADS
+            and layer.tp_q_head_num
+            == MhaQ8Kv8PrefillSm90.QUERY_HEADS_PER_KV_HEAD * layer.tp_k_head_num
+        )
+
+    def _build_q8kv8_prefill(
+        self, model: torch.nn.Module
+    ) -> Optional[MhaQ8Kv8PrefillSm90]:
+        """The FP8 prefill kernel, if a layer of the model has its head layout."""
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        if not any(
+            isinstance(layer, RadixAttention) and self._q8kv8_prefill_geometry(layer)
+            for layer in model.modules()
+        ):
+            return None
+        return q8kv8_prefill_device_kernel(
+            num_kv_heads=MhaQ8Kv8PrefillSm90.NUM_KV_HEADS,
+            device=torch.device(self.device),
+            max_kv_len=self.max_context_len,
+        )
+
+    def _q8kv8_prefill_applies(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        q: torch.Tensor,
+        *,
+        is_swa_layer: bool,
+        causal: bool,
+        use_local_attn: bool,
+        use_cascade_attn: bool,
+        cp_active: bool,
+        fa_k_descale: Optional[torch.Tensor],
+        has_extra_kwargs: bool,
+    ) -> bool:
+        """Whether this extend call is inside the FP8 prefill kernel's envelope."""
+        kernel = self._q8kv8_prefill
+        return (
+            kernel is not None
+            and forward_batch.forward_mode.is_extend()
+            # is_extend() includes TARGET_VERIFY; the verify step runs under the
+            # decode CUDA graph, where this eager path (host lengths) is unsafe.
+            and not forward_batch.forward_mode.is_target_verify()
+            # The kernel indexes q by cu_seqlens_q: every query row must be real.
+            and forward_batch.extend_num_tokens == q.shape[0]
+            and causal
+            and not is_swa_layer
+            and not use_local_attn
+            and not use_cascade_attn
+            and not cp_active
+            and not has_extra_kwargs
+            and not self.fa_skip_kv_cache
+            and fa_k_descale is None
+            and layer.k_scale is None
+            and layer.logit_cap == 0.0
+            and self._q8kv8_prefill_geometry(layer)
+            and q.dtype == torch.float8_e4m3fn
+            and metadata is not self.full_cg_prefill_metadata
+            and metadata.image_token_ranges is None
+            and metadata.page_table.dtype == torch.int32
+            and MhaQ8Kv8PrefillSm90.MIN_KV_LEN
+            <= metadata.max_seq_len_k
+            <= kernel.max_kv_len
+        )
+
+    def _forward_extend_q8kv8(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        out: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """The FP8 prefill kernel in place of flash_attn_with_kvcache; returns [T, heads * dim]."""
+        kernel = self._q8kv8_prefill
+        key_cache, value_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if out is None:
+            out = q.new_empty(
+                (q.shape[0], layer.tp_q_head_num * layer.v_head_dim), dtype=torch.bfloat16
+            )
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        max_seqlen_k = (
+            int(seq_lens_cpu.max().item())
+            if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+            else metadata.max_seq_len_k
+        )
+        kernel.forward(
+            q.view(q.shape[0], -1),
+            key_cache,
+            value_cache,
+            metadata.page_table,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            out.view(-1, layer.tp_q_head_num * layer.v_head_dim),
+            max_seqlen_q=metadata.max_seq_len_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=layer.scaling,
+            page_size=self.page_size,
+        )
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1592,6 +1730,50 @@ class FlashAttentionBackend(AttentionBackend):
             and self.topk > 1
             and not is_swa_layer
         )
+        if not return_lse and self._q8kv8_prefill_applies(
+            layer,
+            forward_batch,
+            metadata,
+            q,
+            is_swa_layer=is_swa_layer,
+            causal=causal,
+            use_local_attn=use_local_attn,
+            use_cascade_attn=use_cascade_attn,
+            cp_active=cp_active,
+            fa_k_descale=fa_k_descale,
+            has_extra_kwargs=(
+                sinks is not None
+                or score_mod is not None
+                or rel_bias is not None
+                or q_descale is not None
+            ),
+        ):
+            if (
+                forward_batch.attention_read_rows_layer == layer.layer_id
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            ):
+                rows = forward_batch.attention_read_rows
+                compact_metadata = copy(metadata)
+                compact_metadata.cu_seqlens_q = torch.arange(
+                    end=rows.numel() + 1, dtype=torch.int32, device=q.device
+                )
+                compact_metadata.max_seq_len_q = 1
+                # Index bytes because FP8 indexing is not supported on every device.
+                compact_q = q.view(torch.uint8)[rows].view(q.dtype)
+                result = self._forward_extend_q8kv8(
+                    q=compact_q,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    metadata=compact_metadata,
+                    out=None,
+                )
+                out = forward_batch._attn_output
+                out.zero_()
+                out.view(q.shape[0], -1).index_copy_(dim=0, index=rows, source=result)
+                return out
+            return self._forward_extend_q8kv8(
+                q, layer, forward_batch, metadata, forward_batch._attn_output
+            )
 
         kwargs = {}
         if sinks is not None:

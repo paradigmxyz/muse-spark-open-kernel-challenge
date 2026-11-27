@@ -1494,6 +1494,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FlashAttention backend: the Hopper FP8 paged prefill kernel in place of FA3
+    # on extend for full-attention layers with head_dim 64 and GQA 8 (kill switch).
+    SGLANG_ENABLE_MHA_Q8KV8_PREFILL_SM90 = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1570,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the unquantized DFLASH draft fc GEMM over TP ranks (each reads 1/TP of the
+    # replicated weight) and multicast all-gather the slices; Hopper TP4/8 only.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1676,6 +1682,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Estimated bytes of the prompt segment cache per tokenizer: 256 MiB holds about
+    # 6M tokens, so concurrent long conversations do not evict each other between turns.
+    SGLANG_PARALLEL_PROMPT_ENCODE_CACHE_BYTES = EnvInt(256 << 20)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2035,19 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run the 8-token verify attention of Hopper + FP8 KV servers as one fused
+    # JIT kernel per layer instead of QK norm, RoPE, KV store, FA3 and norm-gate.
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
+    # On Hopper TP4/8, split the replicated pre/post-expert projections of
+    # prefill-sized batches by token rows over the TP ranks, gathered with NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_ROW_SPLIT_EXPERT_PROJ = EnvBool(True)
+    # In prefill graph replays, run the last layer's BF16 experts only on the rows
+    # read after the layer stack: each request's last row unless a batch asks for more.
+    SGLANG_ENABLE_MUSE_SPARK_SKIP_UNREAD_ROWS = EnvBool(True)
+    # LayerNorm SP on Marlin: qkv_proj gathers inside torch's fused all-gather matmul.
+    SGLANG_ENABLE_MUSE_SPARK_SP_FUSED_QKV = EnvBool(True)
+    # LayerNorm SP on Marlin: o_proj runs torch's fused matmul reduce-scatter.
+    SGLANG_ENABLE_MUSE_SPARK_SP_FUSED_O_PROJ = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

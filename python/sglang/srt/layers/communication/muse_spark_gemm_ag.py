@@ -6,6 +6,10 @@ runs the bf16 GEMM dispatcher on its contiguous ``N / world`` row block of the
 weight (reading ``1 / world`` of the bytes), then one kernel multicast-stores the
 slice into every peer's CustomAllReduceV2 push workspace and Lamport-spins the
 full rows together. Any TP world size; needs the plane's multicast mapping.
+
+At prefill M the GEMM is compute-bound and a gather of that size outgrows the push
+workspace, so ``gemm_rows_all_gather`` splits by token rows instead: each rank
+runs the full weight on ``M / world`` rows and NCCL all-gathers them.
 """
 
 from __future__ import annotations
@@ -23,6 +27,12 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+# Fewest rows, by output width, at which Hopper TP4/8 splits a replicated projection
+# by token rows: from #45015's H200 GEMM times and 8-GPU nccl-tests all-gather rates,
+# with the all-gather taken 1.5x slower.
+_SM90_ROW_SPLIT_MIN_TOKENS = {4096: 2048, 8192: 8192}
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -69,3 +79,33 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def row_split_supported(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether ``gemm_rows_all_gather`` takes this shape; callers gate on Hopper."""
+    min_rows = _SM90_ROW_SPLIT_MIN_TOKENS.get(weight.shape[0])
+    return (
+        min_rows is not None
+        and group.world_size in (4, 8)
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.shape[0] >= min_rows
+        and x.shape[0] % group.world_size == 0
+    )
+
+
+def gemm_rows_all_gather(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T`` of a replicated ``x``: rank r's ``M / world`` rows, gathered."""
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    rows = x.shape[0] // group.world_size
+    start = group.rank_in_group * rows
+    local = bf16_gemm_dispatch(x[start : start + rows], weight, None)
+    out = local.new_empty((x.shape[0], weight.shape[0]))
+    group.all_gather_into_tensor(out, local)
+    return out

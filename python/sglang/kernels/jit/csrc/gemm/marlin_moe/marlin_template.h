@@ -22,6 +22,9 @@
 #include <sgl_kernel/scalar_type.hpp>
 
 #include "../marlin/dequant.h"
+#ifdef MARLIN_FP4_WORDS_ENCODED
+#include "../marlin/fp4_words.h"
+#endif
 #include "../marlin/marlin.cuh"
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
@@ -1354,8 +1357,21 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+#ifdef MARLIN_FP4_WORDS_ENCODED
+      // Only NVFP4 words are re-encoded; MXFP4 shares the weight type and keeps Marlin's words and decode.
+      if constexpr (w_type_id == host::kFE2M1f.id() && s_type == host::kFE4M3fn) {
+        static_assert(dequant_skip_flop, "fp4_word_unpack replaces the NVFP4 dequant, which has no bias multiply");
+        uint32_t a[4];
+        fp4_word_unpack<true>(frag_b_quant[k2][0][j], a);
+        uint32_t* b0 = reinterpret_cast<uint32_t*>(&frag_b0);
+        uint32_t* b1 = reinterpret_cast<uint32_t*>(&frag_b1);
+        b0[0] = a[0], b0[1] = a[2], b1[0] = a[1], b1[1] = a[3];
+      } else
+#endif
+      {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,9 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_buffer, get_parallel
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +85,28 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+# Stored bits each bit of a Marlin FP4 word feeds, see gemm/marlin/fp4_words.h.
+_FP4_WORD_COLUMNS = (
+    0x00000001, 0x08000002, 0x90000004, 0x00000200,
+    0x20000008, 0x00000410, 0x00000100, 0x00008000,
+    0x00000121, 0x2800004A, 0x90000494, 0x00004200,
+    0x08000000, 0x90000000, 0x20000000, 0x00000400,
+    0x00010000, 0x00020800, 0x00049000, 0x02000000,
+    0x00082000, 0x04100000, 0x01000000, 0x80000000,
+    0x01210000, 0x004A2800, 0x04949000, 0x42000000,
+    0x00000800, 0x00009000, 0x00002000, 0x04000000,
+)  # fmt: skip
+
+
+def _encode_fp4_words(words: torch.Tensor) -> torch.Tensor:
+    """Re-encode Marlin's int32 FP4 words for the fast decode in ``fp4_words.h``."""
+    encoded = torch.zeros_like(words)
+    for bit, column in enumerate(_FP4_WORD_COLUMNS):
+        signed = column - (1 << 32) if column >= 1 << 31 else column
+        encoded ^= ((words >> bit) & 1) * signed
+    return encoded
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -124,10 +150,115 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _fused_scale_mismatches(weight: torch.Tensor, scale: torch.Tensor) -> int:
+        """Blocks the fused Hopper kernel would not decode as Marlin does.
+
+        Marlin's BF16 decode of an E4M3 block scale is exact from 2**-6 up, and
+        the kernel's is exactly 2**57 times it. Below that, 0 included, Marlin's
+        products with every code are zero and the kernel's are not, so a block
+        there with a nonzero code would differ. ``scale`` holds the raw E4M3
+        scales ``[..., K / 16]`` and ``weight`` the packed codes ``[..., K / 2]``.
+        """
+        small = (scale.view(torch.uint8) & 0x78) == 0  # exponent field zero
+        if not small.any():
+            return 0
+        codes = weight.view(*scale.shape, -1)[small]  # 8 bytes per block
+        return int(((codes & 0x77) != 0).any(dim=-1).sum())
+
+    @staticmethod
+    def _sum_over_tp_ranks(count: int) -> int:
+        """``count`` summed over the TP group, which holds all experts of a layer."""
+        if not torch.distributed.is_initialized():
+            return count
+        group = get_parallel().tp_group
+        if group.world_size <= 1:
+            return count
+        total = torch.tensor([count], dtype=torch.int64)
+        torch.distributed.all_reduce(total, group=group.cpu_group)
+        return int(total.item())
+
+    @classmethod
+    def _interleave_gate_up(cls, layer) -> None:
+        """Store each gate next to its up, in place, for the fused Hopper kernel.
+
+        Each 32-bit Marlin word holds rows ``n`` and ``n + 8``, so 8 gate rows, then
+        their 8 up rows, put a gate and its up in one lane: SiLU stays in the thread.
+        A layer whose weights the kernel would decode differently keeps the stock
+        order on every rank, so the update guard of _prepare_fused_moe stays
+        rank-uniform.
+        """
+        from sglang.kernels.ops.moe import muse_spark_fp4_moe as fused
+
+        weight, scale = layer.gate_up_proj, layer.gate_up_proj_weight_scale
+        shape = (fused.LOCAL_EXPERTS, 2 * fused.INTERMEDIATE, fused.HIDDEN // 2)
+        if (
+            weight.shape != shape
+            or layer.top_k != fused.TOP_K
+            or layer.params_dtype != torch.bfloat16
+            or not fused.supports_device(weight.device)
+        ):
+            return
+        mismatches = cls._sum_over_tp_ranks(
+            cls._fused_scale_mismatches(weight, scale)
+            + cls._fused_scale_mismatches(
+                layer.down_proj, layer.down_proj_weight_scale
+            )
+        )
+        if mismatches:
+            logger.info(
+                "Muse Spark NVFP4 experts stay off the fused Hopper kernel: %d "
+                "blocks with E4M3 scales below 2**-6 hold nonzero codes, which "
+                "Marlin decodes to zero.",
+                mismatches,
+            )
+            return
+        rows = torch.arange(weight.shape[1], device=weight.device)
+        rows = rows.view(2, -1, 8).permute(1, 0, 2).reshape(-1)
+        weight.data = weight.data.index_select(1, rows)
+        scale.data = scale.data.index_select(1, rows)
+        layer._w13_gate_up_interleaved = True
+
+    @staticmethod
+    def _prepare_fused_moe(layer) -> None:
+        """What the fused kernel reads besides the Marlin weights, kept by the layer."""
+        from sglang.kernels.ops.moe.muse_spark_fp4_moe import (
+            fused_global_scale,
+            workspace_bytes,
+        )
+
+        device = layer.w13_weight.device
+        layer._fused_global_scales = (
+            fused_global_scale(layer.w13_weight_scale_2),
+            fused_global_scale(layer.w2_weight_scale_2),
+        )
+        # One per device, zeroed here, before graph capture, which must not
+        # record the fill: the kernel keeps its counters there across calls.
+        layer._fused_moe_workspace = get_buffer(
+            f"muse_spark_fused_moe_workspace:{device}",
+            lambda: torch.zeros(workspace_bytes(), dtype=torch.uint8, device=device),
+        )
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for Muse Spark NVFP4 experts "
+            "on the fused Hopper kernel: their gate and up rows are interleaved "
+            "at load and their global scales copied, which an update would not "
+            "redo."
+        )
+
     def _process_weights_for_marlin(self, layer):
+        self._interleave_gate_up(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
+        if layer._sm_major == 9 and layer.params_dtype == torch.bfloat16:
+            layer.w13_weight.data = _encode_fp4_words(layer.w13_weight.data)
+            layer.w2_weight.data = _encode_fp4_words(layer.w2_weight.data)
+            layer._fp4_words_encoded = True
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for Muse Spark NVFP4 "
+                "experts on Hopper: their FP4 words are re-encoded at load, "
+                "which an update would not redo."
+            )
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
@@ -136,6 +267,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if layer._w13_gate_up_interleaved:
+            self._prepare_fused_moe(layer)
         return result
 
     def process_weights_after_loading(self, layer):

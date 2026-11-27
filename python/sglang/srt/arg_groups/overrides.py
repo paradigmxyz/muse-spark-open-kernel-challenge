@@ -325,6 +325,17 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if cfg.swa_full_tokens_ratio is None:
+        # In the released checkpoint most layers slide and need little more than a
+        # window per request, so the generic ratio leaves the full-attention layers
+        # short on long conversations.
+        logger.info("Setting swa_full_tokens_ratio to 0.1 for Muse Spark")
+        overrides["swa_full_tokens_ratio"] = 0.1
+    if cfg.hicache_swa_host_ratio is None and cfg.enable_hierarchical_cache:
+        # The host tiers keep the generic 0.8 split: the device ratio above is a
+        # device-side choice, and the draft KV host sidecar follows the full tier.
+        logger.info("Setting hicache_swa_host_ratio to 0.8 for Muse Spark")
+        overrides["hicache_swa_host_ratio"] = 0.8
     return overrides
 
 
