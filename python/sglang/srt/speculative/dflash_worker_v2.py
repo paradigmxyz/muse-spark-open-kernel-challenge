@@ -15,7 +15,7 @@ from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
-    accept_sampling,
+    AcceptSampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
@@ -301,16 +301,16 @@ class _SelectorDraftSampler:
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
+        self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
             uniforms=self.uniforms[:bs].uniform_(),
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
+            tokens_out=self.out[: bs * (self.block_size - 1)].view(bs, -1),
+            q_out=self.q_out[:bs],
         )
-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
-        self.q_out[:bs].copy_(q_rows)
 
 
 class _DominoDraftSampler:
@@ -614,6 +614,93 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+
+    def _can_defer_target_verify_metadata(self, batch: ScheduleBatch) -> bool:
+        """Narrow, host-only gate for a single late Muse/FA3 verify plan.
+
+        This does not admit a graph or cache metadata. Admission is checked on
+        the freshly built ForwardBatch; all other configurations retain the
+        original pre-plan/skip pair. No decision reads device tensor values.
+        """
+        parallel = get_parallel()
+        if (
+            not is_cuda()
+            or _is_npu
+            or parallel.attn_dp_enabled
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+            or self._need_mamba_verify_commit
+            or not batch.forward_mode.is_decode()
+            or batch.is_extend_in_batch
+        ):
+            return False
+
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+            FullCudaGraphBackend,
+        )
+        from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
+
+        runner = self.target_worker.model_runner
+        graph = runner.decode_cuda_graph_runner
+        backend = runner.attn_backend
+        return bool(
+            type(runner.model) is MuseSparkTextForCausalLM
+            and not runner.is_draft_worker
+            and runner.spec_algorithm.is_dflash()
+            and runner.lora_manager is None
+            and getattr(runner.model, "prepare_for_forward", None) is None
+            and not runner.model._forward_pre_hooks
+            and not runner.model._forward_hooks
+            and runner.hisparse_coordinator is None
+            and runner.canary_manager is None
+            and runner.msprobe_debugger is None
+            and not runner.enable_elastic_ep
+            and type(backend) is FlashAttentionBackend
+            and backend.fa_impl_ver == 3
+            and backend.topk == 1
+            and backend._kv_shard_pool is None
+            and not backend.use_mla
+            and not backend.is_encoder_decoder
+            and graph is not None
+            and type(graph.backend) is FullCudaGraphBackend
+            and graph.attn_backend is backend
+            and graph.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not graph.ragged_verify_mode
+            and not graph.enable_two_batch_overlap
+            and not graph.enable_pdmux
+            and not graph.enable_prefill_cp
+            and not graph.is_dllm
+            and graph.attention_graph_variants is None
+            and graph._early_verify_metadata is None
+            and not graph._target_metadata_glue
+        )
+
+    def _prepare_target_verify_batch(
+        self, verify_input: DFlashVerifyInput, batch: ScheduleBatch
+    ) -> Tuple[ForwardBatch, Optional[bool]]:
+        """Keep defer_metadata_init and skip_attn_backend_init paired locally."""
+        late_plan = self._can_defer_target_verify_metadata(batch)
+        stock_deferred = _is_npu or get_parallel().attn_dp_enabled
+        forward_batch, can_run_graph = verify_input.prepare_for_verify(
+            batch,
+            self.target_worker,
+            defer_metadata_init=get_parallel().attn_dp_enabled or late_plan,
+        )
+        if late_plan and not can_run_graph:
+            # Restore the stock eager pre-plan at the same boundary, before the
+            # caller restores ScheduleBatch's CPU lengths. No marker is reused.
+            if not batch.forward_mode.is_idle():
+                self.target_worker.model_runner.attn_backend.init_forward_metadata(
+                    forward_batch
+                )
+            late_plan = False
+        # A later loss of graph admission remains safe: with None, ModelRunner
+        # must plan once on its final eager shapes instead of skipping the plan.
+        skip_attn_backend_init = None if stock_deferred or late_plan else True
+        return forward_batch, skip_attn_backend_init
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1542,7 +1629,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            accept_len, bonus, _ = accept_sampling(
+            accept_len, bonus, _ = AcceptSampling.execute(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
@@ -2076,10 +2163,54 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        write_stacked_kv = None
+        if (
+            ctx_cache_loc_2d is not None
+            and commit_lens is not None
+            and ctx_hidden.is_cuda
+            and ctx_cache_loc_2d.device == ctx_hidden.device
+            and ctx_cache_loc_2d.dtype == torch.int64
+            and ctx_cache_loc_2d.is_contiguous()
+            and commit_lens.device == ctx_hidden.device
+            and commit_lens.dtype == torch.int32
+            and commit_lens.is_contiguous()
+            and ctx_hidden.dtype in (torch.float16, torch.bfloat16)
+            and self._fused_kv_helper.flat_kv_weight_t.dtype == ctx_hidden.dtype
+            and type(token_to_kv_pool) is MHATokenToKVPool
+            and token_to_kv_pool.dtype == ctx_hidden.dtype
+            and token_to_kv_pool.store_dtype == ctx_hidden.dtype
+            and not token_to_kv_pool.use_hnd
+            and not token_to_kv_pool.is_quantized_kv_cache
+            and token_to_kv_pool.row_dim == token_to_kv_pool.v_row_dim
+        ):
+            from sglang.kernels.ops.kvcache.batched_prefix_store import (
+                batched_prefix_store,
+            )
+
+            # Resolve current pool tensors each call, not cached raw addresses.
+            # Like the original prefix writer, these are physical token slots
+            # and writes are enqueued on the caller stream. No read-side fence
+            # is bypassed: the original writer accesses these same lists.
+            layer_ids = tuple(
+                layer.self_attn.attn.layer_id - token_to_kv_pool.start_layer
+                for layer in self.draft_model.layers
+            )
+            k_pools = tuple(token_to_kv_pool.k_buffer[i] for i in layer_ids)
+            v_pools = tuple(token_to_kv_pool.v_buffer[i] for i in layer_ids)
+
+            def write_stacked_kv(cache_k, cache_v):
+                batched_prefix_store(
+                    cache_k, cache_v, k_pools, v_pools,
+                    ctx_cache_loc_2d, commit_lens,
+                )
+
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            write_stacked_kv=write_stacked_kv,
         )
 
     def _update_target_mamba_state_after_verify(
@@ -2847,10 +2978,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch,
-            self.target_worker,
-            defer_metadata_init=get_parallel().attn_dp_enabled,
+        verify_forward_batch, skip_verify_metadata_init = (
+            self._prepare_target_verify_batch(verify_input, batch)
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
@@ -2876,9 +3005,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
-            skip_attn_backend_init=(
-                None if _is_npu or get_parallel().attn_dp_enabled else True
-            ),
+            skip_attn_backend_init=skip_verify_metadata_init,
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph

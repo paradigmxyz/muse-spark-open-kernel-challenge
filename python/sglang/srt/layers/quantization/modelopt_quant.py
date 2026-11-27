@@ -2379,7 +2379,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        if moe_runner_backend.is_nvfp4_w4a16_sm90():
+            if not (is_cuda() and get_device_capability() == (9, 0)):
+                raise ValueError(
+                    "--moe-runner-backend nvfp4_w4a16_sm90 needs a Hopper (sm90) GPU."
+                )
+        elif not get_platform().is_blackwell and not use_marlin_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
@@ -2734,6 +2739,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
+        if moe_runner_backend.is_nvfp4_w4a16_sm90():
+            raise ValueError(
+                "--moe-runner-backend nvfp4_w4a16_sm90 is wired for the Muse Spark "
+                "routed experts only; use marlin for FusedMoE layers on Hopper."
+            )
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse

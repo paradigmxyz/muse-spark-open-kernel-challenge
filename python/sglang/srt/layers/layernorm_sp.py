@@ -73,16 +73,91 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def use_plain_collectives(*, min_tokens: int) -> None:
+    """Run SP on NCCL gathers and reduce-scatters only, above ``min_tokens`` tokens.
+
+    For a model whose experts see every token (no A2A dispatch): below the floor the
+    replicated path keeps its custom all-reduce, which the collectives would not beat.
+    """
+    sp = get_flags().sp
+    sp.min_tokens = min_tokens
+    sp.fused_matmul = False
+
+
+def reduce_scatter_text_embedding() -> None:
+    """Deliver the text embedding as each rank's row block instead of replicated.
+
+    For a model whose SP entry scatter is the only reader of the embedding rows.
+    """
+    get_flags().sp.row_shard_embedding = True
+
+
+def gather_last_tokens_at_exit() -> None:
+    """Gather only each request's last token when the SP region ends.
+
+    For a model whose logits processor and draft read nothing else of the final
+    hidden states; forwards that do keep the full gather.
+    """
+    get_flags().sp.last_token_exit = True
+
+
+# Per-shard gather + GEMM pays about 2 * tp_size extra launches per layer to hide one
+# GEMM, which on an H200 is 0.87 ms at 16,384 rows and scales with the rows. Estimated
+# from one-GPU timings to pay off near 4K tokens on 8 ranks; doubled, not measured there.
+_GATHER_OVERLAP_MIN_TOKENS = 8192
+
+
+def overlap_gather_with_matmul(linears) -> bool:
+    """Run these participants' gather + GEMM one rank shard at a time.
+
+    A rank multiplies its own rows at once and each peer's rows when their copy
+    lands, so the copies overlap the GEMMs instead of preceding them. For plain
+    collectives on NVLink GPUs, on forwards of ``_GATHER_OVERLAP_MIN_TOKENS`` or
+    more. Returns False, changing nothing, when the CUDA driver bindings, the TP
+    size or a layer do not allow it.
+    """
+    from sglang.kernels.ops.communication.sp_collective_gemm import _TILE_N
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    try:
+        import cuda.bindings.driver  # noqa: F401
+    except ImportError:
+        return False
+    if get_parallel().tp_group.world_size not in (2, 4, 8):
+        return False
+    if not all(
+        linear.bias is None
+        and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        and linear.weight.shape[0] % _TILE_N == 0
+        and linear.weight.shape[1] % 8 == 0
+        for linear in linears
+    ):
+        return False
+    for linear in linears:
+        linear._sp_overlaps_gather = True
+    return True
+
+
+def runs_sp(forward_mode, *, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+
+    ``num_tokens`` is the replicated token count of the forward. With a floor set,
+    every caller must pass it so the entry scatter and the exit gathers agree.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    min_tokens = get_flags().sp.min_tokens
+    if min_tokens == 0:
+        return True
+    if num_tokens is None:
+        raise ValueError("runs_sp needs num_tokens when SP has a token floor")
+    return num_tokens > min_tokens
 
 
 class _SPForwardState:
@@ -156,9 +231,11 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None:
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
+    if not runs_sp(forward_mode, num_tokens=num_tokens):
+        return hidden_states, hidden_states_before_norm
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
     if hidden_states_before_norm is not None:
         hidden_states_before_norm = sp_exit_gather(
@@ -166,6 +243,53 @@ def maybe_exit_gather(
         )
     get_forward().set("sp_active", False)
     return hidden_states, hidden_states_before_norm
+
+
+def embedding_arrives_row_sharded(forward_mode, *, num_tokens: int) -> bool:
+    """Whether this forward's entry scatter reads only this rank's row block.
+
+    The entry scatter reaches the same verdict from the same replicated token count.
+    """
+    return get_flags().sp.row_shard_embedding and runs_sp(
+        forward_mode, num_tokens=num_tokens
+    )
+
+
+def exits_with_last_tokens(forward_mode, *, num_tokens: int) -> bool:
+    return get_flags().sp.last_token_exit and runs_sp(
+        forward_mode, num_tokens=num_tokens
+    )
+
+
+def sp_exit_gather_last_tokens(
+    hidden_states: torch.Tensor, *, extend_seq_lens: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Rows ``cumsum(extend_seq_lens) - 1`` of the gathered sequence; leaves the region.
+
+    Every rank sends its candidate row for each request and the owner's copy is kept,
+    so the result has the bits of ``sp_exit_gather(...)[last_index]``.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    rows_per_rank = hidden_states.shape[0]
+    # torch indexing wraps a negative index over the gathered length; keep that.
+    last_index = torch.remainder(
+        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.long) - 1, num_tokens
+    )
+    get_forward().set("sp_active", False)
+    if tp_size == 1:
+        return hidden_states[last_index]
+    owner = torch.div(last_index, rows_per_rank, rounding_mode="floor")
+    local_index = (last_index - tp_group.rank_in_group * rows_per_rank).clamp_(
+        0, rows_per_rank - 1
+    )
+    # A rank's row for a request it does not own is never selected below.
+    candidates = hidden_states[local_index]
+    num_requests = candidates.shape[0]
+    gathered = candidates.new_empty((tp_size * num_requests, *candidates.shape[1:]))
+    tp_group.all_gather_into_tensor(gathered, candidates)
+    request = torch.arange(num_requests, device=last_index.device)
+    return gathered.view(tp_size, num_requests, *candidates.shape[1:])[owner, request]
 
 
 # --- fused matmul + collective fast-paths for the participant linears ---------
@@ -191,6 +315,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if not get_flags().sp.fused_matmul:
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -237,6 +363,26 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    if (
+        getattr(linear, "_sp_overlaps_gather", False)
+        and num_tokens >= _GATHER_OVERLAP_MIN_TOKENS
+        and input_parallel.ndim == 2
+        and input_parallel.dtype == linear.weight.dtype == torch.bfloat16
+    ):
+        from sglang.kernels.ops.communication.sp_collective_gemm import (
+            all_gather_matmul,
+        )
+        from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+            sp_collective_gemm_workspace,
+        )
+
+        return all_gather_matmul(
+            input_parallel.contiguous(),
+            linear.weight,
+            get_parallel().tp_group.device_group,
+            workspace=sp_collective_gemm_workspace,
+            backend="cublas",
+        )[:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 

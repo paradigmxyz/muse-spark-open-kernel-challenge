@@ -11,6 +11,10 @@ from sglang.kernels.ops.attention.metadata import (
     prepare_swa_spec_page_table_triton,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
+from sglang.kernels.ops.attention.prefill_metadata import (
+    can_use_fused_prefill_metadata,
+    fused_prefill_metadata,
+)
 from sglang.kernels.ops.attention.suffix_attention_merge import (
     can_use_fused_suffix_attention_merge,
     merge_suffix_attention_in_place,
@@ -65,6 +69,25 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+
+# Arbitrary until the B4-1 probe measures where the gather pays off; smaller extends stay paged.
+_CONTIGUOUS_PREFILL_KV_MIN_Q = 4096
+_CONTIGUOUS_PREFILL_KV_MIN_K = 32768
+
+
+def _gather_contiguous_kv(
+    *,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    seqlen_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Pool views are [num_slots, 1, heads, dim] with 1-token pages; a uint8 byte copy keeps the FP8 bits.
+    slots = page_table[0, :seqlen_k].long()
+    k = torch.index_select(key_cache.select(1, 0).view(torch.uint8), 0, slots)
+    v = torch.index_select(value_cache.select(1, 0).view(torch.uint8), 0, slots)
+    return k.view(key_cache.dtype).unsqueeze(0), v.view(value_cache.dtype).unsqueeze(0)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -278,6 +301,26 @@ class FlashAttentionBackend(AttentionBackend):
         # Select version
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
+        # The draft block uses TARGET_VERIFY too; never enable on the target.
+        self._dflash_uniform_q_enabled = (
+            fa_impl_ver == 4
+            and self.is_draft_runner
+            and device_capability == (9, 0)
+            and self.attn_cp_size == 1
+            and not get_parallel().attn_dp_enabled
+            and not self.use_mla
+            and not self.is_encoder_decoder
+        )
+        # With 1-token pages FA3 reads the KV through PagedKVNonTMA; a contiguous copy uses TMA.
+        self._contiguous_prefill_kv_enabled = (
+            fa_impl_ver == 3
+            and not self.is_draft_runner
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.attn_cp_size == 1
+            and not self.use_mla
+            and not self.is_encoder_decoder
+        )
         if self.fa_impl_ver == 3:
             from sgl_kernel.flash_attn import (
                 flash_attn_varlen_func,
@@ -890,6 +933,7 @@ class FlashAttentionBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         metadata = FlashAttentionMetadata()
+        fused_extend_metadata = False
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
@@ -1116,7 +1160,9 @@ class FlashAttentionBackend(AttentionBackend):
                 # create expand page table
                 offsets = torch.arange(
                     self.speculative_num_draft_tokens, device=device
-                ).unsqueeze(0)  # shape: (1, self.speculative_num_draft_tokens)
+                ).unsqueeze(
+                    0
+                )  # shape: (1, self.speculative_num_draft_tokens)
                 cols = offsets.expand(
                     forward_batch.seq_lens.numel(), -1
                 ) + forward_batch.seq_lens.unsqueeze(1)
@@ -1181,41 +1227,69 @@ class FlashAttentionBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
             include_draft_extend_v2=True
         ):
-            metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
-            metadata.max_seq_len_k = eager_max_k
-            metadata.cu_seqlens_k = torch.nn.functional.pad(
-                torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+            fused_extend_metadata = (
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                and can_use_fused_prefill_metadata(self, forward_batch, eager_max_k)
             )
-
-            metadata.page_table = self.req_to_token_pool.req_to_token[
-                forward_batch.req_pool_indices, : metadata.max_seq_len_k
-            ]
-
-            if forward_batch.forward_mode.is_draft_extend_v2():
-                # Fixed-q window (num_draft_tokens, widened by num_front_tokens
-                # when the CPU mirror is published); extend_seq_lens_cpu may be
-                # None on the GPU-only spec path, where the config constant is
-                # the exact width.
-                extend_seq_lens = forward_batch.extend_seq_lens
-                metadata.max_seq_len_q = (
-                    max(forward_batch.extend_seq_lens_cpu)
-                    if forward_batch.extend_seq_lens_cpu is not None
-                    else self.speculative_num_draft_tokens
+            if fused_extend_metadata:
+                mapping = (
+                    self.token_to_kv_pool.full_to_swa_index_mapping
+                    if self.use_sliding_window_kv_pool
+                    else None
                 )
-                metadata.cu_seqlens_q = torch.nn.functional.pad(
-                    torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
+                (
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_k,
+                    metadata.cu_seqlens_q,
+                    metadata.page_table,
+                    metadata.swa_page_table,
+                ) = fused_prefill_metadata(
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices,
+                    seqlens_in_batch,
+                    forward_batch.extend_seq_lens,
+                    eager_max_k,
+                    mapping,
+                    any(forward_batch.extend_prefix_lens_cpu),
                 )
-            elif any(forward_batch.extend_prefix_lens_cpu):
-                extend_seq_lens = forward_batch.extend_seq_lens
+                metadata.max_seq_len_k = eager_max_k
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
-                metadata.cu_seqlens_q = torch.nn.functional.pad(
-                    torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
-                )
             else:
-                # max_seq_len_q reaches the kernel -- needs the real host max,
-                # not the static max_seq_len_k bound.
-                metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
-                metadata.cu_seqlens_q = metadata.cu_seqlens_k
+                metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
+                metadata.max_seq_len_k = eager_max_k
+                metadata.cu_seqlens_k = torch.nn.functional.pad(
+                    torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+                )
+
+                metadata.page_table = self.req_to_token_pool.req_to_token[
+                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
+                ]
+
+                if forward_batch.forward_mode.is_draft_extend_v2():
+                    # Fixed-q window (num_draft_tokens, widened by num_front_tokens
+                    # when the CPU mirror is published); extend_seq_lens_cpu may be
+                    # None on the GPU-only spec path, where the config constant is
+                    # the exact width.
+                    extend_seq_lens = forward_batch.extend_seq_lens
+                    metadata.max_seq_len_q = (
+                        max(forward_batch.extend_seq_lens_cpu)
+                        if forward_batch.extend_seq_lens_cpu is not None
+                        else self.speculative_num_draft_tokens
+                    )
+                    metadata.cu_seqlens_q = torch.nn.functional.pad(
+                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
+                    )
+                elif any(forward_batch.extend_prefix_lens_cpu):
+                    extend_seq_lens = forward_batch.extend_seq_lens
+                    metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
+                    metadata.cu_seqlens_q = torch.nn.functional.pad(
+                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
+                    )
+                else:
+                    # max_seq_len_q reaches the kernel -- needs the real host max,
+                    # not the static max_seq_len_k bound.
+                    metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
+                    metadata.cu_seqlens_q = metadata.cu_seqlens_k
 
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
@@ -1259,7 +1333,9 @@ class FlashAttentionBackend(AttentionBackend):
             )
             text_col = forward_batch.encoder_lens.long().unsqueeze(
                 1
-            ) + arange_text.unsqueeze(0)  # (bs, max_seq_len_k)
+            ) + arange_text.unsqueeze(
+                0
+            )  # (bs, max_seq_len_k)
             text_row = forward_batch.req_pool_indices.unsqueeze(1).expand(-1, text_max)
             metadata.page_table = self.req_to_token_pool.req_to_token[
                 text_row, text_col
@@ -1291,11 +1367,12 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.swa_out_cache_loc = swa_out_cache_loc
         elif self.use_sliding_window_kv_pool:
             # FA3 requires an int32 page_table.
-            metadata.swa_page_table = (
-                self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                    metadata.page_table
-                ).to(torch.int32)
-            )
+            if not fused_extend_metadata:
+                metadata.swa_page_table = (
+                    self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                        metadata.page_table
+                    ).to(torch.int32)
+                )
             metadata.swa_out_cache_loc = swa_out_cache_loc
 
         # Logical-page KV sharding: capture the batch's gather plan and swap the
@@ -1370,6 +1447,26 @@ class FlashAttentionBackend(AttentionBackend):
 
         self.forward_metadata = metadata
 
+    def _use_contiguous_prefill_kv(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        window_size: tuple[int, int],
+        plain_paged_call: bool,
+        max_seqlen_q: int,
+        seqlen_k: int,
+    ) -> bool:
+        # One sequence only: the scratch grows with the sum of contexts in the batch.
+        return (
+            self._contiguous_prefill_kv_enabled
+            and plain_paged_call
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.batch_size == 1
+            and window_size == (-1, -1)
+            and max_seqlen_q >= _CONTIGUOUS_PREFILL_KV_MIN_Q
+            and seqlen_k >= _CONTIGUOUS_PREFILL_KV_MIN_K
+        )
+
     def get_paged_mha_kv_cache(
         self,
         layer: RadixAttention,
@@ -1438,9 +1535,16 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        exact_fp8 = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not exact_fp8)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1472,6 +1576,69 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def _use_uniform_dflash_q(
+        self, forward_batch, layer, q, key_cache, value_cache,
+        cu_seqlens_q, cache_seqlens, page_table, max_seqlen_q,
+        out, causal, return_lse, extra_kwargs,
+    ) -> bool:
+        """Host-only structural guard, with no device-value inspection.
+
+        The non-ragged topk<=1 draft TARGET_VERIFY producer builds cuQ as
+        arange(0, B*W+1, W), eager and in graph buckets. Keep K lengths ragged.
+        """
+        if not getattr(self, "_dflash_uniform_q_enabled", False):
+            return False
+        spec = forward_batch.spec_info
+        width = self.speculative_num_draft_tokens
+        batch = forward_batch.batch_size
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or not forward_batch.spec_algorithm.is_dflash()
+            or spec is None
+            or getattr(spec, "ragged_verify_layout", None) is not None
+            or getattr(spec, "custom_mask", None) is not None
+            or self.topk > 1
+            or self._kv_shard_pool is not None
+            or self.has_local_attention
+            or layer.is_cross_attention
+            or causal
+            or return_lse
+            or extra_kwargs
+            or not isinstance(width, int)
+            or width <= 0
+            or batch <= 0
+            or max_seqlen_q != width
+            or layer.head_dim != 128
+            or layer.v_head_dim != 128
+            or q.dtype != torch.bfloat16
+            or key_cache.dtype != q.dtype
+            or value_cache.dtype != q.dtype
+        ):
+            return False
+        if (
+            q.shape != (batch * width, layer.tp_q_head_num, layer.head_dim)
+            or not q.is_contiguous()
+            or cu_seqlens_q is None
+            or cu_seqlens_q.shape != (batch + 1,)
+            or cu_seqlens_q.dtype != torch.int32
+            or not cu_seqlens_q.is_contiguous()
+            or cache_seqlens.shape != (batch,)
+            or cache_seqlens.dtype != torch.int32
+            or page_table.ndim != 2
+            or page_table.shape[0] != batch
+            or page_table.dtype != torch.int32
+            or page_table.stride(-1) != 1
+        ):
+            return False
+        if out is not None and (
+            out.shape != (batch * width, layer.tp_q_head_num, layer.v_head_dim)
+            or out.dtype != q.dtype
+            or not out.is_contiguous()
+            or out.device != q.device
+        ):
+            return False
+        return True
 
     def forward_extend(
         self,
@@ -1786,13 +1953,51 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_fa = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                uniform_q = self._use_uniform_dflash_q(
+                    forward_batch, layer, q_fa, key_cache, value_cache,
+                    cu_seqlens_q, cache_seqlens, page_table, max_seqlen_q,
+                    _fa_out, causal, return_lse or use_cascade_attn, kwargs,
+                )
+                fa_cu_q, fa_out = cu_seqlens_q, _fa_out
+                if uniform_q:
+                    q_fa = q_fa.view(
+                        forward_batch.batch_size, max_seqlen_q,
+                        layer.tp_q_head_num, layer.head_dim,
+                    )
+                    fa_cu_q = None
+                    if fa_out is not None:
+                        fa_out = fa_out.view(
+                            forward_batch.batch_size, max_seqlen_q,
+                            layer.tp_q_head_num, layer.v_head_dim,
+                        )
+                fa_k_cache, fa_v_cache, fa_page_table = key_cache, value_cache, page_table
+                if self._use_contiguous_prefill_kv(
+                    forward_batch=forward_batch,
+                    window_size=window_size,
+                    plain_paged_call=not (
+                        use_cascade_attn
+                        or use_local_attn
+                        or uniform_q
+                        or layer.is_cross_attention
+                    ),
+                    max_seqlen_q=max_seqlen_q,
+                    seqlen_k=metadata.max_seq_len_k,
+                ):
+                    fa_k_cache, fa_v_cache = _gather_contiguous_kv(
+                        key_cache=key_cache,
+                        value_cache=value_cache,
+                        page_table=page_table,
+                        seqlen_k=metadata.max_seq_len_k,
+                    )
+                    fa_page_table = None
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
+                    q=q_fa,
+                    k_cache=fa_k_cache,
+                    v_cache=fa_v_cache,
+                    page_table=fa_page_table,
                     cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_q=fa_cu_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
                     max_seqlen_q=max_seqlen_q,
                     softmax_scale=layer.scaling,
@@ -1801,10 +2006,14 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
-                    out=_fa_out,
+                    out=fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+
+                if uniform_q:
+                    # No LSE consumer in this guarded path; restore stock O layout.
+                    result = result.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

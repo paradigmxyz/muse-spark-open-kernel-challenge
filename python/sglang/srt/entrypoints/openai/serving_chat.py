@@ -468,9 +468,9 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        self._chat_template_cache: OrderedDict[
+            bytes, tuple[tuple[int, ...], Optional[str]]
+        ] = OrderedDict()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1327,7 +1327,9 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
-        processed_messages = self._process_messages(request, is_multimodal)
+        processed_messages = self._process_messages(
+            request, is_multimodal, skip_unused_prompt_text=True
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -1796,6 +1798,7 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal: bool,
         *,
         output_constrained: bool = False,
+        skip_unused_prompt_text: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         if self.is_minimax_m3:
@@ -1955,7 +1958,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 stop=request.stop or [],
             )
         elif self.template_manager.chat_template_name is None:
-            result = self._apply_jinja_template(request, tools, is_multimodal)
+            result = self._apply_jinja_template(
+                request,
+                tools,
+                is_multimodal,
+                skip_unused_prompt_text=skip_unused_prompt_text,
+            )
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
@@ -2013,11 +2021,14 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         tools: list[dict] | None,
         is_multimodal: bool,
+        *,
+        skip_unused_prompt_text: bool = False,
     ) -> MessageProcessingResult:
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
         decoded_prompt = None
+        prompt_text_from_ids = False
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -2202,6 +2213,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal,
                     add_generation_prompt=add_generation_prompt is not False,
+                    decode_prompt=not skip_unused_prompt_text,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -2219,6 +2231,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal,
                         add_generation_prompt=add_generation_prompt is not False,
+                        decode_prompt=not skip_unused_prompt_text,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -2234,19 +2247,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
-                )
+            prompt_text_from_ids = is_multimodal
 
         stop = request.stop
         image_data = image_data if image_data else None
         audio_data = audio_data if audio_data else None
         video_data = video_data if video_data else None
         modalities = modalities if modalities else []
-        return MessageProcessingResult(
+        result = MessageProcessingResult(
             prompt=prompt,
             prompt_ids=prompt_ids,
             image_data=image_data,
@@ -2254,6 +2262,34 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+        )
+        if prompt_text_from_ids:
+            self._set_prompt_text_from_ids(
+                result,
+                decoded_prompt=decoded_prompt,
+                is_multimodal=is_multimodal,
+                skip_unused_prompt_text=skip_unused_prompt_text,
+            )
+        return result
+
+    def _set_prompt_text_from_ids(
+        self,
+        result: MessageProcessingResult,
+        *,
+        decoded_prompt: Optional[str],
+        is_multimodal: bool,
+        skip_unused_prompt_text: bool,
+    ) -> None:
+        # A request that will be sent as input_ids never reads the text; decoding
+        # a long prompt back costs tens of ms per turn. Same test as the sender's.
+        if skip_unused_prompt_text and self._can_reuse_text_only_prompt_ids(
+            result, is_multimodal
+        ):
+            return
+        result.prompt = (
+            decoded_prompt
+            if decoded_prompt is not None
+            else self.tokenizer_manager.tokenizer.decode(result.prompt_ids)
         )
 
     def _render_and_encode_chat_template(
@@ -2265,6 +2301,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        decode_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -2333,7 +2370,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 

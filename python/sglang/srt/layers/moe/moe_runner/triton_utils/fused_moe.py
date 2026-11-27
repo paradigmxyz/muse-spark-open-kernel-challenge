@@ -156,6 +156,32 @@ def _activation_row_filter(
     )
 
 
+def _gemm1_inactive_rows_unread(
+    *,
+    activation: str,
+    is_gated: bool,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+    fuse_swiglu_interleaved: bool,
+    is_quantized: bool,
+    hooks: Optional[Any],
+    row_filter: Dict[str, Any],
+) -> bool:
+    """The filtered CUDA silu_and_mul returns on -1 routes before reading their GEMM1 rows."""
+    return (
+        bool(row_filter)
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and swiglu_limit is None
+        and not fuse_swiglu_interleaved
+        and not is_quantized
+        and hooks is None
+    )
+
+
 def _use_moe_sum_reduce_torch_compile(num_tokens: int) -> bool:
     return num_tokens <= 32 and not is_batch_invariant_mode_enabled()
 
@@ -263,6 +289,7 @@ def outplace_fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     no_combine_keep_router_weight: bool = False,
+    no_combine_skip_inactive_rows: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -298,6 +325,7 @@ def outplace_fused_experts(
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
+        no_combine_skip_inactive_rows=no_combine_skip_inactive_rows,
     )
 
 
@@ -398,6 +426,7 @@ def fused_experts(
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
+            no_combine_skip_inactive_rows=moe_runner_config.no_combine_skip_inactive_rows,
         )
 
 
@@ -561,6 +590,7 @@ def _fused_moe_kernel_sequence(
     fuse_swiglu_interleaved: bool = False,
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
+    no_combine_skip_inactive_rows: bool = False,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -668,6 +698,30 @@ def _fused_moe_kernel_sequence(
             dtype=hidden_states.dtype,
         )
 
+    row_filter = _activation_row_filter(
+        down_moe_use_tma=down_moe_use_tma,
+        filter_expert=filter_expert,
+        topk_ids=topk_ids,
+        expert_ids=expert_ids,
+        sorted_token_ids=sorted_token_ids,
+        num_tokens_post_padded=num_tokens_post_padded,
+        block_size_m=config["BLOCK_SIZE_M"],
+    )
+    # GEMM2 still zeroes its inactive rows: no_combine finalizers read them.
+    skip_gemm1_inactive = _gemm1_inactive_rows_unread(
+        activation=activation,
+        is_gated=is_gated,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_limit=gemm1_limit,
+        swiglu_limit=swiglu_limit,
+        fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+        is_quantized=any(
+            (use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16)
+        ),
+        hooks=hooks,
+        row_filter=row_filter,
+    )
+
     invoke_fused_moe_kernel(
         a1_q if a1_q is not None else hidden_states,
         w1,
@@ -695,6 +749,7 @@ def _fused_moe_kernel_sequence(
         b_use_tma=up_moe_use_tma,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        skip_inactive_output=skip_gemm1_inactive,
     )
 
     if hooks and hooks.after_gate_up:
@@ -715,16 +770,6 @@ def _fused_moe_kernel_sequence(
             device=hidden_states.device,
             dtype=hidden_states.dtype,
         )
-
-    row_filter = _activation_row_filter(
-        down_moe_use_tma=down_moe_use_tma,
-        filter_expert=filter_expert,
-        topk_ids=topk_ids,
-        expert_ids=expert_ids,
-        sorted_token_ids=sorted_token_ids,
-        num_tokens_post_padded=num_tokens_post_padded,
-        block_size_m=config["BLOCK_SIZE_M"],
-    )
 
     # Activation function with multiplication
     if fuse_swiglu_interleaved:
@@ -945,6 +990,7 @@ def _fused_moe_kernel_sequence(
         filter_expert=filter_expert,
         fuse_sum_all_reduce=use_fused_moe_sum_all_reduce,
         router_topk=topk,
+        skip_inactive_output=no_combine and no_combine_skip_inactive_rows,
     )
 
     if hooks and hooks.after_down:
@@ -1107,6 +1153,7 @@ def fused_experts_impl(
     fuse_swiglu_interleaved: bool = False,
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
+    no_combine_skip_inactive_rows: bool = False,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1189,6 +1236,7 @@ def fused_experts_impl(
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         defer_sum=defer_sum,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
+        no_combine_skip_inactive_rows=no_combine_skip_inactive_rows,
     )
 
 

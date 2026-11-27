@@ -37,6 +37,19 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 
 @triton.jit
+def _add_rn_f32(a, b):
+    # One IEEE round-to-nearest add, as torch's FP32 add_ does; never contracted.
+    return tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;",
+        "=r,r,r",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
 def _compute_normalized_scores(
     gating_scores,
     expert_mask,
@@ -89,6 +102,7 @@ def _select_expert_and_score(
 @triton.jit
 def fused_muse_spark_routing_kernel_topk8(
     gating_output_ptr,
+    logits_addend_ptr,
     bias_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
@@ -99,6 +113,7 @@ def fused_muse_spark_routing_kernel_topk8(
     num_experts,
     stride_gm,
     stride_gn,
+    stride_am,
     stride_wm,
     stride_wk,
     stride_im,
@@ -115,6 +130,7 @@ def fused_muse_spark_routing_kernel_topk8(
     HAS_LOCAL_EXPERT_MAPPING: tl.constexpr,
     HAS_NUM_VALID: tl.constexpr,
     HAS_PACKED: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
 ) -> None:
     """Optimized kernel for topk=8 (fully unrolled, fused sum accumulation)."""
     token_id = tl.program_id(0)
@@ -149,6 +165,13 @@ def fused_muse_spark_routing_kernel_topk8(
     gating_scores = tl.load(
         gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=-float("inf")
     )
+    if HAS_ADDEND:
+        addend = tl.load(
+            logits_addend_ptr + token_id * stride_am + expert_offs * stride_gn,
+            mask=expert_mask,
+            other=0.0,
+        )
+        gating_scores = _add_rn_f32(gating_scores, addend)
 
     if HAS_MULTIPLIER:
         gating_scores = gating_scores * router_output_multiplier
@@ -461,6 +484,7 @@ def fused_muse_spark_routing_op(
     launch_pdl: bool = False,
     local_expert_mapping: Optional[torch.Tensor] = None,
     num_valid_tokens: Optional[torch.Tensor] = None,
+    logits_addend: Optional[torch.Tensor] = None,
 ) -> None:
     """Custom op wrapper for the fused MuseSpark routing Triton kernel.
 
@@ -478,12 +502,15 @@ def fused_muse_spark_routing_op(
     has_local_expert_mapping = local_expert_mapping is not None
     has_num_valid = num_valid_tokens is not None
     has_packed = packed_topk_ids is not None
+    has_addend = logits_addend is not None
+    assert not has_addend or topk == 8, "logits_addend needs the topk=8 kernel"
 
     grid = (num_tokens,)
 
     if topk == 8:
         fused_muse_spark_routing_kernel_topk8[grid](
             gating_output,
+            logits_addend,
             bias_f32,
             topk_weights,
             topk_ids,
@@ -494,6 +521,7 @@ def fused_muse_spark_routing_op(
             num_experts,
             gating_output.stride(0),
             gating_output.stride(1),
+            logits_addend.stride(0) if has_addend else 0,
             topk_weights.stride(0),
             topk_weights.stride(1),
             topk_ids.stride(0),
@@ -510,6 +538,7 @@ def fused_muse_spark_routing_op(
             HAS_LOCAL_EXPERT_MAPPING=has_local_expert_mapping,
             HAS_NUM_VALID=has_num_valid,
             HAS_PACKED=has_packed,
+            HAS_ADDEND=has_addend,
             launch_pdl=launch_pdl,
         )
     else:
@@ -569,6 +598,7 @@ def fused_muse_spark_routing(
     local_expert_mapping: Optional[torch.Tensor] = None,
     num_valid_tokens: Optional[torch.Tensor] = None,
     want_packed: bool = False,
+    logits_addend: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """
     Fused MuseSpark routing function using a single Triton kernel.
@@ -594,6 +624,8 @@ def fused_muse_spark_routing(
 
         want_packed: Also return the TRT-LLM packed ids,
             ``(expert_id << 16) | bf16_bits(weight)`` as int32 [num_tokens, topk].
+        logits_addend: Optional fp32 [num_tokens, num_experts] second partial;
+            the kernel uses ``gating_output + logits_addend`` (one RN add) as logits.
 
     Returns:
         Tuple of (topk_weights, topk_ids, packed_topk_ids or None) tensors
@@ -604,6 +636,13 @@ def fused_muse_spark_routing(
 
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts, "bias size must match num_experts"
+    if logits_addend is not None:
+        assert logits_addend.shape == gating_output.shape
+        assert logits_addend.dtype == gating_output.dtype == torch.float32
+        assert logits_addend.stride(1) == gating_output.stride(1)
+        if topk != 8:
+            gating_output = gating_output + logits_addend
+            logits_addend = None
 
     # Validate normalization mode
     if router_score_normalization == "sigmoid":
@@ -670,6 +709,7 @@ def fused_muse_spark_routing(
         launch_pdl=is_arch_support_pdl(),
         local_expert_mapping=local_expert_mapping,
         num_valid_tokens=num_valid_tokens,
+        logits_addend=logits_addend,
     )
 
     return topk_weights_view, topk_ids_view, packed_topk_ids
@@ -747,6 +787,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        logits_addend: Optional[torch.Tensor] = None,
     ) -> bool:
         if not super().backend_eligible(
             backend, hidden_states, gating_output, topk, renormalize, want_packed
@@ -769,6 +810,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        logits_addend: Optional[torch.Tensor] = None,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -800,6 +842,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            logits_addend=(
+                logits_addend.float().contiguous()
+                if logits_addend is not None
+                else None
+            ),
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -812,9 +859,12 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        logits_addend: Optional[torch.Tensor] = None,
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if logits_addend is not None:
+            gating_output = gating_output + logits_addend
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -883,6 +933,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        logits_addend: Optional[torch.Tensor] = None,
     ):
         """sgl-kernel sigmoid + biased top-k; the tail stays shared.
 
@@ -890,6 +941,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if logits_addend is not None:
+            gating_output = gating_output + logits_addend
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -912,6 +965,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        logits_addend: Optional[torch.Tensor] = None,
     ):
         """Fused Triton kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -934,6 +988,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             want_packed=want_packed,
+            logits_addend=(
+                logits_addend.float().contiguous()
+                if logits_addend is not None
+                else None
+            ),
         )
         if want_packed:
             return topk_weights, topk_ids, packed

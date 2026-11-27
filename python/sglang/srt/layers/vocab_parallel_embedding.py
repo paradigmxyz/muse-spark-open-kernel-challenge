@@ -533,6 +533,36 @@ class VocabParallelEmbedding(torch.nn.Module):
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
+    def reduces_to_row_shards(self, input_: torch.Tensor) -> bool:
+        """Whether ``forward_row_shard`` can replace ``forward`` for these ids."""
+        return (
+            self.tp_size > 1
+            and not self.use_attn_tp_group
+            and not get_attn_tp_context().input_scattered
+            and input_.shape[0] > 0
+            and input_.shape[0] % self.tp_size == 0
+        )
+
+    def forward_row_shard(self, input_: torch.Tensor) -> torch.Tensor:
+        """This rank's contiguous row block of ``forward(input_)``.
+
+        One vocab shard holds each row and the others add zeros, so the reduce-scatter
+        leaves the bits the all-reduce gives those rows.
+        """
+        maybe_detect_oob(
+            input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
+        )
+        output_parallel = self._embed_local_shard(input_)
+        tp_group = get_parallel().tp_group
+        output = output_parallel.new_empty(
+            (
+                output_parallel.shape[0] // tp_group.world_size,
+                *output_parallel.shape[1:],
+            )
+        )
+        tp_group.reduce_scatter_tensor(output, output_parallel)
+        return output
+
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings_per_partition}"
         s += f", embedding_dim={self.embedding_dim}"

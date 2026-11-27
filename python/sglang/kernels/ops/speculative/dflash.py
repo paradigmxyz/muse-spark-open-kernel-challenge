@@ -301,12 +301,42 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    tokens_out=None,
+    q_out=None,
 ):
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    if (tokens_out is None) != (q_out is None):
+        raise ValueError("tokens_out and q_out must be supplied together")
+    if tokens_out is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+        q_rows = torch.empty(
+            (batch, slots, top_k), dtype=torch.float32, device=scores.device
+        )
+    else:
+        tokens, q_rows = tokens_out, q_out
+        for out, shape, dtype in (
+            (tokens, (batch, slots), torch.int64),
+            (q_rows, (batch, slots, top_k), torch.float32),
+        ):
+            if (
+                out.shape != shape
+                or out.dtype != dtype
+                or out.device != scores.device
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    "Invalid selector output shape, dtype, device or stride"
+                )
+        # Outputs are dedicated sampler storage, never an input or each other.
+        # Storage identity checks use host metadata only, also during capture.
+        inputs = (candidate_ids, scores, uniforms, temperatures, greedy_mask)
+        for i, out in enumerate((tokens, q_rows)):
+            for other in (*inputs, *((tokens,) if i else ())):
+                if (
+                    out.untyped_storage().data_ptr()
+                    == other.untyped_storage().data_ptr()
+                ):
+                    raise ValueError("Selector outputs must have independent storage")
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),

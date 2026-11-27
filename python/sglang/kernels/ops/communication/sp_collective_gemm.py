@@ -1,8 +1,9 @@
-"""GEMM collectives for Blackwell prefill sequence parallelism.
+"""GEMM collectives for prefill sequence parallelism.
 
 Torch symmetric memory is used only to allocate/register NVLink-accessible
 buffers. AG dispatches between a tile-gated CUTLASS GEMM and per-shard cuBLAS
-GEMMs; RS uses a fused CUTLASS kernel.
+GEMMs; RS uses a fused CUTLASS kernel. The CUTLASS kernels are Blackwell only;
+the per-shard cuBLAS AG runs on any NVLink GPU.
 
 The symmetric-memory workspaces are owned by
 ``sglang.srt.layers.communication.sp_collective_gemm_workspace``: each entry
@@ -96,12 +97,15 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
-        raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
         raise ValueError("CUTLASS SP collectives require 2, 4, or 8 ranks")
     return world, dist.get_rank(group)
+
+
+def _require_blackwell(x):
+    if torch.cuda.get_device_capability(x.device)[0] != 10:
+        raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
 
 
 def _all_gather_matmul_cublas(
@@ -183,15 +187,6 @@ def all_gather_matmul(
 
     Backend overrides must agree across ranks and are fixed at graph capture.
     """
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-
-    from sglang.kernels.ops.communication.cutlass_all_gather_gemm import (
-        PersistentDenseGemmKernel,
-        ReleaseFlagSet,
-    )
-
     if backend not in ("auto", "cutlass", "cublas"):
         raise ValueError(f"Unknown SP AG backend: {backend}")
     world, rank = _check_inputs(x, weight, group)
@@ -201,6 +196,8 @@ def all_gather_matmul(
         return x.new_empty((0, n))
     if backend == "auto":
         backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
+    if backend == "cutlass":
+        _require_blackwell(x)
     mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
     local = _pad_shards(x.contiguous(), 1, mma_m)
     padded = local.shape[0]
@@ -210,6 +207,15 @@ def all_gather_matmul(
         out = x.new_empty((rows * world, n))
         _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
         return out
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.communication.cutlass_all_gather_gemm import (
+        PersistentDenseGemmKernel,
+        ReleaseFlagSet,
+    )
 
     out = x.new_empty((padded * world, n))
     a, b, c = _tensor(gathered), _tensor(weight), _tensor(out)
@@ -283,6 +289,7 @@ def matmul_reduce_scatter(
     )
 
     world, rank = _check_inputs(x, weight, group)
+    _require_blackwell(x)
     if x.shape[0] % world:
         raise ValueError("GEMM-RS input rows must be padded to the TP world size")
     rows = x.shape[0] // world

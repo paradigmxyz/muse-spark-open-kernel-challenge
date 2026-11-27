@@ -616,6 +616,14 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Prefill forwards of at most this many tokens stay replicated; 0 means no floor.
+    min_tokens: int = 0
+    # False keeps qkv / o_proj on the plain gather + GEMM and GEMM + reduce-scatter.
+    fused_matmul: bool = True
+    # The exit gathers only each request's last token, when nothing reads the other rows.
+    last_token_exit: bool = False
+    # The text embedding reaches each rank as its row block, by reduce-scatter.
+    row_shard_embedding: bool = False
 
 
 class Flags(_FlagGroupBase):

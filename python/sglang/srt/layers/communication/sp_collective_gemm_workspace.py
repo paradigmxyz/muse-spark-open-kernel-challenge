@@ -27,7 +27,6 @@ class SPCollectiveGemmWorkspace:
         row_align=_TILE_M,
         flag_tile_mn=(_TILE_M, _TILE_N),
     ):
-        import cutlass.torch as cutlass_torch
         import torch.distributed._symmetric_memory as symm_mem
 
         # Power of two >= row_align, so capacity stays a whole number of M tiles.
@@ -45,6 +44,8 @@ class SPCollectiveGemmWorkspace:
             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
             self.copy_stream = torch.cuda.Stream(device=device)
         else:
+            import cutlass.torch as cutlass_torch
+
             if not self.handle.multicast_ptr:
                 raise RuntimeError(
                     "CUTLASS GEMM-RS requires NVSwitch multicast mapping"
