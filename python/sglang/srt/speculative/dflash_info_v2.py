@@ -1,6 +1,7 @@
 """DFLASH spec-v2 overlap scheduling data structures."""
 
 import contextlib
+import struct
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -153,30 +154,18 @@ class DFlashDraftInputV2(SpecInput):
             page_size=page_size,
         )
 
-        max_top_k = 1
-        uniform_top_k_value = None
-        uniform_top_k = True
-        nxt_kv_lens_sum = 0
-        committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
-            committed_len = int(req.kv.kv_committed_len)
-            committed_seq_lens_sum += committed_len
-            top_k = int(req.sampling_params.top_k)
+        committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
+        top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+        struct.pack_into(f"={bs}q", batch_seq_lens_cpu_t.numpy(), 0, *committed_lens)
+        struct.pack_into(f"={bs}i", cur_kv_lens_cpu_t.numpy(), 0, *cur_kv_lens)
+        struct.pack_into(f"={bs}i", nxt_kv_lens_cpu_t.numpy(), 0, *nxt_kv_lens)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
-
-            nxt_kv_lens_sum += nxt
-            if top_k > max_top_k:
-                max_top_k = top_k
-            if i == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
-
-        self.max_top_k = max(max_top_k, 1)
-        self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+        committed_seq_lens_sum = sum(committed_lens)
+        nxt_kv_lens_sum = sum(nxt_kv_lens)
+        self.max_top_k = max(1, max(top_ks))
+        self.uniform_top_k_value = (
+            top_ks[0] if all(k == top_ks[0] for k in top_ks) else None
+        )
 
         caller_stream = None
         if plan_stream is not None:
@@ -189,23 +178,24 @@ class DFlashDraftInputV2(SpecInput):
                 # The plan stream must wait for those writes before reading them.
                 plan_stream.wait_stream(caller_stream)
 
-            cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
-            nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+            if num_needed_tokens > 0:
+                cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
+                nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
+                cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
 
-            alloc_for_spec_decode(
-                batch.tree_cache,
-                batch.req_to_token_pool,
-                reqs=batch.reqs,
-                req_pool_indices=batch.req_pool_indices,
-                cur_kv_lens=cur_kv_lens,
-                cur_kv_lens_cpu=cur_kv_lens_cpu_t,
-                nxt_kv_lens=nxt_kv_lens,
-                nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
-                num_needed_tokens=num_needed_tokens,
-                batch=batch,
-            )
+                alloc_for_spec_decode(
+                    batch.tree_cache,
+                    batch.req_to_token_pool,
+                    reqs=batch.reqs,
+                    req_pool_indices=batch.req_pool_indices,
+                    cur_kv_lens=cur_kv_lens,
+                    cur_kv_lens_cpu=cur_kv_lens_cpu_t,
+                    nxt_kv_lens=nxt_kv_lens,
+                    nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
+                    num_needed_tokens=num_needed_tokens,
+                    batch=batch,
+                )
         if caller_stream is not None:
             # Enqueue the dependency on the caller's stream, not inside the
             # plan-stream context, so forward work cannot observe partially

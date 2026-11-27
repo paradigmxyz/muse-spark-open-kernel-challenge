@@ -125,6 +125,22 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        layer._muse_w4a16_state = None
+        from sglang.srt.layers.muse_spark.muse_w4a16_adapter import prepare
+
+        from sglang.srt.runtime_context import get_disagg, get_exec
+
+        # The compact kernels share mutable scratch across layers.
+        if not (
+            get_disagg().enable_pdmux
+            or get_exec().overlap.enable_two_batch_overlap
+        ):
+            layer._muse_w4a16_state = prepare(layer)
+        if layer._muse_w4a16_state is not None:
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                delattr(layer, native)
+            return None
+
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

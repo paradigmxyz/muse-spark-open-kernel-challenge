@@ -2444,8 +2444,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     custom_mask=None,
                     capture_hidden_mode=CaptureHiddenMode.FULL,
                 )
-                idle_verify_forward_batch, _ = idle_verify_input.prepare_for_verify(
-                    batch, self._target_worker, defer_metadata_init=True
+                idle_verify_forward_batch = (
+                    idle_verify_input.build_verify_forward_batch(
+                        batch, self._target_worker
+                    )
                 )
                 # Force eager: the active ranks run eager verify when any DP
                 # rank is idle (see the idle-guard below); a graph-replaying
@@ -2807,9 +2809,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
+        # Draft consumers may retain the masked input through target verification.
         draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        torch.cat((block_ids[:, :1], draft_next), dim=1, out=draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2847,10 +2849,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch,
-            self.target_worker,
-            defer_metadata_init=get_parallel().attn_dp_enabled,
+        verify_forward_batch = verify_input.build_verify_forward_batch(
+            batch, self.target_worker
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
@@ -2876,9 +2876,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
-            skip_attn_backend_init=(
-                None if _is_npu or get_parallel().attn_dp_enabled else True
-            ),
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph

@@ -63,19 +63,12 @@ class DFlashVerifyInput(SpecInput):
             self.num_tokens_per_req = int(self.draft_token_num)
         self.num_tokens_for_logprob_per_req = int(self.draft_token_num)
 
-    def prepare_for_verify(
+    def build_verify_forward_batch(
         self,
         batch: ScheduleBatch,
         target_worker: TpModelWorker,
-        *,
-        defer_metadata_init: bool = False,
-    ) -> tuple[ForwardBatch, bool]:
-        """Prepare a DFLASH verify forward batch for overlap scheduling.
-
-        The caller computes and stores `batch.out_cache_loc` before this
-        method is called. Deferred callers leave attention/graph planning to
-        ModelRunner, after DP/EP padding has finalized the runtime shapes.
-        """
+    ) -> ForwardBatch:
+        """Build a verify batch after the caller has set `batch.out_cache_loc`."""
         from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify
 
         batch.input_ids = self.draft_token
@@ -102,7 +95,7 @@ class DFlashVerifyInput(SpecInput):
             # before init_new snapshots them into the verify ForwardBatch.
             # Same hook eagle/ngram/dspark run before TARGET_VERIFY.
             prepare_mamba_track_for_verify(batch)
-        verify_forward_batch = ForwardBatch.init_new(
+        return ForwardBatch.init_new(
             batch,
             target_worker.model_runner,
             capture_hidden_mode=self.capture_hidden_mode,
@@ -111,6 +104,15 @@ class DFlashVerifyInput(SpecInput):
             write_cols=self.kv_loc_cols,
         )
 
+    def prepare_for_verify(
+        self,
+        batch: ScheduleBatch,
+        target_worker: TpModelWorker,
+        *,
+        defer_metadata_init: bool = False,
+    ) -> tuple[ForwardBatch, bool]:
+        """Build the batch with optional caller-side replay or eager planning."""
+        verify_forward_batch = self.build_verify_forward_batch(batch, target_worker)
         can_run_cuda_graph = bool(
             target_worker.model_runner.decode_cuda_graph_runner
             and target_worker.model_runner.decode_cuda_graph_runner.can_run_graph(

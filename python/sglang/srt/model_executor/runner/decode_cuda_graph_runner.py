@@ -1385,6 +1385,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, stream_idx=stream_idx, num_tokens=num_tokens
         )
+        # The runner records the hook on the backend it owns directly.
+        forward_batch._in_graph_metadata_owner = attn_backend
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1794,6 +1796,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             capture_forward_mode=self.capture_forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
         )
+        fb_view._in_graph_metadata_owner = attn_backend
         if (
             self.model_runner.lora_manager is not None
             and self.model_runner.lora_manager.attn_dp_enabled
