@@ -748,12 +748,13 @@ void marlin_mm(
     host::RuntimeCheck(prob_n % thread_n == 0, "prob_n = ", prob_n, " is not divisible by thread_n = ", thread_n);
     host::RuntimeCheck(prob_k % thread_k == 0, "prob_k = ", prob_k, " is not divisible by thread_k = ", thread_k);
   } else {
-    // Auto config
+    // Keep reduction stripe boundaries identical to the generic EP launch.
+    // The sorted specialization's register count can change the auto config.
     exec_cfg = determine_exec_config<
         scalar_t,
         kIsEP,
         kHasBias,
-        kExpertIdsAreSorted,
+        kExpertIdsAreSorted && !kIsEP,
         kZeroInactiveOutput,
         kHasInactivePrefixCount>(
         q_type,
@@ -922,7 +923,6 @@ void moe_wna16_marlin_gemm(
     bool is_zp_float) {
   using namespace host;
 
-  static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");

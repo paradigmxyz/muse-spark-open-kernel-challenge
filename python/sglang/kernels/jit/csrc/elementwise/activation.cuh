@@ -62,40 +62,12 @@ struct ActivationParams {
   uint32_t num_valid_tokens;
 };
 
-template <
-    typename T,
-    ActivationKind kAct,
-    bool kUsePDL,
-    bool kFilterExpert,
-    bool kRoundActivation = false,
-    bool kReuseInput = false,
-    bool kClamp = false,
-    bool kFilterSorted = false>
-__global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams params) {
+template <typename T, ActivationKind kAct, bool kRoundActivation, bool kReuseInput, bool kClamp>
+SGL_DEVICE void act_and_mul_vec(
+    const ActivationParams& params, uint32_t input_offset, uint32_t output_offset, uint32_t num_vecs) {
   using namespace device;
   constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
   using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;
-  const auto num_vecs = params.hidden_dim / kVecSize;  // per token
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto token_id = tid / num_vecs;
-
-  if (token_id >= params.num_tokens) return;
-  // Like expert_ids, these are moe_align_block_size outputs the up GEMM already
-  // waited on (gdc_wait) before triggering this launch, so they may be read before
-  // PDLWaitPrimary. The host checks that both arrays cover every row, so the three
-  // loads are issued together instead of one after another.
-  if constexpr (kFilterSorted) {
-    const auto num_post = static_cast<uint32_t>(*params.num_tokens_post_padded);
-    const auto sorted_id = static_cast<uint32_t>(params.sorted_token_ids[token_id]);
-    const auto expert_id = params.expert_ids[token_id / params.expert_step];
-    if (token_id >= num_post || sorted_id >= params.num_valid_tokens || expert_id == -1) return;
-  } else if constexpr (kFilterExpert) {
-    if (params.expert_ids[token_id / params.expert_step] == -1) return;
-  }
-  const auto offset = tid % num_vecs;
-  const auto input_offset = token_id * (num_vecs * 2) + offset;
-  const auto output_offset = kReuseInput ? input_offset : tid;
-  PDLWaitPrimary<kUsePDL>();
   const auto gate = device::load_as<vec_t>(params.input, input_offset);
   const auto up = device::load_as<vec_t>(params.input, input_offset + num_vecs);
   const float limit = device::cast<fp32_t>(device::cast<T>(params.clamp_limit));
@@ -120,6 +92,70 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
     device::store_as<vec_t>(const_cast<void*>(params.input), out, output_offset);
   } else {
     device::store_as<vec_t>(params.out, out, output_offset);
+  }
+}
+
+template <
+    typename T,
+    ActivationKind kAct,
+    bool kUsePDL,
+    bool kFilterExpert,
+    bool kRoundActivation = false,
+    bool kReuseInput = false,
+    bool kClamp = false,
+    bool kFilterSorted = false>
+__global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams params) {
+  using namespace device;
+  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
+  const auto num_vecs = params.hidden_dim / kVecSize;
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto token_id = tid / num_vecs;
+
+  if (token_id >= params.num_tokens) return;
+  // Like expert_ids, these are moe_align_block_size outputs the up GEMM already
+  // waited on (gdc_wait) before triggering this launch, so they may be read before
+  // PDLWaitPrimary. The host checks that both arrays cover every row, so the three
+  // loads are issued together instead of one after another.
+  if constexpr (kFilterSorted) {
+    const auto num_post = static_cast<uint32_t>(*params.num_tokens_post_padded);
+    const auto sorted_id = static_cast<uint32_t>(params.sorted_token_ids[token_id]);
+    const auto expert_id = params.expert_ids[token_id / params.expert_step];
+    if (token_id >= num_post || sorted_id >= params.num_valid_tokens || expert_id == -1) return;
+  } else if constexpr (kFilterExpert) {
+    if (params.expert_ids[token_id / params.expert_step] == -1) return;
+  }
+  const auto offset = tid % num_vecs;
+  const auto input_offset = token_id * (num_vecs * 2) + offset;
+  const auto output_offset = kReuseInput ? input_offset : tid;
+  PDLWaitPrimary<kUsePDL>();
+  act_and_mul_vec<T, kAct, kRoundActivation, kReuseInput, kClamp>(params, input_offset, output_offset, num_vecs);
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <typename T, bool kUsePDL>
+__global__ void act_and_mul_indexed_silu(const __grid_constant__ ActivationParams params) {
+  using namespace device;
+  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
+  const auto num_vecs = params.hidden_dim / kVecSize;
+  PDLWaitPrimary<kUsePDL>();
+  const auto count = static_cast<uint32_t>(*params.num_tokens_post_padded);
+  // Marlin's aligner places all negative expert blocks first. Read only the
+  // published block range, since the trailing capacity can be uninitialized.
+  uint32_t first = 0, last = count / params.expert_step;
+  while (first < last) {
+    const auto mid = first + (last - first) / 2;
+    if (params.expert_ids[mid] < 0) first = mid + 1;
+    else last = mid;
+  }
+  const auto live_start = first * params.expert_step;
+  for (uint32_t row = live_start + blockIdx.x; row < count; row += gridDim.x) {
+    const auto route = static_cast<uint32_t>(params.sorted_token_ids[row]);
+    if (route >= params.num_tokens) continue;
+    const auto out_base = route * num_vecs;
+    for (uint32_t offset = threadIdx.x; offset < num_vecs; offset += blockDim.x) {
+      act_and_mul_vec<T, ActivationKind::kSiLU, false, false, false>(
+          params, out_base * 2 + offset, out_base + offset, num_vecs);
+    }
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -182,7 +218,7 @@ struct ActivationKernel {
     return nullptr;
   }
 
-  template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false>
+  template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false, bool kIndexedRoutes = false>
   static void launch(
       const tvm::ffi::TensorView& input,
       const tvm::ffi::TensorView& out,
@@ -192,7 +228,8 @@ struct ActivationKernel {
       float clamp_limit = 0.0f,
       const int32_t* sorted_token_ids = nullptr,
       const int32_t* num_tokens_post_padded = nullptr,
-      uint32_t num_valid_tokens = 0) {
+      uint32_t num_valid_tokens = 0,
+      uint32_t max_route_ctas = 0) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
@@ -236,7 +273,10 @@ struct ActivationKernel {
         .num_tokens_post_padded = num_tokens_post_padded,
         .num_valid_tokens = num_valid_tokens,
     };
-    if constexpr (kClamp) {
+    if constexpr (kIndexedRoutes) {
+      const auto blocks = num_tokens < max_route_ctas ? num_tokens : max_route_ctas;
+      LaunchKernel(blocks, kBlockSize, device).enable_pdl(kUsePDL)(act_and_mul_indexed_silu<T, kUsePDL>, params);
+    } else if constexpr (kClamp) {
       RuntimeCheck(type == "silu" && expert_ids == nullptr, "clamping requires unfiltered SiLU");
       const auto kernel =
           act_and_mul_kernel<T, ActivationKind::kSiLU, kUsePDL, false, kRoundActivation, kReuseInput, true>;
@@ -288,6 +328,37 @@ struct ActivationKernel {
     RuntimeCheck(is_type<int32_t>(expert_ids.dtype()), "expert_ids must have dtype int32");
     RuntimeCheck(expert_step >= 1, "expert_step must be positive");
     launch(input, out, type, static_cast<const int32_t*>(expert_ids.data_ptr()), static_cast<uint32_t>(expert_step));
+  }
+
+  static void run_activation_indexed_silu(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView expert_ids,
+      int64_t expert_step,
+      const tvm::ffi::TensorView sorted_token_ids,
+      const tvm::ffi::TensorView num_tokens_post_padded,
+      int64_t max_route_ctas) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({expert_ids.numel()}).with_dtype<int32_t>().with_device(device).verify(expert_ids);
+    TensorMatcher({sorted_token_ids.numel()}).with_dtype<int32_t>().with_device(device).verify(sorted_token_ids);
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_tokens_post_padded);
+    device.verify(input.device());
+    RuntimeCheck(expert_step >= 1 && expert_step <= std::numeric_limits<uint32_t>::max(), "invalid expert tile");
+    RuntimeCheck(expert_ids.numel() >= sorted_token_ids.numel() / expert_step, "incomplete expert block table");
+    RuntimeCheck(max_route_ctas > 0 && max_route_ctas <= std::numeric_limits<uint32_t>::max(), "invalid route grid");
+    launch<false, false, false, true>(
+        input,
+        out,
+        "silu",
+        static_cast<const int32_t*>(expert_ids.data_ptr()),
+        static_cast<uint32_t>(expert_step),
+        0.0f,
+        static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+        static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+        0,
+        static_cast<uint32_t>(max_route_ctas));
   }
 
   /// \brief Gated activation over the sorted, block-padded MoE layout.

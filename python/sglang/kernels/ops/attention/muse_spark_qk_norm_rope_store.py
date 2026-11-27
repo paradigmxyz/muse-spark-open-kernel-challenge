@@ -20,9 +20,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
+from sglang.kernels.ops.kvcache.fp8_store import _bf16_to_fp8_bits, _supports_native_fp8
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+
+from sglang.srt.platforms import current_platform
+from sglang.srt.utils.common import torch_release
 
 FP8_E4M3_MAX = 448.0
 
@@ -51,6 +55,8 @@ def _qk_rms_norm_fwd_kernel(
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    FA3_FP8_QUERY: tl.constexpr = False,
+    NATIVE_FP8: tl.constexpr = False,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
@@ -122,7 +128,13 @@ def _qk_rms_norm_fwd_kernel(
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    if FA3_FP8_QUERY:
+        # Preserve the BF16 write boundary before the existing FA3 FP8 cast.
+        q_bits = x.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        q_out = _bf16_to_fp8_bits(q_bits, True, NATIVE_FP8)
+    else:
+        q_out = x
+    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], q_out, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
@@ -315,6 +327,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        pack_fa3_query: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -324,7 +338,7 @@ class FusedQKNorm(BaseFusedOp):
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
+            dtype=torch.float8_e4m3fn if fp8_kv or pack_fa3_query else qkv.dtype,
             device=qkv.device,
         )
         k_out = torch.empty(
@@ -344,7 +358,7 @@ class FusedQKNorm(BaseFusedOp):
             cache_loc = cache_loc.contiguous()
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
-            q_out,
+            q_out.view(torch.uint8) if pack_fa3_query else q_out,
             k_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
@@ -363,10 +377,36 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FA3_FP8_QUERY=pack_fa3_query,
+            NATIVE_FP8=pack_fa3_query,
             num_warps=num_warps,
             **pdl,
         )
         return q_out, k_out
+
+    def try_pack_fa3_query(
+        self, qkv: torch.Tensor, positions, cos_sin_cache
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            torch_release < (2, 14)
+            or self.is_torch_compile
+            or not qkv.is_cuda
+            or torch.version.hip is not None
+            or qkv.dtype != torch.bfloat16
+            or not _supports_native_fp8(qkv.device)
+            or current_platform.is_out_of_tree()
+            or get_fused_op_backend() not in (None, KernelBackend.TRITON)
+            or not self.backend_eligible(KernelBackend.TRITON, qkv, positions, cos_sin_cache)
+        ):
+            return None
+        tokens = qkv.shape[0]
+        if positions is not None and (
+            positions.shape != (tokens,)
+            or not positions.is_contiguous()
+            or not cos_sin_cache.is_contiguous()
+        ):
+            return None
+        return self._forward_triton(qkv, positions, cos_sin_cache, pack_fa3_query=True)
 
     def _helion_eligible(
         self,
