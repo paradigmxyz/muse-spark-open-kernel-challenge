@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
+    reserve_segment_cache,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -391,6 +392,8 @@ class OpenAIServingChat(OpenAIServingBase):
     ):
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
+        running = getattr(tokenizer_manager.server_args, "max_running_requests", None)
+        reserve_segment_cache((running or 0) * (tokenizer_manager.context_len or 0))
         self.tool_call_parser = self.tokenizer_manager.config_value("tool_call_parser")
         self.reasoning_parser = self.tokenizer_manager.config_value("reasoning_parser")
         self.default_chat_template_kwargs = (

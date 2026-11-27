@@ -779,6 +779,28 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def all_reduce_staging(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """The buffer in which ``all_reduce`` would stage a tensor of this shape, for the
+        producer to write into, or None. ``all_reduce`` of it copies nothing and returns
+        it with the result, valid until the buffer is handed out again."""
+        if (
+            self.world_size == 1
+            or self.ca_comm is None
+            or self.ca_comm.disabled
+            or (self.hpu_communicator is not None and not self.hpu_communicator.disabled)
+            or (self.xpu_communicator is not None and not self.xpu_communicator.disabled)
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        view = self.ca_comm.staging_view(shape, dtype)
+        if (
+            view is None
+            or self._can_use_flashinfer_allreduce(view)
+            or self._resolve_outplace_all_reduce_method(input_=view) != "ca"
+        ):
+            return None
+        return view
+
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)

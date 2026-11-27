@@ -73,18 +73,26 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  const float* __restrict__ gating_output_second;  // nullptr => none; else the fp32 sum of the two is routed
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  // Expert-parallel local ids next to the global ones: route_local_ids[t][k] =
+  // route_expert_map[slot], slot = route_placement[id * stride] or id itself.
+  int32_t* __restrict__ route_local_ids;            // nullptr => not requested
+  const int32_t* __restrict__ route_expert_map;     // [physical experts], -1 = other rank
+  const int64_t* __restrict__ route_placement;      // nullptr => identity
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
   int64_t stride_wm;
   int64_t stride_im;
   int64_t stride_pm;
+  int64_t stride_lm;
+  int64_t stride_place;
   float router_output_multiplier;
   float route_scale;
   float division_eps;
@@ -118,6 +126,9 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       if (params.packed_topk_ids != nullptr) {
         params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
       }
+      if (params.route_local_ids != nullptr) {
+        params.route_local_ids[token * params.stride_lm + lane] = -1;
+      }
     }
     return;
   }
@@ -125,6 +136,8 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   PDLWaitPrimary<kUsePDL>();
 
   const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+  const float* __restrict__ second = params.gating_output_second;
+  if (second != nullptr) second += static_cast<int64_t>(token) * params.stride_gm;
   float score[kEPL];
   int expert[kEPL];
 
@@ -132,7 +145,17 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      // A router that computes its logits as two fp32 terms: the add that followed it, element for element.
+      if (second != nullptr) {
+        const float4 h = *reinterpret_cast<const float4*>(second + base);
+        g.x += h.x;
+        g.y += h.y;
+        g.z += h.z;
+        g.w += h.w;
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -221,8 +244,11 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 #pragma unroll
   for (int k = 0; k < kTopK; ++k) {
-    const float round_max = warp::reduce_max(key[0]);
-    const bool is_head = key[0] == round_max;
+    // The warp's largest key through its order-preserving integer image: one redux instruction, where the
+    // float form is a shuffle tree before SM100. -0.0 is folded into +0.0, so equal keys stay equal.
+    const uint32_t bits = __float_as_uint(key[0] + 0.0f);
+    const uint32_t ordered = (bits >> 31) ? ~bits : (bits | 0x80000000u);
+    const bool is_head = ordered == warp::reduce_max(ordered);
 
     // Lowest expert id among the tied heads: within one kGroupExperts-wide
     // group the id is monotone in the lane, so the lowest set bit of the lowest
@@ -269,6 +295,11 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     if (params.packed_topk_ids != nullptr) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
+    if (params.route_local_ids != nullptr) {
+      int64_t slot = out_id;
+      if (params.route_placement != nullptr) slot = params.route_placement[out_id * params.stride_place];
+      params.route_local_ids[token * params.stride_lm + lane] = slot >= 0 ? params.route_expert_map[slot] : -1;
+    }
   }
 }
 
@@ -283,6 +314,10 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+    tvm::ffi::Optional<tvm::ffi::TensorView> route_local_ids,    // [T, K] int32 (out)
+    tvm::ffi::Optional<tvm::ffi::TensorView> route_expert_map,   // [physical experts] int32
+    tvm::ffi::Optional<tvm::ffi::TensorView> route_placement,    // [E, width] int64, first column
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_output_second,  // [T, E] fp32, added to gating_output
     double router_output_multiplier,
     double route_scale,
     double division_eps) {
@@ -295,7 +330,7 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, E}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -314,18 +349,24 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_output_second = nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
       .packed_topk_ids = nullptr,
       .local_expert_mapping = nullptr,
       .num_valid_tokens = nullptr,
+      .route_local_ids = nullptr,
+      .route_expert_map = nullptr,
+      .route_placement = nullptr,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
       .stride_pm = 0,
+      .stride_lm = 0,
+      .stride_place = 0,
       .router_output_multiplier = static_cast<float>(router_output_multiplier),
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
@@ -347,6 +388,35 @@ void fused_muse_spark_routing(
     TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+  }
+
+  if (route_local_ids.has_value()) {
+    const auto& local = route_local_ids.value();
+    RuntimeCheck(route_expert_map.has_value(), "route_local_ids needs route_expert_map");
+    SymbolicSize P{"num_physical_experts"};
+    TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(local);
+    TensorMatcher({P}).with_dtype<int32_t>().with_device(device_).verify(route_expert_map.value());
+    RuntimeCheck(local.stride(1) == 1, "route_local_ids must be row-contiguous");
+    RuntimeCheck(route_expert_map.value().stride(0) == 1, "route_expert_map must be contiguous");
+    params.route_local_ids = static_cast<int32_t*>(local.data_ptr());
+    params.route_expert_map = static_cast<const int32_t*>(route_expert_map.value().data_ptr());
+    params.stride_lm = local.stride(0);
+    if (route_placement.has_value()) {
+      const auto& placement = route_placement.value();
+      TensorMatcher({E, -1}).with_dtype<int64_t>().with_device(device_).verify(placement);
+      params.route_placement = static_cast<const int64_t*>(placement.data_ptr());
+      params.stride_place = placement.stride(0);
+    } else {
+      RuntimeCheck(P.unwrap() == num_experts, "route_expert_map must cover every expert");
+    }
+  }
+
+  if (gating_output_second.has_value()) {
+    const auto& second = gating_output_second.value();
+    TensorMatcher({T, E}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device_).verify(second);
+    RuntimeCheck(second.stride(1) == 1 && second.stride(0) == gating_output.stride(0),
+                 "gating_output_second must have the strides of gating_output");
+    params.gating_output_second = static_cast<const float*>(second.data_ptr());
   }
 
   if (num_tokens == 0) return;

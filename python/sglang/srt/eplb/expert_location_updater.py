@@ -135,6 +135,261 @@ def _update_expert_weights_with_canary(
     return missing_logical_experts_by_layers
 
 
+def collective_exchange_communicator(
+    *, nnodes: int, num_physical_experts: int, num_logical_experts: int
+):
+    """The shared PyNccl communicator experts can change rank through, or None.
+
+    Without replicas its all-gather moves the weights byte for byte and spares
+    the P2P transports of the path below and their GPU memory; that path stays
+    the fallback, also of the symmetric-memory staging.
+    """
+    if nnodes != 1 or num_physical_experts != num_logical_experts:
+        return None
+    if ElasticEPStateManager.instance() is not None:
+        return None
+    from sglang.srt.distributed.parallel_state import get_moe_ep_group, get_tp_group
+
+    world_size = torch.distributed.get_world_size()
+    for get_group in (get_moe_ep_group, get_tp_group):
+        try:
+            group = get_group()
+        except Exception:
+            continue
+        comm = getattr(group, "pynccl_comm", None)
+        if comm is not None and group.world_size == world_size:
+            return comm
+    return None
+
+
+def _update_expert_weights_collective(
+    comm,
+    routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
+    old_expert_location_metadata: ExpertLocationMetadata,
+    new_expert_location_metadata: ExpertLocationMetadata,
+    update_layer_ids: List[int],
+    rank: int,
+):
+    """Move experts between ranks with all-gathers, one expert per rank a round.
+
+    In round r each rank sends the r-th expert it gives away (any expert if none
+    is left) and writes what it received only after the layer's rounds, so
+    nothing is overwritten before it is sent.
+    """
+    world_size = torch.distributed.get_world_size()
+    num_local = old_expert_location_metadata.num_local_physical_experts
+    sample = routed_experts_weights_of_layer[update_layer_ids[0]]
+    temp_buffers = create_temp_buffers(sample)
+    # One expert of every rank per round, all its tensors packed as bytes
+    # (they differ in dtype), so a round is a single all-gather.
+    offsets = [0]
+    for tensor in sample:
+        offsets.append(offsets[-1] + tensor[0].numel() * tensor.element_size())
+    device = sample[0].device
+    packed = torch.empty(offsets[-1], dtype=torch.uint8, device=device)
+    gathered = torch.empty((world_size, offsets[-1]), dtype=torch.uint8, device=device)
+
+    def as_bytes(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.contiguous().view(-1).view(torch.uint8)
+
+    with comm.change_state(enable=True):
+        for layer_id in update_layer_ids:
+            weights = routed_experts_weights_of_layer[layer_id]
+            old = old_expert_location_metadata.physical_to_logical_map_cpu[
+                layer_id
+            ].tolist()
+            new = new_expert_location_metadata.physical_to_logical_map_cpu[
+                layer_id
+            ].tolist()
+            location_of = {logical: location for location, logical in enumerate(old)}
+            # outgoing[r]: (source location, destination location), by destination
+            outgoing: List[List[Tuple[int, int]]] = [[] for _ in range(world_size)]
+            for dst, logical in enumerate(new):
+                if old[dst] != logical:
+                    src = location_of[logical]
+                    outgoing[src // num_local].append((src, dst))
+            received: List[int] = []
+            for round_id in range(max(len(moves) for moves in outgoing)):
+                mine = outgoing[rank]
+                src_local = mine[round_id][0] % num_local if round_id < len(mine) else 0
+                for i, tensor in enumerate(weights):
+                    packed[offsets[i] : offsets[i + 1]].copy_(
+                        as_bytes(tensor[src_local])
+                    )
+                comm.all_gather(gathered, packed)
+                for src_rank, moves in enumerate(outgoing):
+                    if round_id >= len(moves):
+                        continue
+                    dst = moves[round_id][1]
+                    if dst // num_local != rank:
+                        continue
+                    for i in range(len(weights)):
+                        as_bytes(temp_buffers[i][dst % num_local]).copy_(
+                            gathered[src_rank, offsets[i] : offsets[i + 1]]
+                        )
+                    received.append(dst % num_local)
+            for dst_local in received:
+                for i, tensor in enumerate(weights):
+                    tensor[dst_local].copy_(temp_buffers[i][dst_local])
+
+
+class _SymmetricStaging:
+    """One symmetric-memory buffer per rank that every rank of the node can read.
+
+    A rank copies the experts it gives away into its buffer; the receivers read
+    them there. Kept for later rebalances.
+    """
+
+    _instance: Optional["_SymmetricStaging"] = None
+    _unavailable = False
+
+    def __init__(self, group, nbytes: int, device: torch.device):
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            _allocate_symmetric_memory,
+        )
+
+        self.cpu_group = group.cpu_group
+        self.nbytes = nbytes
+        self.local, handle = _allocate_symmetric_memory(nbytes, device, group.cpu_group)
+        self.peers = [
+            handle.get_buffer(peer, [nbytes], torch.uint8)
+            for peer in range(group.world_size)
+        ]
+
+    def barrier(self) -> None:
+        torch.get_device_module().synchronize()
+        torch.distributed.barrier(group=self.cpu_group)
+
+    @classmethod
+    def get(cls, nbytes: int, device: torch.device, nnodes: int):
+        """The staging buffers, or None where symmetric memory is not usable."""
+        if cls._unavailable or nnodes != 1 or device.type != "cuda":
+            return None
+        if ElasticEPStateManager.instance() is not None:
+            return None
+        if cls._instance is not None and cls._instance.nbytes >= nbytes:
+            return cls._instance
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        try:
+            group = get_tp_group()
+            if group.world_size != torch.distributed.get_world_size():
+                raise RuntimeError("the TP group does not span the world")
+            # Every rank reaches this point in the same rebalance, so the
+            # rendezvous of the allocation pairs up.
+            cls._instance = cls(group, nbytes, device)
+            logger.info(
+                "Expert exchange through symmetric memory: %.0f MB per rank",
+                nbytes / 2**20,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Symmetric memory for the expert exchange failed: {e}")
+            cls._unavailable = True
+            return None
+        return cls._instance
+
+
+def _expert_byte_offsets(weights: List[torch.Tensor]) -> List[int]:
+    offsets = [0]
+    for tensor in weights:
+        assert tensor.is_contiguous()
+        offsets.append(offsets[-1] + tensor[0].numel() * tensor.element_size())
+    return offsets
+
+
+def _as_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(-1).view(torch.uint8)
+
+
+def _staged_slots(
+    old: List[int], new: List[int], num_local: int, world_size: int
+) -> Tuple[Dict[int, int], List[List[int]]]:
+    """Where every logical expert is now, and per rank the slots it stages.
+
+    ``old`` / ``new`` are a layer's physical-to-logical tables. A rank stages
+    the experts that sit in another slot afterwards, in ascending slot order.
+    """
+    location_of = {logical: location for location, logical in enumerate(old)}
+    staged: List[List[int]] = [[] for _ in range(world_size)]
+    for dst, logical in enumerate(new):
+        if old[dst] != logical:
+            src = location_of[logical]
+            staged[src // num_local].append(src)
+    for slots in staged:
+        slots.sort()
+    return location_of, staged
+
+
+def _pack_staged(
+    buffer: torch.Tensor,
+    weights: List[torch.Tensor],
+    slots: List[int],
+    offsets: List[int],
+    num_local: int,
+) -> None:
+    for position, src in enumerate(slots):
+        base = position * offsets[-1]
+        for i, tensor in enumerate(weights):
+            buffer[base + offsets[i] : base + offsets[i + 1]].copy_(
+                _as_bytes(tensor[src % num_local])
+            )
+
+
+def _unpack_staged(
+    buffers: List[torch.Tensor],
+    weights: List[torch.Tensor],
+    old: List[int],
+    new: List[int],
+    location_of: Dict[int, int],
+    staged: List[List[int]],
+    offsets: List[int],
+    num_local: int,
+    rank: int,
+) -> None:
+    for dst in range(rank * num_local, (rank + 1) * num_local):
+        if old[dst] == new[dst]:
+            continue
+        src = location_of[new[dst]]
+        src_rank = src // num_local
+        base = staged[src_rank].index(src) * offsets[-1]
+        for i, tensor in enumerate(weights):
+            _as_bytes(tensor[dst % num_local]).copy_(
+                buffers[src_rank][base + offsets[i] : base + offsets[i + 1]]
+            )
+
+
+def _update_expert_weights_symmetric(
+    staging: _SymmetricStaging,
+    routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
+    old_expert_location_metadata: ExpertLocationMetadata,
+    new_expert_location_metadata: ExpertLocationMetadata,
+    update_layer_ids: List[int],
+    rank: int,
+):
+    """Move experts between slots through the symmetric staging buffers.
+
+    Per layer: each rank packs the experts that leave their slot; after a
+    barrier each rank overwrites its changed slots from the other ranks'
+    buffers; a second barrier keeps them intact until every rank has read them.
+    """
+    world_size = torch.distributed.get_world_size()
+    num_local = old_expert_location_metadata.num_local_physical_experts
+    offsets = _expert_byte_offsets(routed_experts_weights_of_layer[update_layer_ids[0]])
+    for layer_id in update_layer_ids:
+        weights = routed_experts_weights_of_layer[layer_id]
+        old = old_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist()
+        new = new_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist()
+        location_of, staged = _staged_slots(old, new, num_local, world_size)
+        if not any(staged):
+            continue
+        _pack_staged(staging.local, weights, staged[rank], offsets, num_local)
+        staging.barrier()
+        _unpack_staged(
+            staging.peers, weights, old, new, location_of, staged, offsets, num_local, rank
+        )
+        staging.barrier()
+
+
 def _update_expert_weights_raw(
     routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
     old_expert_location_metadata: ExpertLocationMetadata,
@@ -143,6 +398,43 @@ def _update_expert_weights_raw(
     nnodes: int,
     rank: int,
 ):
+    if (
+        old_expert_location_metadata.num_physical_experts
+        == old_expert_location_metadata.num_logical_experts
+    ):
+        sample = routed_experts_weights_of_layer[update_layer_ids[0]]
+        staging = _SymmetricStaging.get(
+            _expert_byte_offsets(sample)[-1]
+            * old_expert_location_metadata.num_local_physical_experts,
+            sample[0].device,
+            nnodes,
+        )
+        if staging is not None:
+            _update_expert_weights_symmetric(
+                staging,
+                routed_experts_weights_of_layer,
+                old_expert_location_metadata,
+                new_expert_location_metadata,
+                update_layer_ids,
+                rank,
+            )
+            return {}
+    comm = collective_exchange_communicator(
+        nnodes=nnodes,
+        num_physical_experts=old_expert_location_metadata.num_physical_experts,
+        num_logical_experts=old_expert_location_metadata.num_logical_experts,
+    )
+    if comm is not None:
+        _update_expert_weights_collective(
+            comm,
+            routed_experts_weights_of_layer,
+            old_expert_location_metadata,
+            new_expert_location_metadata,
+            update_layer_ids,
+            rank,
+        )
+        return {}
+
     log_metrics = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS")
 
     temp_buffers = create_temp_buffers(

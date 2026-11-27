@@ -185,7 +185,14 @@ def init_parallel_runtime(
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
     ):
-        _prewarm_eplb_p2p()
+        # Without expert replicas the weights change rank through the TP/EP
+        # communicator's all-gather (expert_location_updater), which needs no
+        # point-to-point transports and none of their memory.
+        if (
+            get_exec().moe.ep_num_redundant_experts > 0
+            or get_tp_group().pynccl_comm is None
+        ):
+            _prewarm_eplb_p2p()
 
     logger.info(f"Init parallel ends. elapsed={time.perf_counter() - tic:.2f} s")
 

@@ -270,6 +270,147 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+# H200 (SM90) tactics for the same kernel, as (largest M, tactic) per (N, K): the
+# TP8 qkv, o_proj and pooler / unpooler slices, swept with cold weights under graph
+# replay against cuBLAS (two kernels there): 0.44 to 0.87 of its time. Other shapes
+# and larger M keep cuBLAS.
+_BF16_WARP_SPLITK_SM90_TACTICS = {
+    (2304, 8192): (
+        (8, (32, 8, 256, 5, 1)),
+        (16, (16, 16, 256, 4, 1)),
+        (32, (32, 32, 256, 4, 2)),
+    ),
+    (8192, 1024): (
+        (8, (32, 8, 128, 5, 2)),
+        (16, (32, 16, 256, 3, 2)),
+        (32, (32, 32, 128, 5, 2)),
+    ),
+    (512, 8192): ((16, (16, 8, 256, 13, 2)), (32, (16, 16, 256, 9, 2))),
+    (1024, 4096): (
+        (8, (16, 8, 256, 12, 2)),
+        (16, (16, 16, 256, 11, 2)),
+        (32, (16, 16, 256, 7, 2)),
+    ),
+    # The DFlash drafter's TP8 qkv, gate_up and down slices: 0.66 to 0.92 of
+    # cuBLAS in the same sweep (its o_proj is the (8192, 1024) entry above).
+    (1280, 8192): ((8, (16, 8, 256, 8, 2)), (16, (16, 16, 256, 11, 2))),
+    (7168, 8192): (
+        (8, (16, 8, 256, 4, 1)),
+        (16, (32, 16, 128, 4, 1)),
+        (32, (32, 32, 128, 4, 1)),
+    ),
+    (8192, 3584): (
+        (8, (32, 8, 256, 5, 2)),
+        (16, (32, 16, 256, 4, 2)),
+        (32, (32, 32, 128, 5, 2)),
+    ),
+}
+# The same kernel with an FP32 result (the in-tree copy has that output), for the
+# split BF16 router's stacked terms [2 * experts, hidden] at 9 to 32 rows, where
+# cuBLAS takes a split-K GEMM plus a reduction kernel on the router stream.
+_BF16_WARP_SPLITK_SM90_FP32_TACTICS = {
+    (512, 8192): ((16, (16, 8, 256, 13, 2)), (32, (16, 16, 256, 9, 2))),
+}
+# (run_warp_splitk_dense, WarpSplitKTactic) once enabled on SM90.
+_hopper_warp_splitk = None
+
+
+def _hopper_warp_splitk_tactic(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[tuple]:
+    """The SM90 tactic for this decode-sized BF16 GEMM, or None to keep cuBLAS."""
+    if _hopper_warp_splitk is None or weight.dim() != 2:
+        return None
+    m = x.numel() // x.shape[-1]
+    for max_m, tactic in _BF16_WARP_SPLITK_SM90_TACTICS.get(tuple(weight.shape), ()):
+        if 1 <= m <= max_m:
+            break
+    else:
+        return None
+    # The kernel reads packed, 32-byte aligned operands.
+    if not (
+        x.is_cuda
+        and x.device == weight.device
+        and x.shape[-1] == weight.shape[1]
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+    ):
+        return None
+    return tactic
+
+
+def _hopper_warp_splitk_gemm(
+    x: torch.Tensor, weight: torch.Tensor, tactic: tuple
+) -> Optional[torch.Tensor]:
+    run, tactic_type = _hopper_warp_splitk
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    if out.data_ptr() % 32 != 0:
+        return None
+    run(x_2d, weight.T, out, True, tactic_type(*tactic))
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
+def hopper_warp_splitk_fp32(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` in FP32 for a tuned decode-sized BF16 GEMM on SM90, or None."""
+    if _hopper_warp_splitk is None or x.dim() != 2 or weight.dim() != 2:
+        return None
+    m = x.shape[0]
+    for max_m, tactic in _BF16_WARP_SPLITK_SM90_FP32_TACTICS.get(
+        tuple(weight.shape), ()
+    ):
+        if 1 <= m <= max_m:
+            break
+    else:
+        return None
+    if not (
+        x.is_cuda
+        and x.device == weight.device
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+    ):
+        return None
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        run_warp_splitk_dense,
+    )
+
+    out = torch.empty((m, weight.shape[0]), dtype=torch.float32, device=x.device)
+    if out.data_ptr() % 32 != 0:
+        return None
+    run_warp_splitk_dense(x, weight.T, out, True, WarpSplitKTactic(*tactic))
+    return out
+
+
+def precompile_hopper_warp_splitk_tactics() -> bool:
+    """JIT-compile the SM90 tactics so CUDA graph capture never hits a cold kernel."""
+    if _hopper_warp_splitk is None:
+        return False
+    device = torch.cuda.current_device()
+    for (n, k), tactics in _BF16_WARP_SPLITK_SM90_TACTICS.items():
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        for max_m, tactic in tactics:
+            x = torch.zeros(max_m, k, dtype=torch.bfloat16, device=device)
+            _hopper_warp_splitk_gemm(x, weight, tactic)
+    for (n, k), tactics in _BF16_WARP_SPLITK_SM90_FP32_TACTICS.items():
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        for max_m, _ in tactics:
+            x = torch.zeros(max_m, k, dtype=torch.bfloat16, device=device)
+            hopper_warp_splitk_fp32(x, weight)
+    torch.cuda.synchronize()
+    return True
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
@@ -305,6 +446,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _hopper_warp_splitk
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -372,6 +514,26 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    # SM90: cuBLAS stays the default; only the tuned decode shapes move to the
+    # warp split-K kernel, which is batch-size dependent like the CuTe DSL backend.
+    _hopper_warp_splitk = None
+    if (
+        backend.is_auto()
+        and _is_cuda
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        try:
+            from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic,
+                run_warp_splitk_dense,
+            )
+        except ImportError:
+            pass
+        else:
+            _hopper_warp_splitk = (run_warp_splitk_dense, WarpSplitKTactic)
+
     _BF16_GEMM_BACKEND = backend
 
 
@@ -425,6 +587,13 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    if (
+        bias is None
+        and addend is None
+        and (tactic := _hopper_warp_splitk_tactic(x, weight)) is not None
+        and (output := _hopper_warp_splitk_gemm(x, weight, tactic)) is not None
+    ):
+        return output
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -595,7 +764,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _hopper_warp_splitk is not None
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

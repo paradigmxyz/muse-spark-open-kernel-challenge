@@ -22,6 +22,7 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
@@ -88,6 +89,46 @@ def _triton_bf16_moe_supported(device: torch.device) -> bool:
     return True
 
 
+# Rows of one expert per routing block of the grouped GEMM's tables.
+_GROUPED_BLOCK_ROWS = 128
+# Gathered rows from which the grouped path is taken. Below, a 128-row block per expert is mostly padding and
+# the Triton path is as fast or faster (H200: 1.12 to 1.15 of its time at 160 rows, level at 768).
+_GROUPED_MIN_ROWS = 768
+# The layout is the end of every expert's rows; groups start on a routing block.
+_GROUPED_LAYOUT = {"use_psum_layout": True, "ensure_zero_padding": False}
+
+
+def _grouped_warm_rows(num_local_experts: int, top_k: int) -> list:
+    """Table rows compiled at load: sequence-parallel batches from the smallest, doubling, to the largest chunk."""
+    from sglang.srt.runtime_context import get_flags, max_prefill_buffer_tokens
+
+    tokens, largest = max(get_flags().sp.min_tokens, _GROUPED_MIN_ROWS), max_prefill_buffer_tokens()
+    sizes = []
+    while tokens < largest:
+        sizes.append(tokens)
+        tokens *= 2
+    return [n * top_k + num_local_experts * _GROUPED_BLOCK_ROWS for n in sizes + [largest]]
+
+
+def _grouped_bf16_gemm_supported(device: torch.device) -> bool:
+    """DeepGEMM's grouped BF16 GEMM (TMA + wgmma) on SM90, for batches that arrive with routing tables."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
+        return False
+    if not envs.SGLANG_ENABLE_JIT_DEEPGEMM.get():
+        return False
+    try:
+        import deep_gemm
+
+        alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    except (ImportError, AttributeError):
+        return False
+    if not hasattr(deep_gemm, "m_grouped_bf16_gemm_nt_contiguous"):
+        return False
+    if isinstance(alignment, (tuple, list)):
+        alignment = alignment[0]
+    return _GROUPED_BLOCK_ROWS % int(alignment) == 0
+
+
 class MuseSpark1xBf16Experts(nn.Module):
     """Local BF16 expert weights, run by TRT-LLM or by the PyTorch loop."""
 
@@ -125,6 +166,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self._grouped_gemm = False
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -192,6 +234,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self._grouped_gemm = _grouped_bf16_gemm_supported(
+                    self.gate_up_proj.device
+                )
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -385,6 +430,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        placement: Optional[torch.Tensor] = None,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        wgmma_tables: Optional[tuple] = None,
+        finalize_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -394,6 +443,10 @@ class MuseSpark1xBf16Experts(nn.Module):
                 post_expert_norm,
                 packed_topk_ids,
                 ar_workspace=ar_workspace,
+            )
+        if wgmma_tables is not None:
+            return self._forward_grouped(
+                hidden_states, topk_scores, wgmma_tables, post_expert_norm, finalize_out
             )
         if self.use_triton:
             return self._forward_triton(
@@ -503,6 +556,145 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(hidden_states.dtype)
 
+    def _local_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        offset = self.local_expert_offset
+        local_topk_ids = torch.where(
+            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+            topk_ids - offset,
+            -1,
+        )
+        return local_topk_ids.to(torch.int32).contiguous()
+
+    def sp_local_routes(
+        self, topk_ids: torch.Tensor, placement: Optional[torch.Tensor] = None
+    ) -> tuple[Optional[torch.Tensor], Optional[tuple]]:
+        """Local ids and grouped-GEMM routing tables of a gathered batch, or None, None."""
+        if (
+            not self._grouped_gemm
+            or placement is not None
+            or not topk_ids.is_cuda
+            or topk_ids.shape[0] < _GROUPED_MIN_ROWS
+        ):
+            return None, None
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        local_topk_ids = self._local_ids(topk_ids)
+        return local_topk_ids, moe_align_block_size(
+            local_topk_ids,
+            _GROUPED_BLOCK_ROWS,
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+
+    @torch.no_grad()
+    def preload_grouped_gemm(self) -> bool:
+        """Compile the grouped GEMM before serving (DeepGEMM compiles on first use); True if this layer uses it.
+
+        Both GEMMs run on a table without routes: nothing is computed. One rank at a time.
+        """
+        if not self._grouped_gemm:
+            return False
+        try:
+            import deep_gemm
+
+            from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+            kind = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_BF16_CONTIG
+            warm = _grouped_warm_rows(self.num_local_experts, self.top_k)
+            logger.info("Grouped GEMM table rows at load: %s", warm)
+            for weight in (self.gate_up_proj.data, self.down_proj.data):
+                groups, size_n, size_k = weight.shape
+                with compile_utils._local_rank_compile_lock(kind, size_n, size_k, groups):
+                    for rows in warm:
+                        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+                            weight.new_empty((rows, size_k)),
+                            weight,
+                            weight.new_empty((rows, size_n)),
+                            torch.zeros((groups,), dtype=torch.int32, device=weight.device),
+                            **_GROUPED_LAYOUT,
+                        )
+        except Exception as exc:
+            # DeepGEMM compiles its kernels at run time; where it cannot, the Triton path serves these layers.
+            logger.warning("Grouped BF16 expert GEMM unavailable (%r): the Triton path stays", exc)
+            self._grouped_gemm = False
+            return False
+        torch.cuda.empty_cache()  # the row buffers of the largest count are gigabytes
+        return True
+
+    def _forward_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        tables: tuple,
+        post_expert_norm: Optional[nn.Module],
+        finalize_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Gate/up GEMM, SwiGLU and down GEMM on this rank's routes in table order (the Triton path's values).
+
+        The finalization writes into ``finalize_out`` if given: its old rows are read by then."""
+        import deep_gemm
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            moe_table_rows,
+            wgmma_stage_rows,
+        )
+
+        sorted_token_ids, expert_ids, num_tokens_post_padded = tables
+        topk = topk_scores.shape[1]
+        size_k, size_n = hidden_states.shape[1], self.intermediate_size
+        # Buffers of the Marlin layers' wgmma stage sizes: one pool serves both.
+        stage_rows = wgmma_stage_rows(
+            hidden_states.shape[0] * topk, self.num_local_experts
+        )
+        staged = hidden_states.new_empty((stage_rows * max(size_k, size_n),))
+        gate_up = hidden_states.new_empty((stage_rows * 2 * size_n,))
+        capacity = (
+            sorted_token_ids.shape[0] // _GROUPED_BLOCK_ROWS * _GROUPED_BLOCK_ROWS
+        )
+        rows = staged[: capacity * size_k].view(capacity, size_k)
+        ends, slot_rows = moe_table_rows(
+            hidden_states.contiguous(),
+            rows,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            topk,
+            _GROUPED_BLOCK_ROWS,
+            self.num_local_experts,
+        )
+        # Worst-case sized tensors: the GEMM computes the row blocks before `ends`.
+        gate_up_rows = gate_up[: capacity * 2 * size_n].view(capacity, 2 * size_n)
+        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+            rows, self.gate_up_proj, gate_up_rows, ends, **_GROUPED_LAYOUT
+        )
+        # The activations take the place of the gathered rows, the outputs that of gate/up.
+        act = staged[: capacity * size_n].view(capacity, size_n)
+        silu_and_mul(
+            gate_up_rows,
+            act,
+            expert_ids,
+            _GROUPED_BLOCK_ROWS,
+            sorted_token_ids=sorted_token_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            num_valid_tokens=slot_rows.numel(),
+        )
+        expert_output = gate_up[: capacity * size_k].view(capacity, size_k)
+        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+            act, self.down_proj, expert_output, ends, **_GROUPED_LAYOUT
+        )
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(
+            expert_output,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_rows=slot_rows,
+            out=finalize_out,
+        ).to(hidden_states.dtype)
+
     def _forward_triton(
         self,
         hidden_states: torch.Tensor,
@@ -513,13 +705,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        local_topk_ids = self._local_ids(topk_ids)
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -541,6 +727,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            # The fused kernel at every batch size; it reads the local routes only.
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

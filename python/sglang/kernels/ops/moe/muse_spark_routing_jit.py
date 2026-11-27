@@ -70,8 +70,16 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    route_local_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32 (out)
+    route_expert_map: Optional[torch.Tensor] = None,  # [physical experts] int32
+    route_placement: Optional[torch.Tensor] = None,  # [num_experts, width] int64
+    gating_output_second: Optional[torch.Tensor] = None,  # fp32, added on load
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
+    """``route_local_ids`` (with ``route_expert_map``, optionally through the
+    first column of ``route_placement``) also receives every route's local
+    expert under expert parallelism, -1 on other ranks."""
+    assert gating_output.dim() == 2 and gating_output.stride(1) == 1
+    assert gating_output_second is not None or gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts and bias.is_contiguous()
@@ -107,6 +115,10 @@ def fused_muse_spark_routing_jit(
         packed_view,
         local_expert_mapping,
         num_valid_tokens,
+        route_local_ids,
+        route_expert_map if route_local_ids is not None else None,
+        route_placement if route_local_ids is not None else None,
+        gating_output_second,
         float(
             router_output_multiplier if router_output_multiplier is not None else 1.0
         ),

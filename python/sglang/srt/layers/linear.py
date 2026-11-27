@@ -1781,7 +1781,18 @@ class RowParallelLinear(LinearBase):
             symm_ctx = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
+        # skip_all_reduce: explicit call-site override. Also honor the
+        # mlp_reduce_scatter ForwardFlag published by the decoder — callers
+        # should not thread it into modules.
+        reduce_here = (
+            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            and not skip_all_reduce
+            and not should_skip_mlp_all_reduce()
+        )
         with symm_ctx:
+            if output_tensor is None and reduce_here and self.use_dp_attention_reduce:
+                # An all-reduce that stages its input: write the output there.
+                output_tensor = self._all_reduce_staging(input_parallel, bias_)
             if output_tensor is None:
                 output_parallel = self.quant_method.apply(
                     self, input_parallel, bias=bias_
@@ -1797,14 +1808,7 @@ class RowParallelLinear(LinearBase):
                     self, input_parallel, output_tensor, bias=bias_
                 )
 
-        # skip_all_reduce: explicit call-site override. Also honor the
-        # mlp_reduce_scatter ForwardFlag published by the decoder — callers
-        # should not thread it into modules.
-        if (
-            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
-            and not skip_all_reduce
-            and not should_skip_mlp_all_reduce()
-        ):
+        if reduce_here:
             if self.use_dp_attention_reduce:
                 output = get_parallel().attn_tp_group.all_reduce(output_parallel)
             else:
@@ -1828,6 +1832,30 @@ class RowParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
 
         return output, output_bias
+
+    def _all_reduce_staging(
+        self, x: torch.Tensor, bias: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        """The staging buffer of this output's all-reduce, where the method can write
+        into caller-owned storage what it would otherwise return; else None."""
+        if (
+            not getattr(self, "stage_all_reduce", False)
+            or not envs.SGLANG_ALL_REDUCE_IN_STAGING.get()
+            or bias is not None
+            or x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or getattr(self.quant_method, "apply_into", None) is None
+        ):
+            return None
+        # Shapes that the dense dispatch gives to a kernel of its own keep that kernel.
+        from sglang.srt.layers.quantization import unquant
+
+        own_kernel = getattr(unquant, "_hopper_warp_splitk_tactic", None)
+        if own_kernel is not None and own_kernel(x, self.weight) is not None:
+            return None
+        return get_parallel().attn_tp_group.all_reduce_staging(
+            (x.shape[0], self.weight.shape[0]), x.dtype
+        )
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"

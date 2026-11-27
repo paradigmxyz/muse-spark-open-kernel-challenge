@@ -78,8 +78,18 @@ def megamoe_prefill_only_recorder_enabled() -> bool:
     )
 
 
-# non-hip platform always return True
+def is_prefill_pass(forward_mode: ForwardMode) -> bool:
+    return forward_mode.is_extend() and not forward_mode.is_target_verify()
+
+
+# megamoe prefill-only recording and expert load windows aside, always True
 def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
+    from sglang.srt.eplb.expert_load_window import get_expert_load_window
+
+    # A model with an expert load window keeps the routing of its passes there
+    # and does not feed the per-pass counters.
+    if get_expert_load_window() is not None:
+        return False
     if not megamoe_prefill_only_recorder_enabled():
         return True
     if _is_model_capture_mode():
@@ -1064,20 +1074,35 @@ class _Buffer:
 
 class _CircularBuffer(_Buffer):
     def __init__(self, item_shape: Tuple, buffer_size: int, dtype, device):
-        self._buffer = torch.zeros(
-            (buffer_size, *item_shape), dtype=dtype, device=device
-        )
+        # Allocated at first use: a model with an expert load window never appends
+        # here, and the buffer would only be taken from the KV cache.
+        self._shape = (buffer_size, *item_shape)
+        self._dtype = dtype
+        self._device = device
+        self._buffer: Optional[torch.Tensor] = None
         self._curr_index = 0
 
-    def append(self, value: torch.Tensor):
-        self._buffer[self._curr_index] = value
-        self._curr_index = (self._curr_index + 1) % len(self._buffer)
-
-    def get_all(self) -> torch.Tensor:
+    def _storage(self) -> torch.Tensor:
+        if self._buffer is None:
+            # May be reached inside a caller's inference_mode; an inference
+            # tensor would reject appends made outside it.
+            with torch.inference_mode(False):
+                self._buffer = torch.zeros(
+                    self._shape, dtype=self._dtype, device=self._device
+                )
         return self._buffer
 
+    def append(self, value: torch.Tensor):
+        buffer = self._storage()
+        buffer[self._curr_index] = value
+        self._curr_index = (self._curr_index + 1) % len(buffer)
+
+    def get_all(self) -> torch.Tensor:
+        return self._storage()
+
     def reset(self):
-        self._buffer[...] = 0
+        if self._buffer is not None:
+            self._buffer[...] = 0
 
 
 class _InfiniteBuffer(_Buffer):

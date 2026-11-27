@@ -128,12 +128,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
 
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
-        if self._shared_output_buffer is None:
+        # The buffer holds what a body returns, a shard under sequence parallelism, not the
+        # shape's rows; a later shape that returns more rows replaces it.
+        rows = self._output_rows(warmup_out, size)
+        shared = self._shared_output_buffer
+        if shared is None or self._output_rows(shared, rows) < rows:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
             if capacity_rows is None:
-                capacity_rows = size
+                capacity_rows = rows
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )

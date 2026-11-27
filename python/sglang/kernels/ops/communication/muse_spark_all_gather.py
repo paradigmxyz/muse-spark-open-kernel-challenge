@@ -31,8 +31,21 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+# Largest M of any device below; the push workspace is reserved for it.
+MAX_TOKENS = 1024
 _VEC = 8
+# Devices where the column-parallel projection beats the replicated GEMM (it
+# reads 1 / world of the weight per rank), with the largest M it was measured
+# to win at.
+_WIDE_PROJECTION_MAX_TOKENS = {(9, 0): 1024, (10, 3): 512}
+
+
+def wide_projection_max_tokens(device: Optional[torch.device] = None) -> int:
+    return _WIDE_PROJECTION_MAX_TOKENS.get(torch.cuda.get_device_capability(device), 0)
+
+
+def wide_projection_capable(device: Optional[torch.device] = None) -> bool:
+    return wide_projection_max_tokens(device) > 0
 
 
 @cache_once
@@ -72,7 +85,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m <= wide_projection_max_tokens(x.device)
             )
         )
         and weight.shape[1] == k

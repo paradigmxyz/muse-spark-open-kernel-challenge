@@ -2,6 +2,7 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#include <cstdint>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -61,13 +62,166 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+struct HiCacheRegisteredHostRanges {
+  const uint64_t* bounds = nullptr;
+  int64_t count = 0;
+};
+
+inline auto hicache_registered_host_ranges(const tvm::ffi::TensorView* tensor) -> HiCacheRegisteredHostRanges {
+  // Optional acceleration evidence only. Unknown or malformed metadata keeps
+  // the original per-page copies and their validation/error behavior.
+  if (tensor == nullptr || tensor->device().device_type != kDLCPU || tensor->ndim() != 2 ||
+      tensor->size(0) <= 0 || tensor->size(1) != 2 || tensor->stride(0) != 2 || tensor->stride(1) != 1) {
+    return {};
+  }
+  const auto dtype = tensor->dtype();
+  if (dtype.code != kDLUInt || dtype.bits != 64 || dtype.lanes != 1 ||
+      static_cast<uint64_t>(tensor->size(0)) > std::numeric_limits<size_t>::max() / (2 * sizeof(uint64_t))) {
+    return {};
+  }
+  const auto address = reinterpret_cast<uintptr_t>(tensor->data_ptr());
+  const size_t bytes = static_cast<size_t>(tensor->size(0)) * 2 * sizeof(uint64_t);
+  if (address == 0 || address % alignof(uint64_t) != 0 || bytes > std::numeric_limits<uintptr_t>::max() - address) {
+    return {};
+  }
+  const auto* bounds = static_cast<const uint64_t*>(tensor->data_ptr());
+  uint64_t previous_end = 0;
+  for (int64_t i = 0; i < tensor->size(0); ++i) {
+    const uint64_t begin = bounds[2 * i];
+    const uint64_t end = bounds[2 * i + 1];
+    if (begin < previous_end || begin >= end || end > std::numeric_limits<uintptr_t>::max()) {
+      return {};
+    }
+    previous_end = end;
+  }
+  return {bounds, tensor->size(0)};
+}
+
+inline bool hicache_checked_product(size_t a, size_t b, size_t& result) {
+  if (b != 0 && a > std::numeric_limits<size_t>::max() / b) {
+    return false;
+  }
+  result = a * b;
+  return true;
+}
+
+inline bool hicache_dense_view_bytes(const tvm::ffi::TensorView tensor, size_t& bytes) {
+  if (tensor.ndim() == 0) {
+    return false;
+  }
+  size_t elements = 1;
+  for (int axis = tensor.ndim() - 1; axis >= 0; --axis) {
+    if (tensor.size(axis) <= 0 || tensor.stride(axis) <= 0 ||
+        static_cast<uint64_t>(tensor.stride(axis)) != elements ||
+        !hicache_checked_product(elements, static_cast<size_t>(tensor.size(axis)), elements)) {
+      return false;
+    }
+  }
+  return hicache_checked_product(elements, host::dtype_bytes(tensor.dtype()), bytes);
+}
+
+struct HiCacheCopyGeometry {
+  uintptr_t src = 0;
+  uintptr_t dst = 0;
+  size_t src_bytes = 0;
+  size_t dst_bytes = 0;
+  size_t token_stride_bytes = 0;
+  size_t page_bytes = 0;
+  int64_t dst_tokens = 0;
+  int64_t page_size = 0;
+  bool valid = false;
+};
+
+inline auto hicache_copy_geometry(
+    const tvm::ffi::TensorView src,
+    const tvm::ffi::TensorView dst,
+    int64_t page_size,
+    size_t page_bytes,
+    HiCacheRegisteredHostRanges ranges) -> HiCacheCopyGeometry {
+  HiCacheCopyGeometry geometry;
+  if (ranges.count == 0 || page_size <= 0 || src.stride(0) <= 0 || src.stride(0) != dst.stride(0) ||
+      src.size(0) < page_size || dst.size(0) < page_size ||
+      !hicache_dense_view_bytes(src, geometry.src_bytes) || !hicache_dense_view_bytes(dst, geometry.dst_bytes) ||
+      !hicache_checked_product(src.stride(0), host::dtype_bytes(src.dtype()), geometry.token_stride_bytes) ||
+      !hicache_checked_product(page_size, geometry.token_stride_bytes, geometry.page_bytes) ||
+      geometry.page_bytes == 0 || geometry.page_bytes != page_bytes) {
+    return geometry;
+  }
+  geometry.src = reinterpret_cast<uintptr_t>(src.data_ptr());
+  geometry.dst = reinterpret_cast<uintptr_t>(dst.data_ptr());
+  if (geometry.src == 0 || geometry.dst == 0 ||
+      geometry.src_bytes > std::numeric_limits<uintptr_t>::max() - geometry.src ||
+      geometry.dst_bytes > std::numeric_limits<uintptr_t>::max() - geometry.dst) {
+    return geometry;
+  }
+  geometry.dst_tokens = dst.size(0);
+  geometry.page_size = page_size;
+  geometry.valid = true;
+  return geometry;
+}
+
+inline int64_t hicache_contiguous_page_count(
+    const HiCacheCopyGeometry& geometry,
+    HiCacheRegisteredHostRanges ranges,
+    const int64_t* dst_indices,
+    int64_t page_offset,
+    int64_t num_pages) {
+  if (!geometry.valid || page_offset < 0 || page_offset >= num_pages ||
+      num_pages > std::numeric_limits<int64_t>::max() / geometry.page_size) {
+    return 1;
+  }
+  const int64_t first = dst_indices[page_offset * geometry.page_size];
+  size_t src_offset = 0;
+  size_t dst_offset = 0;
+  if (first < 0 || first > geometry.dst_tokens - geometry.page_size ||
+      !hicache_checked_product(page_offset, geometry.page_bytes, src_offset) ||
+      !hicache_checked_product(first, geometry.token_stride_bytes, dst_offset) ||
+      src_offset > geometry.src_bytes || geometry.page_bytes > geometry.src_bytes - src_offset ||
+      dst_offset > geometry.dst_bytes || geometry.page_bytes > geometry.dst_bytes - dst_offset) {
+    return 1;
+  }
+  const uintptr_t src_start = geometry.src + src_offset;
+  const uintptr_t dst_start = geometry.dst + dst_offset;
+  size_t available = 0;
+  for (int64_t i = 0; i < ranges.count; ++i) {
+    const uint64_t begin = ranges.bounds[2 * i];
+    const uint64_t end = ranges.bounds[2 * i + 1];
+    if (begin <= dst_start && dst_start < end && geometry.page_bytes <= end - dst_start) {
+      available = std::min<size_t>(end - dst_start, geometry.dst_bytes - dst_offset);
+      break;
+    }
+  }
+  available = std::min(available, geometry.src_bytes - src_offset);
+  const int64_t limit = static_cast<int64_t>(
+      std::min<uint64_t>(available / geometry.page_bytes, static_cast<uint64_t>(num_pages - page_offset)));
+  int64_t count = 1;
+  while (count < limit) {
+    const int64_t next = dst_indices[(page_offset + count) * geometry.page_size];
+    size_t next_offset = 0;
+    if (next < 0 || next > geometry.dst_tokens - geometry.page_size ||
+        !hicache_checked_product(next, geometry.token_stride_bytes, next_offset) ||
+        next_offset != dst_offset + static_cast<size_t>(count) * geometry.page_bytes) {
+      break;
+    }
+    const size_t copy_bytes = static_cast<size_t>(count + 1) * geometry.page_bytes;
+    // A larger copy must not introduce source/destination overlap even when
+    // each original page copy would have been individually non-overlapping.
+    if (src_start < dst_start + copy_bytes && dst_start < src_start + copy_bytes) {
+      break;
+    }
+    ++count;
+  }
+  return count;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    HiCacheRegisteredHostRanges ranges = {}) {
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
@@ -81,12 +235,21 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
+    const auto geometry = hicache_copy_geometry(
+        src_ptrs[tensor_id], dst_ptrs[tensor_id], page_size, src_page_bytes, ranges);
+    int64_t next_page = 0;
     for (const auto page_offset : irange(num_pages)) {
+      if (page_offset < next_page) {
+        continue;
+      }
+      const int64_t count = hicache_contiguous_page_count(geometry, ranges, dst_indices_ptr, page_offset, num_pages);
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(count), cudaMemcpyDeviceToHost, stream));
+      next_page = page_offset + count;
     }
   }
 }
@@ -196,7 +359,8 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const tvm::ffi::TensorView* registered_dst_ranges = nullptr) {
     using namespace host;
 
     auto T = SymbolicSize{"num_tokens"};
@@ -253,6 +417,7 @@ struct HiCacheStagedWriteBackKernel {
         kElementSize == D.unwrap() * dtype_bytes(cache_dtype.unwrap()),
         "HiCache staged relayout: element size mismatch");
     RuntimeCheck(kElementSize % 16 == 0, "HiCache staged relayout: element size must be 16-byte aligned");
+    const auto registered_ranges = hicache_registered_host_ranges(registered_dst_ranges);
 
     const auto params = HicacheRelayoutParams{
         .k_cache_dst = staging_k.data_ptr(),
@@ -285,7 +450,13 @@ struct HiCacheStagedWriteBackKernel {
               device.device_id,
               stream)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            stream,
+            registered_ranges);
       }
     }
   }
@@ -311,6 +482,30 @@ struct HiCacheStagedWriteBackKernel {
         k_ptr_src,
         v_ptr_src,
         page_size);
+  }
+
+  static void run_all_lf_pf_staged_with_registered_ranges(
+      const tvm::ffi::TensorView k_cache_dst,
+      const tvm::ffi::TensorView v_cache_dst,
+      const tvm::ffi::TensorView dst_indices_cpu,
+      const tvm::ffi::TensorView staging_k,
+      const tvm::ffi::TensorView staging_v,
+      const tvm::ffi::TensorView page_indices_src,
+      const tvm::ffi::TensorView k_ptr_src,
+      const tvm::ffi::TensorView v_ptr_src,
+      const int64_t page_size,
+      const tvm::ffi::TensorView registered_dst_ranges) {
+    run_staged_impl<false>(
+        k_cache_dst,
+        v_cache_dst,
+        dst_indices_cpu,
+        staging_k,
+        staging_v,
+        page_indices_src,
+        k_ptr_src,
+        v_ptr_src,
+        page_size,
+        &registered_dst_ranges);
   }
 
   static void run_all_mla_lf_pf_staged(
