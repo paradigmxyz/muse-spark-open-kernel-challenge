@@ -259,6 +259,7 @@ class FusedKVMaterializeHelper:
         self.head_dim = head_dim
         self.rotary_emb = rotary_emb
         self.n_layers = len(layers)
+        self.layer_ids = [layer.self_attn.attn.layer_id for layer in layers]
         self.device = device
         self.kv_size = self.num_kv_heads * self.head_dim
         self.layer_out_dim = 2 * self.kv_size
@@ -391,6 +392,9 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        write_all_layers_kv: Optional[
+            Callable[[torch.Tensor, torch.Tensor], bool]
+        ] = None,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -453,5 +457,8 @@ class FusedKVMaterializeHelper:
             k_out=tmp_k,
             v_out=tmp_v,
         )
+        # write_all_layers_kv returns False when it cannot take these tensors.
+        if write_all_layers_kv is not None and write_all_layers_kv(cache_k, cache_v):
+            return
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])

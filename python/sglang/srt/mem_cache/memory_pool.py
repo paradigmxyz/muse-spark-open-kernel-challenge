@@ -43,6 +43,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    set_kv_buffer_prefix_valid_tiled_layers,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
@@ -2183,6 +2184,8 @@ class KVCache(abc.ABC):
 
 class MHATokenToKVPool(KVCache):
     hicache_write_back_staging: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # (buffer data_ptrs, device uint64 table) for set_kv_buffer_prefix_valid_layers.
+    _prefix_valid_layer_ptrs: Optional[Tuple[Tuple[int, ...], torch.Tensor]] = None
 
     def __init__(
         self,
@@ -3419,6 +3422,107 @@ class MHATokenToKVPool(KVCache):
             row_dim=self.row_dim,
             store_dtype=self.store_dtype,
         )
+
+    def set_kv_buffer_prefix_valid_layers(
+        self,
+        layer_ids: List[int],
+        loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ) -> bool:
+        """One-launch set_kv_buffer_prefix_valid for consecutive layers, unit scales.
+
+        cache_k/cache_v are [len(layer_ids), loc_2d.numel(), head_num, head_dim].
+        Covers only the plain-copy case (no cast, no quant); returns False otherwise
+        so the caller falls back to per-layer set_kv_buffer_prefix_valid.
+        """
+        if not (_is_cuda or _is_hip) or self.v_row_dim != self.row_dim:
+            return False
+        # Subclasses that replace the per-layer store keep their own semantics.
+        if (
+            type(self).set_kv_buffer_prefix_valid
+            is not MHATokenToKVPool.set_kv_buffer_prefix_valid
+        ):
+            return False
+        if self.store_dtype != self.dtype:
+            return False
+        if cache_k.dtype != self.dtype or cache_v.dtype != self.dtype:
+            return False
+        if loc_2d.ndim != 2 or commit_lens.ndim != 1:
+            return False
+        if loc_2d.dtype != torch.int64 or commit_lens.dtype != torch.int32:
+            return False
+        if not (loc_2d.is_contiguous() and commit_lens.is_contiguous()):
+            return False
+        if not (cache_k[0].is_contiguous() and cache_v[0].is_contiguous()):
+            return False
+
+        num_layers = len(layer_ids)
+        first = layer_ids[0] - self.start_layer
+        if layer_ids != list(range(layer_ids[0], layer_ids[0] + num_layers)):
+            return False
+        if first < 0 or first + num_layers > len(self.k_buffer):
+            return False
+        if cache_k.shape[0] != num_layers or cache_v.shape[0] != num_layers:
+            return False
+        if cache_k.shape[1] != loc_2d.numel() or cache_v.shape[1] != loc_2d.numel():
+            return False
+        k_bufs = self.k_buffer[first : first + num_layers]
+        v_bufs = self.v_buffer[first : first + num_layers]
+        if len({b.stride(0) for b in k_bufs}) != 1:
+            return False
+        if len({b.stride(0) for b in v_bufs}) != 1:
+            return False
+
+        if loc_2d.numel() == 0 or commit_lens.numel() == 0:
+            return True
+        row_bytes = self.row_dim * self.store_dtype.itemsize
+        if row_bytes <= 0:
+            return True
+        # Same tile choice as _set_kv_buffer_prefix_valid_impl.
+        if row_bytes >= 8192:
+            bytes_per_tile, num_warps = 512, 8
+        elif row_bytes >= 4096:
+            bytes_per_tile, num_warps = 256, 4
+        else:
+            bytes_per_tile, num_warps = 128, 4
+
+        ptrs_key = tuple(b.data_ptr() for b in k_bufs + v_bufs)
+        cached = self._prefix_valid_layer_ptrs
+        if cached is None or cached[0] != ptrs_key:
+            table = torch.tensor(ptrs_key, dtype=torch.uint64, device=loc_2d.device)
+            cached = (ptrs_key, table)
+            self._prefix_valid_layer_ptrs = cached
+        ptr_table = cached[1]
+
+        num_reqs = int(loc_2d.shape[0])
+        grid = (
+            num_layers * num_reqs,
+            int(loc_2d.shape[1]),
+            triton.cdiv(row_bytes, bytes_per_tile),
+        )
+        set_kv_buffer_prefix_valid_tiled_layers[grid](
+            cache_k,
+            cache_v,
+            ptr_table[:num_layers],
+            ptr_table[num_layers:],
+            loc_2d,
+            commit_lens,
+            int(cache_k.stride(0) * cache_k.element_size()),
+            int(cache_v.stride(0) * cache_v.element_size()),
+            int(cache_k.stride(1) * cache_k.element_size()),
+            int(cache_v.stride(1) * cache_v.element_size()),
+            int(k_bufs[0].stride(0) * k_bufs[0].element_size()),
+            int(v_bufs[0].stride(0) * v_bufs[0].element_size()),
+            num_reqs,
+            int(loc_2d.shape[1]),
+            ROW_BYTES=row_bytes,
+            BYTES_PER_TILE=bytes_per_tile,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+        return True
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         # Zero-layer pool (e.g. all-SWA model's full sub-pool) has no buffers.

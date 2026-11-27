@@ -31,7 +31,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -2076,10 +2076,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        def _write_all_layers_kv(
+            cache_k: torch.Tensor,
+            cache_v: torch.Tensor,
+        ) -> bool:
+            if ctx_cache_loc_2d is None or commit_lens is None:
+                return False
+            if not isinstance(token_to_kv_pool, MHATokenToKVPool):
+                return False
+            return token_to_kv_pool.set_kv_buffer_prefix_valid_layers(
+                layer_ids=self._fused_kv_helper.layer_ids,
+                loc_2d=ctx_cache_loc_2d,
+                commit_lens=commit_lens,
+                cache_k=cache_k,
+                cache_v=cache_v,
+            )
+
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            write_all_layers_kv=_write_all_layers_kv,
         )
 
     def _update_target_mamba_state_after_verify(

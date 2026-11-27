@@ -410,6 +410,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        # Under EP only ~1/ep of the routed slots are local, so the loop above
+        # overestimates rows per local expert. Blocks 32/48/64 share Marlin's
+        # large-batch tile config (thread_m_blocks > 1) and gave identical bits;
+        # measured on H100: 32 is faster up to 8 rows per local expert.
+        if block_size_m > 32 and num_tokens * topk <= 8 * self.global_num_experts:
+            block_size_m = 32
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
