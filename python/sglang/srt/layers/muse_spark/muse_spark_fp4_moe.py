@@ -192,6 +192,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             params_dtype=self.params_dtype,
             extra_weight_attrs={},
         )
+        # Set by process_weights_after_loading when the SM90 wgmma kernel replaces Marlin.
+        self.wgmma_w13: Optional[torch.Tensor] = None
+        self.wgmma_w2: Optional[torch.Tensor] = None
+        self.wgmma_w13_global_scale: Optional[torch.Tensor] = None
+        self.wgmma_w2_global_scale: Optional[torch.Tensor] = None
+        self._wgmma_norm_weight: Optional[torch.Tensor] = None
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
@@ -233,6 +239,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._wgmma_norm_weight = None
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -517,6 +524,31 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_wgmma(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe import (
+            muse_spark_nvfp4_wgmma_moe,
+        )
+
+        if self._wgmma_norm_weight is None:
+            self._wgmma_norm_weight = self._post_expert_norm_weight.float().contiguous()
+        return muse_spark_nvfp4_wgmma_moe(
+            hidden_states,
+            topk_weights=topk_scores,
+            topk_ids=topk_ids,
+            w13=self.wgmma_w13,
+            w2=self.wgmma_w2,
+            w13_global_scale=self.wgmma_w13_global_scale,
+            w2_global_scale=self.wgmma_w2_global_scale,
+            norm_weight=self._wgmma_norm_weight,
+            local_start=self.local_expert_offset,
+            eps=self._post_expert_norm_eps,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +570,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self.wgmma_w13 is not None:
+            if not self._post_expert_norm_weight_first:
+                raise ValueError(
+                    "The SM90 wgmma expert kernel fuses the weight-first post-expert "
+                    "norm (MuseSpark1xRMSNormWithInputScale) only."
+                )
+            return self._forward_wgmma(hidden_states, topk_scores, topk_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

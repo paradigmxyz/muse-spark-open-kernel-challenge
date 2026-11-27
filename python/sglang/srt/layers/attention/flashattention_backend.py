@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 
 from sgl_kernel import merge_state_v2
 
+from sglang.kernels.ops.attention import fp8_verify_attention_sm90
 from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
@@ -1473,6 +1474,51 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def _maybe_fp8_verify_attention(
+        self,
+        *,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        window_left: int,
+        k_descale: Optional[torch.Tensor],
+        v_descale: Optional[torch.Tensor],
+        out: Optional[torch.Tensor],
+        plain: bool,
+    ) -> Optional[torch.Tensor]:
+        """The FP8 verify kernel for a plain causal 8-token target-verify block; None keeps FA3."""
+        if not (
+            plain
+            and self.fa_impl_ver == 3
+            and forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == fp8_verify_attention_sm90.Q_LEN
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and not layer.logit_cap
+        ):
+            return None
+        q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        if not fp8_verify_attention_sm90.is_supported(
+            q, key_cache, value_cache, self.page_size, cache_seqlens.shape[0]
+        ):
+            return None
+        return fp8_verify_attention_sm90.fp8_verify_attention(
+            q=q,
+            k_cache=key_cache,
+            v_cache=value_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            softmax_scale=layer.scaling,
+            window_left=window_left,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            out=out,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1785,6 +1831,30 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                result := self._maybe_fp8_verify_attention(
+                    q=q,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    page_table=page_table,
+                    cache_seqlens=cache_seqlens,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    window_left=window_size[0],
+                    k_descale=fa_k_descale,
+                    v_descale=fa_v_descale,
+                    out=_fa_out,
+                    plain=(
+                        causal
+                        and not kwargs.keys() - {"k_descale", "v_descale"}
+                        and not use_local_attn
+                        and not use_cascade_attn
+                        and not return_lse
+                        and not layer.is_cross_attention
+                    ),
+                )
+            ) is not None:
+                pass
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -2429,6 +2499,12 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        if self.speculative_num_draft_tokens == fp8_verify_attention_sm90.Q_LEN:
+            fp8_verify_attention_sm90.reserve_workspace(
+                device=self.device,
+                batch=max_bs,
+                num_kv_heads=self.num_kv_heads,
+            )
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
 
         # This is being used by normal decode and draft decode when topk == 1
