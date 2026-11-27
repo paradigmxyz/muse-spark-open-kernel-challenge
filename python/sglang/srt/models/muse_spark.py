@@ -55,6 +55,7 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_local,
     reserve_projection_workspace,
 )
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -72,6 +73,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
+from sglang.srt.layers.muse_spark_expert_order import reorder_router, select_experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -89,7 +91,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -221,8 +225,7 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        self._split2_w = None
         self._split2_key = None
 
     @torch.no_grad()
@@ -233,22 +236,39 @@ class MuseSpark1xRouter(nn.Module):
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        # [K, 2N]: both halves in one GEMM, which reads x once (decode: one launch and split-K reduce fewer).
+        self._split2_w = torch.cat([hi, lo]).t().contiguous()
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        acc = torch.mm(x, self._split2_w, out_dtype=torch.float32)
+        n = self.weight.shape[0]
+        return acc[:, :n] + acc[:, n:]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _skinny_router(hidden_states, self.weight):
+            from sglang.srt.layers.muse_spark_okc_moe import serve_router_logits
+
+            return serve_router_logits(hidden_states, self.weight)
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
         return F.linear(hidden_states, self.weight)
+
+
+def _skinny_router(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Up to 8 tokens on Hopper: the TF32 GEMM as one skinny launch, rounded as stock's (muse_spark_okc_moe)."""
+    from sglang.srt.layers.muse_spark_okc_moe import (
+        serve_router_ready,
+        serve_router_supported,
+    )
+
+    if not serve_router_supported(x, w):
+        return False
+    # Its workspace is made outside CUDA-graph capture (the warm-up forwards run first).
+    return serve_router_ready(x.device, w.shape[0]) or not torch.cuda.is_current_stream_capturing()
 
 
 class MuseSpark1xAttention(nn.Module):
@@ -376,6 +396,8 @@ class MuseSpark1xAttention(nn.Module):
             return None
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
+        if isinstance(backend, FlashAttentionBackend):
+            return self._fa3_kv_store(backend, pool, forward_batch)
         if not (
             isinstance(backend, TRTLLMHAAttnBackend)
             and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
@@ -395,6 +417,50 @@ class MuseSpark1xAttention(nn.Module):
         cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
         k_cache = pool.get_key_buffer(self.layer_idx)
         v_cache = pool.get_value_buffer(self.layer_idx)
+        return (
+            k_cache.view(k_cache.shape[0], -1),
+            v_cache.view(v_cache.shape[0], -1),
+            cache_loc,
+        )
+
+    def _fa3_kv_store(
+        self, backend, pool, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Hopper decode and verify: the QK-norm kernel stores K and V in the FP8 pool and emits FP8 q itself, rounding
+        as FA3's set_kv_buffer and query cast do (to BF16, then E4M3), instead of three casts and a store kernel."""
+        if not (
+            backend.fa_impl_ver == 3
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and not backend.kv_cache_is_mxfp8
+            and not backend.use_mla
+            and not backend.kv_index_translator.is_translating
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        cache_loc = forward_batch.out_cache_loc
+        if type(pool) is SWAKVPool:
+            if pool.layers_mapping[self.layer_idx][1]:
+                # The full->SWA translation FA3's own write uses, made once per forward.
+                cache_loc = backend.forward_metadata.swa_out_cache_loc
+        elif type(pool) is not MHATokenToKVPool:
+            return None
+        if cache_loc is None:
+            return None
+        k_cache = pool.get_key_buffer(self.layer_idx)
+        v_cache = pool.get_value_buffer(self.layer_idx)
+        if not (
+            k_cache.dtype == torch.float8_e4m3fn
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
         return (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
@@ -547,7 +613,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -656,6 +722,7 @@ class MuseSpark1xMoE(nn.Module):
         hidden_states: torch.Tensor,
         router_input: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
+        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if (
             forward_batch is not None
@@ -663,13 +730,14 @@ class MuseSpark1xMoE(nn.Module):
             and get_parallel().attn_dp_size > 1
         ):
             return self._forward_dp_attention(hidden_states, forward_batch)
-        return self._forward_tp(hidden_states, router_input, forward_batch)
+        return self._forward_tp(hidden_states, router_input, forward_batch, rows=rows)
 
     def _forward_tp(
         self,
         hidden_states: torch.Tensor,
         router_input: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
+        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         ar_workspace = self.finalize_ar_workspace
         # All TP ranks must select the same reduction owner.
@@ -709,6 +777,7 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            rows=rows,
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
@@ -768,12 +837,23 @@ class MuseSpark1xMoE(nn.Module):
         dp_scatter(local_output, output, forward_batch)
         return local_output
 
+    def _run_experts_on(self, rows, tokens, scores, ids, **kwargs) -> torch.Tensor:
+        """The experts on ``tokens`` (full-sequence order), or on its ``rows`` only with zeros elsewhere."""
+        if rows is None:
+            return self.experts(tokens, scores, ids, self.experts.post_expert_norm, **kwargs)
+        out = tokens.new_zeros((tokens.shape[0], self.expert_hidden_size))
+        out[rows] = self.experts(
+            tokens[rows], scores[rows], ids[rows], self.experts.post_expert_norm, **kwargs
+        )
+        return out
+
     def _forward_experts(
         self,
         hidden_states: torch.Tensor,
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -811,7 +891,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device) in ((9, 0), (10, 3))
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -859,8 +939,14 @@ class MuseSpark1xMoE(nn.Module):
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
         if getattr(get_forward(), "sp_active", False):
             return self._forward_sp_experts(
-                expert_input, topk_scores, topk_ids, router_logits
+                expert_input, topk_scores, topk_ids, router_logits, rows=rows
             )
+        if rows is not None:
+            # Rows nobody reads (the last layer's non-final prefill tokens) skip the experts.
+            if not self.nvfp4_checkpoint and self.pre_expert_norm is not None:
+                expert_input = self.pre_expert_norm(expert_input)
+            extra = {"pre_expert_norm": self.pre_expert_norm} if self.nvfp4_checkpoint else {}
+            return self._run_experts_on(rows, expert_input, topk_scores, topk_ids, **extra)
         if self.nvfp4_checkpoint:
             output = self.experts(
                 expert_input,
@@ -891,8 +977,11 @@ class MuseSpark1xMoE(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor,
+        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Return combined source-token shards, before the nonlinear FFN tail."""
+        if layernorm_sp.sp_gathers_experts():
+            return self._forward_sp_gathered(expert_input, topk_scores, topk_ids, rows=rows)
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
         if self.use_megamoe:
@@ -916,6 +1005,35 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+    def _forward_sp_gathered(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        rows: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """This rank's experts on the whole sequence, as under plain TP, and its shard
+        of their summed outputs."""
+        group = get_parallel().tp_group
+
+        def gather(shard: torch.Tensor) -> torch.Tensor:
+            output = shard.new_empty((shard.shape[0] * group.world_size, *shard.shape[1:]))
+            group.all_gather_into_tensor(output, shard.contiguous())
+            return output
+
+        tokens, scores, ids = gather(expert_input), gather(topk_scores), gather(topk_ids)
+        if self.nvfp4_checkpoint:
+            output = self._run_experts_on(
+                rows, tokens, scores, ids, pre_expert_norm=self.pre_expert_norm
+            )
+        else:
+            if self.pre_expert_norm is not None:
+                tokens = self.pre_expert_norm(tokens)
+            output = self._run_experts_on(rows, tokens, scores, ids)
+        shard = output.new_empty(expert_input.shape)
+        group.reduce_scatter_tensor(shard, output.contiguous())
+        return shard
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1012,8 +1130,10 @@ class MuseSpark1xDecoderLayer(nn.Module):
         stream: torch.Tensor,
         attn_input: torch.Tensor,
         forward_batch: ForwardBatch,
+        ffn_rows: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Returns the updated residual stream and the next layer's attention input."""
+        """Returns the updated residual stream and the next layer's attention input. ``ffn_rows``: the only rows
+        whose output is read (the experts skip the others)."""
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
         if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
@@ -1025,7 +1145,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             router_dtype=router_dtype,
         )
         if self.is_moe_layer:
-            ffn_output = self.mlp(ffn_input, router_input, forward_batch)
+            ffn_output = self.mlp(ffn_input, router_input, forward_batch, rows=ffn_rows)
         else:
             ffn_output = self.mlp(ffn_input)
         # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
@@ -1061,6 +1181,40 @@ def _install_pre_attn_norm(
         zero_centered_gamma=True,
         residual_id=2 * layer.layer_idx + 1,
     )
+
+
+def _last_layer_rows(
+    forward_batch: ForwardBatch, *, capture_aux: bool, last_layer_captured: bool
+) -> Optional[torch.Tensor]:
+    """The rows of the last layer's output that anything reads, or None for all of them.
+
+    A plain prefill reads one: each request's last token (the logits processor's
+    ``last_index``), when DFLASH takes its draft context from earlier layers. Prompt
+    logprobs, a DFLASH tap on the last layer, FULL capture of the final hidden
+    states, scoring modes and graph capture keep every row.
+    """
+    if forward_batch.forward_mode != ForwardMode.EXTEND or last_layer_captured:
+        return None
+    if forward_batch._original_forward_mode not in (None, ForwardMode.EXTEND):
+        return None
+    if forward_batch.capture_hidden_mode.is_full() and not capture_aux:
+        return None
+    if forward_batch.return_logprob and any(
+        extend_len > start_len
+        for extend_len, start_len in zip(
+            forward_batch.extend_seq_lens_cpu,
+            forward_batch.extend_logprob_start_lens_cpu,
+        )
+    ):
+        return None
+    if (
+        forward_batch.token_indices_to_pool is not None
+        or forward_batch.multi_item_delimiter_indices is not None
+        or forward_batch.extend_seq_lens is None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    return torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
 
 
 class MuseSpark1xModel(nn.Module):
@@ -1161,15 +1315,23 @@ class MuseSpark1xModel(nn.Module):
         if layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            gathered = layernorm_sp.sp_gathers_experts()
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
+                    if gathered:
+                        linear._sp_use_nccl = True
+                    else:
+                        linear._sp_use_cutlass = True
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
-                get_parallel(), "enable_megamoe_for_layernorm_sp", False
+            if (
+                moe_layers
+                and not gathered
+                and not getattr(
+                    get_parallel(), "enable_megamoe_for_layernorm_sp", False
+                )
             ):
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
                     FlashinferDispatcher,
@@ -1217,8 +1379,20 @@ class MuseSpark1xModel(nn.Module):
         stream = hidden_states.to(self.residual_dtype)
         attn_input = self.layers[0].self_attn_input_norm(stream)
         aux_hidden_states = []
+        last_idx = len(self.layers) - 1
+        last_rows = _last_layer_rows(
+            forward_batch,
+            capture_aux=bool(self.layers_to_capture),
+            last_layer_captured=last_idx in self.layers_to_capture,
+        )
         for layer_idx, layer in enumerate(self.layers):
-            stream, attn_input = layer(positions, stream, attn_input, forward_batch)
+            stream, attn_input = layer(
+                positions,
+                stream,
+                attn_input,
+                forward_batch,
+                ffn_rows=last_rows if layer_idx == last_idx else None,
+            )
             if layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
                 aux_hidden_states.append(stream.to(self.operator_dtype))
@@ -1367,14 +1541,11 @@ class MuseSparkTextForCausalLM(nn.Module):
     def _copy_expert_stack(
         self, param: torch.Tensor, loaded_weight: torch.Tensor, name: str
     ) -> None:
-        if param.shape == loaded_weight.shape:
-            param.data.copy_(loaded_weight)
-            return
         parallel = get_parallel()
         if loaded_weight.shape[0] == self.config.num_local_experts:
             local = loaded_weight.shape[0] // parallel.moe_ep_size
             start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+            loaded_weight = select_experts(name, loaded_weight, start, local)
         if param.shape != loaded_weight.shape:
             raise RuntimeError(
                 f"Expert weight shape mismatch for {name}: "
@@ -1537,6 +1708,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         skipped = 0
         for raw_name, loaded_weight in weights:
             name = raw_name
+            if self.nvfp4_checkpoint:
+                loaded_weight = reorder_router(name, loaded_weight)
             if name.endswith((".self_attn.q_proj.weight", ".self_attn.k_proj.weight")):
                 # For below, using padding logic will have this "original_",
                 # and currently it only exists under CPU path. Thus no impacts on others paths.

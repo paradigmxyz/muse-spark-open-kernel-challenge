@@ -195,6 +195,82 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # The Hopper experts (muse_spark_okc_moe), bound in place of Marlin's
+        # repack when hopper_experts_supported(); None keeps the Marlin path.
+        self.hopper_weights: Optional[dict] = None
+        self._hopper_state: Optional[dict] = None
+
+    def hopper_experts_supported(self) -> bool:
+        """The shapes and device the Hopper experts are built for: SM90, 32 of
+        256 experts per GPU, top 8, 4096-wide experts."""
+        return (
+            is_cuda()
+            and get_device_capability() == (9, 0)
+            and self.num_local_experts == 32
+            and self.global_num_experts == 256
+            and self.top_k == 8
+            and self.hidden_size == 4096
+            and self.intermediate_size_per_partition == 4096
+            and self.quant_config.group_size == 16
+        )
+
+    def bind_hopper_weights(
+        self,
+        *,
+        u13: torch.Tensor,
+        u2: torch.Tensor,
+        gs13: torch.Tensor,
+        gs2: torch.Tensor,
+        sync: torch.Tensor,
+    ) -> None:
+        local_start = torch.tensor(
+            [self.local_expert_offset], dtype=torch.int32, device=u13.device
+        )
+        self.hopper_weights = dict(
+            u13=u13, u2=u2, gs13=gs13, gs2=gs2, sync=sync, local_start=local_start
+        )
+
+    def _forward_hopper(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        from sglang.srt.layers.muse_spark_okc_moe import serve_experts, serve_state
+
+        if pre_expert_norm is None or post_expert_norm is None:
+            raise ValueError("The Hopper NVFP4 experts fuse both expert norms.")
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise ValueError(
+                "The Hopper NVFP4 experts implement the weight-first post-expert norm."
+            )
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        if self._hopper_state is None:
+            # The norm weights are frozen after loading (post_load_weights).
+            w = self.hopper_weights
+            self._hopper_state = serve_state(
+                w["u13"],
+                w["u2"],
+                w["gs13"],
+                w["gs2"],
+                pre_expert_norm._get_effective_weight(),
+                self._post_expert_norm_weight,
+                pre_eps=pre_expert_norm.eps,
+                post_eps=self._post_expert_norm_eps,
+                sync=w["sync"],
+            )
+        return serve_experts(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self._hopper_state,
+            self.hopper_weights["local_start"],
+        )
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -525,6 +601,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
     ) -> torch.Tensor:
+        if self.hopper_weights is not None:
+            return self._forward_hopper(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm
+            )
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
