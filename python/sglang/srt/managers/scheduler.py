@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): blocking result events.
 """A scheduler that manages a tensor parallel GPU worker."""
 
 import dataclasses
@@ -110,6 +111,7 @@ from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+from sglang.srt.layers.attention import msokc_d2 as _d2  # Modified by team maxgrev (Nov 2026): patch D2b
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
@@ -442,6 +444,11 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+def result_event(device_module):
+    if device_module is torch.cuda:
+        return device_module.Event(blocking=True)
+    return device_module.Event()
 
 
 class Scheduler(
@@ -1376,6 +1383,9 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self._msokc_d2 = _d2.Stats() if _d2.ENABLED and self.spec_algorithm.is_dflash() else None
+        if self._msokc_d2 is not None and get_parallel().tp_rank == 0:
+            logger.info(_d2.START)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4372,6 +4382,9 @@ class Scheduler(
             ),
         )
 
+        if self._msokc_d2 is not None and not running_batch.is_empty():
+            self._msokc_d2_try(new_batch, running_batch)
+
         # Mixed-style chunked prefill
         if (
             self.is_mixed_chunk
@@ -4441,6 +4454,50 @@ class Scheduler(
                 new_lora_set
             )
 
+    def _msokc_d2_try(self, new_batch: ScheduleBatch, running_batch: ScheduleBatch) -> None:
+        runner = getattr(self.tp_worker.model_runner, "prefill_cuda_graph_runner", None)
+        ok = self.enable_overlap and not self.is_mixed_chunk and not self.require_mlp_sync
+        rows = min(getattr(runner, "max_num_tokens", 0), self.chunked_prefill_size or 1 << 30)
+        why = _d2.refuse(new_batch, running_batch, ok, rows)
+        if why is None:
+            fin = self._reqs_finishing_inflight(running_batch)
+            running_batch.filter_batch(reqs_to_exclude=fin)
+            if fin:
+                running_batch.batch_is_full = False
+            why = "empty" if running_batch.is_empty() else None if running_batch.check_decode_mem() else "mem"
+        if why is None:
+            running_batch.prepare_for_decode()
+            new_batch.msokc_d2_r = running_batch
+        self._msokc_d2.note(why, logger.info if get_parallel().tp_rank == 0 else None)
+
+    def _msokc_d2_launch(self, batch: ScheduleBatch, r: ScheduleBatch, fwd_kwargs) -> GenerationBatchResult:
+        r.forward_iter, r.launch_ts = batch.forward_iter, batch.launch_ts
+        snap = {f.name: getattr(r, f.name) for f in dataclasses.fields(r)}
+        if r.sampling_info is not None:
+            r.sampling_info = r.sampling_info.copy_for_forward()
+        keep = self.batch_record_buf[self.batch_record_ct]
+        keep.extend([r, list(snap.values())])
+        fi = r.req_pool_indices
+        batch.msokc_d2_r = (r, partial(self.future_map.publish, fi))
+        try:
+            res = self.model_worker.forward_batch_generation(batch, **fwd_kwargs)
+        finally:
+            for k, v in snap.items():
+                setattr(r, k, v)
+        rr, res.msokc_d2_r = res.msokc_d2_r, None
+        keep.extend(rr.extra_keep_alive_refs or ())
+        rr.copy_done = result_event(self.device_module)
+        self._relay_forward_payload(r, fi, rr)
+        self._copy_result_to_cpu(rr, r)
+        r.input_ids = None
+        r.spec_info = rr.next_draft_input
+        r.spec_info.future_dsa_topk_indices_available = r.spec_info.dsa_topk_indices is not None
+        r.spec_info.future_indices = fi
+        rr.extend_input_len_per_req = None
+        rr.extend_logprob_start_len_per_req = r.extend_logprob_start_lens if r.return_logprob else None
+        res.msokc_d2 = (r.copy(), rr)
+        return res
+
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose queued result commits their last output by length."""
         if not self.enable_skip_finishing_decode or not self.result_queue:
@@ -4448,6 +4505,7 @@ class Scheduler(
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
         queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_reqs.update(_d2.queued_reqs(self.result_queue[0][1]))
         return [
             req
             for req in batch.reqs
@@ -4663,8 +4721,11 @@ class Scheduler(
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
+                d2r = batch.msokc_d2_r
                 if not gpu_only_lens:
                     self.future_map.resolve_seq_lens_cpu(batch)
+                    if d2r is not None:
+                        self.future_map.resolve_seq_lens_cpu(d2r)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
@@ -4679,6 +4740,8 @@ class Scheduler(
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
+                    if d2r is not None:
+                        resolve_forward_inputs(d2r, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -4701,8 +4764,10 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
+                        batch_result = (
+                            self._msokc_d2_launch(batch, d2r, fwd_kwargs)
+                            if d2r is not None
+                            else self.model_worker.forward_batch_generation(batch, **fwd_kwargs)
                         )
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
@@ -4728,7 +4793,7 @@ class Scheduler(
                                 batch.out_cache_loc,
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        batch_result.copy_done = result_event(self.device_module)
                         if batch_result.delay_sample_func is None:
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result
@@ -4746,7 +4811,7 @@ class Scheduler(
                             batch_result.future_indices = future_indices
 
                 # Next-iter input_ids relayed via future_map.
-                batch.input_ids = None
+                batch.input_ids = batch.msokc_d2_r = None
 
                 if not batch.spec_algorithm.is_none():
                     batch.spec_info = batch_result.next_draft_input
@@ -4851,7 +4916,7 @@ class Scheduler(
                     self.update_cache_from_scheduler(batch, batch_result)
                     # Only the last PP rank owns real results requiring D2H; other ranks
                     # consume device tensors rebuilt from the output ring.
-                    batch_result.copy_done = self.device_module.Event()
+                    batch_result.copy_done = result_event(self.device_module)
                     if (
                         batch_result.has_sampled_token_ids
                         and get_parallel().pp_size == 1
@@ -5009,7 +5074,7 @@ class Scheduler(
                 "generation result has an uncopied auxiliary output after its "
                 "device-to-host copy was scheduled"
             )
-        result.copy_done = self.device_module.Event()
+        result.copy_done = result_event(self.device_module)
         result.copy_to_cpu(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
@@ -5076,6 +5141,11 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        d2 = getattr(result, "msokc_d2", None)
+        if d2 is not None:
+            result.msokc_d2 = None
+            self.process_batch_result(batch, result)
+            return self.process_batch_result(*d2)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -6340,6 +6410,7 @@ def run_scheduler_process(
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
     )
+    logger.info("Result events: blocking waits")
     parent_process = psutil.Process().parent()
 
     # Set up tracing

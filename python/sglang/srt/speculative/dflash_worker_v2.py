@@ -1,3 +1,7 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): prompt lookup beside the drafter
+# Modified by team maxgrev (Nov 2026): patch PL4
+# Modified by team maxgrev (Nov 2026): patch DKS writes an all-window draft's KV on the target's SWA slots.
+# Adapted from sgl-project/sglang pull request #48785 by shyeh25, Apache-2.0.
 import logging
 import math
 import os
@@ -19,6 +23,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import msokc_d2 as _d2  # Modified by team maxgrev (Nov 2026): patch D2b
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
@@ -30,8 +35,9 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
+from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind, KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -85,6 +91,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_sampler_capture_hook,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative import msokc_prompt_lookup as _msokc_pl
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -209,6 +216,17 @@ class _DflashDraftSampler:
         self.out[:n].copy_(selected.view(-1))
 
 
+# patch NARB: a request keeps 1 + its leading drafts whose running product of the drafter's own scores (softmax at
+# temperature 1 at the pick) stays >= NARROW_TAU, at least NARROW_MIN rows: a function of its own scores only.
+NARROW_TAU = 0.20
+NARROW_MIN = 5
+def _narrow_cut(scores, q, out):
+    i = q.argmax(-1)  # the greedy walk's pick (q one-hot)
+    p = torch.nn.functional.pad(i[:, :-1], (1, 0))
+    c = scores.gather(2, p[..., None, None].expand(-1, -1, 1, scores.shape[-1]))[:, :, 0].float().softmax(-1)
+    out.copy_(((c.gather(-1, i[..., None])[..., 0].cumprod(1) >= NARROW_TAU).sum(1) + 1).clamp(min=NARROW_MIN))
+def _narrow_mask(c, keep):  # eager accept: no draft past the cut matches
+    return c if keep is None else c.masked_fill(torch.arange(c.shape[1], device=c.device) >= keep[:, None], -1)
 def _commit_accept(candidates, accept_len, bonus_tokens):
     """The committed block: drafted tokens shifted left, the bonus at the accept
     boundary. Returns it with the commit lengths."""
@@ -311,6 +329,10 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if getattr(self, "narrow", None) is not None:  # patch NARB
+            _narrow_cut(scores, q_rows, self.narrow[:bs])
+        if getattr(self, "pl4", None) is not None:  # patch PL4
+            self.pl4[:bs].copy_(scores)
 
 
 class _DominoDraftSampler:
@@ -382,6 +404,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     scheduler runs it synchronously when overlap is disabled.
     """
 
+    _draft_kv_on_swa = False
+
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)]
 
@@ -398,6 +422,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.gpu_id = gpu_id
         self.nccl_port = nccl_port
         self._target_worker = target_worker
+        self._msokc_pl: Optional[_msokc_pl.PromptLookup] = None
+        self._msokc_pl_tried = False
+        if not envs.SGLANG_SPEC_TP_SYNC.is_set():  # patch TPS: the greedy top-1 is an argmax of logits every rank gathers alike
+            envs.SGLANG_SPEC_TP_SYNC.set("all,-dflash-accept-greedy")
         self.model_runner = target_worker.model_runner
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
@@ -681,6 +709,44 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._draft_kv_on_swa = self.draft_model_runner.model_config.dflash_draft_kv_on_swa
+        if self._draft_kv_on_swa:
+            self._check_draft_kv_on_swa()
+        self._msokc_pl_ready()
+
+    # Patch DKS: refuse to start rather than let the draft read a slot the target may free.
+    def _check_draft_kv_on_swa(self) -> None:
+        pool = self.draft_model_runner.token_to_kv_pool
+        alloc = self.model_runner.token_to_kv_pool_allocator
+        windows = [layer.self_attn.sliding_window_size for layer in self.draft_model.layers]
+        target_window = self.model_runner.sliding_window_size
+        n = len(windows)
+        if not (
+            self.model_runner.is_hybrid_swa
+            and not self.use_compact_draft_cache
+            and target_window is not None
+            and 0 < min(windows) <= max(windows) <= target_window
+            and isinstance(pool, SWAKVPool)
+            and (pool.full_layer_nums, pool.swa_layer_nums) == (0, n)
+            and all(pool.layers_mapping[i] == (i, True) for i in range(n))
+            and pool.full_to_swa_index_mapping is not None
+            and pool.full_to_swa_index_mapping is getattr(alloc, "full_to_swa_index_mapping", None)
+            and self.model_runner.kv_index_translator.space(IdSpaceKind.SLIDING_WINDOW) is not None
+        ):
+            raise ValueError(
+                f"DFLASH draft KV on the target's SWA slots: unsupported setup (draft windows {windows}, target "
+                f"window {target_window}, pool {type(pool).__name__}); set SGLANG_DFLASH_DRAFT_KV_ON_SWA=0."
+            )
+        logger.info(
+            "DFLASH draft KV on the target's SWA slots: %d layers, draft window_left %d, target window_left %d, "
+            "%d SWA rows.", n, max(windows), target_window, pool.swa_kv_pool.size,
+        )
+
+    @property
+    def _draft_kv_writer(self):
+        # Patch DKS: the window sub-pool takes window-slot ids (draft layer i is its layer i).
+        pool = self.draft_model_runner.token_to_kv_pool
+        return pool.swa_kv_pool if self._draft_kv_on_swa else pool
 
     def init_attention_backends(self):
         with (
@@ -695,7 +761,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    _narrow = _keep = None
+
     def init_cuda_graphs(self):
+        from sglang.srt.layers.muse_spark.muse_spark_grouped_moe import KEEP  # patch NARB
+
+        self._narrow = KEEP if self.selector is not None and int(self.block_size) == 8 else None
+        if self._narrow is not None:
+            logger.info("Patch NARB: verify rows past the drafter's cut skip experts and accept (MSOKC_NARROW=0: off)")
         target_dp_enabled = get_parallel().attn_dp_enabled
         with (
             draft_pp_context(),
@@ -741,6 +814,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if capture_decode_cuda_graph:
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                if isinstance(self._draft_sampler, _SelectorDraftSampler):
+                    self._draft_sampler.narrow = self._narrow
+                    q = self._draft_sampler.q_out  # patch PL4
+                    self._draft_sampler.pl4 = q.new_zeros(q.shape + q.shape[-1:]) if _msokc_pl.PL4 else None
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
@@ -1515,6 +1592,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
             self._selector_sample = (candidate_ids, q_rows)
+        if self._narrow is not None and bs <= self._narrow.numel():
+            _narrow_cut(scores, q_rows, self._narrow[:bs])
         return tokens.view(bs, num_pred)
 
     def _selector_sampling_accept(
@@ -1816,6 +1895,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
         """The plan's write ids as the draft pool indexes them: the target's
         physical ids for a fused draft, the virtual ids for a private one."""
+        if self._draft_kv_on_swa:
+            return plan.write_ids(self.model_runner.kv_index_translator, kind=IdSpaceKind.SLIDING_WINDOW)
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
     def _append_target_hidden_to_draft_kv_by_loc(
@@ -1973,7 +2054,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     k = k.view(-1, attn.num_kv_heads, attn.head_dim)
                     v = v.view(-1, attn.num_kv_heads, attn.head_dim)
 
-                    self.draft_model_runner.token_to_kv_pool.set_kv_buffer_prefix_valid(
+                    self._draft_kv_writer.set_kv_buffer_prefix_valid(
                         attn.attn,
                         cache_loc_2d,
                         commit_lens,
@@ -2028,7 +2109,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 k = attn.apply_k_rope(ctx_positions, k)
             k = k.view(-1, attn.num_kv_heads, attn.head_dim)
             v = v.view(-1, attn.num_kv_heads, attn.head_dim)
-            self.draft_model_runner.token_to_kv_pool.set_kv_buffer(
+            self._draft_kv_writer.set_kv_buffer(
                 attn.attn,
                 KVWriteLoc(ctx_cache_loc, physical=True),
                 k,
@@ -2046,7 +2127,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: Optional[torch.Tensor] = None,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
-        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
+        token_to_kv_pool = self._draft_kv_writer
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
@@ -2245,6 +2326,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         out_tokens_out=out_tokens,
                         prefix_lens=prefix_lens,
                         new_seq_lens_out=new_seq_lens,
+                        keep=self._keep,
                     )
                 except Exception as e:
                     self._use_triton_accept_bonus = False
@@ -2253,7 +2335,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         e,
                     )
                     accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
-                        candidates=candidates,
+                        candidates=_narrow_mask(candidates, self._keep),
                         target_predict=target_predict,
                     )
                     out_tokens, commit_lens = _commit_accept(
@@ -2261,7 +2343,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
             else:
                 accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
-                    candidates=candidates,
+                    candidates=_narrow_mask(candidates, self._keep),
                     target_predict=target_predict,
                 )
                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
@@ -2283,6 +2365,33 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = None
 
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
+
+    _msokc_d2_p = None  # P while R's decode body runs
+    _msokc_d2_pre = None  # P's part of the merged forward
+
+    def _msokc_d2_step(self, batch, r, on_publish):
+        self._msokc_d2_p, self._msokc_d2_pre = batch, None
+        try:
+            res_r = self.forward_batch_generation(r[0], on_publish=r[1])
+        finally:
+            self._msokc_d2_p = None
+        res = self.forward_batch_generation(batch, on_publish=on_publish)
+        res.msokc_d2_r = res_r
+        return res
+
+    def _msokc_d2_forward(self, vfb):
+        P, tw = self._msokc_d2_p, self.target_worker
+        self._wait_for_fused_hicache_load(P)
+        tw.set_hicache_consumer(P.hicache_consumer_index)
+        init = lambda b: ForwardBatch.init_new(
+            b, tw.model_runner, capture_hidden_mode=CaptureHiddenMode.FULL, return_hidden_states_before_norm=False
+        )
+        fb, d = _d2.merged_forward_batch(P, vfb, init)
+        out = tw.forward_batch_generation(None, forward_batch=fb, is_verify=True, return_kv_loc_plan=True)
+        lp, lr = _d2.split_logits(out.logits_output, fb.batch_size, d)
+        out.logits_output, out.next_token_ids = lp, tw.model_runner.sample(lp, fb)
+        self._msokc_d2_pre = out
+        return GenerationBatchResult(logits_output=lr, can_run_cuda_graph=out.can_run_cuda_graph)
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
@@ -2317,6 +2426,53 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._warned_sampling_fallback = True
 
+    def _msokc_pl_ready(self) -> bool:
+        if getattr(self.model_runner, "req_to_token_pool", None) is None:
+            return False
+        if self._msokc_pl is None and not self._msokc_pl_tried:
+            self._msokc_pl_tried = True
+            if (
+                self.lilicorr is None
+                and not self._is_domino
+                and not get_parallel().attn_dp_enabled
+                and is_cuda()
+            ):
+                self._msokc_pl = _msokc_pl.PromptLookup(
+                    req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                    block_size=int(self.block_size),
+                    tp_rank=int(get_parallel().tp_rank),
+                    tp_group=get_dp_tp_group(),
+                    cand_k=int(getattr(self.selector, "top_k", 16)),
+                )
+                if self._msokc_pl.off:
+                    self._msokc_pl = None
+        return self._msokc_pl is not None
+
+    def _msokc_pl_step(self, batch, draft_input, draft_tokens, graph_ran: bool) -> None:
+        cand = q = None
+        if self._selector_sample is not None:
+            cand, q = (t.contiguous() for t in self._selector_sample)
+            self._selector_sample = (cand, q)
+        elif graph_ran and isinstance(self._draft_sampler, _SelectorDraftSampler):
+            cand = self._draft_sampler.candidate_out[: draft_tokens.shape[0]]
+        lens = draft_input.nxt_kv_lens_cpu
+        if lens is None:
+            lens = batch.seq_lens_cpu
+        bound = int(lens.max()) + 2 * int(self.block_size) if lens is not None and len(lens) else 1 << 30
+        d, n = self._draft_sampler, draft_tokens.shape[0]  # patch PL4: the graph's lattice (an eager draft has none)
+        lat = (d.candidate_out[:n], d.pl4[:n]) if graph_ran and getattr(d, "pl4", None) is not None else None
+        self._msokc_pl.step(
+            draft_tokens=draft_tokens,
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=batch.seq_lens,
+            cand=cand,
+            q=q,
+            len_bound=bound,
+            fill=not batch.has_grammar and SIMULATE_ACC_LEN <= 0,
+            keep=self._keep,
+            lat=lat,
+        )
+
     def _make_next_draft_input_prefill(
         self,
         *,
@@ -2340,12 +2496,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
+        d2r = getattr(batch, "msokc_d2_r", None)
+        if d2r is not None:
+            batch.msokc_d2_r = None
+            return self._msokc_d2_step(batch, d2r, on_publish)
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
+            pre, self._msokc_d2_pre = self._msokc_d2_pre, None
+            batch_output = pre or self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -2371,6 +2532,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     device=self.device
                 )
                 return batch_output
+
+            if self._msokc_pl_ready():
+                self._msokc_pl.on_extend(batch)
 
             if logits_output.hidden_states is None:
                 raise RuntimeError(
@@ -2810,6 +2974,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        keep = self._keep = self._narrow[:bs] if self._narrow is not None and bs <= self._narrow.numel() and self._msokc_d2_p is None else None
+        if keep is not None and not _is_all_greedy(batch.sampling_info):
+            keep.fill_(8)  # patch NARB: the cut holds on greedy steps (every greedy accept caps), sampled ones verify every row
+        if self._msokc_pl is not None:
+            self._msokc_pl_step(batch, draft_input, draft_tokens, draft_out.can_run_graph)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2850,7 +3019,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch,
             self.target_worker,
-            defer_metadata_init=get_parallel().attn_dp_enabled,
+            defer_metadata_init=get_parallel().attn_dp_enabled or self._msokc_d2_p is not None,
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
@@ -2872,14 +3041,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
-        target_out = self.target_worker.forward_batch_generation(
+        target_out = self._msokc_d2_forward(verify_forward_batch) if self._msokc_d2_p is not None else (
+            self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
             skip_attn_backend_init=(
                 None if _is_npu or get_parallel().attn_dp_enabled else True
             ),
-        )
+        ))
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None

@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch D2a, field msokc_d2.
 """
 Store information about a forward batch.
 
@@ -714,6 +715,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # === Runtime-filled (set during the forward pass / cuda graph / managers; not at construction) ===
     # Preallocated piecewise-graph attention output, set by RadixAttention.
     _attn_output: Optional[torch.Tensor] = None
+    msokc_d2: Optional[object] = None
 
     # Decode-graph-owned destination for AuxHiddenStatePacker; None when eager.
     aux_hidden_states_buffer: Optional[torch.Tensor] = None

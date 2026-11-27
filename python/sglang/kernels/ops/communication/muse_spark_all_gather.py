@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): column-slice projections on SM90 up to 512 tokens.
 """Multicast all-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
@@ -72,7 +73,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in ((9, 0), (10, 3))
             )
         )
         and weight.shape[1] == k

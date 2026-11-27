@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): the kernel io backend copies host indices to the device from pinned memory.
 from __future__ import annotations
 
 """
@@ -49,6 +50,11 @@ from sglang.srt.utils import get_device_module
 logger = logging.getLogger(__name__)
 
 device_module = get_device_module()
+
+def host_indices_to_device(indices: torch.Tensor, device) -> torch.Tensor:
+    if not indices.is_pinned():
+        indices = indices.pin_memory()
+    return indices.to(device, non_blocking=True)
 
 
 def storage_model_name(
@@ -948,7 +954,7 @@ class HiCacheController:
         # move indices to GPU if using kernels, to host if using direct indexing
         if self.io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(self.device, non_blocking=True)
+                host_indices = host_indices_to_device(host_indices, self.device)
             return host_indices, device_indices
         elif self.io_backend == "direct":
             if self.mem_pool_host.layout == "layer_first":

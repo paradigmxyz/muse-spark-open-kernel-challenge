@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): ScheduleBatch.msokc_d2_r (patch D2).
 from __future__ import annotations
 
 from sglang.srt.dllm.config import DllmConfig
@@ -2493,6 +2494,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    msokc_d2_r: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0

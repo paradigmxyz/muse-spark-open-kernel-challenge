@@ -1,3 +1,5 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): at prefill sizes the context projection runs on 1/world of the rows a rank, then one all-gather.
+# Modified by team maxgrev, Nov 18 (patch TAPS): prefill taps on own rows are read there or gathered first.
 # Adapted from the DFlash reference implementation (HF) but implemented with
 # SGLang primitives (RadixAttention + SGLang KV cache). Most drafts borrow the
 # target embedding and LM head; Nemotron 3.5 drafts carry their own embedding.
@@ -68,6 +70,56 @@ def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tenso
     if _flashinfer_top_k is not None:
         return _flashinfer_top_k(scores, k, sorted=True, deterministic=True)
     return torch.topk(scores, k, dim=-1)
+
+
+# The drafter's fc [8192, 40960] is replicated: each rank multiplies by 1/world of its rows, one multicast gather joins them: every output value is one
+# rank's own GEMM column. Idea and shapes: ZhimaoL/sglang commit b0a2c3433b (Apache-2.0), OKC_SW_DFLASH_FC_AG, _CONV_AG.
+_SPLIT_SHAPES = frozenset({(8192, 40960)})
+
+
+def _column_split(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` for an ``x`` equal on every rank, or None where stock's replicated linear must run (every rank reads the same shapes, flags and group state)."""
+    if tuple(weight.shape) not in _SPLIT_SHAPES or not x.is_cuda:
+        return None
+    parallel = get_parallel()
+    if parallel.attn_dp_enabled or parallel.tp_group.world_size != 8:
+        return None
+    from sglang.srt.layers.communication import muse_spark_gemm_ag
+
+    comm = getattr(parallel.tp_group, "ca_comm", None)
+    if not muse_spark_gemm_ag.slice_ag_supported(comm, x, weight):
+        return None
+    return muse_spark_gemm_ag.gemm_ag(comm, x.contiguous(), weight)
+
+
+def _gather_candidates(vals: torch.Tensor, ids: torch.Tensor, vocab_start: int):
+    """candidate_topk's two all-gathers as one (idea: ZhimaoL/sglang commit b0a2c3433b, Apache-2.0, OKC_SW_CAND_AG_MERGE):
+    (values as float32, global ids), each [N, world * k] rank-major as the two gathers give them, or None for stock's."""
+    from sglang.srt.distributed.parallel_state import get_tp_group
+
+    group = get_tp_group()
+    if (
+        group.world_size != 8
+        or vals.shape[-1] != 16
+        or not vals.is_cuda
+        or torch.cuda.get_device_capability(vals.device) != (9, 0)
+    ):
+        return None
+    return _packed_gather(group, vals, ids, vocab_start)
+
+
+def _packed_gather(group, vals: torch.Tensor, ids: torch.Tensor, vocab_start: int):
+    world, (rows, k) = group.world_size, vals.shape
+    packed = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
+    packed.view(torch.float32)[:, :k].copy_(vals)
+    if ids.dtype == torch.int32:
+        torch.add(ids, vocab_start, out=packed[:, k:])
+    else:
+        packed[:, k:].copy_(ids).add_(vocab_start)
+    out = torch.empty((world * rows, 2 * k), dtype=torch.int32, device=vals.device)
+    group.all_gather_into_tensor(out, packed)
+    both = out.view(world, rows, 2, k).permute(2, 1, 0, 3).reshape(2, rows, world * k)
+    return both[0].view(torch.float32), both[1]
 
 
 def _logical_linear_weight_shape(
@@ -143,9 +195,14 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    start = int(lm_head.shard_indices.org_vocab_start_index)
+    merged = None if lse is not None else _gather_candidates(vals, ids, start)
+    if merged is not None:
+        gathered_vals, gathered_ids = merged
+    else:
+        global_ids = ids.long() + start
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -579,7 +636,12 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _column_split(
+            hidden_states, self.kernel_projection.weight
+        )
+        if coefficients is None:
+            coefficients = self.kernel_projection(hidden_states)
+        coefficients = coefficients.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -839,10 +901,47 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        from sglang.srt.layers.communication import muse_spark_gemm_ag, muse_spark_seq_split
+        from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        group = get_parallel().tp_group
+        weight = getattr(self.fc, "weight", None)
+        if self.quantizable and not isinstance(
+            getattr(self.fc, "quant_method", None), UnquantizedLinearMethod
+        ):
+            weight = None
+        own = muse_spark_seq_split.TAPS_OWN  # patch TAPS: taps left on own rows (MuseSparkTextForCausalLM._taps_out)
+        ok = not layernorm_sp_enabled() and muse_spark_gemm_ag.rows_linear_ag_supported(group, target_hidden, weight)
+        if own and target_hidden.data_ptr() == own[0].data_ptr():
+            b, g = own
+            # rows_linear_ag reads this rank's rows of the chunk alone: where it would read others, gather them first
+            if not (ok and target_hidden.shape[0] == b.shape[0] and (g.world_size, g.rank_in_group) == (group.world_size, group.rank_in_group)):
+                target_hidden = muse_spark_seq_split.gather_own(g, b)[: target_hidden.shape[0]]
+        if ok:
+            projected = muse_spark_gemm_ag.rows_linear_ag(
+                group,
+                target_hidden,
+                self._project_rows,
+                int(self.config.hidden_size),
+            )
+        else:
+            projected = None
+            if (
+                weight is not None
+                and getattr(self.fc, "bias", None) is None
+                and not layernorm_sp_enabled()
+            ):
+                projected = _column_split(target_hidden, weight)
+            if projected is None:
+                projected = self._project_rows(target_hidden)
+        return self.hidden_norm(projected)
+
+    def _project_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
-        return self.hidden_norm(projected)
+        return projected
 
     @torch.no_grad()
     def forward(

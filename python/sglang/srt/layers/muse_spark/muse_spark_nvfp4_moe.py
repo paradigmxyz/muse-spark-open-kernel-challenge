@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): grouped SM90 NVFP4 experts.
 """Muse-specific gated alignment for FlashInfer's TRT-LLM FP4 MoE kernel."""
 
 from __future__ import annotations
@@ -125,6 +126,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_grouped_moe
+
+        if muse_spark_grouped_moe.enabled(layer):
+            muse_spark_grouped_moe.prepare_layer(layer)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

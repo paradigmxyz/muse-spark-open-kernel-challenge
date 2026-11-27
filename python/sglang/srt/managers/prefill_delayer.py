@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): no gather under plain TP.
 import dataclasses
 import logging
 import time
@@ -134,6 +135,10 @@ class PrefillDelayer:
 
         self._metrics_collector = metrics_collector
 
+        # patch PD0: without DP attention all ranks hold one queue and only TP rank 0's row is read
+        self._tp0 = None if self.attn_dp_enabled else tp_group.first_rank
+        logger.info(f"PrefillDelayer PD0 tp0={self._tp0}")
+
         self._curr_state: Optional[_State] = None
         self.skip_first_delayer = True
 
@@ -161,6 +166,22 @@ class PrefillDelayer:
         )
         self._curr_state = out.next_state
         return out
+
+    def _empty_queue_pass(self) -> _NegotiateOutput:
+        prev_state = self._curr_state
+        self._curr_state = None
+        return _NegotiateOutput(
+            next_state=None,
+            input_estimation="none",
+            output_allow=True,
+            output_reason="",
+            num_prefillable=0,
+            num_token_watermark_force_allow=0,
+            wait_forward_passes=prev_state.delayed_count if prev_state else 0,
+            wait_seconds=(
+                (time.perf_counter() - prev_state.start_time) if prev_state else 0.0
+            ),
+        )
 
     # (Almost) pure function, do not modify self state
     def _negotiate_should_allow_prefill_pure(
@@ -372,6 +393,9 @@ class PrefillDelayer:
             device=self._gather_device,
             dtype=torch.int64,
         )
+        if self._tp0 is not None:  # patch PD0: rank 0's row from rank 0
+            torch.distributed.broadcast(local_info, self._tp0, group=self._gather_group)
+            return local_info[None]
         all_gather_single(
             self._global_info_buffer.flatten(),
             local_info,
@@ -394,7 +418,10 @@ class PrefillDelayerSinglePassExecutor:
 
     def finalize(self, *, actual_prefill_bs: int) -> int:
         if not self._called:
-            self.negotiate_should_allow_prefill(local_prefillable=False)
+            if self._prefill_delayer._tp0 is not None:  # patch PD0: "none" on every rank
+                self._result = self._prefill_delayer._empty_queue_pass()
+            else:
+                self.negotiate_should_allow_prefill(local_prefillable=False)
 
         _record_single_pass_result(
             actual_execution=actual_prefill_bs > 0,

@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): a graph whose cudaGraphExecUpdate is refused keeps its own exec.
 """Shared CUDA graph executable-dedup plumbing for CUDA graph backends."""
 
 from __future__ import annotations
@@ -206,6 +207,17 @@ class DedupedCudaGraphRegistry:
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
         self.sealed = False
+        self.refused = 0
+
+    def _own_group(self, graph, detail: str) -> GraphExecGroup:
+        self.refused += 1
+        if self.refused in (1, 10, 100, 1000):
+            logger.info("[CudaGraph][dedup] cudaGraphExecUpdate refused %d graph(s) (%s); each runs on its own exec", self.refused, detail)
+        group = GraphExecGroup(
+            graph_exec=self.instantiate(graph.raw_graph), current_raw_graph=graph.raw_graph, graphs=[graph]
+        )
+        self.groups[("refused", self.refused)] = group
+        return group
 
     def instantiate(self, raw_graph: int) -> int:
         assert cuda_rt is not None
@@ -228,7 +240,9 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
+            if not ok:
+                graph.group = self._own_group(graph, detail)
+                return graph
             group.current_raw_graph = graph.raw_graph
             graph.group = group
             group.graphs.append(graph)
@@ -262,11 +276,12 @@ class DedupedCudaGraphRegistry:
         graph_exec = group.graph_exec
         if group.current_raw_graph != raw_graph:
             ok, detail = dedup_update(graph_exec, raw_graph)
-            assert ok, (
-                "CUDA graph dedup replay update failed "
-                f"({detail}); captured graph is not compatible with its dedup group"
-            )
-            group.current_raw_graph = raw_graph
+            if not ok:
+                group.graphs.remove(graph)
+                graph.group = group = self._own_group(graph, detail)
+                graph_exec = group.graph_exec
+            else:
+                group.current_raw_graph = raw_graph
 
         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
 

@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch DKS, a DFLASH draft's KV on the target's SWA slots.
+# Adapted from sgl-project/sglang pull request #48785 by shyeh25, Apache-2.0.
 
 import copy
 import json
@@ -49,6 +51,33 @@ from sglang.utils import is_in_ci
 logger = logging.getLogger(__name__)
 
 _MODEL_CONFIG_FACTORIES: dict[type[ServerArgs], Callable[..., "ModelConfig"]] = {}
+
+# Patch DKS: read once; 0 keeps the draft's KV on a pool with a row per full token.
+DFLASH_DRAFT_KV_ON_SWA = os.environ.get("SGLANG_DFLASH_DRAFT_KV_ON_SWA", "1") != "0"
+_PLAIN_KV_DTYPES = ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2")
+
+
+def dflash_draft_kv_on_swa_blocker(cfg, mc) -> Optional[str]:
+    from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+    kinds = get_dflash_layer_types(mc.hf_config)
+    for reason, bad in (
+        ("SGLANG_DFLASH_DRAFT_KV_ON_SWA=0", not DFLASH_DRAFT_KV_ON_SWA),
+        ("not DFLASH", cfg.speculative_algorithm != "DFLASH"),
+        ("not CUDA", torch.version.cuda is None or is_hip()),
+        ("draft backend", cfg.speculative_draft_attention_backend != "fa4"),
+        ("--disable-hybrid-swa-memory", cfg.disable_hybrid_swa_memory),
+        ("--speculative-draft-window-size", cfg.speculative_draft_window_size is not None),
+        ("--enable-unified-memory", cfg.enable_unified_memory),
+        ("KV dtype", cfg.kv_cache_dtype not in _PLAIN_KV_DTYPES or cfg.speculative_draft_kv_cache_dtype not in (None, *_PLAIN_KV_DTYPES)),
+        ("DP, CP, DCP or PP", (cfg.attn_dp_size, cfg.attn_cp_size or 1, cfg.dcp_size or 1, cfg.pp_size) != (1, 1, 1, 1)),
+        ("PD disaggregation", cfg.disaggregation_mode != "null"),
+        ("a layer that is not sliding_attention", not kinds or len(kinds) != mc.num_hidden_layers or set(kinds) != {"sliding_attention"}),
+        ("an MLA draft", mc.attention_arch == AttentionArch.MLA),
+    ):
+        if bad:
+            return reason
+    return None
 
 
 def register_model_config_factory(
@@ -952,7 +981,7 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
-        return ModelConfig(
+        mc = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -981,6 +1010,18 @@ class ModelConfig:
             speculative_algorithm=cfg.speculative_algorithm,
             **kwargs,
         )
+        why = dflash_draft_kv_on_swa_blocker(cfg, mc) if is_draft_model else "a target"
+        if why is None:
+            mc.is_hybrid_swa = mc.dflash_draft_kv_on_swa = True
+            mc.is_deepseek_v4_arch = False
+            mc.swa_attention_layer_ids = list(range(mc.num_hidden_layers))
+            mc.full_attention_layer_ids = []
+        elif is_draft_model and cfg.speculative_algorithm == "DFLASH":
+            logger.info("DFLASH draft KV keeps a row per full token: %s.", why)
+        return mc
+
+    # Patch DKS: True only on a draft config the gate above passed.
+    dflash_draft_kv_on_swa = False
 
     def _derive_multimodal_cuda_graph_support(self, enable_multimodal: bool) -> None:
         """Declare graph capabilities before deriving shapes and validating config.
