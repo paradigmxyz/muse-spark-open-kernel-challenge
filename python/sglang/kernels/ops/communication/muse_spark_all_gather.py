@@ -32,12 +32,29 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper has the same multicast plane and runs the same gather kernel, so the sliced projection is allowed
+# there up to this many rows (0 keeps it to the rows the small-projection rule already covers).
+SM90_MAX_TOKENS = 512
+
+
+def projection_gather_arch(device, num_tokens: int) -> bool:
+    """Whether this GPU may run the column-sliced projection + gather for a batch of this many rows."""
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or (
+        capability == (9, 0) and num_tokens <= SM90_MAX_TOKENS
+    )
+
+
 _VEC = 8
+# Threads per block of the gather kernel. Its grid is bound by the push counters (one block per SM) and each
+# thread polls the workspace a vector at a time, so the row blocks of a large batch run wide blocks.
+BLOCK_THREADS = 128
+WIDE_BLOCK_THREADS = 1024
 
 
 @cache_once
-def _jit_module(n: int, world_size: int) -> Module:
-    args = make_cpp_args(n, world_size, is_arch_support_pdl())
+def _jit_module(n: int, world_size: int, block_threads: int) -> Module:
+    args = make_cpp_args(n, world_size, is_arch_support_pdl(), block_threads)
     return load_jit(
         "muse_spark_all_gather",
         *args,
@@ -72,7 +89,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_gather_arch(x.device, m)
             )
         )
         and weight.shape[1] == k
@@ -83,15 +100,31 @@ def gemm_ag_supported(
     )
 
 
+def gemm_ag_blocked_supported(
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether a batch above MAX_TOKENS rows can run the sliced projection.
+
+    Its gather goes through the push workspace a row block at a time, so the
+    batch qualifies when a MAX_TOKENS-row block of it does.
+    """
+    return (
+        x.dim() == 2
+        and x.shape[0] > MAX_TOKENS
+        and gemm_ag_supported(comm, x[:MAX_TOKENS], weight)
+    )
+
+
 def all_gather(
     comm: CustomAllReduceV2,
     local: torch.Tensor,
     out: torch.Tensor,
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
+    block_threads: int = BLOCK_THREADS,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
+    _jit_module(out.shape[1], comm.world_size, block_threads).run(
         comm.obj, local.contiguous(), b, c, out
     )
     return out

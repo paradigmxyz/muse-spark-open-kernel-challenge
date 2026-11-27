@@ -73,8 +73,11 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and, where
+    the model set a floor, a batch of at least that many tokens (callers that
+    know the batch pass its replicated token count; every call site of one
+    forward must pass the same count).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +85,11 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= _sp_state.min_tokens)
+    )
 
 
 class _SPForwardState:
@@ -94,9 +101,15 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    # Batches below this stay on plain TP (set once at model construction).
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
+
+
+def set_sp_min_tokens(min_tokens: int) -> None:
+    _sp_state.min_tokens = min_tokens
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -156,7 +169,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,6 +204,9 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_use_cutlass", None) is False:
+        # Opted out: all-gather + GEMM and GEMM + reduce-scatter as separate steps.
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

@@ -16,6 +16,7 @@ import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
+    WIDE_BLOCK_THREADS,
     all_gather,
 )
 
@@ -69,3 +70,24 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_ag_blocked(
+    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T`` for more rows than one gather holds.
+
+    One sliced GEMM over the whole batch, then the gather a row block at a
+    time, each block as large as the push workspace allows. Consecutive
+    gathers alternate workspace phases like any other pair of push kernels.
+    """
+    local = gemm_local(comm, x, weight)
+    num_tokens, n = x.shape[0], weight.shape[0]
+    out = torch.empty(num_tokens, n, dtype=x.dtype, device=x.device)
+    rows = comm.max_push_size // (n * 2)
+    for start in range(0, num_tokens, rows):
+        stop = min(start + rows, num_tokens)
+        all_gather(
+            comm, local[start:stop], out[start:stop], block_threads=WIDE_BLOCK_THREADS
+        )
+    return out

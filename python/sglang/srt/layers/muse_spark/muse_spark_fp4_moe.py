@@ -517,6 +517,41 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_fused_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Routed experts, post-expert norm and weighted sum in one kernel."""
+        from sglang.kernels.ops.moe.muse_spark_w4a16_experts import (
+            POST_NORM_EPS,
+            w4a16_experts,
+        )
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            self._post_expert_norm_weight is None
+            or not self._post_expert_norm_weight_first
+            or self._post_expert_norm_eps != POST_NORM_EPS
+        ):
+            raise ValueError(
+                "The fused W4A16 expert kernel applies the post-expert norm as "
+                f"rms_norm(weight * x) with eps={POST_NORM_EPS}; this checkpoint "
+                "uses another form."
+            )
+        return w4a16_experts(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.fused_w4a16_experts,
+            self._post_expert_norm_weight,
+            local_start=self.local_expert_offset if self._expert_map is not None else 0,
+            num_local=self.num_local_experts,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +573,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if getattr(self, "fused_w4a16_experts", None) is not None:
+            return self._forward_fused_w4a16(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
