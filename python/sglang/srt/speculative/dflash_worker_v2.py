@@ -1,8 +1,10 @@
+import contextlib
 import logging
 import math
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.cache_locs import (
@@ -32,7 +34,12 @@ from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+    with_phase,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
@@ -47,6 +54,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_parallel,
     get_schedule,
@@ -55,6 +63,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.adaptive_runtime_state import (
+    AdaptiveController,
+    SpecRuntimeState,
+)
+from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -108,7 +121,15 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    async_h2d,
+    get_available_gpu_memory,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_xpu,
+    log_info_on_rank0,
+)
 
 _is_npu = is_npu()
 
@@ -375,6 +396,22 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+def _new_attn_backend(runner: "ModelRunner"):
+    # A graph runner sizes its backend's graph state, so each block size needs
+    # its own backend; the workspace is shared.
+    attn_backend = runner._get_attention_backend()
+    runner.kv_index_translator.bind_and_verify_backends([attn_backend])
+    return attn_backend
+
+
+class _BlockResources(msgspec.Struct, frozen=True):
+    """Draft-side objects shaped by one block size, swapped with its runtime state."""
+
+    draft_sampler: Optional[object]
+    block_pos_offsets: torch.Tensor
+    draft_block_spec_info: DFlashVerifyInput
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
@@ -615,6 +652,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
 
+        # Adaptive key: drafts per block. The DFLASH arg hook pins the config's
+        # speculative_num_steps to 1, so the worker tracks its own.
+        self.speculative_num_steps = self.block_size - 1
+        self._draft_sampler_hook = None
+        self._capture_draft_graph = False
+        self._block_resources: dict[int, _BlockResources] = {}
+        self._adaptive_params: Optional[AdaptiveSpeculativeParams] = None
+        self.adaptive_controller: Optional[AdaptiveController] = None
+        if get_spec().speculative_adaptive:
+            self._adaptive_params = AdaptiveSpeculativeParams(
+                initial_steps=self.speculative_num_steps,
+                cfg_path=get_spec().speculative_adaptive_config,
+            )
+            self.adaptive_controller = AdaptiveController(
+                worker=self, policy=self._adaptive_params
+            )
+
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
             module
@@ -742,14 +796,189 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
                 if self._draft_sampler is not None:
+                    self._draft_sampler_hook = make_draft_sampler_capture_hook(
+                        self._draft_sampler
+                    )
                     self.draft_model_runner.capture_tail_hooks.append(
-                        make_draft_sampler_capture_hook(self._draft_sampler)
+                        self._draft_sampler_hook
                     )
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        if self.adaptive_controller is not None:
+            self._capture_draft_graph = capture_decode_cuda_graph
+            self._init_adaptive_states()
+
+    def _init_adaptive_states(self) -> None:
+        self._block_resources[self.block_size] = _BlockResources(
+            draft_sampler=self._draft_sampler,
+            block_pos_offsets=self._block_pos_offsets,
+            draft_block_spec_info=self._draft_block_spec_info,
+        )
+        self.adaptive_controller.register(self._current_runtime_state())
+        self.adaptive_controller.init_states(
+            cuda_graph_bs=(
+                None
+                if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+                else list(get_exec().graph.cuda_graph_config.decode.bs)
+            ),
+        )
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        if self.adaptive_controller is not None:
+            self.adaptive_controller.on_verify_complete(
+                num_correct_drafts_per_req, batch_size=batch_size
+            )
+
+    def activate_step_by_batch(self, batch_size: int) -> None:
+        if self.adaptive_controller is not None:
+            self.adaptive_controller.activate_step_by_batch(batch_size)
+
+    # -- Adaptive speculative decoding protocol --
+
+    def build_adaptive_runtime_state(
+        self,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        cuda_graph_bs: list[int] | None = None,
+    ) -> SpecRuntimeState:
+        """Capture the draft and verify graphs for one block size."""
+        block_size = speculative_num_draft_tokens
+        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        active = self._current_runtime_state()
+
+        # No batch size routes to this block when the pruned list is empty.
+        capture_graph = cuda_graph_bs is None or len(cuda_graph_bs) > 0
+        with self._graph_capture_bs(cuda_graph_bs if capture_graph else None):
+            self._set_block_size(block_size)
+            self._block_pos_offsets = build_block_pos_offsets(
+                length=block_size, device=self.device
+            )
+            self._draft_block_spec_info = make_draft_block_spec_info(
+                draft_token_num=block_size, device=self.device
+            )
+            self._capture_draft_block(capture_graph=capture_graph)
+            self._capture_target_block(
+                block_size=block_size, capture_graph=capture_graph
+            )
+            self._block_resources[block_size] = _BlockResources(
+                draft_sampler=self._draft_sampler,
+                block_pos_offsets=self._block_pos_offsets,
+                draft_block_spec_info=self._draft_block_spec_info,
+            )
+            state = self._current_runtime_state()
+
+        self.apply_runtime_state(active)
+        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        log_info_on_rank0(
+            logger,
+            f"Built DFLASH adaptive runtime state block_size={block_size}: "
+            f"mem={(before_mem - after_mem):.2f}GB",
+        )
+        return state
+
+    def apply_runtime_state(self, state: SpecRuntimeState) -> None:
+        block_size = state.speculative_num_draft_tokens
+        if self.block_size == block_size:
+            return
+
+        resources = self._block_resources[block_size]
+        self._set_block_size(block_size)
+        self._draft_sampler = resources.draft_sampler
+        self._block_pos_offsets = resources.block_pos_offsets
+        self._draft_block_spec_info = resources.draft_block_spec_info
+        self.draft_model_runner.attn_backend = state.draft_attn_backend
+        self.draft_model_runner.decode_cuda_graph_runner = state.cuda_graph_runner
+        self.model_runner.attn_backend = state.target_attn_backend
+        self.model_runner.decode_cuda_graph_runner = state.target_graph_runner
+
+    def _current_runtime_state(self) -> SpecRuntimeState:
+        return SpecRuntimeState(
+            speculative_num_steps=self.speculative_num_steps,
+            speculative_num_draft_tokens=self.block_size,
+            draft_attn_backend=self.draft_model_runner.attn_backend,
+            cuda_graph_runner=self.draft_model_runner.decode_cuda_graph_runner,
+            target_attn_backend=self.model_runner.attn_backend,
+            target_graph_runner=self.model_runner.decode_cuda_graph_runner,
+            draft_extend_attn_backend=None,
+            cuda_graph_runner_for_draft_extend=None,
+        )
+
+    def _set_block_size(self, block_size: int) -> None:
+        self.block_size = block_size
+        self.speculative_num_steps = block_size - 1
+        self.speculative_num_draft_tokens = block_size
+        self.draft_model.set_block_size(block_size)
+        # Block-shaped scratch is reallocated at the new width on next use.
+        self._draft_block_ids_buf = None
+        self._accept_bonus_buffer_cap = 0
+        get_context().override(
+            "adaptive_spec.restore", speculative_num_draft_tokens=block_size
+        )
+
+    def _capture_draft_block(self, *, capture_graph: bool) -> None:
+        runner = self.draft_model_runner
+        with (
+            draft_pp_context(),
+            draft_tp_context(self.draft_parallel_layout),
+        ):
+            runner.attn_backend = _new_attn_backend(runner)
+            if not self._capture_draft_graph:
+                return
+            if not capture_graph:
+                self._draft_sampler = None
+                runner.decode_cuda_graph_runner = runner.eager_runner
+                return
+            self._draft_sampler = self._maybe_build_draft_sampler()
+            sampler_hook = (
+                make_draft_sampler_capture_hook(self._draft_sampler)
+                if self._draft_sampler is not None
+                else None
+            )
+            runner.capture_tail_hooks = [
+                hook
+                for hook in runner.capture_tail_hooks
+                if hook is not self._draft_sampler_hook
+            ] + ([sampler_hook] if sampler_hook is not None else [])
+            self._draft_sampler_hook = sampler_hook
+            runner.init_decode_cuda_graph()
+
+    def _capture_target_block(self, *, block_size: int, capture_graph: bool) -> None:
+        runner = self.model_runner
+        runner.attn_backend = _new_attn_backend(runner)
+        if runner.decode_cuda_graph_runner is None:
+            return
+        if not capture_graph:
+            runner.decode_cuda_graph_runner = None
+        else:
+            runner.decode_cuda_graph_runner = runner._decode_cuda_graph_runner_cls()(
+                runner,
+                attn_backend=runner.attn_backend,
+                speculative_num_steps=get_spec().speculative_num_steps,
+                speculative_num_draft_tokens=block_size,
+            )
+
+    @contextlib.contextmanager
+    def _graph_capture_bs(self, cuda_graph_bs: list[int] | None):
+        """Capture only the batch sizes that can select the block being built."""
+        graph_config = get_exec().graph.cuda_graph_config
+        if cuda_graph_bs is not None:
+            get_context().override(
+                "adaptive_spec.capture_override",
+                cuda_graph_config=with_phase(
+                    graph_config, Phase.DECODE, bs=cuda_graph_bs
+                ),
+            )
+        try:
+            yield
+        finally:
+            get_context().override(
+                "adaptive_spec.capture_restore", cuda_graph_config=graph_config
+            )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -775,6 +1004,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         if max_running_requests is not None:
             bs = min(bs, int(max_running_requests))
         return max(1, bs)
+
+    def _prewarm_envelope(self) -> Tuple[int, int]:
+        """(batch size, block size) with the most verify rows one step can see."""
+        if self._adaptive_params is None:
+            block_size = int(self.block_size)
+            return self._prewarm_batch_size(block_size), block_size
+        # Walk every batch size, including eager ones above the captured graphs.
+        envelopes = [
+            (min(bs, self._prewarm_batch_size(steps + 1)), steps + 1)
+            for bs in range(1, self._prewarm_batch_size(1) + 1)
+            for steps in self._adaptive_params.candidate_steps_for_batch(bs)
+        ]
+        return max(envelopes, key=lambda envelope: envelope[0] * envelope[1])
 
     def _measure_sampling_peak(
         self,
@@ -802,9 +1044,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         if not is_cuda() or not is_dflash_sampling_verify_available():
             return self.model_runner.prewarm_sampling()
 
-        block_size = int(self.block_size)
+        bs, block_size = self._prewarm_envelope()
         vocab_size = self.model_config.vocab_size
-        bs = self._prewarm_batch_size(block_size)
         device = self.device
 
         sampling_info = SamplingBatchInfo(
@@ -2475,6 +2716,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 speculative_num_draft_tokens=int(self.block_size),
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
+
+        self.activate_step_by_batch(batch.seq_lens.shape[0])
 
         # `seq_lens` is carried over from the previous overlap iteration and may have been
         # produced on another stream.
