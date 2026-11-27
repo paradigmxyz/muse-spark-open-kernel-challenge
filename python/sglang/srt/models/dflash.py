@@ -18,6 +18,12 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+    gemm_ag,
+    gemm_row_split,
+    row_split_supported,
+    wide_k_gemm_ag_supported,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -773,6 +779,9 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # Set by the spec worker when every TP rank projects the same target hidden;
+        # enables both TP splits of fc (the gemm_ag column split, else the row split).
+        self.row_split_fc = False
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -839,9 +848,23 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        tp_group = get_parallel().tp_group
+        tp_split = self.row_split_fc and not self.quantizable
+        if tp_split and wide_k_gemm_ag_supported(
+            tp_group.ca_comm, target_hidden, self.fc.weight
+        ):
+            # A small batch is bound by reading the weight, so each rank reads 1 / TP
+            # of it. Unlike the row split, this is not bitwise against self.fc.
+            # The TP column split of this projection follows #45895.
+            projected = gemm_ag(tp_group.ca_comm, target_hidden, self.fc.weight)
+        elif tp_split and row_split_supported(
+            tp_group.world_size, target_hidden, self.fc.weight
+        ):
+            projected = gemm_row_split(tp_group, target_hidden, self.fc.weight)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

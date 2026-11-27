@@ -541,6 +541,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

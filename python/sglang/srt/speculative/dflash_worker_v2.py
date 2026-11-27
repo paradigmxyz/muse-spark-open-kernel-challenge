@@ -439,6 +439,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # Attention DP and CP give TP ranks different tokens; the draft scope
+        # cannot see either, so the target's view decides here.
+        self.draft_model.row_split_fc = (
+            not get_parallel().attn_dp_enabled and get_parallel().attn_cp_size == 1
+        )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
