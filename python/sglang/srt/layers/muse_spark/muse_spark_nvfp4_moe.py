@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -10,7 +11,9 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.utils import copy_or_rebind_param
+logger=logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,8 +141,39 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_hopper(self,layer):
+      from sglang.kernels.ops.moe.muse_spark_hopper_moe import MuseSparkHopperExperts
+      if layer.hopper is not None:
+        return
+      torch.cuda.empty_cache()
+      w13_scale_2=layer.gate_up_proj_weight_scale_2.data
+      if w13_scale_2.dim()==2 :
+        if not torch.equal(w13_scale_2[:,0 ],w13_scale_2[:,1 ]):
+          logger.warning_once(
+              "w1_weight_scale_2 differs from w3_weight_scale_2; the Hopper MoE "
+              "uses the gate scale for both (as Marlin)."
+          )
+        w13_scale_2=w13_scale_2[:,0 ]
+      layer.hopper=MuseSparkHopperExperts(
+          layer.gate_up_proj.data,
+          layer.gate_up_proj_weight_scale.data,
+          w13_scale_2,
+          layer.down_proj.data,
+          layer.down_proj_weight_scale.data,
+          layer.down_proj_weight_scale_2.data,
+          num_experts=layer.global_num_experts,
+          decode_engine=envs.SGLANG_MUSE_SPARK_HOPPER_MOE_ENGINE.get(),
+      )
+      layer._hopper_local_start=torch.full(
+          (1 ,),layer.local_expert_offset,dtype=torch.int32,device=layer.hopper.w13.device
+      )
+      for name in( "gate_up_proj", "down_proj", "gate_up_proj_weight_scale", "down_proj_weight_scale"):
+        delattr(layer,name)
+      torch.cuda.empty_cache()
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if getattr(layer, "use_hopper_moe",False):
+          return self._process_weights_for_hopper(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

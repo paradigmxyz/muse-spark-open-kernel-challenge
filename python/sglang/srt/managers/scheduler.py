@@ -6360,6 +6360,12 @@ def run_scheduler_process(
     scheduler = None
     try:
         scheduler = Scheduler(server_args, port_args)
+        from sglang.srt.managers.boot_warmup import warm_batch_size_variants
+        warm_batch_size_variants(
+            scheduler,
+            getattr(scheduler, "max_running_requests",None)
+            or getattr(server_args, "max_running_requests",None),
+        )
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

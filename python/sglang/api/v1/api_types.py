@@ -11,6 +11,7 @@ options exactly as the Rust server does. Decode with
 
 from __future__ import annotations
 
+import os as _os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
@@ -936,6 +937,8 @@ KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
 
 
 def decode_TokenIds(value: Any) -> TokenIds:
+    if type(value)is list and _os.environ.get( "SGLANG_FAST_IDS_CHECK", "1")== "1"and set(map(type,value))<={int}:
+      return list(value)
     return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
 
 

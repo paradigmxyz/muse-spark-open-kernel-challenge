@@ -99,7 +99,7 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <typename Trait, bool kUsePDL, bool kSplit2 = false>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
@@ -132,7 +132,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if constexpr (kSplit2) {
+        const float4 lo = *reinterpret_cast<const float4*>(row + params.num_experts + base);
+        g = make_float4(g.x + lo.x, g.y + lo.y, g.z + lo.z, g.w + lo.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;

@@ -20,6 +20,7 @@ from typing import (
 
 import msgspec
 import torch
+from sglang.srt.distributed import host_shm_coll
 
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
@@ -356,10 +357,10 @@ class UnifiedRadixCache(BasePrefixCache):
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
+                host_shm_coll.all_reduce(tensor,op,group)
                 reduced = True
         if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+          host_shm_coll.all_reduce(tensor,op,self.tp_group)
 
     def _drain_async_work(self):
         """

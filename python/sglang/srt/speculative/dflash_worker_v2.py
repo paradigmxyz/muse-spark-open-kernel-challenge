@@ -234,11 +234,16 @@ def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
 
 
-def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
+LM_HEAD_GEMM_MIN_ROWS=16
+def _selector_lattice(
+    draft_model,pred_hidden,anchor_token_ids,candidate_out=None,split_unary=False,head_gemm_hidden=None
+):
     # Flattened to [N, H] and viewed back because the radix top-k kernel is 2D.
     bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
     candidate_ids, unary_logits = draft_model.compute_candidates(
-        pred_hidden.reshape(-1, pred_hidden.shape[-1])
+        pred_hidden.reshape(-1 ,pred_hidden.shape[-1 ]),
+        ids_out=candidate_out.view(bs*num_pred,-1 )if candidate_out is not None else None,
+        gemm_hidden=head_gemm_hidden,
     )
     candidate_ids = candidate_ids.view(bs, num_pred, -1)
     return candidate_ids, draft_model.candidate_selector.build_lattice(
@@ -246,6 +251,7 @@ def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
         unary_logits=unary_logits.view(bs, num_pred, -1),
         hidden_states=pred_hidden,
         anchor_token_ids=anchor_token_ids,
+        split_unary=split_unary,
     )
 
 
@@ -299,18 +305,28 @@ class _SelectorDraftSampler:
         bs = hidden_states.shape[0] // self.block_size
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
-        candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+        gamma,hidden_size=self.block_size-1 ,hidden_states.shape[-1 ]
+        head_gemm_hidden=None
+        if bs*gamma<LM_HEAD_GEMM_MIN_ROWS:
+          head_gemm_hidden=hidden_states.new_empty((LM_HEAD_GEMM_MIN_ROWS,hidden_size))
+          hs=head_gemm_hidden[:bs*gamma].view(bs,gamma,hidden_size).copy_(hs)
+        else:
+          hs=hs.contiguous()
+        candidate_ids,(scores,unary_logits)=_selector_lattice(
+            self.draft_model,hs,block_ids[:,0 ],candidate_out=self.candidate_out[:bs],split_unary=True,
+            head_gemm_hidden=head_gemm_hidden,
+        )
         # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
+        self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
             uniforms=self.uniforms[:bs].uniform_(),
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
+            tokens_out=self.out[:bs*gamma].view(bs,-1 ),
+            q_out=self.q_out[:bs],
+            unary_logits=unary_logits,
         )
-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
-        self.candidate_out[:bs].copy_(candidate_ids)
-        self.q_out[:bs].copy_(q_rows)
 
 
 class _DominoDraftSampler:
@@ -439,6 +455,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self.draft_model.enable_split_fc()
+        self._bind_tap_fc(target_worker)
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -614,6 +632,28 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+
+    def _bind_tap_fc(self,target_worker)->None:
+      """Let a row-sliced target prefill run the draft fc on its own tap rows (muse_spark _tap_fc)."""
+      from sglang.srt.models.dflash import DFlashDraftModel
+
+      bind=getattr(target_worker.model_runner.model, "bind_dflash_fc",None)
+      draft=self.draft_model
+      if bind is None or not draft.row_split_fc or type(draft).project_target_hidden is not DFlashDraftModel.project_target_hidden:
+        return
+      layout=self.draft_parallel_layout
+      with draft_tp_context(layout):
+        tp=get_parallel().tp_group
+        tp=(tp.world_size,tp.rank_in_group)
+
+      def project(x):
+        with torch.inference_mode(),draft_tp_context(layout):
+          return draft.project_context(x)
+
+      bind(draft,project,tp)
+      from sglang.srt.layers.muse_spark import muse_spark_hopper_prefill as hp
+      hp._ARM[ "tapfc"]=1
+      print( "[muse-comm] tapfc=1 rank %d\n"%tp[1 ],end= "",flush=True)
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1089,6 +1129,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+        self.draft_model.tune_context_projection(
+            [int(bs)*int(self.block_size)for bs in get_exec().graph.cuda_graph_config.decode.bs]
+        )
+    def _committed_kv_write_targets(self,token_to_kv_pool):
+      from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+      if type(token_to_kv_pool).set_kv_buffer_prefix_valid is not MHATokenToKVPool.set_kv_buffer_prefix_valid:
+        return None
+      pool=token_to_kv_pool
+      if pool.store_dtype!=pool.dtype or pool.row_dim!=pool.v_row_dim:
+        return None
+      if self._fused_kv_helper.flat_kv_weight_t.dtype!=pool.store_dtype:
+        return None
+      k_bufs,v_bufs=[],[]
+      for layer in self.draft_model.layers:
+        idx=layer.self_attn.attn.layer_id-pool.start_layer
+        k_bufs.append(pool.k_buffer[idx])
+        v_bufs.append(pool.v_buffer[idx])
+      row_stride=k_bufs[0 ].stride(0 )
+      for buf in k_bufs+v_bufs:
+        if(
+            not buf.is_cuda
+            or buf.dim()!=3
+            or buf.stride(0 )!=row_stride
+            or buf.stride(2 )!=1
+            or buf.stride(1 )!=buf.shape[2 ]
+            or buf.shape[1 ]*buf.shape[2 ]!=pool.row_dim
+        ):
+          return None
+      key=tuple(buf.data_ptr()for buf in k_bufs+v_bufs)
+      cache=getattr(self, "_committed_kv_ptr_tables",None)
+      if cache is None or cache[0 ]!=key:
+        n_layers=len(k_bufs)
+        ptrs=k_bufs[0 ].new_tensor(key,dtype=torch.int64)
+        cache=(key,ptrs[:n_layers],ptrs[n_layers:])
+        self._committed_kv_ptr_tables=cache
+      return cache[1 ],cache[2 ],row_stride
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -2076,10 +2152,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        commit_targets=None
+        if ctx_cache_loc_2d is not None and commit_lens is not None:
+          targets=self._committed_kv_write_targets(token_to_kv_pool)
+          if targets is not None:
+            commit_targets=(*targets,ctx_cache_loc_2d.contiguous(),commit_lens.contiguous())
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            commit_targets=commit_targets,
         )
 
     def _update_target_mamba_state_after_verify(
@@ -2341,6 +2423,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
+        self.draft_model.tap_fc_rows=0
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
