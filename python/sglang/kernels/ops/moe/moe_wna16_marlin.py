@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    pipeline_stages: int = 4,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -31,6 +32,7 @@ def _jit_moe_wna16_marlin_module(
         expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count,
+        pipeline_stages,
     )
     return load_jit(
         "moe_wna16_marlin",
@@ -82,8 +84,12 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    pipeline_stages: int = 4,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
+
+    ``pipeline_stages`` selects a module-wide async-copy depth (4 or 6).
+    Four preserves the stock pipeline; six trades shared memory for lookahead.
 
     Inactive rows are zero when this function allocates the output. With
     ``zero_inactive_output=True``, the GEMM also zeros caller-owned rows present
@@ -96,6 +102,8 @@ def moe_wna16_marlin_gemm(
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
     """
+    if type(pipeline_stages) is not int or pipeline_stages not in (4, 6):
+        raise ValueError("pipeline_stages must be 4 or 6")
     device = a.device
 
     # Allocate output if not provided
@@ -171,6 +179,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        pipeline_stages,
     )
     module.moe_wna16_marlin_gemm(
         a,

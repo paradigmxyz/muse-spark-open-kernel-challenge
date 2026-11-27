@@ -159,6 +159,7 @@ typedef struct {
 constexpr int kSharedMemoryValidityMargin = 512;
 constexpr int kSharedMemoryLaunchReserve = 1024;
 
+template <int kPipeStages>
 int get_scales_cache_size(
     thread_config_t const& th_config,
     int prob_m,
@@ -184,16 +185,17 @@ int get_scales_cache_size(
   }
 
   if (cache_scales_chunk) {
-    int load_groups = tb_groups * pipe_stages * 2;  // Chunk size is 2x pipeline over dim K
+    int load_groups = tb_groups * kPipeStages * 2;  // Chunk size is 2x pipeline over dim K
     load_groups = max(load_groups, 32);             // We load at least 32 scale groups
     return load_groups * tb_n * 2;
   } else {
     int tb_scales = tb_groups * tb_n * 2;
 
-    return tb_scales * pipe_stages;
+    return tb_scales * kPipeStages;
   }
 }
 
+template <int kPipeStages>
 int get_kernel_cache_size(
     thread_config_t const& th_config,
     bool m_block_size_8,
@@ -217,16 +219,16 @@ int get_kernel_cache_size(
   // shm size for block_sorted_ids/rd_block_sorted_ids/block_topk_weights
   // both of them requires tb_m * 4 bytes (tb_m * int32 or tb_m * float32)
   int sh_block_meta_size = tb_m * 4;
-  int sh_a_size = pipe_stages * (tb_m * tb_k) * 2;
-  int sh_b_size = pipe_stages * (tb_k * tb_n / pack_factor) * 4;
+  int sh_a_size = kPipeStages * (tb_m * tb_k) * 2;
+  int sh_b_size = kPipeStages * (tb_k * tb_n / pack_factor) * 4;
   int sh_red_size = tb_m * (tb_n + 8) * 2;
   int sh_bias_size = tb_n * 2;
   int tmp_size = (sh_b_size > sh_red_size ? sh_red_size : sh_b_size) + sh_bias_size;
   tmp_size = max(max(sh_b_size, sh_red_size), tmp_size);
 
   int sh_s_size =
-      get_scales_cache_size(th_config, prob_m, prob_n, prob_k, num_bits, group_size, has_act_order, is_k_full);
-  int sh_g_idx_size = has_act_order && !is_k_full ? pipe_stages * tb_k / 4 : 0;
+      get_scales_cache_size<kPipeStages>(th_config, prob_m, prob_n, prob_k, num_bits, group_size, has_act_order, is_k_full);
+  int sh_g_idx_size = has_act_order && !is_k_full ? kPipeStages * tb_k / 4 : 0;
   int sh_zp_size = 0;
   if (has_zp) {
     if (is_zp_float)
@@ -242,6 +244,7 @@ int get_kernel_cache_size(
   return total_size;
 }
 
+template <int kPipeStages>
 bool is_valid_config(
     thread_config_t const& th_config,
     bool m_block_size_8,
@@ -277,7 +280,7 @@ bool is_valid_config(
   }
 
   // Check that pipeline fits into cache
-  int cache_size = get_kernel_cache_size(
+  int cache_size = get_kernel_cache_size<kPipeStages>(
       th_config,
       m_block_size_8,
       thread_m_blocks,
@@ -311,7 +314,7 @@ bool is_valid_config(
         THREAD_N_BLOCKS,                                                                                               \
         THREAD_K_BLOCKS,                                                                                               \
         M_BLOCK_SIZE_8,                                                                                                \
-        pipe_stages,                                                                                                   \
+        kPipeStages,                                                                                                   \
         GROUP_BLOCKS,                                                                                                  \
         IS_ZP_FLOAT,                                                                                                   \
         kIsEP,                                                                                                         \
@@ -449,7 +452,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kPipeStages>
 MarlinFuncPtr get_marlin_kernel(
     const host::ScalarType q_type,
     int thread_m_blocks,
@@ -491,7 +495,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kPipeStages>
 exec_config_t determine_exec_config(
     const host::ScalarType& q_type,
     int prob_m,
@@ -528,7 +533,7 @@ exec_config_t determine_exec_config(
   for (int i = 0; i < thread_configs_size; i++) {
     thread_config_t th_config = thread_configs[i];
 
-    if (!is_valid_config(
+    if (!is_valid_config<kPipeStages>(
             th_config,
             m_block_size_8,
             thread_m_blocks,
@@ -545,7 +550,7 @@ exec_config_t determine_exec_config(
       continue;
     }
 
-    int cache_size = get_kernel_cache_size(
+    int cache_size = get_kernel_cache_size<kPipeStages>(
         th_config,
         m_block_size_8,
         thread_m_blocks,
@@ -565,7 +570,7 @@ exec_config_t determine_exec_config(
     }
 
     auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kPipeStages>(
             q_type,
             thread_m_blocks,
             th_config.thread_n / 16,
@@ -609,7 +614,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kPipeStages>
 void marlin_mm(
     const void* A,
     const void* B,
@@ -649,6 +655,7 @@ void marlin_mm(
     bool use_atomic_add,
     bool use_fp32_reduce,
     bool is_zp_float) {
+  [[maybe_unused]] const bool had_act_order = has_act_order;
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
 
@@ -755,7 +762,8 @@ void marlin_mm(
         kHasBias,
         kExpertIdsAreSorted,
         kZeroInactiveOutput,
-        kHasInactivePrefixCount>(
+        kHasInactivePrefixCount,
+        kPipeStages>(
         q_type,
         prob_m,
         prob_n,
@@ -784,7 +792,7 @@ void marlin_mm(
   int thread_n_blocks = thread_n / 16;
 
   host::RuntimeCheck(
-      is_valid_config(
+      is_valid_config<kPipeStages>(
           thread_tfg,
           m_block_size_8,
           thread_m_blocks,
@@ -828,7 +836,7 @@ void marlin_mm(
       max_shared_mem);
 
   auto kernel =
-      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kPipeStages>(
           q_type,
           thread_m_blocks,
           thread_n_blocks,
@@ -865,6 +873,35 @@ void marlin_mm(
         num_bits);
   }
 
+#if SGL_CUDA_ARCH == 900
+  if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && !kHasBias && kIsEP && !kZeroInactiveOutput) {
+    // Keep the geometry selected from stock kernel attributes, including K partitions.
+    // Only the outer pipeline loop changes; scaling and K16 arithmetic are unchanged.
+    if (q_type == host::kFE2M1f && group_size == 16 && group_blocks == 1 && !has_bias && !had_act_order &&
+        !has_zp && !is_zp_float && !m_block_size_8 && thread_m_blocks == 4 && thread_n_blocks == 8 &&
+        thread_k_blocks == 4 && num_threads == 128 && use_fp32_reduce && !mul_topk_weights) {
+      kernel = Marlin<
+          scalar_t,
+          host::kFE2M1f.id(),
+          host::kFE4M3fn.id(),
+          128,
+          4,
+          8,
+          4,
+          false,
+          kPipeStages,
+          1,
+          false,
+          kIsEP,
+          kHasBias,
+          kExpertIdsAreSorted,
+          kZeroInactiveOutput,
+          kHasInactivePrefixCount,
+          true>;
+    }
+  }
+#endif
+
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
   // clang-format off
   kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
@@ -885,7 +922,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kPipeStages>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -920,6 +958,7 @@ void moe_wna16_marlin_gemm(
     bool use_atomic_add,
     bool use_fp32_reduce,
     bool is_zp_float) {
+  static_assert(kPipeStages == 4 || kPipeStages == 6, "pipeline stages must be 4 or 6");
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
@@ -1128,7 +1167,7 @@ void moe_wna16_marlin_gemm(
   if (size_m == 0) return;
 
   device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kPipeStages>(
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),
