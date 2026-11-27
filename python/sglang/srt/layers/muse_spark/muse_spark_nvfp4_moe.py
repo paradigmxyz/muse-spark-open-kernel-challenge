@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,47 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+
+def _humming_session(status):
+    from sglang.srt.layers.muse_spark.nvfp4_humming_moe import Session
+
+    return Session(status)
+
+
+def _humming_vote(local):
+    from sglang.srt.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size == 1:
+        return [local]
+    votes = [None] * group.world_size
+    torch.distributed.all_gather_object(votes, local, group=group.cpu_group)
+    return votes
+
+
+def _prepare_humming(layer):
+    # This coordinator is in the already-loaded weight method. An optional
+    # import failure is a ballot too. Candidate code performs no collectives.
+    try:
+        from sglang.srt.layers.muse_spark.humming_state import attach
+
+        gate = attach(layer)
+    except Exception as exc:
+        import sys
+
+        reason = f"gate initialization: {exc}"
+        try:
+            _humming_vote((reason, None))
+        except Exception as vote_exc:
+            reason += f"; vote: {vote_exc}"
+        previous = sys.modules.get("sglang.srt.layers.muse_spark.humming_state")
+        if previous is not None:
+            previous.abort_worker(reason)
+        logging.getLogger(__name__).warning("Muse Humming prefill disabled: %s", reason)
+        layer._muse_humming_error = reason
+        return
+    gate.prepare(layer, _humming_session, _humming_vote)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -136,6 +178,37 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # Preparation is opt-in and best effort; loading must still succeed
+        # when a probe, the numerical self-test, or an optional import fails.
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            if get_exec().moe.enable_muse_spark_moe_dequant_prefill:
+                from sglang.srt.layers.muse_spark.nvfp4_marlin_dequant import prepare
+
+                prepare(layer)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Muse NVFP4 dequant prefill preparation unavailable: %s", exc
+            )
+        enable_humming = False
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            moe = get_exec().moe
+            enable_humming = getattr(moe, "enable_muse_spark_moe_humming_prefill", False)
+            if moe.enable_muse_spark_moe_triton_prefill:
+                from sglang.srt.layers.muse_spark.nvfp4_triton_moe import (
+                    prepare_triton,
+                )
+
+                prepare_triton(layer)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Muse NVFP4 Triton prefill preparation unavailable: %s", exc
+            )
+        if enable_humming:
+            _prepare_humming(layer)
         return result
 
     def process_weights_after_loading(self, layer):

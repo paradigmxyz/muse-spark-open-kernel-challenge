@@ -1193,6 +1193,19 @@ class Scheduler(
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
 
+        moe = get_exec().moe
+        if moe.muse_spark_moe_probe or moe.muse_spark_graph_profile:
+            from sglang.srt.layers.muse_spark.native_startup import run_graph_diagnostic
+
+            if moe.muse_spark_moe_probe:
+                run_graph_diagnostic(
+                    self, "graph_probe", "run_graph_replay_probe", device_module, forward_stream
+                )
+            if moe.muse_spark_graph_profile:
+                run_graph_diagnostic(
+                    self, "graph_profile", "run_graph_profile", device_module, forward_stream
+                )
+
         if (
             get_exec().moe.elastic_ep_backend is not None
             and get_exec().moe.ep_join_mode == "recover"

@@ -71,6 +71,18 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_ngram_lookup: A[
+        bool,
+        "DFLASH only. Per request, when the latest tokens match an earlier span "
+        "of the request's own context, verify that span's continuation instead "
+        "of the DFlash draft (greedy requests only).",
+    ] = False
+    speculative_dflash_ngram_min_match: A[
+        int, "DFLASH prompt lookup: minimum suffix match length."
+    ] = 4
+    speculative_dflash_ngram_max_match: A[
+        int, "DFLASH prompt lookup: maximum suffix match length (at most 32)."
+    ] = 8
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

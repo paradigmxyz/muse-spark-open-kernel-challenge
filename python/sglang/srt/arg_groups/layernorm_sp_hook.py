@@ -98,7 +98,10 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        gather_moe = (
+            cfg.moe_runner_backend == "marlin" and cfg.moe_a2a_backend == "none"
+        )
+        if not gather_moe and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -138,6 +141,11 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if is_muse_spark_architecture(architecture):
+        gather_moe = (
+            moe_runner_backend == "marlin"
+            and moe_a2a_backend == "none"
+            and not enable_megamoe_for_layernorm_sp
+        )
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
@@ -159,15 +167,17 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif not gather_moe and moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or --moe-runner-backend marlin "
+                "with --moe-a2a-backend none (gather MoE)."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not gather_moe and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or --moe-runner-backend "
+                "marlin with --moe-a2a-backend none (gather MoE)."
             )
     if attn_dp_enabled:
         raise ValueError(

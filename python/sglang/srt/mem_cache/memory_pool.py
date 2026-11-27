@@ -81,7 +81,7 @@ from sglang.srt.mem_cache.utils import (
     set_mla_kv_scale_buffer_triton,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
@@ -106,6 +106,13 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _muse_fused_fp8_kv_cast_enabled() -> bool:
+    try:
+        return get_exec().moe.enable_muse_spark_fused_fp8_kv_cast
+    except Exception:
+        return False
 
 # Debug-only invariant in the Mamba slot-donation path calls tensor.item(), which
 # forces a per-request cudaStreamSynchronize on the scheduler thread and can stall
@@ -2922,6 +2929,21 @@ class MHATokenToKVPool(KVCache):
                 v_scale,
             )
             return
+
+        if (
+            _muse_fused_fp8_kv_cast_enabled()
+            and k_scale is None
+            and v_scale is None
+            and dcp_kv_mask is None
+            and not self.use_hnd
+        ):
+            try:
+                from sglang.srt.layers.muse_spark.fp8_kv_store import try_store
+            except ImportError:
+                pass  # The optional module could not be loaded during preparation.
+            else:
+                if try_store(self, layer_id - self.start_layer, loc, cache_k, cache_v):
+                    return
 
         if cache_k.dtype != self.dtype:
             if k_scale is not None:

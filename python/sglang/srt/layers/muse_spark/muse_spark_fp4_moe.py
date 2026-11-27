@@ -53,6 +53,25 @@ _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
+def _marlin_moe_block_size_m(
+    num_tokens: int, topk: int, num_local_experts: int, global_num_experts: int,
+    expert_parallel: bool, ep_aware: bool,
+) -> int:
+    """Smallest Marlin MoE block that rows-per-expert/block falls below 0.9 for.
+
+    Stock divides by the local expert count, i.e. it assumes every routed slot
+    is local. Under expert parallelism only about num_local/global of the slots
+    are, so ``ep_aware`` divides by the global count instead (the expected rows
+    per local expert). Only padding and tile choice change; per-row math is the
+    same Marlin kernel.
+    """
+    divisor = global_num_experts if (ep_aware and expert_parallel) else num_local_experts
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if num_tokens * topk / divisor / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -382,6 +401,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        pure_extend: bool = False,
+        reference_block_size: Optional[int] = None,
+        decode_or_verify: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -405,11 +428,53 @@ class MuseSpark1xFp4Experts(nn.Module):
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        from sglang.srt.runtime_context import get_exec
+
+        if decode_or_verify and reference_block_size is None and getattr(self, "_mdk_meta", None) is not None:
+            from sglang.srt.layers.muse_spark.decode_gate import eligible
+
+            if eligible(self, hidden_states, decode_or_verify):
+                from sglang.srt.layers.muse_spark.decode_native import evaluate
+
+                return evaluate(self, self._mdk_meta, hidden_states, local_topk_ids), local_topk_ids
+        if pure_extend and getattr(self, "_mpk_meta", None) is not None:
+            from sglang.srt.layers.muse_spark import moe_prefill_kernel as mpk
+
+            if mpk.eligible(self, hidden_states):
+                self._mpk_calls.add_(1)
+                return mpk.evaluate(self, self._mpk_meta, hidden_states, local_topk_ids), local_topk_ids
+        if pure_extend and getattr(get_exec().moe, "enable_muse_spark_moe_humming_prefill", False):
+            gate = getattr(self, "_muse_humming_gate", None)
+            if gate is not None and gate.status["humming_active"]:
+                backend = gate.backend
+                if backend.eligible(hidden_states, local_topk_ids):
+                    return backend.run(self, hidden_states, local_topk_ids), local_topk_ids
+        if reference_block_size is None and get_exec().moe.enable_muse_spark_moe_triton_prefill:
+            from sglang.srt.layers.muse_spark.nvfp4_triton_moe import eligible
+
+            if eligible(self, hidden_states, flag=True):
+                return self._nvfp4_triton.expert_outputs(
+                    self, hidden_states, local_topk_ids
+                ), local_topk_ids
+        if reference_block_size is None and get_exec().moe.enable_muse_spark_moe_dequant_prefill:
+            from sglang.srt.layers.muse_spark.nvfp4_marlin_dequant import eligible
+
+            if eligible(self, hidden_states, flag=True):
+                return self._nvfp4_dequant.expert_outputs(
+                    self, hidden_states, local_topk_ids
+                ), local_topk_ids
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        from sglang.srt.runtime_context import get_exec
+
+        block_size_m = reference_block_size or _marlin_moe_block_size_m(
+            num_tokens,
+            topk,
+            self.num_local_experts,
+            self.global_num_experts,
+            expert_parallel=expert_map is not None,
+            ep_aware=get_exec().moe.enable_muse_spark_ep_marlin_block_size,
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -422,9 +487,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
+            # local_topk_ids are already local (or -1), so the opt-in local align
+            # fills the same buckets with smaller buffers and kernels.
             align_num_experts = (
                 self.global_num_experts
                 if expert_map is not None
+                and not get_exec().moe.enable_muse_spark_ep_local_align
                 else self.num_local_experts
             )
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
@@ -524,6 +592,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        pure_extend: bool = False,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +609,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, pure_extend=pure_extend,
+            decode_or_verify=decode_or_verify,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +715,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        pure_extend: bool = False,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +725,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                pure_extend=pure_extend,
+                decode_or_verify=decode_or_verify,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

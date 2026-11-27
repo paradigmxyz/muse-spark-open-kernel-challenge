@@ -83,6 +83,14 @@ class Memory(msgspec.Struct):
         "backends; the allowed backends and the supported PD-disaggregation and "
         "speculative-decoding configurations are validated at startup.",
     ] = False
+    muse_spark_free_out_of_window_swa: A[
+        bool,
+        "Muse Spark only: do not apply the reference launcher's "
+        "SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=False default, so "
+        "sliding-window KV slots that left the window are also freed while a "
+        "chunked prefill is cached (decode already evicts them periodically). "
+        "An explicitly set environment variable still wins.",
+    ] = False
     enable_session_radix_cache: A[
         bool,
         "Track per-session references on UnifiedRadixCache KV: eviction consumes unreferenced entries before referenced ones, and closing a session only dereferences its KV.",

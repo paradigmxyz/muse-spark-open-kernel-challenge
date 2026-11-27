@@ -889,6 +889,107 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    enable_muse_spark_moe_decode_kernel: A[
+        bool, "Use startup-qualified BF16 NVFP4 Marlin expert kernels for Muse decode and target verify up to 224 tokens."
+    ] = False
+    enable_muse_spark_moe_prefill_kernel: A[
+        bool, "Use validated register-source WGMMA for large Muse NVFP4 Marlin prefills on Hopper."
+    ] = False
+    muse_spark_moe_prefill_kernel_bench: A[
+        bool, "Time one real Muse expert layer in a bounded local GPU worker at startup."
+    ] = False
+    enable_muse_spark_moe_humming_prefill: A[
+        bool,
+        "Use validated Humming W4A16 grouped experts on Hopper for large Muse "
+        "prefills. Keeps the Marlin decode layout and BF16 activations.",
+    ] = False
+    enable_muse_spark_moe_triton_prefill: A[
+        bool,
+        "Muse Spark NVFP4 with --moe-runner-backend marlin: use grouped Triton "
+        "BF16 GEMMs with register NVFP4 decoding for eager prefills of at least "
+        "8192 tokens. Preserves Marlin's BF16 rounding and global scales; "
+        "requires load-time validation. Takes priority over dequant prefill "
+        "when both flags are enabled. Experimental; tuned for H200.",
+    ] = False
+    enable_muse_spark_moe_dequant_prefill: A[
+        bool,
+        "Muse Spark NVFP4 with --moe-runner-backend marlin: for prefill batches "
+        "of at least 8192 tokens, dequantize each expert group to BF16 (exact) "
+        "and run cuBLAS BF16 GEMMs instead of Marlin; rounding matches Marlin "
+        "(BF16 product, then BF16 global scale). Uses about 1.3 GiB transient "
+        "GPU memory.",
+    ] = False
+    enable_muse_spark_ep_marlin_block_size: A[
+        bool,
+        "Muse Spark NVFP4 with --moe-runner-backend marlin and expert parallelism: "
+        "size the Marlin MoE M block from the expected rows per local expert "
+        "(tokens * topk / global experts) instead of assuming every routed slot "
+        "is local. Same precision; the fp32 split order may differ. Mainly "
+        "affects decode.",
+    ] = False
+    muse_spark_moe_probe: A[
+        bool,
+        "Muse Spark: at load, run a crash-isolated subprocess that benchmarks "
+        "humming / dequant+cuBLAS / Marlin on synthetic expert weights and logs "
+        "the results with prefix [moe-probe]; serving is unchanged.",
+    ] = False
+    enable_muse_spark_small_m_pooler_ag: A[
+        bool,
+        "Muse Spark: for <= 8 tokens (low-concurrency decode/verify), compute this "
+        "rank's 1/TP slice of the replicated MoE pre-expert projection and multicast "
+        "all-gather it, as stock does on SM103. Needs CustomAllReduceV2 multicast; "
+        "otherwise the stock replicated GEMM runs.",
+    ] = False
+    enable_muse_spark_fp32_router_gemv: A[
+        bool,
+        "Muse Spark: for <= 8 tokens, compute the FP32 router logits with a "
+        "deterministic FP32 GEMV (no TF32) instead of F.linear, which runs as a TF32 "
+        "GEMM when TF32 is allowed. Precision is at least stock's.",
+    ] = False
+    enable_muse_spark_router_splitk: A[
+        bool,
+        "Muse Spark: qualify deterministic split-K router logits on SM89/SM90 "
+        "for up to 112 unsharded rows. Each enabled size must pass the startup TP vote.",
+    ] = False
+    enable_muse_spark_fa3_fused_kv_store: A[
+        bool,
+        "Muse Spark: in decode/verify with an FP8 KV cache and no k/v scales, let the "
+        "fused QK-norm kernel write the KV cache through the attention backend's "
+        "fused-write buffers (e.g. FlashAttention 3), as it already does for TRT-LLM "
+        "MHA. Same BF16 -> FP8 rounding; otherwise the backend stores as before.",
+    ] = False
+    muse_spark_graph_profile: A[
+        bool,
+        "Muse Spark diagnostic: at startup, profile one warmed replay of the captured "
+        "verify CUDA graph (bs 1 and 4) with torch.profiler on TP rank 0, all ranks "
+        "replaying in lockstep, and publish a compact kernel summary in /server_info. "
+        "Serving is unchanged.",
+    ] = False
+    enable_muse_spark_fused_fp8_kv_cast: A[
+        bool,
+        "Muse Spark: write BF16 K/V into an unscaled FP8 E4M3 KV cache with one fused "
+        "cast + scatter kernel instead of two casts and a store. Enabled only after a "
+        "startup check that matches torch's FP8 cast on all 65,536 BF16 bit patterns "
+        "and a scratch-cache byte comparison on every TP rank; otherwise stock.",
+    ] = False
+    enable_muse_spark_early_pre_expert_norm: A[
+        bool,
+        "Muse Spark Marlin MoE: apply the pre-expert RMSNorm right after the pooler on "
+        "the main stream, before joining the router stream, instead of inside the "
+        "expert call. Same module and inputs; bitwise identical.",
+    ] = False
+    enable_muse_spark_fused_expert_id_map: A[
+        bool,
+        "MoE expert parallelism: map global top-k expert ids to local ids (keeping "
+        "the -1 drop sentinel) with one Triton kernel instead of four torch ops. "
+        "Integer-only and bit-identical; saves launches per MoE layer.",
+    ] = False
+    enable_muse_spark_ep_local_align: A[
+        bool,
+        "Muse Spark Marlin MoE under expert parallelism: align the already-local "
+        "expert ids over the local experts instead of all global experts. Same "
+        "blocks and tiles; smaller align buffers and kernels.",
+    ] = False
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

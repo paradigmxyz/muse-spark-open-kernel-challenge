@@ -159,6 +159,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    _validate_dflash_ngram(cfg)
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
     if (
@@ -282,6 +284,22 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _validate_dflash_ngram(cfg) -> None:
+    if not cfg.speculative_dflash_ngram_lookup:
+        return
+    algorithm = (cfg.speculative_algorithm or "").upper()
+    if algorithm != "DFLASH":
+        raise ValueError("--speculative-dflash-ngram-lookup requires DFLASH.")
+    if not (
+        1 <= cfg.speculative_dflash_ngram_min_match
+        <= cfg.speculative_dflash_ngram_max_match <= 32
+    ):
+        raise ValueError(
+            "DFLASH prompt lookup requires 1 <= speculative_dflash_ngram_min_match "
+            "<= speculative_dflash_ngram_max_match <= 32."
+        )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

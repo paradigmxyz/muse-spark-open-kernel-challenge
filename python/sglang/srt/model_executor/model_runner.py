@@ -733,6 +733,16 @@ class ModelRunner:
         self.maybe_init_lora_manager()
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        moe = get_exec().moe
+        if not self.is_draft_worker and (
+            moe.enable_muse_spark_moe_decode_kernel
+            or moe.enable_muse_spark_router_splitk
+            or moe.enable_muse_spark_moe_prefill_kernel
+            or moe.muse_spark_moe_prefill_kernel_bench
+        ):
+            from sglang.srt.layers.muse_spark.native_startup import prepare_native_gates
+
+            prepare_native_gates(self, moe)
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,
