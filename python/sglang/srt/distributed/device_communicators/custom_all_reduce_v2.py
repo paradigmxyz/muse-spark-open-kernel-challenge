@@ -453,6 +453,12 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    def uses_multicast(self, nbytes: int) -> bool:
+        if self.disabled or nbytes <= 0 or nbytes % 16 or self.override_algo is not None:
+            return False
+        config = self._pick_config(nbytes, self._can_use_graph())
+        return config is not None and config.use_multicast
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if (

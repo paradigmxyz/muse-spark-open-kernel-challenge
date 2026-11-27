@@ -140,13 +140,13 @@ def _max_buffer_rows() -> int:
 
 
 def _create_buffer(
-    name: str, width: int, dtype: torch.dtype, group_name: str
+    name: str, width: int, dtype: torch.dtype, group_name: str, max_rows: Optional[int]
 ) -> _Buffer:
     """One symmetric buffer, rendezvoused once. ``empty_strided_p2p`` skips the
     caching allocator, so this is right for a persistent buffer only."""
     from torch._C._distributed_c10d import _SymmetricMemory
 
-    max_rows = _max_buffer_rows()
+    max_rows = max_rows or _max_buffer_rows()
     # outside inference mode on purpose: created inside it the buffer would be an
     # inference tensor, and the in-place write from a no_grad path (CUDA graph
     # capture) is then rejected
@@ -185,6 +185,7 @@ def symm_buffer(
     width: int,
     dtype: torch.dtype,
     group_name: Optional[str] = None,
+    max_rows: Optional[int] = None,
 ):
     """``[rows, width]`` view of a named persistent symmetric buffer.
 
@@ -196,13 +197,14 @@ def symm_buffer(
     ``group_name`` defaults to the TP group, the one the fused all-reduce reduces
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
+    ``max_rows`` (first call only) sizes the buffer; the default is the largest batch.
     """
     if group_name is None:
         from sglang.srt.runtime_context import get_parallel
 
         group_name = get_parallel().tp_group.cpu_group.group_name
     buf: _Buffer = ctx.get_buffer(
-        f"k3_symm:{name}", lambda: _create_buffer(name, width, dtype, group_name)
+        f"k3_symm:{name}", lambda: _create_buffer(name, width, dtype, group_name, max_rows),
     )
     assert 0 < rows <= buf.max_rows and width == buf.width and dtype == buf.region.dtype
     return buf.region[:rows]

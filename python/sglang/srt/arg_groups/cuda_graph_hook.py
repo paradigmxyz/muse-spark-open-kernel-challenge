@@ -492,7 +492,7 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         + list(range(4608, max_bs + 1, 512))
     )
 
-    capture_sizes = [s for s in capture_sizes if s <= max_bs]
+    capture_sizes = [s for s in capture_sizes if s <= max_bs and (s <= 16384 or s % 2048 == 0 or s + 512 > max_bs)]
 
     return capture_sizes
 

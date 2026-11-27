@@ -1211,6 +1211,9 @@ class ModelConfig:
             self.hf_config.num_nextn_predict_layers = 1
 
     def _derive_hybrid_model(self):
+        t = self.hf_text_config
+        if envs.SGLANG_OPT_MUSE_DFLASH_SWA_POOL.get() and "DFlash" in self.hf_config.architectures[0] and set(getattr(t, "layer_types", None) or ()) == {"sliding_attention"}:
+            t.is_hybrid_swa, t.hybrid_layer_pattern = True, [1] * t.num_hidden_layers
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)

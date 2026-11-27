@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_memory,
     get_model,
     get_parallel,
@@ -108,6 +109,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_scheduler_metadata: Optional[dict] = None
+    spec_tails: Optional[tuple] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -407,9 +410,9 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q, max_seqlen_q=1, window_size=(-1, -1),
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode and target verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +420,9 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -431,9 +432,23 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
             causal=True,
+            window_size=window_size,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _init_verify_scheduler_metadata(self, md: FlashAttentionMetadata):
+        tables = {(-1, -1): md.page_table}
+        if self.has_swa:
+            swa = md.swa_page_table if md.swa_page_table is not None else md.page_table
+            tables[(self.sliding_window_size, 0)] = swa
+        md.verify_scheduler_metadata = {
+            w: self._compute_scheduler_metadata(
+                md.cache_seqlens_int32.shape[0], pt.shape[1] * self.page_size, md.cache_seqlens_int32, md.cu_seqlens_q,
+                max_seqlen_q=md.max_seq_len_q, window_size=w,
+            )
+            for w, pt in tables.items()
+        }
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -498,6 +513,8 @@ class FlashAttentionBackend(AttentionBackend):
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
+        if forward_batch.forward_mode.is_target_verify() and self.topk <= 1:
+            self._init_verify_scheduler_metadata(self.forward_metadata)
         if not forward_batch.forward_mode.is_draft_extend_v2():
             return
         if self.kv_index_translator.is_translating:
@@ -887,8 +904,27 @@ class FlashAttentionBackend(AttentionBackend):
             return self.speculative_step_id + 1
         return 0
 
+    def _init_spec_tail_metadata(self, forward_batch: ForwardBatch):
+        from dataclasses import replace
+
+        lens = forward_batch.extend_seq_lens_cpu
+        num_lead_reqs = len(lens) - get_forward().num_spec_tails
+        names = ("seq_lens", "seq_lens_cpu", "req_pool_indices")
+        names += ("extend_seq_lens", "extend_seq_lens_cpu", "extend_prefix_lens_cpu")
+
+        def group(reqs: slice) -> FlashAttentionMetadata:
+            fields = {name: getattr(forward_batch, name)[reqs] for name in names}
+            self.init_forward_metadata(replace(forward_batch, batch_size=len(lens[reqs]), **fields))
+            return self.forward_metadata
+
+        with get_forward().scoped(num_spec_tails=0):
+            tails = group(slice(num_lead_reqs, None))
+            group(slice(num_lead_reqs)).spec_tails = (tails, sum(lens[:num_lead_reqs]))
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        if get_forward().num_spec_tails:
+            return self._init_spec_tail_metadata(forward_batch)
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -1368,6 +1404,8 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.forward_mode.is_target_verify() and self.topk <= 1:
+            self._init_verify_scheduler_metadata(metadata)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1786,7 +1824,25 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                sched_meta = (metadata.verify_scheduler_metadata.get(window_size) if metadata.verify_scheduler_metadata and causal and not use_local_attn
+                    and layer.tp_q_head_num == self.num_attention_heads and layer.tp_k_head_num == self.num_kv_heads
+                    and layer.head_dim == layer.v_head_dim == self.head_dim and bool(layer.logit_cap) == self.has_softcap else None)
+                from sglang.srt.layers import muse_prefill_attn, muse_verify_attn
+
+                tails = metadata.spec_tails
+                assert (tails is None) == (not get_forward().num_spec_tails)
+                if tails is not None:
+                    tail_md, num_lead_tokens = tails
+                    assert len(cache_seqlens) + len(tail_md.cache_seqlens_int32) == forward_batch.batch_size
+                    assert not (use_local_attn or return_lse or kwargs)
+                    out, q_tails, q = _fa_out, q[num_lead_tokens:], q[:num_lead_tokens]
+                    _fa_out = None if out is None else out[:num_lead_tokens]
+                muse = (muse_prefill_attn.ENABLED and self.fa_impl_ver == 3 and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed() and causal
+                    and window_size[1] in (-1, 0) and not (use_local_attn or return_lse or kwargs or layer.logit_cap or self.num_splits)
+                    and (window_size[0] < 0 or q.shape[0] >= muse_prefill_attn.SLIDE_MIN_TOKENS)
+                    and metadata is not self.full_cg_prefill_metadata
+                    and muse_prefill_attn.supported(q, key_cache, value_cache, _fa_out, max_seqlen_q))
+                result = (muse_prefill_attn.forward if muse else flash_attn_with_kvcache)(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -1803,8 +1859,21 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
+                if tails is not None:
+                    swa = is_swa_layer and self.use_sliding_window_kv_pool
+                    vt = muse_verify_attn.tails(q_tails, key_cache, value_cache, tail_md.swa_page_table if swa else tail_md.page_table,
+                        tail_md.cache_seqlens_int32, layer, None if out is None else out[num_lead_tokens:]) if causal else None
+                    tail_result = vt if vt is not None else flash_attn_with_kvcache(q=q_tails.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache, v_cache=value_cache, cache_seqlens=tail_md.cache_seqlens_int32,
+                        page_table=tail_md.swa_page_table if swa else tail_md.page_table,
+                        cu_seqlens_q=tail_md.cu_seqlens_q, cu_seqlens_k_new=tail_md.cu_seqlens_k,
+                        max_seqlen_q=tail_md.max_seq_len_q, softmax_scale=layer.scaling, causal=causal,
+                        window_size=window_size, softcap=layer.logit_cap, num_splits=self.num_splits,
+                        out=None if out is None else out[num_lead_tokens:], ver=self.fa_impl_ver, **kwargs)
+                    result = torch.cat([result, tail_result]) if out is None else out
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

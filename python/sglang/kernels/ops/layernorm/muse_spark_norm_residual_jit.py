@@ -36,6 +36,8 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+SM90_CLUSTER_SIZE = 8
+SM90_CLUSTER_MAX_ROWS = 32
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -87,7 +89,7 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens) if torch.cuda.get_device_capability()[0] >= 10 else 1
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -154,6 +156,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    sm90_clusters: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -162,7 +165,8 @@ def fused_norm_residual(
     ``alpha`` / ``beta`` are the residual-gate coefficients (fp32, ``[H]`` for
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
-    ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    ``(num_threads, prefetch_weights)`` choice, for benchmarking. ``sm90_clusters``
+    lets SM90 split rows up to ``SM90_CLUSTER_MAX_ROWS`` over a cluster.
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
     assert branch.dim() == 2 and stream.shape == branch.shape
@@ -184,10 +188,11 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        sm90 = (major == 9 and sm90_clusters and m <= SM90_CLUSTER_MAX_ROWS and _cluster_num_threads(hidden_size, SM90_CLUSTER_SIZE) is not None)
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            (SM90_CLUSTER_SIZE if sm90 else _cluster_size_for_shape(hidden_size, m))
+            if (major >= 10 or sm90) and not pre_norm_bf16
             else 1
         )
 

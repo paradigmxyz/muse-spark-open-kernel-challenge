@@ -35,16 +35,21 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers import okc_gemm
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -58,31 +63,68 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
+_sp_min_tokens = 0
+SP_FUSED_MIN_TOKENS = 8192
+
+
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
+    global _sp_min_tokens
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    architecture = architectures[0] if architectures else None
+    explicit = bool(
         get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+        and architecture in SP_SUPPORTED_ARCHITECTURES
     )
+    hopper = not explicit and _muse_hopper_sp_supported(architecture)
+    get_flags().sp.enabled = explicit or hopper
+    _sp_min_tokens = _hopper_sp_min_tokens() if hopper else 0
+    if hopper:
+        logger.info("Muse Spark SP prefill armed: EXTEND forwards above %d tokens", _sp_min_tokens)
+
+
+def _muse_hopper_sp_supported(architecture: Optional[str]) -> bool:
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    parallel = get_parallel()
+    spec = get_spec().speculative_algorithm
+    return (
+        is_muse_spark_architecture(architecture)
+        and (spec is None or str(spec).upper() == "DFLASH")
+        and envs.SGLANG_OPT_MUSE_SP_PREFILL_MIN_TOKENS.get() > 0
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and parallel.tp_size == 8
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.moe_ep_size == parallel.tp_size
+        and parallel.pp_size == 1
+        and get_exec().moe.moe_a2a_backend == "none"
+    )
+
+
+def _hopper_sp_min_tokens() -> int:
+    from sglang.srt.arg_groups.cuda_graph_hook import (generate_prefill_cuda_graph_batch_sizes)
+
+    want = envs.SGLANG_OPT_MUSE_SP_PREFILL_MIN_TOKENS.get()
+    buckets = generate_prefill_cuda_graph_batch_sizes(2 * want + 4096)
+    return next(s for s in buckets if s >= want)
+
+
+def sp_min_tokens() -> int:
+    return _sp_min_tokens
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
-
-    Code outside the CUDA-graph-captured region must use this and not
-    ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
-    """
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    return _sp_min_tokens == 0 or (num_tokens is not None and num_tokens > _sp_min_tokens)
 
 
 class _SPForwardState:
@@ -94,6 +136,8 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    num_valid: Optional[torch.Tensor] = None
+    local_valid: Optional[torch.Tensor] = None
 
 
 _sp_state = _SPForwardState()
@@ -105,6 +149,33 @@ def set_sp_num_tokens(num_tokens: int) -> None:
 
 def sp_num_tokens() -> int:
     return _sp_state.num_tokens
+
+
+def set_sp_num_valid(num_valid: Optional[torch.Tensor], num_tokens: int = 0) -> None:
+    _sp_state.num_valid, _sp_state.local_valid = num_valid, None
+    if num_valid is not None and num_tokens:
+        tp_group = get_parallel().tp_group
+        rows = ceil_align(num_tokens, tp_group.world_size) // tp_group.world_size
+        _sp_state.local_valid = torch.clamp(num_valid.reshape(1) - rows * tp_group.rank_in_group, 0, rows)
+
+
+def sp_num_valid() -> Optional[torch.Tensor]:
+    return _sp_state.num_valid
+
+
+def sp_local_valid() -> Optional[torch.Tensor]:
+    return _sp_state.local_valid
+
+
+ROW_KEPT = 2**31 - 1
+_row_limits: Optional[torch.Tensor] = None
+
+
+def verify_row_limits(device) -> torch.Tensor:
+    global _row_limits
+    if _row_limits is None:
+        _row_limits = torch.full((4096,), ROW_KEPT, dtype=torch.int32, device=device)
+    return _row_limits
 
 
 # --- entry scatter / exit gather (once per forward, at the boundary) ----------
@@ -156,7 +227,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, num_tokens=input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,6 +255,30 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
+_sp_fused_tokens = 0
+_sp_fused_captured = False
+
+
+def _sp_fused_forward() -> bool:
+    global _sp_fused_tokens, _sp_fused_captured
+    tokens = sp_num_tokens()
+    if not envs.SGLANG_OPT_MUSE_SP_FUSED_COLLECTIVES.get() or tokens < SP_FUSED_MIN_TOKENS:
+        return False
+    _sp_fused_captured = _sp_fused_captured or torch.cuda.is_current_stream_capturing()
+    if tokens > _sp_fused_tokens:
+        if _sp_fused_captured:
+            return False
+        _sp_fused_tokens = tokens
+    return True
+
+
+def keep_full_weight(linear, loaded_weight: torch.Tensor) -> None:
+    if envs.SGLANG_OPT_MUSE_SP_O_PROJ_FULL.get() and layernorm_sp_enabled() and sp_min_tokens() > 0:
+        linear.sp_full = loaded_weight.to(device=linear.weight.device, dtype=linear.weight.dtype).contiguous()
+        if okc_gemm.SP_DENSE_LT:
+            okc_gemm.prepare(linear.sp_full)
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
@@ -193,6 +288,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or (getattr(linear, "_sp_use_nccl", False) and not _sp_fused_forward())
         or linear.bias is not None
     ):
         return False
@@ -237,6 +333,11 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    if getattr(linear, "_sp_use_nccl", False):
+        from sglang.srt.layers import okc_moe_prefill
+
+        if got := okc_moe_prefill.sp_gather(input_parallel, buf=0):
+            return linear.quant_method.apply(linear, got[id(input_parallel)][:num_tokens], bias)
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -256,6 +357,13 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    full = getattr(linear, "sp_full", None)
+    if full is not None:
+        from sglang.srt.layers import okc_moe_prefill
+
+        output = okc_moe_prefill.sp_o_full(x, full) if SP_FUSED_MIN_TOKENS <= sp_num_tokens() or okc_moe_prefill.sp_plane(padded) else None
+        if output is not None:
+            return output
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (

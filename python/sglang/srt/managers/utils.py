@@ -16,7 +16,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskOutput,
 )
 from sglang.srt.managers import io_struct
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_tokens
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -106,6 +106,8 @@ class GenerationBatchResult:
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
+    tails_result: Optional[GenerationBatchResult] = None
+    tails_batch: Optional[ScheduleBatch] = None
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None

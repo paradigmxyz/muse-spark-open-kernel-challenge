@@ -704,6 +704,7 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        "num_spec_tails": 0,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -721,6 +722,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "num_spec_tails",
         }
     )
 

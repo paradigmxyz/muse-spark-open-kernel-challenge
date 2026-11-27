@@ -2669,6 +2669,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # spec_info: Optional[SpecInput] = None
     spec_info: Optional[SpecInput] = None
 
+    def with_spec_tails(self, tails: ScheduleBatch, draft_tokens: torch.Tensor, prefix_lens_cpu: torch.Tensor) -> ScheduleBatch:
+        num_tails, block_size = draft_tokens.shape
+        return dataclasses.replace(self, reqs=self.reqs + tails.reqs, decoding_reqs=tails.reqs, input_ids=torch.cat([self.input_ids, draft_tokens.reshape(-1)]),
+            req_pool_indices=torch.cat([self.req_pool_indices, tails.req_pool_indices]), seq_lens=torch.cat([self.seq_lens, tails.seq_lens + block_size]),
+            seq_lens_cpu=torch.cat([self.seq_lens_cpu, prefix_lens_cpu + block_size]), seq_lens_sum=None, req_pool_indices_cpu=None, orig_seq_lens=None,
+            out_cache_loc=torch.cat([self.out_cache_loc, tails.out_cache_loc.to(self.out_cache_loc.dtype)]),
+            multimodal_inputs=self.multimodal_inputs + [None] * num_tails, prefix_lens=self.prefix_lens + prefix_lens_cpu.tolist(),
+            extend_lens=self.extend_lens + [block_size] * num_tails, extend_num_tokens=self.extend_num_tokens + block_size * num_tails)
+
     @classmethod
     def init_new(
         cls,

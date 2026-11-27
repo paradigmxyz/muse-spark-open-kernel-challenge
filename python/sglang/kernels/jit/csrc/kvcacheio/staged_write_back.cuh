@@ -61,12 +61,16 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Copies runs of host-consecutive pages at once; a run never crosses a cudaHostRegister chunk.
+// dst_register_chunk_bytes: <0 one copy per page, 0 unbounded, >0 chunk size from dst_register_base.
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
+    int64_t dst_register_base,
+    int64_t dst_register_chunk_bytes,
     cudaStream_t stream) {
   using namespace host;
 
@@ -81,12 +85,32 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
+    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
+    const auto dst_offset = [&](int64_t page) {
+      return static_cast<size_t>(dst_indices_ptr[page * page_size] * dst_stride0 * elem_size);
+    };
+    const auto same_chunk = [&](size_t a, size_t b) {
+      if (dst_register_chunk_bytes == 0) return true;
+      const auto base = reinterpret_cast<uintptr_t>(dst_base) - static_cast<uintptr_t>(dst_register_base);
+      const auto chunk = static_cast<size_t>(dst_register_chunk_bytes);
+      return (base + a) / chunk == (base + b) / chunk;
+    };
+    int64_t run_begin = 0;
+    for (const auto page : irange(num_pages)) {
+      const bool last = page + 1 == num_pages;
+      const bool extends = dst_register_chunk_bytes >= 0 && !last &&
+                           dst_offset(page + 1) == dst_offset(page) + dst_page_bytes &&
+                           same_chunk(dst_offset(run_begin), dst_offset(page + 1) + dst_page_bytes - 1);
+      if (extends) continue;
+      const int64_t run_pages = page + 1 - run_begin;
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_base + dst_offset(run_begin),
+          src_base + static_cast<size_t>(run_begin) * src_page_bytes,
+          static_cast<size_t>(run_pages) * src_page_bytes,
+          cudaMemcpyDeviceToHost,
+          stream));
+      run_begin = page + 1;
     }
   }
 }
@@ -196,7 +220,9 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t dst_register_base,
+      const int64_t dst_register_chunk_bytes) {
     using namespace host;
 
     auto T = SymbolicSize{"num_tokens"};
@@ -273,7 +299,15 @@ struct HiCacheStagedWriteBackKernel {
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
               {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
-        copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+        copy_page_first_pages_fallback(
+            {staging_k},
+            {k_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            dst_register_base,
+            dst_register_chunk_bytes,
+            stream);
       }
     } else {
       if (!try_copy_page_first_pages_batch(
@@ -285,7 +319,14 @@ struct HiCacheStagedWriteBackKernel {
               device.device_id,
               stream)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            dst_register_base,
+            dst_register_chunk_bytes,
+            stream);
       }
     }
   }
@@ -300,7 +341,9 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t dst_register_base,
+      const int64_t dst_register_chunk_bytes) {
     run_staged_impl<false>(
         k_cache_dst,
         v_cache_dst,
@@ -310,7 +353,9 @@ struct HiCacheStagedWriteBackKernel {
         page_indices_src,
         k_ptr_src,
         v_ptr_src,
-        page_size);
+        page_size,
+        dst_register_base,
+        dst_register_chunk_bytes);
   }
 
   static void run_all_mla_lf_pf_staged(
@@ -319,9 +364,21 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView staging,
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t dst_register_base,
+      const int64_t dst_register_chunk_bytes) {
     run_staged_impl<true>(
-        cache_dst, cache_dst, dst_indices_cpu, staging, staging, page_indices_src, ptr_src, ptr_src, page_size);
+        cache_dst,
+        cache_dst,
+        dst_indices_cpu,
+        staging,
+        staging,
+        page_indices_src,
+        ptr_src,
+        ptr_src,
+        page_size,
+        dst_register_base,
+        dst_register_chunk_bytes);
   }
 };
 
@@ -388,7 +445,7 @@ struct HiCachePageUnifiedWriteBackKernel {
     const auto stream = LaunchKernel::resolve_device(dev);
     // The flattened tensors have one row per page (a single latent cache for MLA).
     if (!try_copy_page_first_pages_batch({staging}, {dst}, dst_ids, P.unwrap(), 1, dev.device_id, stream)) {
-      copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, stream);
+      copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, 0, -1, stream);  // one copy per page
     }
   }
 };

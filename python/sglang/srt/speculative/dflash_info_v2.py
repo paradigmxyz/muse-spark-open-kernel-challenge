@@ -46,6 +46,7 @@ class DFlashDraftInputV2(SpecInput):
     uniform_top_k_value: Optional[int] = None
     nxt_kv_lens_cpu: Optional[torch.Tensor] = None
     nxt_kv_lens_sum: Optional[int] = None
+    wide_ok: bool = False
     _prepare_batch_seq_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
@@ -145,6 +146,11 @@ class DFlashDraftInputV2(SpecInput):
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
         reserve = 2 * block_size
+        wide = reserve * (1 + envs.SGLANG_OPT_MUSE_DFLASH_WIDE_BLOCKS.get())
+        row_len = batch.req_to_token_pool.req_to_token.shape[1]
+        self.wide_ok = envs.SGLANG_OPT_MUSE_DFLASH_WIDE_MATCH.get() > 0 and all(req.kv.kv_committed_len + wide <= row_len for req in batch.reqs)
+        if self.wide_ok:
+            reserve = wide
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
@@ -158,7 +164,17 @@ class DFlashDraftInputV2(SpecInput):
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
+        if envs.SGLANG_OPT_MUSE_DFLASH_BULK_PREP.get():
+            committed = [int(req.kv.kv_committed_len) for req in batch.reqs]
+            top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+            batch_seq_lens_cpu_t.numpy()[:] = committed
+            cur_kv_lens_cpu_t.numpy()[:] = cur_kv_lens
+            nxt_kv_lens_cpu_t.numpy()[:] = nxt_kv_lens
+            committed_seq_lens_sum, nxt_kv_lens_sum = sum(committed), sum(nxt_kv_lens)
+            max_top_k = max(max_top_k, *top_ks)
+            uniform_top_k_value = top_ks[0]
+            uniform_top_k = top_ks.count(uniform_top_k_value) == bs
+        for i, (req, cur, nxt) in enumerate(() if envs.SGLANG_OPT_MUSE_DFLASH_BULK_PREP.get() else zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
             committed_len = int(req.kv.kv_committed_len)
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)

@@ -156,10 +156,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         shard_id: str,
         expert_id: int,
     ) -> None:
-        if self.use_trtllm:
+        if self.use_trtllm or self.w13_interleaved:
             raise RuntimeError(
                 f"Cannot load {weight_name}: BF16 expert weights are already "
-                "shuffled for TRT-LLM, and per-expert loading needs the "
+                "shuffled for TRT-LLM or interleaved, and per-expert loading needs the "
                 "checkpoint layout"
             )
         local_id = expert_id - self.local_expert_offset
@@ -192,6 +192,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                from sglang.srt.environ import envs
+
+                self.w13_interleaved = envs.SGLANG_OPT_MUSE_BF16_MOE_FUSE_SWIGLU.get()
+                if self.w13_interleaved:
+                    for w13 in self.gate_up_proj.data:
+                        w13.copy_(w13.view(2, self.intermediate_size, -1).transpose(0, 1).reshape(w13.shape))
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,7 +516,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts, override_config
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
@@ -521,7 +527,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
+        big = hidden_states.shape[0] >= 16384
+        with override_config(dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=32, num_warps=8, num_stages=4) if big else None):
+            if hidden_states.shape[0] >= self._LOCAL_MIN_ROWS and torch.version.cuda:
+                return self._forward_local(hidden_states, topk_scores, local_topk_ids, post_expert_norm)
+            expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
             w2=self.down_proj,
@@ -531,6 +541,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self.w13_interleaved,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -542,6 +553,35 @@ class MuseSpark1xBf16Experts(nn.Module):
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
         ).to(hidden_states.dtype)
+
+    _LOCAL_MIN_ROWS, _LOCAL_SLICE_ROWS = 512, 16384
+    w13_interleaved = False
+
+    def _forward_local(self, hidden_states, topk_scores, local_ids, post_expert_norm) -> torch.Tensor:
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe as fm
+
+        w1, w2, top_k = self.gate_up_proj, self.down_proj, local_ids.shape[1]
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        slices, outs = -(-hidden_states.shape[0] // self._LOCAL_SLICE_ROWS), []
+        for x, ids, scores in zip(*(t.tensor_split(slices) for t in (hidden_states.contiguous(), local_ids, topk_scores))):
+            config, (down_config, _) = fm.try_get_optimal_moe_config(w1.shape, w2.shape, top_k, None, x.shape[0], return_down_config=True)
+            routes = fm.moe_align_block_size(ids, config["BLOCK_SIZE_M"], w1.shape[0], ignore_invalid_expert=True)
+            pre, post = (None, None, None, scores.float().contiguous(), ids, *routes, False), (fm.tl.bfloat16, False, False, False, False, False)
+            fuse = self.w13_interleaved
+            gate_up = x.new_empty((ids.numel(), w2.shape[2] if fuse else w1.shape[1]))
+            fm.invoke_fused_moe_kernel(x, w1, None, gate_up, *pre, top_k, config, *post, fuse_swiglu=fuse)
+            act = gate_up if fuse else fm.silu_and_mul(gate_up, expert_ids=ids.view(-1))
+            del gate_up
+            out = x.new_empty((x.shape[0], top_k, w2.shape[1]))
+            fm.invoke_fused_moe_kernel(act, w2, None, out, *pre, 1, down_config or config, *post, router_topk=top_k)
+            outs.append(
+                fused_post_expert_norm_weighted_sum(
+                    out, scores, norm_weight=weight, eps=eps, weight_first=weight_first, apply_norm=post_expert_norm is not None,
+                    slot_expert_ids=ids,
+                )
+            )
+            del act, out
+        return (outs[0] if slices == 1 else torch.cat(outs)).to(hidden_states.dtype)
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):
