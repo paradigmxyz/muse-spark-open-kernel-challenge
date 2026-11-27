@@ -30,6 +30,11 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` gives a prompt rendered to one string (a Jinja chat
+template) the same cache, by cutting it at its added-token matches first: a
+multi-turn conversation resends every earlier message on each turn, and only
+the text that is new since the last turn is encoded. ``encode_long_text`` does
+the same for a text prompt that reaches the tokenizer manager already rendered.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -41,6 +46,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +60,11 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Ids are kept as 4-byte array items (32 MiB at the limit), enough for the
+# history of every conversation of a few dozen concurrent long-context users:
+# a cache smaller than the set of live conversations serves them round-robin
+# and, being LRU, would evict each one just before its next turn.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -332,6 +342,13 @@ class _SegmentEncoder:
             t.content: i for i, t in added.items() if t.content and not t.normalized
         }
         self.max_cut_len = max(map(len, self.raw_ids), default=0)
+        # The raw added-token alternation as one capture group: re.split on it
+        # keeps the matches, i.e. yields the segments of a rendered prompt.
+        self.splitter = (
+            re.compile("(" + self.pattern.pattern + ")")
+            if self.pattern is not None
+            else None
+        )
         self.cuts = {}
         self.lock = threading.Lock()
         self.cache = OrderedDict()
@@ -396,8 +413,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -427,15 +445,14 @@ def _segment_encoder_for(tokenizer):
     return encoder
 
 
-def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
-    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
-    encode_kwargs)``."""
-    encode_kwargs = encode_kwargs or {}
-    encoder = None
-    if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and not (
+def _usable_segment_encoder(tokenizer, encode_kwargs):
+    """The tokenizer's segment encoder if it reproduces ``tokenizer.encode`` under
+    ``encode_kwargs`` right now, else None."""
+    if not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() or (
         set(encode_kwargs) - {"add_special_tokens"}
     ):
-        encoder = _segment_encoder_for(tokenizer)
+        return None
+    encoder = _segment_encoder_for(tokenizer)
     if (
         encoder is None
         or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
@@ -443,5 +460,63 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
+        return None
+    return encoder
+
+
+def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
+    encode_kwargs)``."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)`` on a
+    prompt rendered to one string, with the segment cache of
+    ``encode_prompt_segments``.
+
+    The backend cuts its input at the matches of the added tokens before any
+    normalization or pre-tokenization, so splitting the text at those matches
+    yields the segments a renderer would have handed over; ``_SegmentEncoder``
+    keeps only the matches that are cut points whatever surrounds them and
+    joins the others back into the text around them. Short prompts take the
+    original path, like in ``parallel_prompt_encode``.
+    """
+    encode_kwargs = encode_kwargs or {}
+    if (
+        not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None or encoder.splitter is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    return encoder.encode(encoder.splitter.split(text))
+
+
+def encode_long_text(tokenizer, text):
+    """``tokenizer([text])["input_ids"][0]`` through the segment cache of
+    ``encode_rendered_prompt``, or None where the cache does not apply (short
+    text, or a tokenizer whose call is not the stock fast path) and the caller
+    tokenizes as before."""
+    if (
+        not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return None
+    try:
+        from transformers import PreTrainedTokenizerBase
+    except ImportError:
+        return None
+    # __call__ and encode share _encode_plus, which _build_plan has checked.
+    stock_call = PreTrainedTokenizerBase.__call__
+    if getattr(type(tokenizer), "__call__", None) is not stock_call:
+        return None
+    encoder = _usable_segment_encoder(tokenizer, {})
+    if encoder is None or encoder.splitter is None:
+        return None
+    return encoder.encode(encoder.splitter.split(text))

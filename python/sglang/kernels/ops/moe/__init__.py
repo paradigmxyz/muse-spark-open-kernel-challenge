@@ -344,6 +344,24 @@ for _bk in ("torch", "jit", "triton"):
 del _bk
 register_kernel(
     KernelSpec(
+        op="moe.nvfp4_marlin_dequant_bf16",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_marlin_dequant:nvfp4_marlin_dequant_bf16",
+        capabilities=CUDA_ONLY,
+    )
+)
+for _op in ("muse_spark_w4a16_moe", "muse_spark_w4a16_dequant"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.muse_spark_w4a16_moe:{_op}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _op
+register_kernel(
+    KernelSpec(
         op="moe.muse_spark_post_expert_finalize",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum",
