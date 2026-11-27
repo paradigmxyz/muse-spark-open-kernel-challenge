@@ -401,17 +401,35 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
+        from sglang.kernels.ops.moe.marlin_compact_align import (
+            marlin_map_align_supported,
+            marlin_map_and_align,
+        )
+
+        compact = self._post_expert_norm_weight is not None and marlin_map_align_supported(
+            topk_ids, expert_map, self.num_local_experts
+        )
+        if compact:
+            local_topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                marlin_map_and_align(
+                    topk_ids, expert_map, block_size_m, self.num_local_experts
+                )
+            )
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = local_topk_ids.contiguous()
+
+        if compact:
+            pass
+        elif num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
             )

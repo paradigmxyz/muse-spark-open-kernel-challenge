@@ -248,6 +248,12 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        if hidden_states.is_cuda and hidden_states.shape[0] == 1:
+            from sglang.kernels.ops.gemm.router_fp32_triton import router_gemv_fp32
+
+            output = router_gemv_fp32(hidden_states, self.weight)
+            if output is not None:
+                return output
         return F.linear(hidden_states, self.weight)
 
 
