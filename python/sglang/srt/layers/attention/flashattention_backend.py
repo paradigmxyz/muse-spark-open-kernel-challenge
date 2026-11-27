@@ -1438,9 +1438,30 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _fused_fp8_kv_write_allowed(self, layer: RadixAttention) -> bool:
+        # Unscaled E4M3 pool only: the fused writer then matches set_kv_buffer's
+        # plain cast, and prepare_paged_mha_query's cast of its FP8 q is a no-op.
+        return (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto"
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver != 4
+            and layer.head_dim <= 256
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._kv_pool_is_unquantized()
+        )
+
+    def _kv_pool_is_unquantized(self) -> bool:
+        quant_method = self.token_to_kv_pool.get_kv_cache_quant_method()
+        return quant_method is None or quant_method.name == "unquantized"
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, allow_fp8=False):
+        dtype_ok = self.kv_cache_dtype == torch.bfloat16 or (
+            allow_fp8 and self._fused_fp8_kv_write_allowed(layer)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            not dtype_ok
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating

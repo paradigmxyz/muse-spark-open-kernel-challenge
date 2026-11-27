@@ -33,6 +33,19 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Largest M for the sliced projections on Hopper (sm90). 0 until the serving
+# patch's startup self-test passes on every TP rank, before CUDA graph capture.
+_hopper_max_tokens = 0
+
+
+def set_hopper_max_tokens(max_tokens: int) -> None:
+    """Admit Hopper slices up to ``max_tokens``; call on all TP ranks before capture."""
+    global _hopper_max_tokens
+    _hopper_max_tokens = max(0, min(int(max_tokens), MAX_TOKENS))
+
+
+def hopper_max_tokens() -> int:
+    return _hopper_max_tokens
 
 
 @cache_once
@@ -72,7 +85,13 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    torch.cuda.get_device_capability(x.device) == (10, 3)
+                    or (
+                        m <= _hopper_max_tokens
+                        and torch.cuda.get_device_capability(x.device) == (9, 0)
+                    )
+                )
             )
         )
         and weight.shape[1] == k
