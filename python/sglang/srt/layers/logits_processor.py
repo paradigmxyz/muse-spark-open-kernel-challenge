@@ -356,6 +356,8 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    mixed_verify_bs: int = 0
+    mixed_verify_num_tokens: int = 0
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +421,8 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            mixed_verify_bs=getattr(forward_batch, "mixed_verify_bs", 0),
+            mixed_verify_num_tokens=getattr(forward_batch, "mixed_verify_num_tokens", 0),
         )
 
     def compute_dp_attention_metadata(self):
@@ -719,7 +723,15 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.mixed_verify_num_tokens > 0:
+                ext_bs = int(logits_metadata.extend_seq_lens.shape[0]) - logits_metadata.mixed_verify_bs
+                csum = torch.cumsum(logits_metadata.extend_seq_lens[:ext_bs], dim=0)
+                pf_last, ext_cpu = csum - 1, logits_metadata.extend_seq_lens_cpu
+                pf_toks = sum(ext_cpu[:ext_bs]) if ext_cpu is not None else (int(csum[-1]) if ext_bs > 0 else 0)
+                v_idx = torch.arange(pf_toks, pf_toks + logits_metadata.mixed_verify_num_tokens, dtype=pf_last.dtype, device=hidden_states.device)
+                last_index = torch.cat([pf_last, v_idx])
+            else:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

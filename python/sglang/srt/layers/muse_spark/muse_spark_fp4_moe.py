@@ -29,8 +29,15 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_fp4_bank import (
+    KERNEL_SHAPE as _BANK_KERNEL_SHAPE,
+    VerifyBank,
+    VerifyWorkspace,
+    bank_expert_outputs,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -132,6 +139,29 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # On Hopper the experts are repacked at load into the Muse K256 bank
+        # (muse_spark_nvfp4_moe._pack_fp4_bank) and run on the Muse verify and prefill kernels,
+        # built for one shape and BF16 activations; flipped back to False if the repack or a
+        # module build fails, and the layer stays on Marlin.
+        self.fp4_bank_enabled = (
+            self.use_marlin
+            and self._sm_major == 9
+            and self.params_dtype == torch.bfloat16
+            and (num_local_experts, hidden_size, intermediate_size, top_k)
+            == _BANK_KERNEL_SHAPE
+            and envs.SGLANG_ENABLE_MUSE_FP4_BANK.get()
+        )
+        self.fp4_bank: Optional[VerifyBank] = None
+        self.fp4_bank_workspace: Optional[VerifyWorkspace] = None
+        if self.fp4_bank_enabled:
+            # The bank replaces the registered expert weights, which saved or updated
+            # state would miss. Set before the repack so that every rank answers alike.
+            self._weight_export_error = (
+                "Weight export requires SGLANG_ENABLE_MUSE_FP4_BANK=0"
+            )
+            self._derived_weight_cache_error = (
+                "Online weight updates require SGLANG_ENABLE_MUSE_FP4_BANK=0"
+            )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -175,6 +205,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # The bank's kernels take the router's ids and the first expert of this rank.
+        self._local_expert_start = local_expert_offset if expert_map is not None else 0
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -407,8 +439,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Rows a local expert expects: a token's top-k spreads over all experts, so under EP the
+        # global count; the local count sized 64-row blocks for 8 live rows at 256 tokens.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -541,6 +575,56 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
+        return self._finalize_slots(
+            expert_outputs=expert_outputs,
+            local_topk_ids=local_topk_ids,
+            topk_scores=topk_scores,
+            post_expert_norm=post_expert_norm,
+            out_dtype=hidden_states.dtype,
+        )
+
+    def _forward_bank(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        if post_expert_norm is None:
+            raise ValueError(
+                "The Muse FP4 bank path carries one NVFP4 global scale per expert, like "
+                "Marlin, and requires moe_use_post_expert_norm=True."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        # The kernels' own map of this rank's slots serves the finalizer as their ids.
+        expert_outputs, local_slots = bank_expert_outputs(
+            x=hidden_states.contiguous(),
+            expert_ids=topk_ids.to(torch.int32).contiguous(),
+            local_start=self._local_expert_start,
+            bank=self.fp4_bank,
+            workspace=self.fp4_bank_workspace,
+        )
+        return self._finalize_slots(
+            expert_outputs=expert_outputs,
+            local_topk_ids=local_slots,
+            topk_scores=topk_scores,
+            post_expert_norm=post_expert_norm,
+            out_dtype=hidden_states.dtype,
+        )
+
+    def _finalize_slots(
+        self,
+        *,
+        expert_outputs: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+        post_expert_norm: nn.Module,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -556,7 +640,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
             post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
+            out_dtype=out_dtype,
             slot_expert_ids=local_topk_ids,
         )
 
@@ -646,6 +730,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if self.fp4_bank is not None:
+                return self._forward_bank(
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm=pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

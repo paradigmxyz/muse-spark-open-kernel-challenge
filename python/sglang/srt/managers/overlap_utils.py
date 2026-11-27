@@ -135,7 +135,12 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
-            batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
+            if getattr(batch, "mixed_verify_num_tokens", 0) > 0:
+                batch.mix_verify_bonus_tokens = decode_gpu
+                pad = torch.zeros((batch.mixed_verify_num_tokens,), dtype=prefill_gpu.dtype, device=batch.device)
+                batch.input_ids = torch.cat([prefill_gpu, pad])
+            else:
+                batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
         batch.prefill_input_ids_cpu = None
@@ -549,19 +554,36 @@ class FutureMap:
         if n == 0:
             return
         if self.publish_ready is not None:
+            self._publish_fresh = False
             if _is_hip:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        v_ntok = getattr(batch, "mixed_verify_num_tokens", 0)
+        tail_width = v_ntok // n if v_ntok > 0 else 1
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_width
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
-        )
+        if tail_width > 1:
+            offs = torch.arange(tail_width, dtype=torch.int64, device=self.device)
+            out_cache_loc[-v_ntok:] = self.req_to_token[idx.long().unsqueeze(1), fresh.long().unsqueeze(1) + offs.unsqueeze(0)].to(out_cache_loc.dtype).reshape(-1)
+            batch.mix_verify_prefix_lens = fresh
+        else:
+            out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(out_cache_loc.dtype)
         batch.out_cache_loc = out_cache_loc
+
+        alloc_cpu, spec_alg = getattr(batch, "mix_running_alloc_lens_cpu", None), getattr(batch, "spec_algorithm", None)
+        if not self.needs_cpu_seq_lens and alloc_cpu is not None and (spec_alg is None or spec_alg.is_dflash()):
+            pf_gpu = torch.tensor(batch.prefix_lens[:-n], dtype=torch.int32, pin_memory=_is_cuda).to(self.device, non_blocking=True)
+            batch.extend_prefix_lens_gpu = torch.cat([pf_gpu, fresh.to(torch.int32)])
+            if batch.seq_lens_cpu is not None:
+                seq_cpu = batch.seq_lens_cpu.clone()
+                seq_cpu[-n:] = alloc_cpu
+                batch.seq_lens_cpu, batch.seq_lens_sum = seq_cpu, int(seq_cpu.sum())
+            batch.prefix_lens = batch.prefix_lens[:-n] + [max(1, int(x) - tail_width) for x in alloc_cpu.tolist()]
+            return
 
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
@@ -577,7 +599,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_width
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

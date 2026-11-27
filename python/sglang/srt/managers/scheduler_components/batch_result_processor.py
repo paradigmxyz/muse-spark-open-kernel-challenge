@@ -289,10 +289,15 @@ class SchedulerBatchResultProcessor:
                 result.extend_logprob_start_len_per_req,
             )
 
+            has_mixed_verify = getattr(result, "mixed_verify_accept_lens", None) is not None
+            verify_reqs = list(batch.decoding_reqs or ()) if has_mixed_verify else []
+            extend_bs = len(batch.reqs) - len(verify_reqs)
+            prefill_reqs = batch.reqs[:extend_bs]
+
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
-            self.materialize_sampling_mask_output(batch.reqs, logits_output)
+            self.materialize_sampling_mask_output(prefill_reqs, logits_output)
 
             self._validate_pp_skip_output_comm(batch, result)
 
@@ -304,7 +309,7 @@ class SchedulerBatchResultProcessor:
             # Check finish conditions
             logprob_pt = 0
 
-            for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+            for i, (req, next_token_id) in enumerate(zip(prefill_reqs, next_token_ids)):
                 should_commit_output = (
                     not req.finished()
                     and not req.is_retracted
@@ -444,6 +449,9 @@ class SchedulerBatchResultProcessor:
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+            if has_mixed_verify and verify_reqs:
+                self._process_mixed_verify_tails(batch=batch, result=result, verify_reqs=verify_reqs)
+
             if auxiliary_output is not None:
                 self.consume_auxiliary_output(
                     batch,
@@ -513,6 +521,46 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _process_mixed_verify_tails(self, *, batch: ScheduleBatch, result: GenerationBatchResult, verify_reqs: List[Req]) -> None:
+        v_bs = len(verify_reqs)
+        if v_bs == 0:
+            return
+        toks_t, lens_t = result.mixed_verify_out_tokens, result.mixed_verify_accept_lens
+        flat_toks = (toks_t if toks_t.is_cpu else toks_t.cpu()).tolist()
+        acc_lens = (lens_t if lens_t.is_cpu else lens_t.cpu()).tolist()
+        stride, n_nd = int(result.speculative_num_draft_tokens or 1), result.num_non_draft_tokens_per_req
+        corr = [max(0, int(n) - n_nd) for n in acc_lens]
+        tot_c = sum(corr)
+        tot_g = tot_c + v_bs * n_nd
+        self.model_worker.on_verify_complete_cpu(corr, batch_size=v_bs)
+        self.metrics_reporter.num_generated_tokens += tot_g
+        self.metrics_reporter.update_spec_metrics(v_bs, tot_c, num_accept_tokens=tot_g, num_block_accept_tokens=0, num_cap_tokens=0)
+        for j, req in enumerate(verify_reqs):
+            if req.finished() or req.is_retracted:
+                continue
+            acc = flat_toks[j * stride : j * stride + int(acc_lens[j])]
+            n_acc = len(acc)
+            req.kv.kv_committed_len += n_acc
+            req.spec_verify_ct += 1
+            req.spec_num_correct_drafts += corr[j]
+            req.update_spec_correct_drafts_histogram(corr[j])
+            req.time_stats.set_last_decode_finish_time()
+            req.output_ids.extend(acc)
+            self._maybe_update_reasoning_tokens(req, acc)
+            req.update_finish_state(n_acc)
+            if req.finished():
+                if isinstance(self.draft_worker, BaseSpecWorker):
+                    self.draft_worker.note_request_finished(rid=req.rid, natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN))
+                if req.multimodal_inputs is not None and req.session is None:
+                    req.multimodal_inputs.release_features()
+                self._maybe_collect_routed_experts(req)
+                self._maybe_collect_indexer_topk(req)
+                if get_memory().enable_hisparse:
+                    self.hisparse_coordinator.request_finished(req)
+                self._prepare_kv_cache_release(req)
+                release_kv_cache(req, self.tree_cache, checkpoint=True)
+                req.time_stats.set_completion_time()
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

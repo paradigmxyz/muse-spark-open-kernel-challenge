@@ -72,6 +72,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -745,6 +746,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
+            if forward_batch.mixed_verify_num_tokens > 0:
+                return forward_batch.batch_size - forward_batch.mixed_verify_bs + forward_batch.mixed_verify_num_tokens
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
@@ -1879,6 +1882,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         bs = forward_batch.batch_size
         self.raw_bs = bs
+        self.raw_logits_rows = self._prefill_logits_buffer_rows(forward_batch) if forward_batch.mixed_verify_num_tokens > 0 else bs
 
         self.buffer_registry.fill_from(
             forward_batch,
@@ -2002,6 +2006,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            mixed_verify_bs=forward_batch.mixed_verify_bs,
+            mixed_verify_num_tokens=forward_batch.mixed_verify_num_tokens,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,
@@ -2208,7 +2214,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self._fill_input_embeds_slot(args, layer_kwargs, static_num_tokens)
             hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
-            return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
+            if full_path and not (forward_batch.forward_mode == ForwardMode.MIXED and layernorm_sp.runs_sp(forward_batch.forward_mode)):
+                return _slice_output_rows(hs, raw_num_tokens)
+            return hs
 
         original_layer_forward = self.layer_model.forward
         self.layer_model.forward = replay_layer_forward
@@ -2286,7 +2294,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and output.mm_input_embeds is not None
         ):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
-        logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
+        logits_rows = getattr(self, "raw_logits_rows", self.raw_bs) if self._is_full_backend else self.raw_num_tokens
         return LogitsProcessorOutput(
             next_token_logits=(
                 output.next_token_logits[:logits_rows]

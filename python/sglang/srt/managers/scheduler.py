@@ -331,6 +331,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mix_policy import riders_admitted
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -456,6 +457,10 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+
+    # Set by init_chunked_prefill; the defaults serve a scheduler built without it.
+    dflash_mixed_verify: bool = False
+    _mix_defer_steps: int = 0
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -1376,6 +1381,20 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # DFLASH verify blocks ride in mixed chunks only for a target that opts in;
+        # any other target keeps the 1-token mixed step, and so do two-batch overlap and PP.
+        self.dflash_mixed_verify = bool(
+            self.is_mixed_chunk and self.spec_algorithm.is_dflash()
+            and not get_exec().overlap.enable_two_batch_overlap and get_parallel().pp_size == 1
+            and getattr(getattr(self.tp_worker.model_runner, "model", None), "supports_dflash_mixed_verify", False)
+        )
+
+    def _dflash_mix_active(self) -> bool:
+        return bool(
+            self.dflash_mixed_verify and not get_parallel().attn_dp_enabled
+            and not getattr(self, "is_hybrid_ssm", False) and not getattr(getattr(self, "model_worker", None), "_need_mamba_verify_commit", False)
+            and getattr(getattr(self, "model_worker", None), "lilicorr", None) is None
+        )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1946,6 +1965,11 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+        width = int(get_spec().speculative_num_draft_tokens or 1)
+        if self._dflash_mix_active() and width > 1 and envs.SGLANG_DFLASH_MIX_FEW_RIDERS.get() and self.disaggregation_mode == DisaggregationMode.NULL:
+            result_dict["dflash_rider_width"] = width
+            if envs.SGLANG_DFLASH_MIX_WARMUP.get():
+                result_dict["default_warmups"] = ["dflash_riders"]
 
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
@@ -4154,6 +4178,37 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        is_dflash_mix = self._dflash_mix_active()
+        mixed_tail_width = int(get_spec().speculative_num_draft_tokens or 1) if is_dflash_mix else 1
+        had_chunked_req = self.chunked_req is not None
+        if is_dflash_mix and mixed_tail_width > 1:
+            coalesce_k = min(6, max(2, (int(self.max_running_requests or 32) + 4) // 5))
+            if (
+                not had_chunked_req and running_bs * mixed_tail_width >= 32 and 0 < len(self.waiting_queue) < coalesce_k
+                and self._mix_defer_steps < 3 and any(len(r.output_ids) > 4 * mixed_tail_width for r in running_batch.reqs)
+            ):
+                self._mix_defer_steps += 1
+                return None, running_batch
+            self._mix_defer_steps = 0
+        allow_chunked_mix = (
+            envs.SGLANG_DFLASH_MIX_CHUNKED_WAVE.get()
+            and running_bs * mixed_tail_width >= 32
+            and len(self.waiting_queue) * 2 <= running_bs
+            and (chunked_prefill_size is None or running_bs * mixed_tail_width * 2 <= chunked_prefill_size)
+            and any(len(r.output_ids) > mixed_tail_width for r in running_batch.reqs)
+        )
+        few_riders = envs.SGLANG_DFLASH_MIX_FEW_RIDERS.get()
+        can_dflash_mix = (
+            is_dflash_mix
+            and mixed_tail_width > 1
+            and riders_admitted(running_bs, mixed_tail_width, (len(r.output_ids) for r in running_batch.reqs), few_riders)
+            and (not had_chunked_req or allow_chunked_mix)
+        )
+        mixed_decode_tokens = (
+            (running_bs * mixed_tail_width if can_dflash_mix and (chunked_prefill_size is None or running_bs * mixed_tail_width < chunked_prefill_size) else 0)
+            if self.dflash_mixed_verify else (running_bs if self.is_mixed_chunk else 0)
+        )
+
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4217,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4390,9 +4445,30 @@ class Scheduler(
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
+            rem_run_bs, is_single_chunked = len(running_batch.reqs), (had_chunked_req or self.chunked_req is not None) and len(new_batch.reqs) <= 2
+            if self.dflash_mixed_verify:
+                has_unsup = (
+                    new_batch.has_grammar or running_batch.has_grammar or new_batch.return_hidden_states or running_batch.return_hidden_states
+                    or getattr(getattr(self, "output_streamer", None), "has_additional_customized_info", False)
+                    or any(r.grammar is not None or r.return_sampling_mask or r.custom_logit_processor is not None or r.customized_info is not None for r in (*new_batch.reqs, *running_batch.reqs))
+                    or getattr(getattr(running_batch.sampling_info, "penalizer_orchestrator", None), "is_required", False)
+                )
+                can_mix = (
+                    is_dflash_mix and mixed_tail_width > 1
+                    and riders_admitted(rem_run_bs, mixed_tail_width, (len(r.output_ids) for r in running_batch.reqs), few_riders)
+                    and (not is_single_chunked or allow_chunked_mix) and not has_unsup
+                    and running_batch.check_decode_mem()
+                    and (
+                        chunked_prefill_size is None
+                        or new_batch.extend_num_tokens + rem_run_bs * mixed_tail_width <= chunked_prefill_size
+                    )
+                    and new_batch.extend_num_tokens + rem_run_bs * mixed_tail_width <= self.max_prefill_tokens
+                )
+            else:
+                can_mix = not running_batch.is_empty() and running_batch.check_decode_mem()
+            if can_mix:
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, mixed_tail_width)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

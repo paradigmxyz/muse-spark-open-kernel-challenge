@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # A batch that keeps the MIXED forward mode runs SP: a DFLASH target, whose
+    # mixed chunks carry verify blocks.
+    mixed: bool = False
 
 
 class Flags(_FlagGroupBase):

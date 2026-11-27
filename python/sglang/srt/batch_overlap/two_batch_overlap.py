@@ -864,6 +864,9 @@ class TboForwardBatchPreparer:
                 forward_metadata_planned_bs=None,
                 forward_metadata_planned_num_tokens=None,
                 forward_metadata_replan_equivalent=False,
+                # DFLASH verify rows never ride a split batch.
+                mixed_verify_bs=0,
+                mixed_verify_num_tokens=0,
             )
         )
 

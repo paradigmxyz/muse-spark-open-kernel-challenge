@@ -159,3 +159,54 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("dflash_riders")
+async def dflash_riders(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Each DFLASH rider count below MIN_RIDER_ROWS rides a prefill pass three times, then the cache
+    those requests filled is flushed. Only where the scheduler reports the few-rider mix active."""
+    import asyncio
+
+    from sglang.srt.entrypoints.http_server import _global_state
+    from sglang.srt.runtime_context import get_serving
+    from sglang.srt.speculative.dflash_mix_policy import MIN_RIDER_ROWS
+
+    width = int((getattr(_global_state, "scheduler_info", None) or {}).get("dflash_rider_width") or 0)
+    if disaggregation_mode != "null" or width < 2 or get_serving().tokenizer_worker_num != 1:
+        return
+    n = -(-MIN_RIDER_ROWS // width)
+    budget = 4 * n * max(width, int(get_serving().stream_interval or 1))
+    started = []
+
+    async def run(rid: str, i: int, decoding: asyncio.Event):
+        sampling = {"max_new_tokens": budget, "temperature": 0.0, "ignore_eos": True}
+        req = GenerateReqInput(rid=rid, input_ids=list(range(100 + 64 * i, 164 + 64 * i)), sampling_params=sampling, stream=True)
+        try:
+            async for out in tokenizer_manager.generate_request(req, None):
+                if out["meta_info"]["completion_tokens"] > 2 * width:
+                    decoding.set()
+        finally:
+            decoding.set()
+
+    async def rounds():
+        for round_ in range(3):
+            current = []
+            for k in range(n):
+                decoding = asyncio.Event()
+                rid = "dflash-riders-warmup-%d" % (round_ * n + k)
+                current.append(asyncio.create_task(run(rid, round_ * n + k, decoding)))
+                started.append((rid, current[-1]))
+                await decoding.wait()
+            await asyncio.gather(*current)
+
+    try:
+        await asyncio.wait_for(rounds(), 600)
+        await tokenizer_manager.flush_cache(timeout_s=10)
+    except Exception as e:
+        logger.warning(f"DFLASH rider warm-up skipped: {e!r}")
+    finally:
+        for rid, task in started:
+            if not task.done():
+                tokenizer_manager.abort_request(rid=rid)
+                task.cancel()
+        await asyncio.gather(*(task for _, task in started), return_exceptions=True)

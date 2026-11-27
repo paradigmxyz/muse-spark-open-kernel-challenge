@@ -1241,6 +1241,7 @@ class Envs:
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
+    SGLANG_ENABLE_MUSE_FP4_BANK = EnvBool(True)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
     # including the flashinfer_megamoe runner (BF16 combine).
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
@@ -1567,6 +1568,20 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # A/B: with --enable-mixed-chunk, DFLASH verify blocks also ride in the chunks of a long request
+    # once the requests still waiting are at most half of those running.
+    SGLANG_DFLASH_MIX_CHUNKED_WAVE = EnvBool(True)
+    # A/B: fewer than 32 verify rows ride a short prefill pass while one running request is mid-answer.
+    SGLANG_DFLASH_MIX_FEW_RIDERS = EnvBool(True)
+    # A/B: the scheduler declares the dflash_riders start-up warm-up as a default --warmups entry.
+    SGLANG_DFLASH_MIX_WARMUP = EnvBool(True)
+    # A/B: embed the DFLASH draft blocks from their anchor rows and one mask row.
+    SGLANG_DFLASH_EMBED_ANCHOR_ROWS = EnvBool(True)
+    # A/B: for a target that opts in, under TP each rank projects the DFLASH draft context through
+    # its slice of fc's output columns and all-gathers the rest.
+    SGLANG_DFLASH_SPLIT_CONTEXT_FC = EnvBool(True)
+    # A/B: the same for the replicated kernel projections of the draft's grouped convolutions.
+    SGLANG_DFLASH_SPLIT_CONV_KERNEL = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1671,11 +1686,13 @@ class Envs:
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
+    SGLANG_MM_TEXT_FAST_ENCODE = EnvBool(True)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    SGLANG_PROMPT_SEGMENT_CACHE_TOKENS = EnvInt(1 << 22)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2029,6 +2046,13 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    SGLANG_MUSE_SPARK_SP_REPLICATED_O_PROJ_LAYERS = EnvInt(62)
+    SGLANG_MUSE_SPARK_SP_EXPERT_SWAPS = EnvInt(2)
+    SGLANG_MUSE_SPARK_CUDA_PRE_EXPERT_NORM = EnvBool(True)
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(0)
+    # Full-attention layers of a verify block of this many requests and more (at least 4) run
+    # the wgmma verify attention kernel; from 4 up to here the stock FA3 chain.
+    SGLANG_MUSE_VERIFY_ATTN_WG_MIN_REQUESTS = EnvInt(4)
 
     # ===================================================================
     # MiniMax M3

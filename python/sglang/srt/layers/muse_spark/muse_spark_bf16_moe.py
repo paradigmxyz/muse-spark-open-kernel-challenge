@@ -54,6 +54,35 @@ _SWIGLU = 3
 _ROUTING_METHOD_UNUSED = 1
 
 
+def _tiles(m: int, n: int, k: int, warps: int, stages: int, tma: bool = False):
+    config = {
+        "BLOCK_SIZE_M": m,
+        "BLOCK_SIZE_N": n,
+        "BLOCK_SIZE_K": k,
+        "GROUP_SIZE_M": 8,
+        "num_warps": warps,
+        "num_stages": stages,
+    }
+    if tma:
+        config["USE_TMA"] = True
+    return config
+
+
+# Hopper fused_moe tiles for these experts by the rows a rank's experts see
+# (tokens x top-k x local / all experts): (up to rows, up GEMM, down GEMM);
+# USE_TMA loads the up GEMM's weights by TMA. K is summed in the same order,
+# so the outputs are those of the default tiles.
+_HOPPER_TILES = (
+    (8, _tiles(16, 64, 128, 4, 3), _tiles(16, 128, 128, 4, 4)),
+    (192, _tiles(16, 64, 128, 4, 4, tma=True), _tiles(16, 64, 128, 4, 4)),
+    (640, _tiles(32, 128, 128, 4, 3, tma=True), _tiles(32, 128, 128, 4, 3)),
+    (1664, _tiles(64, 128, 64, 4, 3, tma=True), _tiles(64, 64, 64, 4, 3)),
+    (4095, _tiles(128, 256, 64, 8, 3, tma=True), _tiles(128, 128, 64, 8, 3)),
+    (float("inf"), _tiles(128, 256, 64, 8, 3, tma=True), _tiles(128, 256, 64, 8, 3)),
+)
+_SLOT_IDS_MIN_TOKENS = 32
+
+
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
@@ -521,19 +550,28 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
-        )
+        num_tokens = hidden_states.shape[0]
+        topk_weights = topk_scores.to(torch.float32).contiguous()
+        if torch.cuda.get_device_capability(hidden_states.device) == (9, 0):
+            expert_output = self._fused_experts_hopper(
+                hidden_states, topk_weights, local_topk_ids
+            )
+        else:
+            expert_output = fused_experts(
+                hidden_states=hidden_states.contiguous(),
+                w1=self.gate_up_proj,
+                w2=self.down_proj,
+                topk_output=StandardTopKOutput(
+                    topk_weights=topk_weights,
+                    topk_ids=local_topk_ids,
+                    router_logits=None,
+                ),
+                moe_runner_config=self._triton_runner_config,
+            )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        # The other ranks' slots hold zero rows; from 32 tokens, where the
+        # finalizer is the Triton kernel either way, it skips their additions.
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
@@ -541,7 +579,77 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=(
+                local_topk_ids if num_tokens >= _SLOT_IDS_MIN_TOKENS else None
+            ),
         ).to(hidden_states.dtype)
+
+    def _fused_experts_hopper(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """The stock fused_moe kernels under _HOPPER_TILES. Where the finalizer
+        skips the other ranks' slots, the alignment leaves them out entirely."""
+        from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+            support_tensor_descriptor,
+        )
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            moe_align_block_size,
+        )
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            _fused_moe_kernel_sequence,
+        )
+
+        num_tokens = hidden_states.shape[0]
+        rows = num_tokens * self.top_k * self.num_local_experts // self.num_experts
+        _, up, down = next(t for t in _HOPPER_TILES if rows <= t[0])
+        up = dict(up)
+        up_tma = up.pop("USE_TMA", False) and support_tensor_descriptor()
+        sorted_ids, expert_ids, num_padded = moe_align_block_size(
+            local_topk_ids,
+            up["BLOCK_SIZE_M"],
+            self.num_local_experts,
+            ignore_invalid_expert=num_tokens >= _SLOT_IDS_MIN_TOKENS,
+        )
+        return _fused_moe_kernel_sequence(
+            hidden_states.contiguous(),
+            self.gate_up_proj,
+            self.down_proj,
+            topk_weights,
+            local_topk_ids,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            up,
+            down,
+            False,
+            up_tma,
+            b1=None,
+            b2=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+            per_channel_quant=False,
+            w1_scale=None,
+            w2_scale=None,
+            w1_zp=None,
+            w2_zp=None,
+            a1_scale=None,
+            a2_scale=None,
+            block_shape=None,
+            activation="silu",
+            is_gated=True,
+            no_combine=True,
+            inplace=False,
+            apply_router_weight_on_input=False,
+            routed_scaling_factor=None,
+            gemm1_alpha=None,
+            gemm1_limit=None,
+            filter_expert=self.num_experts != self.num_local_experts,
+        )
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

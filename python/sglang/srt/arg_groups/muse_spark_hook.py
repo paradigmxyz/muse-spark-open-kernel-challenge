@@ -16,13 +16,20 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS stays on its global default: with it off the
+# sliding-window pool keeps the whole of every cached prompt and a few long conversations fill it.
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Below about a thousand tokens a pass is faster without the SP collectives.
+    (envs.SGLANG_LAYERNORM_SP_MIN_TOKENS, 1024),
 )
+
+# Load formats whose loaders copy saved post-processed state over the model. The
+# expert bank (SGLANG_ENABLE_MUSE_FP4_BANK) is not in that state: they keep Marlin.
+MUSE_SPARK_STATE_LOAD_FORMATS = ("sharded_state", "presharded", "remote")
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
@@ -62,6 +69,12 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
+    if (
+        cfg.load_format in MUSE_SPARK_STATE_LOAD_FORMATS
+        and envs.SGLANG_ENABLE_MUSE_FP4_BANK.get()
+    ):
+        envs.SGLANG_ENABLE_MUSE_FP4_BANK.set(False)
+        applied.append("SGLANG_ENABLE_MUSE_FP4_BANK=False")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 

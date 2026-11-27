@@ -350,3 +350,21 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+# Muse Spark NVFP4 experts on the K256 bank; the kernels use wgmma and are built for sm_90a.
+_HOPPER = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_verify_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_verify_moe:verify_expert_outputs",
+        capabilities=_HOPPER,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_prefill_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_prefill_moe:prefill_expert_outputs",
+        capabilities=_HOPPER,
+    )
+)

@@ -22,14 +22,16 @@ Any configuration where that argument does not hold falls back to the original
 encode: slow or wrapped tokenizers, specials added by the post-processor,
 post-processors that can rewrite sequence ids, lstrip / rstrip / single_word
 added tokens, pre-tokenizers that treat the first piece of a sequence
-differently (Metaspace), split_special_tokens, and truncation or padding left
-enabled on the backend.
+differently (Metaspace), split_special_tokens, BPE dropout, and truncation or
+padding left enabled on the backend.
 
 ``encode_prompt_segments`` serves renderers that hand over the prompt as
 segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` gives a prompt rendered to one string the same
+cache: the added-token matches the chunking cuts at are its segment borders.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -54,7 +56,7 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+_SEGMENT_CACHE_MAX_TOKENS = max(0, envs.SGLANG_PROMPT_SEGMENT_CACHE_TOKENS.get())
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -185,6 +187,9 @@ def _build_plan(tokenizer):
     if not _pre_tokenizer_safe(cfg.get("pre_tokenizer")):
         return None
     if not _post_processor_safe(cfg.get("post_processor")):
+        return None
+    # BPE dropout samples new ids for the same text on every encode.
+    if (cfg.get("model") or {}).get("dropout"):
         return None
     added = backend.get_added_tokens_decoder().values()
     if any(t.lstrip or t.rstrip or t.single_word for t in added):
@@ -425,6 +430,28 @@ def _segment_encoder_for(tokenizer):
     encoder = None if plan is None else _SegmentEncoder(plan)
     _segment_encoders[tokenizer] = encoder
     return encoder
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode`` that cuts a long rendered prompt at
+    the backend's added-token matches and encodes it as segments."""
+    plan = None
+    if (
+        isinstance(text, str)
+        and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        plan = _plan_for(tokenizer)
+    if plan is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    _, _, pattern, npattern, _ = plan
+    segments, pos = [], 0
+    for start, end in _added_spans(text, pattern, npattern):
+        segments.append(text[pos:start])
+        segments.append(text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)
 
 
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):

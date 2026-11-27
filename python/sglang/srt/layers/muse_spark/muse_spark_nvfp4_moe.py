@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +128,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if layer.fp4_bank_enabled and self._pack_fp4_bank(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +142,41 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    @staticmethod
+    def _pack_fp4_bank(layer) -> bool:
+        """Repack the native tensors into the Muse K256 bank, build and warm both kernels, and drop
+        the natives; on any failure they are untouched and the layer takes the Marlin path."""
+        from sglang.kernels.ops.moe.muse_spark_verify_moe import pack_verify_bank
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_bank import bank_workspace
+
+        try:
+            # A bank carved out of a larger cached block (the previous layer's dropped natives)
+            # would pin the rest of that block for good.
+            torch.cuda.empty_cache()
+            bank = pack_verify_bank(
+                gate_up_proj=layer.gate_up_proj.data,
+                gate_up_sf=layer.gate_up_proj_weight_scale.data,
+                gs13=layer.gate_up_proj_weight_scale_2.data,
+                down_proj=layer.down_proj.data,
+                down_sf=layer.down_proj_weight_scale.data,
+                gs2=layer.down_proj_weight_scale_2.data,
+            )
+            workspace = bank_workspace(bank=bank)
+        except Exception as error:
+            logger.warning("Muse FP4 bank unavailable, keeping Marlin: %s", error)
+            layer.fp4_bank_enabled = False
+            return False
+        layer.fp4_bank = bank
+        layer.fp4_bank_workspace = workspace
+        for native in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[native]
+        return True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
