@@ -304,10 +304,11 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
         ),
+        # two_shot_push_threshold selects unstaged, barrier-free 2shot_push at 64 KB-2 MB.
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph=(64.0 * KB, 64.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB), 2 * MB),
+            eager=(64.0 * KB, 64.0 * KB, 128.0 * MB, Range(0, 128 * MB), 2 * MB),
         ),
     }
 

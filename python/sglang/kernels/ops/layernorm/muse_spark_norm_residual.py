@@ -474,6 +474,50 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             beta=self._cc_beta if self._use_residual_gate else None,
         )
 
+    def forward_sp(
+        self,
+        stream: torch.Tensor,
+        branch: torch.Tensor,
+        *,
+        router_dtype: torch.dtype | None = None,
+        output: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """``forward`` (bf16 branch) on the JIT kernel; requires ``jit_selected()``.
+        ``[S, M, H]`` partials are summed bit-identically to ``branch.sum(dim=0)``."""
+        partials = branch.dim() == 3
+        supported = (
+            branch.is_contiguous()
+            and self._triton_supported(
+                stream,
+                branch[0] if partials else branch,
+                torch.bfloat16,
+                router_dtype,
+                None,
+            )
+            and not (partials and self._post_norm_is_input_scale)
+        )
+        if not supported:
+            if partials:
+                branch = branch.sum(dim=0)
+            result = self(
+                stream, branch, branch_dtype=torch.bfloat16, router_dtype=router_dtype
+            )
+            if output is None:
+                return result
+            return output.copy_(result[0]), result[1], result[2]
+
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            fused_norm_residual,
+        )
+
+        return fused_norm_residual(
+            branch,
+            stream,
+            **self.jit_kernel_kwargs(),
+            want_router=router_dtype is not None,
+            output=output,
+        )
+
     def jit_selected(self) -> bool:
         """Whether ``forward`` takes ``forward_jit`` for this model's bf16 branch.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import functools
 import math
 from typing import Optional, Tuple, Union
 
@@ -17,9 +18,22 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+
+@functools.cache
+def _flashinfer_rmsnorm_op(device_index: int):
+    """FlashInfer's RMSNorm on SM90 (FP32 math, one rounding, like torch), else None."""
+    if torch.cuda.get_device_capability(device_index) != (9, 0):
+        return None
+    try:
+        from flashinfer.norm import rmsnorm
+    except ImportError:
+        return None
+    return rmsnorm
 
 
 class GainCenterType(enum.Enum):
@@ -97,7 +111,18 @@ class MuseSpark1xRMSNorm(nn.Module):
                 self, "_frozen_weight", (self.weight + self.gain_center).detach()
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        # out: a contiguous tensor of x's shape and dtype to write the result into.
+        if out is not None and x.numel():
+            weight = self._get_effective_weight()
+            rmsnorm = self._flashinfer_rmsnorm(x, weight)
+            if rmsnorm is None or not x.is_contiguous():
+                return out.copy_(self.forward(x))
+            x_2d, out_2d = x.view(-1, self.hidden_size), out.view(-1, self.hidden_size)
+            rmsnorm(x_2d, weight, self.eps, out=out_2d)
+            return out
         if x.numel() == 0:
             return x
         dtype = x.dtype
@@ -114,7 +139,24 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (rmsnorm := self._flashinfer_rmsnorm(x, weight)) is not None:
+            x_2d = x.reshape(-1, self.hidden_size)
+            if x_2d.stride(0) == self.hidden_size:
+                return rmsnorm(x_2d, weight, self.eps).reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+
+    @staticmethod
+    def _flashinfer_rmsnorm(x: torch.Tensor, weight: Optional[torch.Tensor]):
+        if (
+            _is_cuda
+            and weight is not None
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == x.dtype
+            and x.is_cuda
+            and x.stride(-1) == 1
+        ):
+            return _flashinfer_rmsnorm_op(x.device.index)
+        return None
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

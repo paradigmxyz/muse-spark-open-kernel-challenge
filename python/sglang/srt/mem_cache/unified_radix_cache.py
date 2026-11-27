@@ -264,6 +264,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Components execute boundary actions through the tree core.
         for component in self.components.values():
             component.tree_core = self.tree_core
+        self.prefix_marks = None
 
         if (
             page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
@@ -623,7 +624,20 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
+        if self.prefix_marks is not None and params.req is not None:
+            valid_len = self.prefix_marks.valid_prefix_len(
+                params.key, result, params.req
+            )
+            if valid_len < result.device_prefix_len + result.host_hit_length:
+                params = replace(params, key=params.key[:valid_len])
+                result = self.tree_core.match_prefix(params)
+                self._apply_cache_actions(result.cache_actions)
         return self._finalize_match_result(params, result)
+
+    def register_prefix_marks(self, make_marks) -> bool:
+        if not self.disable:
+            self.prefix_marks = make_marks(self.tree_core, self.page_size)
+        return True
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult
@@ -675,6 +689,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 if step.result is not None:
                     # Walk actions flow through the steps; the result is action-free.
                     assert not step.result.cache_actions
+                    if params.marks_from is not None:
+                        self.prefix_marks.record_insert(
+                            params.key, step.result, start=params.marks_from
+                        )
                     return step.result
                 step = self.tree_core.resume_insert()
         finally:
@@ -1180,11 +1198,14 @@ class UnifiedRadixCache(BasePrefixCache):
         ]
 
         # components prepare insert data + return effective cache_len
+        marks = self.prefix_marks
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             inserted_len=req.kv.cache_inserted_len,
             priority=req.priority or 0,
             session_id=req.session_id,
+            track_adopted_ranges=marks is not None,
+            marks_from=marks.insert_start(req) if marks is not None else None,
             rotation_base=req.kv_rotation_base,
         )
         effective_cache_len = len(token_ids)

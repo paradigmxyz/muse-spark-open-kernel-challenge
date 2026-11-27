@@ -553,13 +553,19 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
+        tail_len = max(1, batch.mixed_verify_len)
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_len
         batch.seq_lens = seq_lens
+        tail_pos = fresh.long()[:, None] + torch.arange(
+            tail_len, dtype=torch.int64, device=fresh.device
+        )
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        out_cache_loc[-n * tail_len :] = (
+            self.req_to_token[idx.long()[:, None], tail_pos]
+            .reshape(-1)
+            .to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
 
@@ -577,7 +583,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_len
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

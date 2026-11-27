@@ -94,8 +94,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         **extra_weight_attrs,
     ):
         """Allocate the serialized HF expert tensors without renaming them."""
+        from sglang.srt.layers.moe import ep_prefill_relief
+
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
+        # A replica slot after the experts (ep_prefill_relief.py), kept by the in-place SM90 repack.
+        layer._relief_slots = extra = ep_prefill_relief.extra_slots(n)
         for name, shape, dtype in (
             ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
             ("down_proj", (n, h, i // 2), torch.uint8),
@@ -106,11 +110,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             ("gate_up_proj_input_scale", (n, 2), torch.float32),
             ("down_proj_input_scale", (n,), torch.float32),
         ):
+            data = torch.empty((n + extra * (len(shape) == 3), *shape[1:]), dtype=dtype)
             layer.register_parameter(
-                name,
-                torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
-                ),
+                name, torch.nn.Parameter(data[:n], requires_grad=False)
             )
 
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
@@ -125,6 +127,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.moe import nvfp4_w4a16_sm90
+
+        if nvfp4_w4a16_sm90.supported(layer):
+            # SM90: lossless in-place repack instead of Marlin's.
+            return nvfp4_w4a16_sm90.prepare(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

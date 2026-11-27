@@ -101,6 +101,7 @@ class InsertParams:
     priority: int = 0
     session_id: Optional[str] = None
     track_adopted_ranges: bool = False
+    marks_from: Optional[int] = None
 
     # Logical-page KV sharding: rotation base of the chain the inserted
     # values belong to (stamped onto new tree nodes; None when sharding is
@@ -677,6 +678,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         return False
 
     def supports_auxiliary_swa(self) -> bool:
+        return False
+
+    def register_prefix_marks(self, make_marks) -> bool:
+        """Let ``make_marks(tree_core, page_size)`` (e.g. DraftContextMarks) cut
+        each request's matches and record its inserts; False if this cache cannot."""
         return False
 
     @property

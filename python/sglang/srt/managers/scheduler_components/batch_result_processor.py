@@ -291,6 +291,10 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if batch.mixed_verify_len:
+                next_token_ids = self._commit_mixed_verify_rows(
+                    batch, result, next_token_ids
+                )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +364,10 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):
+                        req.output_ids.extend(next_token_id)
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -374,6 +382,7 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and not batch.mixed_verify_len
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():
@@ -513,6 +522,23 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    @staticmethod
+    def _commit_mixed_verify_rows(
+        batch: ScheduleBatch, result: GenerationBatchResult, next_token_ids: List[int]
+    ) -> list:
+        accept_lens = result.accept_lens.tolist()
+        stride = result.speculative_num_draft_tokens
+        n_p = len(batch.reqs) - len(accept_lens)
+        out = next_token_ids[:n_p]
+        for j, (req, num) in enumerate(zip(batch.reqs[n_p:], accept_lens)):
+            start = n_p + j * stride
+            out.append(next_token_ids[start : start + num])
+            if not (req.finished() or req.is_retracted):
+                req.kv.kv_committed_len += num
+                req.spec_verify_ct += 1
+                req.spec_num_correct_drafts += num - 1
+        return out
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

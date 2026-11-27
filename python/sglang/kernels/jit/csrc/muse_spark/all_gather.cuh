@@ -24,7 +24,9 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+// 512 threads keep more 16-byte polls in flight per block (the grid is bounded by the
+// AR's counters): 8xH200, 256 x 8192 rows gathered in 14.3 us vs 17.9 us at 128 threads.
+constexpr uint32_t kBlock = 512;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>

@@ -1567,6 +1567,12 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Chunked prefills carry DFLASH verify blocks; 0: verify runs in its own forwards.
+    SGLANG_ENABLE_DFLASH_MIXED_VERIFY = EnvBool(True)
+    # Greedy requests also draft by n-gram match on their history; 0: DFLASH drafts only.
+    SGLANG_ENABLE_DFLASH_NGRAM_DRAFT = EnvBool(True)
+    # Same-width greedy token trees require SM90 split-KV; 0 keeps chains.
+    SGLANG_ENABLE_DFLASH_TREE_VERIFY = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2032,8 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 NVFP4 expert-to-EP-rank table: "" = shipped, a path = that table, "0" = contiguous.
+    SGLANG_MUSE_SPARK_EXPERT_PLACEMENT = EnvStr("")
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

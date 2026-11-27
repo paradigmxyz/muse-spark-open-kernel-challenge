@@ -167,6 +167,9 @@ class BaseSpecWorker(ABC):
         target's swa sub-pool; 0 when the target's own window covers them."""
         return 0
 
+    def bind_draft_context(self, tree_cache) -> None:
+        """Skip prefill draft context that ``tree_cache`` keeps later requests off."""
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model
@@ -385,6 +388,9 @@ class BaseSpecWorker(ABC):
         controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
+
+    def supports_mixed_verify(self) -> bool:
+        return False
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.

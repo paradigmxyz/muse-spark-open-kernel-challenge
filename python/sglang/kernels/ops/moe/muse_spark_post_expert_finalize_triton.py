@@ -4,8 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
-
 
 @triton.jit
 def _post_expert_norm_weighted_sum_kernel(
@@ -23,6 +21,8 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    PDL: tl.constexpr,
+    PREFETCH: tl.constexpr,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -30,8 +30,16 @@ def _post_expert_norm_weighted_sum_kernel(
 
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+        # The next kernel waits for this grid's completion before reading.
+        tl.extra.cuda.gdc_launch_dependents()
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    if PREFETCH:
+        row = x_ptr + tok * TOPK * H + offs
+        x_next = tl.load(row, mask=mask, other=0.0)
+        x_after = tl.load(row + H, mask=mask, other=0.0)
 
     for k in tl.static_range(TOPK):
         base = (tok * TOPK + k) * H
@@ -39,7 +47,13 @@ def _post_expert_norm_weighted_sum_kernel(
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
         if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            if PREFETCH:
+                x = x_next.to(tl.float32)
+                x_next = x_after
+                if k + 2 < TOPK:
+                    x_after = tl.load(row + (k + 2) * H, mask=mask, other=0.0)
+            else:
+                x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -73,35 +87,22 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    pdl: bool = False,
+    prefetch_rows: bool = False,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+    pdl: PDL dependent of expert_output's producer (which must trigger it).
+    prefetch_rows: load rows two routes ahead (all routes present).
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
+    assert not prefetch_rows or (slot_expert_ids is None and topk >= 2)
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
-        y = x
-        if apply_norm:
-            f = y.float()
-            if norm_weight is not None and weight_first:
-                f = f * norm_weight.float()
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            elif norm_weight is not None:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-                f = f * norm_weight.float()
-            else:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            y = f
-        else:
-            y = y.float()
-        y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
-
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
@@ -118,8 +119,11 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        PDL=pdl,
+        PREFETCH=prefetch_rows,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **({"launch_pdl": True} if pdl else {}),
     )
     return out
 
