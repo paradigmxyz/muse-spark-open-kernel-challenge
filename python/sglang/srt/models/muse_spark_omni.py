@@ -268,8 +268,14 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # outer tail must therefore materialize text embeddings too; if it
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
-            # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            # same normalized embedding path as multimodal requests, passed
+            # inline so this frame does not hold them through the SP tap gather.
+            return super().forward(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds=self.get_input_embeddings()(input_ids),
+            )
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )

@@ -38,6 +38,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        prefill_cuda_graph_backend=cfg.cuda_graph_config.prefill.backend,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -118,6 +119,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    prefill_cuda_graph_backend: str = "disabled",
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -153,21 +155,36 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        marlin_experts = (
+            not enable_megamoe_for_layernorm_sp
+            and moe_a2a_backend == "none"
+            and moe_runner_backend == "marlin"
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and not marlin_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or --moe-runner-backend marlin "
+                "with --moe-a2a-backend none."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or marlin with "
+                "--moe-a2a-backend none."
+            )
+        if marlin_experts and prefill_cuda_graph_backend == "full":
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with Marlin experts does not "
+                "support the full prefill CUDA graph: its captured body chooses SP "
+                "by the bucket's rows while the tail outside the graph sees the "
+                "batch's rows, so the exit gathers would disagree. Use the "
+                "breakable prefill CUDA graph or none."
             )
     if attn_dp_enabled:
         raise ValueError(

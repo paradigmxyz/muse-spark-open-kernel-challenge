@@ -716,6 +716,20 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         # Caches whose matched SWA is not reusable as is override this.
         return 0
 
+    def draft_context_start(self, seq_len: int) -> int:
+        """First of a request's seq_len positions whose draft context KV (DFLASH) prefill writes."""
+        return 0
+
+    def draft_context_gap(
+        self, key: RadixKey, match_result: MatchResult
+    ) -> Optional[int]:
+        """First matched position in the draft window whose draft context KV no prefill wrote."""
+        return None
+
+    def rebinds_unwritten_draft_context(self, req: Req, up_to: int) -> bool:
+        """Whether checkpointing req would point its draft-window row at unwritten draft context KV."""
+        return False
+
     def supports_mamba(self) -> bool:
         return False
 

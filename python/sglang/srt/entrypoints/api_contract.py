@@ -6,13 +6,25 @@ error text. The generated decoder is the single source of that judgment.
 
 from typing import Any, Optional
 
+import msgspec
+
 from sglang.api.v1.api_types import GenerateRequest, JsonContractError
 
 
 def generate_contract_error(body: Any) -> Optional[str]:
     """The contract violation in a parsed `/generate` JSON body, or None."""
     try:
-        GenerateRequest.from_json_value(body)
+        GenerateRequest.from_json_value(_without_checked_ids(body))
     except JsonContractError as e:
         return str(e)
     return None
+
+
+def _without_checked_ids(body: Any) -> Any:
+    if not isinstance(body, dict) or not isinstance(body.get("input_ids"), list):
+        return body
+    try:
+        msgspec.convert(body["input_ids"], list[int], strict=True)
+    except msgspec.ValidationError:
+        return body
+    return {**body, "input_ids": []}

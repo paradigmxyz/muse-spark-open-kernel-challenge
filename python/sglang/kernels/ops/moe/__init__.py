@@ -350,3 +350,25 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_experts:muse_spark_nvfp4_experts",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
+for _fn in ("count", "plan", "remap", "pull"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_expert_borrow_{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.muse_spark_expert_borrow:borrow_{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+            ),
+        )
+    )
+del _fn

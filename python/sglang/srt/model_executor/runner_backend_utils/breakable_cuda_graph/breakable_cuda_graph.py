@@ -47,6 +47,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "skip_segment_if",
 ]
 
 
@@ -327,6 +328,7 @@ class BreakableCUDAGraph:
     def __init__(self, deduped_cuda_graph=None) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._skip_tests: dict[int, Callable[[], bool]] = {}
         self._deduped_cuda_graph = deduped_cuda_graph
 
     def replay(self) -> None:
@@ -334,7 +336,9 @@ class BreakableCUDAGraph:
         token = _current_stream_var.set(stream)
         try:
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                skip = self._skip_tests.get(i)
+                if skip is None or not skip():
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
@@ -460,3 +464,10 @@ class BreakableCUDAGraphCapture:
 def break_graph() -> None:
     """Insert a graph break. The @eager_on_graph decorator does the actual
     segment split; this function body intentionally does nothing."""
+
+
+def skip_segment_if(test: Callable[[], bool]) -> None:
+    capture = _current_capture_var.get()
+    if capture is not None:
+        graph = capture.cuda_graph
+        graph._skip_tests[len(graph._segments)] = test

@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -257,16 +257,22 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    path_scores_ptr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
+    SLOTS_PO2: tl.constexpr,
+    WRITE_PATH_SCORES: tl.constexpr,
 ):
     """One program per request: a slot's K scores stay in registers and the walk is a
     loop, so the slot-to-slot dependency costs nothing instead of one kernel each."""
     row = tl.program_id(0)
     offsets = tl.arange(0, top_k)
+    slot_offsets = tl.arange(0, SLOTS_PO2)
     temperature = tl.load(temperatures_ptr + row)
     greedy = tl.load(greedy_ptr + row) != 0
     previous = 0
+    path_score = tl.zeros((), tl.float32)
+    path_scores = tl.zeros((SLOTS_PO2,), tl.float32)
     for slot in range(slots):
         base = (row * slots + slot) * top_k
         scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(
@@ -289,9 +295,23 @@ def _selector_walk_kernel(
                 tl.where(uniform >= tl.cumsum(probabilities, axis=0), 1, 0), axis=0
             )
             index = tl.minimum(index, top_k - 1)
+        if WRITE_PATH_SCORES:
+            row_max = tl.max(scores, axis=0)
+            chosen = tl.sum(tl.where(offsets == index, scores, 0.0), axis=0)
+            path_score += (
+                chosen - row_max - tl.log(tl.sum(tl.exp(scores - row_max), axis=0))
+            )
+            path_scores = tl.where(slot_offsets == slot, path_score, path_scores)
         tl.store(q_ptr + base + offsets, probabilities)
         tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
         previous = index
+    if WRITE_PATH_SCORES:
+        path_scores = tl.where(tl.abs(path_score) < float("inf"), path_scores, 0.0)
+        tl.store(
+            path_scores_ptr + row * slots + slot_offsets,
+            path_scores,
+            mask=slot_offsets < slots,
+        )
 
 
 def selector_walk_triton(
@@ -301,7 +321,9 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    path_scores: Optional[torch.Tensor] = None,
 ):
+    """With contiguous fp32 `path_scores` (batch, slots), also write the path's log P."""
     batch, slots, top_k = candidate_ids.shape
     tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
     q_rows = torch.empty(
@@ -315,8 +337,11 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        q_rows if path_scores is None else path_scores,
         slots=slots,
         top_k=top_k,
+        SLOTS_PO2=triton.next_power_of_2(slots),
+        WRITE_PATH_SCORES=path_scores is not None,
         num_warps=1,
     )
     return tokens, q_rows

@@ -95,6 +95,7 @@ from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import native_text_parser
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
+    ChatCompletionResponse,
     ClassifyRequest,
     CompletionRequest,
     DecisionRequest,
@@ -294,6 +295,27 @@ async def init_multi_tokenizer() -> ServerArgs:
     return server_args
 
 
+async def _run_replica_boot_pass(serving_chat, tokenizer_manager) -> None:
+    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+        REPLICA_BOOT_RID_PREFIX,
+    )
+    from sglang.srt.layers.muse_spark.replica_boot_text import ASKS, TEXT
+
+    for i, ask in enumerate(ASKS):
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": f"{TEXT}\n\n{ask}"}],
+            temperature=0.0,
+            max_tokens=1024,
+            rid=f"{REPLICA_BOOT_RID_PREFIX}{i}",
+        )
+        response = await serving_chat.handle_request(request, None)
+        if not isinstance(response, ChatCompletionResponse):
+            raise RuntimeError(f"Muse replica boot request {i} failed: {response}")
+    flushed = await tokenizer_manager.flush_cache(timeout_s=60.0)
+    if not flushed.success:
+        raise RuntimeError(f"Muse replica boot flush failed: {flushed.message}")
+
+
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     grpc_handle = None
@@ -424,6 +446,11 @@ async def lifespan(fast_api_app: FastAPI):
         )
         logger.info("Warmup ended")
 
+    if _global_state.scheduler_info.get("replica_bank"):
+        await _run_replica_boot_pass(
+            serving_chat=fast_api_app.state.openai_serving_chat,
+            tokenizer_manager=_global_state.tokenizer_manager,
+        )
     # Start the native gRPC server and warmup inside the try so a failure in
     # either still runs the finally cleanup below. Native gRPC is enabled via
     # --grpc-port / SGLANG_GRPC_PORT; only the single-tokenizer process is

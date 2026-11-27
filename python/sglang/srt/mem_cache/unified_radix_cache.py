@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import threading
 import time
 from array import array
@@ -138,6 +139,8 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
 T = TypeVar("T")
 
+_MAX_DRAFT_CONTEXT_RECORDS = 1 << 18
+
 
 def _c128_transfer_num_pages(transfers: Sequence[PoolTransfer], page_size: int) -> int:
     num_pages = 0
@@ -241,6 +244,10 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         self.draft_swa_window = params.draft_swa_window
+        self.draft_context_window = (
+            None if self.is_mamba_enabled else params.draft_context_window
+        )
+        self._draft_context_from: dict[tuple, int] = {}
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
@@ -422,6 +429,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         self.tree_core.reset()
         self.session_refs.reset()
+        self._draft_context_from.clear()
 
         # Reset Controller.
         self.session.slots.clear()
@@ -1186,6 +1194,7 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=req.priority or 0,
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
+            track_adopted_ranges=self.draft_context_window is not None,
         )
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:
@@ -1252,6 +1261,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     req, is_finished=is_finished, insert_params=insert_params
                 )
             return
+        if self.draft_context_window is not None:
+            adopted = (result.adopted_ranges or {}).get(ComponentType.FULL, [])
+            restored = [(s, e) for s, e in adopted if s < result.prefix_len]
+            if restored or result.prefix_len < page_aligned_len:
+                self._record_draft_context(
+                    key=radix_key,
+                    node_id=result.last_device_node,
+                    new_start=result.prefix_len,
+                    restored=restored,
+                    context_from=req.draft_context_start,
+                )
         req.kv.cache_inserted_len = max(req.kv.cache_inserted_len, page_aligned_len)
 
         # Split the leaf at the prompt boundary so eviction can drop the output
@@ -3742,6 +3762,98 @@ class UnifiedRadixCache(BasePrefixCache):
     @property
     def sliding_window_size(self):
         return self._sliding_window_size
+
+    def draft_context_start(self, seq_len: int) -> int:
+        return 0 if self.enable_storage else self._draft_window_start(seq_len)
+
+    def _draft_window_start(self, seq_len: int) -> int:
+        """Verifies start at committed length >= seq_len."""
+        if self.draft_context_window is None:
+            return 0
+        return max(0, seq_len - self.draft_context_window)
+
+    def draft_context_gap(
+        self, key: RadixKey, match_result: MatchResult
+    ) -> Optional[int]:
+        if self.draft_context_window is None or is_virtual_node(
+            match_result.best_match_node
+        ):
+            return None
+        return self._first_unwritten_draft_context(
+            key=key,
+            node_id=match_result.best_match_node,
+            start=self._draft_window_start(len(key.token_ids)),
+            end=match_result.device_prefix_len + match_result.host_hit_length,
+        )
+
+    def rebinds_unwritten_draft_context(self, req: Req, up_to: int) -> bool:
+        if self.draft_context_window is None or self.disable:
+            return False
+        token_ids = req.full_untruncated_fill_ids
+        key = RadixKey(token_ids, req.extra_key, limit=up_to, cache_salt=req.cache_salt)
+        matched_len, node_id, _ = self.tree_core.match_full_device_prefix(key)
+        gap = self._first_unwritten_draft_context(
+            key=key,
+            node_id=node_id,
+            start=max(
+                req.kv.cache_protected_len, self._draft_window_start(len(token_ids))
+            ),
+            end=matched_len,
+        )
+        return gap is not None
+
+    def _record_draft_context(
+        self,
+        *,
+        key: RadixKey,
+        node_id: NodeId,
+        new_start: int,
+        restored: list[tuple[int, int]],
+        context_from: int,
+    ) -> None:
+        """Mark new nodes from new_start with context_from; a restored node keeps its old host copy."""
+        after_restored = False
+        for node, old in self._path_draft_context(key=key, node_id=node_id):
+            is_restored = any(
+                node.path_start < e and node.path_end > s for s, e in restored
+            )
+            if node.path_start >= new_start:
+                new = context_from
+            elif is_restored:
+                new = max(old, context_from)
+            elif after_restored:
+                new = old
+            else:
+                continue
+            after_restored = is_restored
+            record = (node.parent_id, key.child_key_at(node.path_start, self.page_size))
+            self._draft_context_from.pop(record, None)
+            self._draft_context_from[record] = new
+        if len(self._draft_context_from) > _MAX_DRAFT_CONTEXT_RECORDS:
+            self._draft_context_from.clear()
+
+    def _path_draft_context(self, *, key: RadixKey, node_id: NodeId) -> list:
+        """(node, first written position) along node_id's root path, top down."""
+        path, current = [], math.inf
+        for node in self.tree_core.collect_path_info([node_id])[0]:
+            current = self._draft_context_from.get(
+                (node.parent_id, key.child_key_at(node.path_start, self.page_size)),
+                current,
+            )
+            path.append((node, current))
+        return path
+
+    def _first_unwritten_draft_context(
+        self, *, key: RadixKey, node_id: NodeId, start: int, end: int
+    ) -> Optional[int]:
+        """First position in [start, end) on node_id's root path whose draft KV some copy lacks."""
+        if end <= start:
+            return None
+        for node, context_from in self._path_draft_context(key=key, node_id=node_id):
+            first = max(node.path_start, start)
+            if first < min(node.path_end, end) and first < context_from:
+                return first
+        return None
 
     def swa_reprefill_tail_tokens(self, req=None) -> int:
         """Tokens at the end of a matched prefix to re-prefill because their SWA

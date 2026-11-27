@@ -175,6 +175,7 @@ class RotaryEmbedding(BaseFusedOp):
         if (
             not self._supports_bf16_rope_store
             or kv_target is None
+            or kv_target[0].dtype != torch.bfloat16
             or qkv.dtype != torch.bfloat16
             or qkv.shape[0] == 0
         ):

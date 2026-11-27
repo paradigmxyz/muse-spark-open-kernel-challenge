@@ -417,6 +417,30 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     return int(sliding_window) - 1
 
 
+def get_dflash_context_window_left(config: Any) -> Optional[int]:
+    layer_types = get_dflash_layer_types(config)
+    if layer_types is None or any(t != "sliding_attention" for t in layer_types):
+        return None
+    return get_dflash_attention_sliding_window_size(config)
+
+
+def dflash_draft_context_rows(
+    *,
+    prefix_lens: Sequence[int],
+    extend_lens: Sequence[int],
+    context_starts: Sequence[int],
+) -> Optional[torch.Tensor]:
+    lens = torch.tensor(extend_lens, dtype=torch.int64)
+    first_written = torch.tensor(context_starts, dtype=torch.int64) - torch.tensor(
+        prefix_lens, dtype=torch.int64
+    )
+    row_in_req = torch.arange(int(lens.sum())) - torch.repeat_interleave(
+        lens.cumsum(0) - lens, lens
+    )
+    written = row_in_req >= torch.repeat_interleave(first_written, lens)
+    return None if bool(written.all()) else written
+
+
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)

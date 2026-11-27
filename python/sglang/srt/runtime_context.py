@@ -616,6 +616,7 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    reduce_row_bytes: int = 0
 
 
 class Flags(_FlagGroupBase):

@@ -269,6 +269,52 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+_SM90_WARP_SPLITK_SHAPES = frozenset(
+    {
+        (2304, 8192),
+        (8192, 1024),
+        (1024, 4096),
+        (512, 8192),
+        (1280, 8192),
+        (7168, 8192),
+        (8192, 3584),
+    }
+)
+_SM90_WARP_SPLITK_MAX_M = 32
+_sm90_warp_splitk = False
+
+
+def use_sm90_warp_splitk(m: int) -> bool:
+    return _sm90_warp_splitk and 1 <= m <= _SM90_WARP_SPLITK_MAX_M
+
+
+def _sm90_warp_splitk_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        default_tactic,
+        run_warp_splitk_dense,
+    )
+
+    x_2d = x.view(-1, x.shape[-1])
+    (m, k), n = x_2d.shape, weight.shape[0]
+    tactic = _BF16_WARP_SPLITK_TUNED_TACTICS.get((m, n, k))
+    tactic = WarpSplitKTactic(*tactic) if tactic else default_tactic(m, n, k)
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    run_warp_splitk_dense(x_2d, weight.T, out, True, tactic)
+    return out.view(*x.shape[:-1], n)
+
+
+def precompile_sm90_warp_splitk() -> None:
+    if not _sm90_warp_splitk:
+        return
+    device = torch.cuda.current_device()
+    for n, k in _SM90_WARP_SPLITK_SHAPES:
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        for m in range(1, _SM90_WARP_SPLITK_MAX_M + 1):
+            x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
+            _sm90_warp_splitk_gemm(x, weight)
+    torch.cuda.synchronize()
+
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -305,6 +351,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _sm90_warp_splitk
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -373,6 +420,14 @@ def initialize_bf16_gemm_config() -> None:
         _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
+    # Split-K results depend on the row count, so deterministic inference
+    # keeps cuBLAS, as SM100's auto backend does.
+    _sm90_warp_splitk = (
+        _is_cuda
+        and backend.is_auto()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and get_platform().device_capability == (9, 0)
+    )
 
 
 def _bf16_gemm_dispatch_fake(
@@ -429,6 +484,12 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
+    elif (
+        bias is None
+        and use_sm90_warp_splitk(m)
+        and weight.shape in _SM90_WARP_SPLITK_SHAPES
+    ):
+        output = _sm90_warp_splitk_gemm(x, weight)
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -595,7 +656,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or (
+                    _sm90_warp_splitk and layer.weight.shape in _SM90_WARP_SPLITK_SHAPES
+                )
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

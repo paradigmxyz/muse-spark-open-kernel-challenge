@@ -16,11 +16,14 @@
 Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
 """
 
+import logging
 from typing import Callable, List, Optional
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -253,8 +256,13 @@ class FusedKVMaterializeHelper:
         num_kv_heads: int,
         head_dim: int,
         device: torch.device,
+        max_tokens: int,
         max_position_hint: Optional[int] = None,
     ):
+        """``max_tokens``: the most context rows one ``materialize`` call can carry (the prefill
+        ceiling). The workspace is sized for it here, before the KV pool is sized: grown during
+        serving, it would be split out of a freed activation segment and keep that segment reserved
+        through ``empty_cache``."""
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.rotary_emb = rotary_emb
@@ -283,6 +291,7 @@ class FusedKVMaterializeHelper:
             getattr(self.rotary_emb, "cos_sin_cache", torch.empty((0,))).shape[0]
         )
         self._mm_out_supported = True
+        self._max_tokens = max_tokens
         self._workspace_capacity = 0
         self._workspace_dtype: Optional[torch.dtype] = None
         self._proj_workspace: Optional[torch.Tensor] = None
@@ -336,6 +345,7 @@ class FusedKVMaterializeHelper:
 
         if self.max_position_hint is not None:
             self._ensure_rope_cache(self.max_position_hint)
+        self._ensure_workspace(max_tokens, self.flat_kv_weight_t.dtype)
 
     def _ensure_rope_cache(self, max_position: int) -> torch.Tensor:
         if max_position + 1 > self._reserved_rope_cache_len:
@@ -368,6 +378,14 @@ class FusedKVMaterializeHelper:
         ):
             return
 
+        if 0 < self._max_tokens < total_ctx:
+            logger.warning(
+                "DFLASH fused KV materialization: %d context rows pass the prefill "
+                "ceiling of %d; the workspace grows during serving, where it can keep "
+                "a freed activation segment reserved.",
+                total_ctx,
+                self._max_tokens,
+            )
         new_capacity = max(1, total_ctx)
         if self._workspace_capacity > 0:
             new_capacity = max(new_capacity, self._workspace_capacity * 2)

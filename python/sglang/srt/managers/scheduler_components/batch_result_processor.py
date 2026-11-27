@@ -291,6 +291,9 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            lookup_runs = (
+                result.lookup_runs.tolist() if result.lookup_runs is not None else None
+            )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -341,6 +344,13 @@ class SchedulerBatchResultProcessor:
                     )
 
                 if (
+                    not req.is_retracted
+                    and batch.decoding_reqs
+                    and req in batch.decoding_reqs
+                    and not batch.spec_algorithm.is_none()
+                ):
+                    self._settle_spec_verify_step(req)
+                if (
                     req.finished() and req.inflight_middle_chunks <= 0
                 ) or req.is_retracted:
                     # Decode req in a mixed batch, or a retracted req. Keep an
@@ -363,6 +373,10 @@ class SchedulerBatchResultProcessor:
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
+                        if lookup_runs is not None and (
+                            not batch.decoding_reqs or req not in batch.decoding_reqs
+                        ):
+                            req.spec_lookup_run = lookup_runs[i]
 
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
@@ -797,6 +811,9 @@ class SchedulerBatchResultProcessor:
         )
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
+        lookup_runs = (
+            result.lookup_runs.tolist() if result.lookup_runs is not None else None
+        )
 
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
@@ -834,6 +851,9 @@ class SchedulerBatchResultProcessor:
                 num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
                 req.spec_num_correct_drafts += num_correct_drafts
                 req.update_spec_correct_drafts_histogram(num_correct_drafts)
+                if lookup_runs is not None:
+                    req.spec_lookup_run = lookup_runs[i]
+                self._settle_spec_verify_step(req)
 
                 if block_accept_lens is not None:
                     req.spec_num_block_accept_tokens += block_accept_lens[i]
@@ -844,6 +864,12 @@ class SchedulerBatchResultProcessor:
             predict_tokens.append(accept_tokens)
 
         return predict_tokens
+
+    @staticmethod
+    def _settle_spec_verify_step(req: Req) -> None:
+        req.spec_verify_steps_running = max(0, req.spec_verify_steps_running - 1)
+        if req.spec_verify_steps_running == 0:
+            req.spec_verify_slots_inflight = 1
 
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]

@@ -417,6 +417,8 @@ class ColumnParallelLinear(LinearBase):
                         (e.g. model.layers.0.qkv_proj)
     """
 
+    sp_one_gemm_max_rows: int = 0
+
     def __init__(
         self,
         input_size: int,
@@ -1613,6 +1615,8 @@ class RowParallelLinear(LinearBase):
         self.use_presharded_weights = use_presharded_weights
         # Flag set by CpDecodeAttnTpContext to enable all_reduce during decode.
         self.use_decode_attn_tp: bool = False
+        self.sp_o_proj_engine = None
+        self.sp_o_proj_layer = 0
 
         self.quant_method.create_weights(
             layer=self,
