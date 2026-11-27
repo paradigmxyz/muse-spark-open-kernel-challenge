@@ -138,10 +138,42 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_fused_w4a16(self, layer):
+        from sglang.kernels.ops.moe import muse_spark_w4a16_moe as w4a16_moe
+
+        w13_scale_2 = layer.gate_up_proj_weight_scale_2
+        # One global scale for gate and up, the gate's, as the Marlin path uses: the
+        # post-expert RMSNorm cancels the constant gain this puts on each expert.
+        if w13_scale_2.dim() == 2:
+            w13_scale_2 = w13_scale_2[:, 0]
+        layer.w4a16_experts = w4a16_moe.repack_experts(
+            w13=layer.gate_up_proj.data,
+            w13_scale=layer.gate_up_proj_weight_scale.data,
+            w13_global_scale=w13_scale_2,
+            w2=layer.down_proj.data,
+            w2_scale=layer.down_proj_weight_scale.data,
+            w2_global_scale=layer.down_proj_weight_scale_2.data,
+        )
+        # The repacked layout is the only copy of the expert weights.
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[name]
+        w4a16_moe.prepare_device(
+            layer.w4a16_experts.w13_codes.device, layer.w4a16_experts.fast_scales
+        )
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_fused_w4a16 and layer.fused_w4a16_norm_supported(
+                layer.post_expert_norm
+            ):
+                return self._process_weights_for_fused_w4a16(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

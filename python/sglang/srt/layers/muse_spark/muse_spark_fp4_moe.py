@@ -26,15 +26,21 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_w4a16_moe as w4a16_moe
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -152,6 +158,20 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        # On SM90 the Marlin runner's NVFP4 experts can run as one fused W4A16 kernel;
+        # process_weights_after_loading repacks them when the post-expert norm fits.
+        self.use_fused_w4a16 = (
+            self.use_marlin
+            and not envs.SGLANG_DISABLE_MUSE_FUSED_W4A16_MOE.get()
+            and w4a16_moe.supported(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+            )
+        )
+        self.w4a16_experts: Optional[w4a16_moe.W4A16Experts] = None
+        self._w4a16_norm_weight: Optional[torch.Tensor] = None
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -233,6 +253,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._w4a16_norm_weight = self._post_expert_norm_weight.float()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -249,6 +270,19 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
+
+    @staticmethod
+    def fused_w4a16_norm_supported(post_expert_norm: Optional[nn.Module]) -> bool:
+        """The fused W4A16 kernel applies a weight-first post-expert RMSNorm with eps 1e-8."""
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        return (
+            isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+            and post_expert_norm.weight is not None
+            and post_expert_norm.eps == w4a16_moe.POST_NORM_EPS
+        )
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -560,6 +594,56 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_fused_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        num_tokens = hidden_states.shape[0]
+        # The route-sorted path reads the route count on the host: inside a breakable
+        # graph it runs as a break; inside any other capture the slices stay static.
+        if num_tokens > w4a16_moe.MAX_TOKENS_SLICED and (
+            is_in_breakable_cuda_graph() or not torch.cuda.is_current_stream_capturing()
+        ):
+            out = hidden_states.new_empty((num_tokens, w4a16_moe.HIDDEN))
+            self._fused_w4a16_by_route(hidden_states, topk_ids, topk_scores, out)
+            return out
+        return w4a16_moe.experts_fused(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.w4a16_experts,
+            self._w4a16_norm_weight,
+            self.local_expert_offset,
+        )
+
+    # Writes into ``out``, allocated by the captured segment, and returns nothing, so
+    # a graph break keeps no output buffer of its own alive per captured size.
+    @eager_on_graph
+    def _fused_w4a16_by_route(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        w4a16_moe.experts_by_route(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.w4a16_experts,
+            self._w4a16_norm_weight,
+            self.local_expert_offset,
+            out,
+        )
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +729,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.w4a16_experts is not None:
+            return self._forward_fused_w4a16(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

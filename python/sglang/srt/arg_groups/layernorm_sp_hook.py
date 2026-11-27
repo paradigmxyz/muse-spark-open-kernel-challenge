@@ -159,12 +159,18 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif (moe_a2a_backend, moe_runner_backend) not in (
+            ("flashinfer", "flashinfer_trtllm"),
+            ("none", "marlin"),
+        ):
+            # Without A2A (Hopper's Marlin W4A16 experts), SP prefill gathers the
+            # token shards for the experts and reduce-scatters their sum.
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "Muse Spark --enable-layernorm-sp requires --moe-a2a-backend "
+                "flashinfer with --moe-runner-backend flashinfer_trtllm, or "
+                "--moe-a2a-backend none with --moe-runner-backend marlin."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if enable_megamoe_for_layernorm_sp and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
