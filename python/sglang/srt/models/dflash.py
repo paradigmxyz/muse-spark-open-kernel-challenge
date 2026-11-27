@@ -683,6 +683,9 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Split the replicated `fc` by output columns across TP and all-gather.
+    # Every TP rank must call project_target_hidden with the same rows.
+    shard_context_projection = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -839,10 +842,28 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
         if self.quantizable:
-            projected = projected[0]
+            projected = self.fc(target_hidden)[0]
+        else:
+            projected = self._project_context(target_hidden)
         return self.hidden_norm(projected)
+
+    def _project_context(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        tp_group = get_parallel().tp_group
+        world_size = tp_group.world_size
+        weight = self.fc.weight
+        if (
+            not self.shard_context_projection
+            or world_size == 1
+            or not target_hidden.is_cuda
+            or target_hidden.shape[0] == 0
+            or weight.shape[0] % world_size
+        ):
+            return self.fc(target_hidden)
+        n_local = weight.shape[0] // world_size
+        rank = tp_group.rank_in_group
+        local = F.linear(target_hidden, weight[rank * n_local : (rank + 1) * n_local])
+        return tp_group.all_gather(local, dim=-1)
 
     @torch.no_grad()
     def forward(

@@ -512,6 +512,8 @@ _DSPARK_SKIPPED_WEIGHT_PREFIXES = ("lm_head.", "rotary_emb.")
 
 class DSparkDraftMixin:
     supports_pre_gather_target_hidden_projection = True
+    # The target may project inside its own forward, on sequence-sharded rows.
+    shard_context_projection = False
     # Drafts whose base logits leave the vocab-parallel lm_head via a TP-sharded
     # VanillaMarkov step (per-shard candidates) or the multimem all-gather.
     supports_vocab_parallel_draft_logits = False

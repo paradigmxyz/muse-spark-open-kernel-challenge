@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -69,3 +70,39 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_group_all_gather_supported(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Prefill-sized M, past the push workspace that ``gemm_ag`` gathers through.
+
+    Hopper only; other architectures keep the replicated GEMM.
+    """
+    return (
+        group.world_size in (4, 8)
+        and x.dim() == 2
+        and x.shape[0] > MAX_TOKENS
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[1] == x.shape[1]
+        and weight.shape[0] % group.world_size == 0
+        and torch.cuda.get_device_capability(x.device)[0] == 9
+    )
+
+
+def gemm_group_all_gather(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T`` with the column blocks gathered by ``group``'s all-gather.
+
+    Same split as ``gemm_ag``: ``x`` is identical on every rank and ``weight`` is
+    the FULL replicated [N, K]; each rank computes its ``N / world`` row block.
+    """
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    n_local = weight.shape[0] // group.world_size
+    rank = group.rank_in_group
+    w_slice = weight[rank * n_local : (rank + 1) * n_local]
+    local = bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    return group.all_gather(local, dim=-1)
