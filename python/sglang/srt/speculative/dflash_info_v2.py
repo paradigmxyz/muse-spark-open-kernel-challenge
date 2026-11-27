@@ -158,14 +158,19 @@ class DFlashDraftInputV2(SpecInput):
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
+        # Amortize bulk tensor construction only with enough runtime metadata rows.
+        committed_lens = [] if bs >= 3 else None
         for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
             committed_len = int(req.kv.kv_committed_len)
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
+            if committed_lens is None:
+                batch_seq_lens_cpu_t[i] = committed_len
+                cur_kv_lens_cpu_t[i] = cur
+                nxt_kv_lens_cpu_t[i] = nxt
+            else:
+                committed_lens.append(committed_len)
 
             nxt_kv_lens_sum += nxt
             if top_k > max_top_k:
@@ -174,6 +179,17 @@ class DFlashDraftInputV2(SpecInput):
                 uniform_top_k_value = top_k
             elif uniform_top_k and top_k != uniform_top_k_value:
                 uniform_top_k = False
+
+        if committed_lens is not None:
+            batch_seq_lens_cpu_t.copy_(
+                torch.tensor(committed_lens, dtype=torch.int64, device="cpu")
+            )
+            cur_kv_lens_cpu_t.copy_(
+                torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
+            )
+            nxt_kv_lens_cpu_t.copy_(
+                torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+            )
 
         self.max_top_k = max(max_top_k, 1)
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
