@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import cast
 
 import torch
@@ -11,6 +13,9 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils.common import get_device_capability
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -96,7 +101,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
-        for name, shape, dtype in (
+        specs = (
             ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
             ("down_proj", (n, h, i // 2), torch.uint8),
             ("gate_up_proj_weight_scale", (n, 2 * i, h // group), torch.float8_e4m3fn),
@@ -105,13 +110,53 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             ("down_proj_weight_scale_2", (n,), torch.float32),
             ("gate_up_proj_input_scale", (n, 2), torch.float32),
             ("down_proj_input_scale", (n,), torch.float32),
+        )
+        views = {}
+        backend = getattr(self, "_moe_runner_backend", None)
+        if (
+            backend is not None
+            and backend.is_marlin()
+            and os.environ.get("SGLANG_MUSE_DISABLE_HOPPER_WGMMA") != "1"
+            and params_dtype == torch.bfloat16
+            and group == 16
+            and 1 <= n <= 1024
+            and h >= 256
+            and h % 256 == 0
+            and i >= 128
+            and i % 128 == 0
         ):
+            device = torch.empty(0).device
+            if device.type == "cuda" and get_device_capability(device) == (9, 0):
+                views = self._allocate_hopper_checkpoint_views(layer, n, h, i, device)
+        for name, shape, dtype in specs:
+            data = views[name] if name in views else torch.empty(shape, dtype=dtype)
             layer.register_parameter(
-                name,
-                torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
-                ),
+                name, torch.nn.Parameter(data, requires_grad=False)
             )
+
+    @staticmethod
+    def _allocate_hopper_checkpoint_views(layer, e, h, i, device):
+        # The packed buffers hold exactly the native codes and block scales.
+        # Put both checkpoint views in the final allocation from the start.
+        w13 = torch.empty(
+            (e, 2 * i // 256, h // 64, 16, 576), dtype=torch.uint8, device=device
+        )
+        w2 = torch.empty(
+            (e, h // 256, i // 64, 16, 576), dtype=torch.uint8, device=device
+        )
+        layer._hopper_checkpoint_buffers = (w13, w2)
+        views = {}
+        for name, packed, rows, cols in (
+            ("gate_up_proj", w13, 2 * i, h),
+            ("down_proj", w2, h, i),
+        ):
+            flat = packed.view(-1)
+            code_bytes = e * rows * cols // 2
+            views[name] = flat[:code_bytes].view(e, rows, cols // 2)
+            views[f"{name}_weight_scale"] = (
+                flat[code_bytes:].view(torch.float8_e4m3fn).view(e, rows, cols // 16)
+            )
+        return views
 
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
     # underneath it, address the experts by their pre-rename names.
@@ -138,10 +183,98 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _prepare_hopper_wgmma(self, layer):
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            Nvfp4Sm90Experts,
+            repack_modelopt_nvfp4_moe_for_sm90,
+        )
+
+        gate_scale = layer.gate_up_proj_weight_scale_2
+        if gate_scale.ndim > 1:
+            gate_scale = gate_scale[:, 0].contiguous()
+        w13 = layer.gate_up_proj
+        w2 = layer.down_proj
+        scale13 = layer.gate_up_proj_weight_scale
+        scale2 = layer.down_proj_weight_scale
+        buffers = layer.__dict__.pop("_hopper_checkpoint_buffers", None)
+        out = None
+        if buffers is not None:
+            packed13, packed2 = buffers
+            if packed13.device == w13.device and packed2.device == w2.device:
+                out = Nvfp4Sm90Experts(
+                    w13=packed13,
+                    w2=packed2,
+                    gs13=torch.empty_like(gate_scale),
+                    gs2=torch.empty_like(layer.down_proj_weight_scale_2),
+                    hidden=layer.hidden_size,
+                    intermediate=layer.intermediate_size_per_partition,
+                )
+                # Writes into the packed layout overlap the checkpoint views.
+                # Read from copies, leaving the original views available if
+                # the scale checks reject the layer before packing begins.
+                w13, w2, scale13, scale2 = (
+                    tensor.clone() for tensor in (w13, w2, scale13, scale2)
+                )
+        try:
+            packed = repack_modelopt_nvfp4_moe_for_sm90(
+                w13,
+                scale13,
+                gate_scale,
+                w2,
+                scale2,
+                layer.down_proj_weight_scale_2,
+                out=out,
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Falling back to Marlin after Hopper WGMMA repack check: %s",
+                exc,
+            )
+            del w13, w2, scale13, scale2, out, buffers
+            return self._process_weights_for_marlin(layer)
+        copy_or_rebind_param(layer, "gate_up_proj", packed.w13)
+        copy_or_rebind_param(layer, "down_proj", packed.w2)
+        copy_or_rebind_param(layer, "gate_up_proj_weight_scale_2", packed.gs13)
+        copy_or_rebind_param(layer, "down_proj_weight_scale_2", packed.gs2)
+        del layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+        layer._hopper_wgmma_experts = Nvfp4Sm90Experts(
+            w13=layer.gate_up_proj.data,
+            w2=layer.down_proj.data,
+            gs13=layer.gate_up_proj_weight_scale_2.data,
+            gs2=layer.down_proj_weight_scale_2.data,
+            hidden=layer.hidden_size,
+            intermediate=layer.intermediate_size_per_partition,
+        )
+        layer._hopper_wgmma_ready = True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "_hopper_wgmma_ready", False) and not hasattr(
+                layer, "gate_up_proj_weight_scale"
+            ):
+                return
+            if (
+                os.environ.get("SGLANG_MUSE_DISABLE_HOPPER_WGMMA") != "1"
+                and hasattr(layer, "gate_up_proj")
+                and hasattr(layer, "down_proj")
+                and hasattr(layer, "gate_up_proj_weight_scale")
+                and hasattr(layer, "down_proj_weight_scale")
+                and layer.gate_up_proj.is_cuda
+                and get_device_capability(layer.gate_up_proj.device) == (9, 0)
+                and layer.params_dtype == torch.bfloat16
+                and self.quant_config.group_size == 16
+                and 1 <= layer.num_local_experts <= 1024
+                and layer.gate_up_proj.shape[2] * 2 >= 256
+                and layer.gate_up_proj.shape[2] * 2 % 256 == 0
+                and layer.intermediate_size_per_partition >= 128
+                and layer.intermediate_size_per_partition % 128 == 0
+                and layer.gate_up_proj_weight_scale.dtype == torch.float8_e4m3fn
+                and layer.down_proj_weight_scale.dtype == torch.float8_e4m3fn
+            ):
+                return self._prepare_hopper_wgmma(layer)
+            layer.__dict__.pop("_hopper_checkpoint_buffers", None)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

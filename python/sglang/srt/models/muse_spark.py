@@ -671,7 +671,10 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
-        ar_workspace = self.finalize_ar_workspace
+        ar_workspace = (
+            None if getattr(self.experts, "use_marlin", False)
+            else self.finalize_ar_workspace
+        )
         # All TP ranks must select the same reduction owner.
         if ar_workspace is not None and not (
             forward_batch is not None
@@ -823,6 +826,18 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        use_marlin = getattr(self.experts, "use_marlin", False)
+        fuse_local_map = (
+            use_marlin
+            and not sp_active
+            and get_global_experts_capturer() is None
+            and getattr(self.experts, "_expert_map", None) is not None
+        )
+        routing_op = self._routing_op()
+        routing_op.set_local_expert_mapping(
+            self.experts._expert_map if fuse_local_map else None
+        )
+        self.experts._routing_pre_mapped = fuse_local_map
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,9 +848,15 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+            if use_marlin:
+                topk_scores, topk_ids = routing_op(
+                    None, router_logits, self.top_k, True, want_packed=False
+                )
+                packed_topk_ids = None
+            else:
+                topk_scores, topk_ids, packed_topk_ids = routing_op(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():

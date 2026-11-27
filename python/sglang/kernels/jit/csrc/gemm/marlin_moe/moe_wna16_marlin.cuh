@@ -392,6 +392,7 @@ bool is_valid_config(
 #define NVFP4_GET_IF(W_TYPE)            \
   NVFP4_GET_IF_M1(W_TYPE, 8, 8, 256)    \
   NVFP4_GET_IF_M1(W_TYPE, 8, 4, 128)    \
+  NVFP4_GET_IF_M1(W_TYPE, 4, 8, 128)    \
   NVFP4_GET_IF_M234(W_TYPE, 16, 4, 256) \
   NVFP4_GET_IF_M234(W_TYPE, 8, 4, 128)
 
@@ -515,6 +516,46 @@ exec_config_t determine_exec_config(
     if (q_type == host::kFE2M1f && group_size == 32 && prob_m == 1 && prob_n == 640 && prob_k == 5120 && top_k == 6 &&
         thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
       return exec_config_t{2, thread_config_t{128, 64, 128}};
+    }
+    // H200 SM90 NVFP4: (1) M=1 decode uses narrower N=64, deeper K=128, 2 blocks/SM;
+    // (2) large compute-bound prefill (M_block=64) uses wide N=256 (1 block/SM).
+    if (q_type == host::kFE2M1f && group_size == 16 && !has_act_order && !has_zp && is_k_full) {
+      if (thread_m_blocks == 1 && m_block_size_8 && prob_m * top_k <= 8 &&
+          prob_n % 64 == 0 && prob_k % 128 == 0 &&
+          is_valid_config(
+              thread_config_t{128, 64, 128},
+              true,
+              1,
+              prob_m,
+              prob_n,
+              prob_k,
+              num_bits,
+              group_size,
+              false,
+              true,
+              0,
+              0,
+              max_shared_mem / 2 - kSharedMemoryLaunchReserve)) {
+        return exec_config_t{2, thread_config_t{128, 64, 128}};
+      }
+      if (thread_m_blocks == 4 && prob_m * top_k >= 256 &&
+          prob_n % 256 == 0 && prob_k % 64 == 0 &&
+          is_valid_config(
+              thread_config_t{64, 256, 256},
+              false,
+              4,
+              prob_m,
+              prob_n,
+              prob_k,
+              num_bits,
+              group_size,
+              false,
+              true,
+              0,
+              0,
+              max_shared_mem)) {
+        return exec_config_t{1, thread_config_t{64, 256, 256}};
+      }
     }
   }
 #endif

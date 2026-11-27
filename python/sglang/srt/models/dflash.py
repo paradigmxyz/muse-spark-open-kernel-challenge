@@ -12,7 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (
+    pack_candidate_topk,
+    selector_walk_triton,
+    unpack_candidate_topk,
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -127,7 +131,8 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    tp = get_parallel().tp_size == 1
+    tp_size = get_parallel().tp_size
+    tp = tp_size == 1
     num_org = (
         int(lm_head.org_vocab_size)
         if tp
@@ -143,9 +148,26 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+    if (
+        vals.is_cuda
+        and torch.version.cuda is not None
+        and vals.numel() > 0
+        and vals.is_contiguous()
+        and ids.is_contiguous()
+        and 0 < getattr(lm_head, "org_vocab_size", 0) <= (1 << 32)
+    ):
+        # Pack each score and token ID into one collective. Keep the original
+        # ordered inputs to torch.topk so its handling of ties is unchanged.
+        packed = pack_candidate_topk(vals, ids, vocab_start)
+        packed = tensor_model_parallel_all_gather(packed, dim=0)
+        gathered_vals, gathered_ids = unpack_candidate_topk(
+            packed, vals.size(0), k, tp_size
+        )
+    else:
+        global_ids = ids.long() + vocab_start
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
