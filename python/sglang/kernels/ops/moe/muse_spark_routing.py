@@ -769,8 +769,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
-        """Fused JIT CUDA kernel implementation."""
+        """Fused JIT CUDA kernel implementation (``out``: caller-owned top-k weights and ids)."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
         from sglang.kernels.ops.moe.muse_spark_routing_jit import (
             fused_muse_spark_routing_jit,
@@ -796,7 +797,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
             router_output_multiplier=self.router_output_multiplier,
             router_score_normalization=self.router_score_normalization,
             router_score_division_eps=self.router_score_division_eps,
-            topk_ids=cap,
+            topk_weights=out[0] if out else None,
+            topk_ids=out[1] if out else cap,
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,

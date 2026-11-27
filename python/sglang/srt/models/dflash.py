@@ -12,6 +12,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (MAX_TOKENS as _MUSE_AG_MAX_TOKENS,
+    _VEC as _MUSE_AG_VEC, all_gather as muse_all_gather)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -30,6 +32,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -280,12 +283,12 @@ class DFlashAttention(nn.Module):
 
         self.scaling = head_dim**-0.5
         rotary = self.rotary_emb
+        rd, cs, nx = getattr(rotary, "rotary_dim", 0), getattr(rotary, "cos_sin_cache", None), getattr(rotary, "is_neox_style", None)
         self.use_table_qk_norm_rope = (
-            not _is_npu
-            and not self.use_gemma_norm
-            and hasattr(rotary, "cos_sin_cache")
-            and getattr(rotary, "rotary_dim", None) == head_dim
-            and getattr(rotary, "is_neox_style", False)
+            not _is_npu and not self.use_gemma_norm and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+            and isinstance(cs, torch.Tensor) and cs.ndim == 2 and cs.stride(-1) == 1 and cs.shape[1] == rd
+            and isinstance(rd, int) and 0 < rd <= head_dim and not (rd & 1)
+            and isinstance(nx, bool) and (not nx or not (rd & (rd - 1)))
         )
         self.sliding_window_size, self.attn_type = _get_dflash_layer_attention_params(
             config, layer_id
@@ -378,25 +381,19 @@ class DFlashAttention(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        save_kv_cache = True
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
-        elif self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
-            from sglang.kernels.ops.attention.table_qk_norm_rope import (
-                table_qk_norm_rope_,
-            )
+        elif (self.use_table_qk_norm_rope and qkv.is_cuda and qkv.dtype in (torch.bfloat16, torch.float16)
+                and qkv.ndim == 2 and qkv.stride(-1) == 1 and positions.ndim == 1 and len(positions) == len(qkv)
+                and self.rotary_emb.cos_sin_cache.device == qkv.device
+                and len(qkv) * (self.num_heads + 2 * self.num_kv_heads) <= 4096):
+            from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_store
 
-            table_qk_norm_rope_(
-                qkv,
-                positions,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.q_norm.variance_epsilon,
+            q, k, v, save_kv_cache = table_qk_norm_rope_store(
+                qkv, positions, self.q_norm, self.k_norm, self.rotary_emb,
+                self.attn, forward_batch, self.v_scale,
             )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             # In-place QK kernels use weight directly; Gemma requires 1 + weight.
@@ -409,13 +406,13 @@ class DFlashAttention(nn.Module):
                 allow_inplace=not self.use_gemma_norm,
             )
             q, k = self.rotary_emb(positions, q, k)
-        if self.v_scale is not None:
+        if self.v_scale is not None and save_kv_cache:
             v = v * self.v_scale
         if self.attention_sink_bias is None:
-            attn_output = self.attn(q, k, v, forward_batch)
+            attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
         else:
             attn_output = self.attn(
-                q, k, v, forward_batch, sinks=self.attention_sink_bias
+                q, k, v, forward_batch, save_kv_cache=save_kv_cache, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
         output, _ = self.o_proj(attn_output)
@@ -769,8 +766,19 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
+            parallel = get_parallel()
+            tp_size = int(parallel.tp_size)
+            tp_rank = int(parallel.tp_rank)
+            tp_group = getattr(parallel, "tp_group", None)
+            if tp_group is not None and tp_size > 1 and hidden_size % tp_size == 0:
+                self._fc_tp_size = tp_size
+                self._fc_tp_rank = tp_rank
+                self._fc_sharded = True
+            fc_out_features = (hidden_size // self._fc_tp_size if self._fc_sharded else hidden_size)
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * hidden_size,
+                fc_out_features,
+                bias=False,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -827,6 +835,35 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    _fc_tp_size, _fc_tp_rank, _fc_sharded = 1, 0, False
+
+    def _can_muse_all_gather_fc(self, comm, local: torch.Tensor, num_tokens: int, hidden_size: int, _ca_cls=[]) -> bool:
+        if not _ca_cls:
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2
+            _ca_cls.append(CustomAllReduceV2)
+        return (isinstance(comm, _ca_cls[0]) and not comm.disabled and comm.has_multicast
+            and comm.world_size == self._fc_tp_size and comm.world_size >= 2 and comm.config.num_push_blocks >= 2
+            and local.is_cuda and local.dtype == torch.bfloat16 and local.dim() == 2 and 1 <= num_tokens <= _MUSE_AG_MAX_TOKENS
+            and hidden_size % (comm.world_size * _MUSE_AG_VEC) == 0 and num_tokens * hidden_size * 2 <= comm.max_push_size)
+    def _project_fc(self, x: torch.Tensor) -> torch.Tensor:
+        if (not self.quantizable and x.is_cuda and x.dtype == torch.bfloat16 and self.fc.weight.dtype == torch.bfloat16):
+            local = bf16_gemm_dispatch(x if x.is_contiguous() else x.contiguous(), self.fc.weight, None)
+        else:
+            local = self.fc(x)
+        if self.quantizable:
+            local = local[0]
+        if not self._fc_sharded:
+            return local
+        if (cache := getattr(self, "_fc_ag_cache", None)) is None:
+            tp_group = get_parallel().tp_group
+            cache = self._fc_ag_cache = (tp_group, getattr(tp_group, "ca_comm", None), int(self.config.hidden_size))
+        tp_group, ca_comm, hidden_size = cache
+        num_tokens = local.shape[0]
+        if num_tokens == 0:
+            return local.new_empty((0, hidden_size))
+        if self._can_muse_all_gather_fc(ca_comm, local, num_tokens, hidden_size):
+            return muse_all_gather(ca_comm, local, local.new_empty((num_tokens, hidden_size)))
+        return tp_group.all_gather(local if local.is_contiguous() else local.contiguous(), dim=-1)
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -839,10 +876,9 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        projected = self._project_fc(target_hidden)
+        norm = self.hidden_norm
+        return norm.forward(projected) if not norm._forward_hooks and not norm._forward_pre_hooks else norm(projected)
 
     @torch.no_grad()
     def forward(
@@ -960,6 +996,10 @@ class DFlashDraftModel(nn.Module):
                             getattr(param, "pack_factor", None) is None
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
+                    elif self._fc_sharded:
+                        expected_shape = (int(self.config.hidden_size), int(self.num_context_features * self.config.hidden_size),)
+                        loaded_shape = tuple(loaded_weight.shape)
+                        shape_matches = loaded_shape == expected_shape
                     else:
                         expected_shape = tuple(param.shape)
                         loaded_shape = tuple(loaded_weight.shape)
@@ -972,6 +1012,10 @@ class DFlashDraftModel(nn.Module):
                             f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
+                    if self._fc_sharded:
+                        local_h = int(param.shape[0])
+                        start = self._fc_tp_rank * local_h
+                        loaded_weight = loaded_weight[start : start + local_h]
                 if resolved_name.startswith(("prefix_gru.", "embed_proj.")) and tuple(
                     loaded_weight.shape
                 ) != tuple(param.shape):
@@ -1098,9 +1142,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
+        projected = self._project_fc(fused)
         return self.hidden_norm(projected)
 
 

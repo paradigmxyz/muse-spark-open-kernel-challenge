@@ -19,8 +19,7 @@ if TYPE_CHECKING:
 
 _is_hip = is_hip_runtime()
 
-# ROCm needs a wider grid to saturate mapped-host transfers; CUDA keeps the legacy quota.
-DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 2
+DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 16
 
 # Logical copy-group width; this is not the hardware warp/wavefront size.
 COPY_GROUP_THREADS = 32
@@ -224,6 +223,24 @@ def _default_unroll(element_size: int) -> int:
     return 1
 
 
+def _validate_transfer_indices(indices_dst: torch.Tensor, indices_src: torch.Tensor, *, page_size: int | None = None, dst_rows: int | None = None, src_rows: int | None = None) -> bool:
+    if indices_dst.ndim != 1 or indices_src.ndim != 1 or indices_dst.numel() != indices_src.numel():
+        raise ValueError("Source and destination indices must be equal-length 1D tensors")
+    num_tokens = indices_dst.numel()
+    if num_tokens == 0:
+        return False
+    if page_size is not None:
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        if num_tokens % page_size != 0:
+            raise ValueError("Index length must be a multiple of page_size")
+    if dst_rows is not None and not indices_dst.is_cuda:
+        if bool((indices_dst < 0).any()) or bool((indices_dst >= dst_rows).any()):
+            raise ValueError("Destination index out of bounds")
+    if src_rows is not None and not indices_src.is_cuda:
+        if bool((indices_src < 0).any()) or bool((indices_src >= src_rows).any()):
+            raise ValueError("Source index out of bounds")
+    return True
 @debug_kernel_api
 def transfer_hicache_one_layer(
     k_cache_dst: torch.Tensor,
@@ -243,6 +260,8 @@ def transfer_hicache_one_layer(
     v_cache_src = v_cache_src.view(-1, element_dim)
     k_cache_dst = k_cache_dst.view(-1, element_dim)
     v_cache_dst = v_cache_dst.view(-1, element_dim)
+    if not _validate_transfer_indices(indices_dst, indices_src, page_size=page_size, dst_rows=k_cache_dst.shape[0], src_rows=k_cache_src.shape[0]):
+        return
     element_size = element_dim * k_cache_dst.element_size()
     tma_quota = block_quota or TMA_BLOCK_QUOTA
     if use_hicache_tma_kernel(
@@ -283,6 +302,8 @@ def transfer_hicache_all_layer(
     block_quota: int | None = None,  # can be tuned for less interference
     page_size: int | None = None,
 ) -> None:
+    if not _validate_transfer_indices(indices_dst, indices_src, page_size=page_size):
+        return
     if element_size is None:  # assume both contiguous
         assert kv_cache_dst_stride_bytes == kv_cache_src_stride_bytes
         element_size = kv_cache_dst_stride_bytes
@@ -336,6 +357,8 @@ def transfer_hicache_one_layer_mla(
     element_dim = element_dim or cache_dst.size(-1)
     cache_src = cache_src.view(-1, element_dim)
     cache_dst = cache_dst.view(-1, element_dim)
+    if not _validate_transfer_indices(indices_dst, indices_src, page_size=page_size, dst_rows=cache_dst.shape[0], src_rows=cache_src.shape[0]):
+        return
     element_size = element_dim * cache_dst.element_size()
     tma_quota = block_quota or TMA_BLOCK_QUOTA
     if use_hicache_tma_kernel(
@@ -371,6 +394,8 @@ def transfer_hicache_all_layer_mla(
     block_quota: int | None = None,
     page_size: int | None = None,
 ) -> None:
+    if not _validate_transfer_indices(indices_dst, indices_src, page_size=page_size):
+        return
     if element_size is None:
         assert cache_dst_stride_bytes == cache_src_stride_bytes
         element_size = cache_dst_stride_bytes
@@ -422,7 +447,11 @@ def transfer_hicache_all_layer_staged_lf_pf(
     unroll: int | None = None,
     block_quota: int | None = None,
 ) -> None:
+    if not _validate_transfer_indices(dst_indices, src_indices, page_size=page_size, dst_rows=dst_k.shape[0]):
+        return
     element_dim = staging_k[0, 0].numel()
+    if staging_k.shape[0] < page_size:
+        raise ValueError("Staging capacity must hold at least one page")
     element_size = element_size or (element_dim * staging_k.element_size())
     block_quota = block_quota or DEFAULT_BLOCK_QUOTA
     unroll = unroll or _default_unroll(element_size)
@@ -468,7 +497,11 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
     unroll: int | None = None,
     block_quota: int | None = None,
 ) -> None:
+    if not _validate_transfer_indices(dst_indices, src_indices, page_size=page_size, dst_rows=dst.shape[0]):
+        return
     element_dim = staging[0, 0].numel()
+    if staging.shape[0] < page_size:
+        raise ValueError("Staging capacity must hold at least one page")
     element_size = element_size or (element_dim * staging.element_size())
     block_quota = block_quota or DEFAULT_BLOCK_QUOTA
     unroll = unroll or _default_unroll(element_size)

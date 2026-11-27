@@ -23,7 +23,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_ctx"])
 def _fused_norm_rope_kernel_stacked(
     kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
     k_norm_weight_ptr,  # [n_layers, head_dim]
@@ -386,13 +386,11 @@ class FusedKVMaterializeHelper:
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
-    def materialize(
+    def prepare_kv(
         self,
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
-        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
-    ) -> None:
-        """Materialize KV cache for all layers using batched projection."""
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return
@@ -441,7 +439,7 @@ class FusedKVMaterializeHelper:
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
         tmp_k = self._k_workspace[:, :total_ctx]
         tmp_v = self._v_workspace[:, :total_ctx]
-        cache_k, cache_v = _fused_norm_rope_stacked(
+        return _fused_norm_rope_stacked(
             proj_out,
             self.k_norm_weights,
             self.eps_values,
@@ -453,5 +451,10 @@ class FusedKVMaterializeHelper:
             k_out=tmp_k,
             v_out=tmp_v,
         )
+    def materialize(self, ctx_hidden: torch.Tensor, positions: torch.Tensor,
+        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None]) -> None:
+        if ctx_hidden.shape[0] == 0:
+            return
+        cache_k, cache_v = self.prepare_kv(ctx_hidden, positions)
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])

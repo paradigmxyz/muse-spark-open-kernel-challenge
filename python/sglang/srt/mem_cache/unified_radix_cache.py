@@ -424,6 +424,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session_refs.reset()
 
         # Reset Controller.
+        self._hicache_ranks_all_clean: bool = True
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
@@ -813,6 +814,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> EvictResult:
         if self.disable:
             return EvictResult()
+        self._hicache_ranks_all_clean = False
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1374,6 +1376,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def _apply_cache_actions(
         self, actions: list[CacheAction | ComponentAction]
     ) -> None:
+        if actions:
+            self._hicache_ranks_all_clean = False
         # Apply and consume one at a time: a spent list cannot be double-applied.
         actions.reverse()
         try:
@@ -1438,6 +1442,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        self._hicache_ranks_all_clean = False
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
         return result.tracker.get(component_type, 0)
@@ -1682,6 +1687,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self, action: BackupKV, write_back: bool = False
     ) -> int:
         """Run a backup action top-down, stopping at the first failed backup."""
+        self._hicache_ranks_all_clean = False
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -1826,6 +1832,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
             return False
+        self._hicache_ranks_all_clean = False
 
         host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
 
@@ -3439,6 +3446,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        track_global_clean = hasattr(self, "_hicache_ranks_all_clean") and cc is not None and not self.enable_storage and getattr(self, "pp_size", 1) <= 1 and self.host_memory_mode != "buffer_only"
+        pending_bounds = ()
+        if track_global_clean:
+            total_writes = len(cc.ack_write_queue) + len(getattr(cc, "write_queue", ()))
+            total_loads = len(cc.ack_load_queue) + len(getattr(cc, "load_queue", ()))
+            pending_bounds = (-total_writes, -total_loads)
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -3447,6 +3460,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
+                *pending_bounds,
                 digest,
                 -digest,
             ],
@@ -3462,10 +3476,15 @@ class UnifiedRadixCache(BasePrefixCache):
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims diverged across PP/TP ranks"
         )
+        if track_global_clean:
+            max_writes = -count_values[-4]
+            max_loads = -count_values[-3]
+            self._hicache_ranks_all_clean = max_writes <= count_values[0] and max_loads <= count_values[1] and not getattr(self, "work_list", ())
+        storage_end = 2 + len(storage_queue_sizes)
         return (
             count_values[0],
             count_values[1],
-            tuple(count_values[2:-2]),
+            tuple(count_values[2:storage_end]),
             extra_pool_names,
         )
 
@@ -3706,10 +3725,20 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
 
+    def can_skip_hicache_event_sync(self) -> bool:
+        cc = self.cache_controller
+        if (not getattr(self, "_hicache_ranks_all_clean", False) or cc is None or self.linker is not None
+                or self.buffer_pipeline is not None or self.enable_storage or getattr(self, "pp_size", 1) > 1
+                or self.host_memory_mode == "buffer_only" or getattr(self, "work_list", ())
+                or self.ongoing_write_through or self.ongoing_load_back):
+            return False
+        return not cc.has_inflight_device_transfers()
     def flush_pending_backups(self) -> None:
         """Submit pending D2H backups as a merged operation."""
         if self.linker is not None or self.cache_controller is None:
             return
+        if getattr(self.cache_controller, "write_queue", ()):
+            self._hicache_ranks_all_clean = False
         self.cache_controller.start_writing()
 
     def ready_to_load_host_cache(self) -> int:
@@ -3717,6 +3746,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             return self.linker.start_layer_wise_loading()
         if self.cache_controller is not None:
+            if getattr(self.cache_controller, "load_queue", ()):
+                self._hicache_ranks_all_clean = False
             return self.cache_controller.start_loading()
         return 0
 

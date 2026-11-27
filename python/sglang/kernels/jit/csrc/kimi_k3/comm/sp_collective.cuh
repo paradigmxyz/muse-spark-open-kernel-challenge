@@ -371,6 +371,9 @@ struct SPCollectiveKernel {
     check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
     auto params = make_params(*ref.get(), output, input, std::nullopt, false);
     bind_pull(params, pull);
+    const auto sem_offset = ref.get()->get_pull_blocks() - num_blocks;  // top slice for side-stream RS overlap
+    params.sem_local += sem_offset;
+    params.sem_mc += sem_offset;
     params.input = static_cast<const uint8_t*>(input.data_ptr());
     params.output = static_cast<uint8_t*>(output.data_ptr());
     params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));

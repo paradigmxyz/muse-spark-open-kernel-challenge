@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.muse_spark.muse_spark_fp4_moe_stream import build_stream_experts_state, stream_experts_supported
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -138,10 +139,23 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_stream(self, layer):
+        raw = {native: layer._parameters.pop(native).data for _, native in self._MARLIN_PARAM_ALIASES}
+        layer.stream_state = build_stream_experts_state(gate_up_proj=raw.pop("gate_up_proj"),
+            gate_up_proj_weight_scale=raw.pop("gate_up_proj_weight_scale"),
+            gate_up_proj_weight_scale_2=raw.pop("gate_up_proj_weight_scale_2"), down_proj=raw.pop("down_proj"),
+            down_proj_weight_scale=raw.pop("down_proj_weight_scale"),
+            down_proj_weight_scale_2=raw.pop("down_proj_weight_scale_2"), post_expert_norm=layer.post_expert_norm,
+            local_expert_offset=layer.local_expert_offset, rep=getattr(layer, "expert_copies", ()))
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if stream_experts_supported(hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition, top_k=layer.top_k,
+                num_experts=layer.global_num_experts, num_local_experts=layer.num_local_experts,
+                post_expert_norm=layer.post_expert_norm,):
+                return self._process_weights_for_stream(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

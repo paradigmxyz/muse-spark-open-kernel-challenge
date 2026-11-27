@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_fp4_moe_stream import forward_stream_experts
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -96,8 +97,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        copies=(),
     ) -> None:
         super().__init__()
+        self.expert_copies = copies  # every rank's copies; each rank holds copies_per_rank after its experts
+        self.stream_state: Optional[dict] = None
+        copies_per_rank = len(copies) * num_local_experts // num_experts
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.
         self.num_experts = num_local_experts
@@ -186,7 +191,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.quant_method._moe_runner_backend = self.moe_runner_backend
         self.quant_method.create_weights(
             layer=self,
-            num_experts=num_local_experts,
+            num_experts=num_local_experts + copies_per_rank,
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size,
             params_dtype=self.params_dtype,
@@ -524,7 +529,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.stream_state is not None:
+            return forward_stream_experts(self.stream_state, hidden_states, topk_scores, topk_ids, pre_expert_norm, ar_workspace, out)
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -644,6 +653,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +662,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
