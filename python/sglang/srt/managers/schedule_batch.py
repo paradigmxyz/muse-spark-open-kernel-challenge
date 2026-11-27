@@ -1267,6 +1267,11 @@ class Req(ReqDllmMixin):
         # it is chunked, and decrement whenever chunked request is
         # processed.
         self.inflight_middle_chunks = 0
+        # Shortest-prefill-first: this request has to be chunked and has let a
+        # batch go ahead since its last chunk (or since it arrived).
+        self.sat_out = False
+        # Shortest-prefill-first: the prefill ran in one batch (never chunked).
+        self.whole_prefill = False
 
         # For retraction
         self.is_retracted = False
@@ -2071,6 +2076,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.inflight_middle_chunks = 0
+        self.sat_out = False
         self.kv.mamba_pool_idx = None
         self.kv.mamba_ping_pong_track_buffer = None
         self.kv.mamba_ping_pong_empty = None

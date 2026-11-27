@@ -35,7 +35,11 @@ nothing in this module executes.
 
 from __future__ import annotations
 
-from typing import Optional
+import logging
+import os
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Callable, Optional, TypeVar
 
 import torch
 
@@ -45,6 +49,28 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+T = TypeVar("T")
+
+
+@dataclass
+class TapProjection:
+    weight: torch.Tensor | None
+    applied: bool = False
+
+    def prefill(self, forward: Callable[..., T], *args, **kwargs) -> T:
+        token = tap_projection.set(self if self.weight is not None else None)
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            tap_projection.reset(token)
+
+
+tap_projection: ContextVar[TapProjection | None] = ContextVar(
+    "dflash_taps", default=None
+)
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -73,16 +99,23 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+
+    A model that set a floor with ``set_sp_min_tokens`` passes ``num_tokens``,
+    the forward's token count as its body sees it, at every call.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= _sp_state.min_tokens)
+    )
 
 
 class _SPForwardState:
@@ -94,9 +127,15 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    # Prefills below this count keep the all-reduce path; set at model construction.
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
+
+
+def set_sp_min_tokens(min_tokens: int) -> None:
+    _sp_state.min_tokens = max(min_tokens, 1)  # nonzero: a floor is set
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -158,14 +197,41 @@ def maybe_exit_gather(
     """
     if not runs_sp(forward_mode) or input_ids is None:
         return hidden_states, hidden_states_before_norm
+    get_forward().set("sp_active", False)
     num_tokens = input_ids.shape[0]
+    if num_tokens < _sp_state.min_tokens:  # the body kept the all-reduce path
+        return hidden_states, hidden_states_before_norm
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
     if hidden_states_before_norm is not None:
         hidden_states_before_norm = sp_exit_gather(
             hidden_states_before_norm, num_tokens=num_tokens
         )
-    get_forward().set("sp_active", False)
     return hidden_states, hidden_states_before_norm
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar: reduce-scatter (sum) the ``[M, h]`` partial sums every rank holds
+    along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. M is padded to a
+    multiple of tp_size with zero rows, the rows the entry scatter added."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    padded = ceil_align(full.shape[0], tp_size)
+    rows = padded // tp_size
+    num_tokens = sp_num_tokens()
+    real = full[:num_tokens]
+    if _sp_state.min_tokens and not tp_group.all_reduce_is_plain_nccl(real):
+        # A model with an SP floor adds this sum on the all-reduce below the floor, finer
+        # than a reduce-scatter would (FP32 on the custom all-reduce): keep it there on
+        # the real rows, then take this rank's. Without a floor: stock's collective.
+        reduced = tp_group.all_reduce(real)
+        if padded != num_tokens:
+            reduced = torch.nn.functional.pad(reduced, (0, 0, 0, padded - num_tokens))
+        return reduced.narrow(0, tp_group.rank_in_group * rows, rows)
+    if padded != full.shape[0]:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - full.shape[0]))
+    output = full.new_empty((rows, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full.contiguous())
+    return output
 
 
 # --- fused matmul + collective fast-paths for the participant linears ---------
@@ -184,7 +250,63 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def reserve_fused_workspace(num_tokens: int, width: int, dtype: torch.dtype) -> None:
+    """Size Torch's symmetric-memory workspace for the fused collectives of a
+    ``num_tokens`` prefill. Call it on every rank before CUDA graph capture.
+
+    Torch grows the workspace on demand and every growth is a cross-rank
+    rendezvous: one reservation keeps them out of serving. The fused ops address
+    the workspace per peer, so it is made without an NVLink multicast object.
+    """
+    if not _HAS_TORCH_SYMM_MEM_FUSED:
+        return
+    from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+    tp_group = get_parallel().tp_group
+    rows = ceil_align(num_tokens, tp_group.world_size) // tp_group.world_size
+    # fused_matmul_reduce_scatter asks for two output chunks, all-gather + matmul for one shard.
+    min_size = 2 * rows * width * dtype.itemsize
+    switch = "TORCH_SYMM_MEM_DISABLE_MULTICAST"  # Torch reads it at every rendezvous
+    previous = os.environ.get(switch)
+    os.environ[switch] = "1"
+    try:
+        get_symm_mem_workspace(tp_group.device_group.group_name, min_size=min_size)
+        if tp_group.rank_in_group == 0:
+            logger.info(
+                "SP fused workspace: symmetric_memory = %.2f MB, multicast = False",
+                min_size / 2**20,
+            )
+    finally:
+        if previous is None:
+            del os.environ[switch]
+        else:
+            os.environ[switch] = previous
+
+
+def warm_fused_reduce(
+    min_tokens: int, max_tokens: int, width: int, dtype, max_sizes: int
+) -> None:
+    """Build (no launch) Torch's fused reduce-scatter kernel for the largest
+    ``max_sizes`` SP row counts: its shard size is a compile-time constant."""
+    try:
+        from torch.distributed._symmetric_memory._triton_kernels import (
+            reduce_partials_first_dim_kernel as kernel,
+        )
+    except ImportError:
+        return
+    n = get_parallel().tp_group.world_size
+    rows = range(ceil_align(min_tokens, n) // n, ceil_align(max_tokens, n) // n + 1)
+    rows = rows[-max_sizes:]
+    start = get_parallel().tp_group.rank_in_group * len(rows) // n
+    t = torch.empty(1, dtype=dtype, device="cuda")
+    try:
+        for r in [*rows[start:], *rows[:start]]:
+            kernel.warmup(t, t, r * width, n, False, BLOCK=1024, grid=(1,))
+    except Exception as e:  # serve unwarmed
+        logger.warning("SP fused warm-up stopped: %s", e)
+
+
+def sp_fused_matmul_eligible(linear, num_tokens: int = 0) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
@@ -194,6 +316,12 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+    ):
+        return False
+    # Torch's fused ops pay a fixed cost per call: a linear can set the token
+    # count they win from; below it the plain collectives run.
+    if not getattr(linear, "_sp_use_cutlass", False) and num_tokens < getattr(
+        linear, "_sp_fused_min_tokens", 0
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -214,7 +342,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +384,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
@@ -279,7 +407,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

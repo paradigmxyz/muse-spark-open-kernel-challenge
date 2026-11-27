@@ -136,10 +136,17 @@ class PrefillDelayer:
 
         self._curr_state: Optional[_State] = None
         self.skip_first_delayer = True
+        # Whether the broadcasting rank is in a wait, as read from this pass's request
+        # broadcast; good for one decision. None: no word, the gather runs, as elsewhere.
+        self.source_in_wait: Optional[bool] = None
 
         assert not get_schedule().disable_overlap_schedule, (
             "To use PrefillDelayer, disable_overlap_schedule must be False."
         )
+
+    @property
+    def in_wait(self) -> bool:
+        return self._curr_state is not None
 
     def _negotiate_should_allow_prefill(
         self,
@@ -150,8 +157,10 @@ class PrefillDelayer:
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
     ) -> _NegotiateOutput:
+        source_in_wait, self.source_in_wait = self.source_in_wait, None
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
+            source_in_wait=source_in_wait,
             local_prefillable=local_prefillable,
             token_usage=token_usage,
             running_batch=running_batch,
@@ -172,6 +181,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        source_in_wait: Optional[bool] = None,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -181,19 +191,37 @@ class PrefillDelayer:
         )
 
         # Gather global states
-        tp0_info = self._gather_info(
+        local_fields = dict(
             local_prefillable=local_prefillable,
             local_token_watermark_force_allow=local_token_watermark_force_allow,
             running_batch=running_batch,
             max_prefill_bs=max_prefill_bs,
             waiting_queue_len=waiting_queue_len,
-            queue_timeout_expired=(
-                self._queue_trigger_enabled
-                and prev_state is not None
-                and (time.perf_counter() - prev_state.start_time) * 1000.0
-                >= self._max_delay_ms
-            ),
         )
+        in_wait = prev_state is not None
+        if source_in_wait is not None and source_in_wait != in_wait:
+            # The ranks of one request broadcast get the same requests and batches, so they begin
+            # and end a wait on the same pass: this one has left the others.
+            raise RuntimeError(
+                f"PrefillDelayer: in a wait here: {in_wait}, "
+                f"on the broadcasting rank: {source_in_wait}"
+            )
+        if source_in_wait is False:
+            # No wait in progress: no clock to agree on, and this rank's fields are what the
+            # gather would return (same queue, batches, pool), so decode-only passes skip the
+            # collective. Each rank still decides; whether to gather is the broadcasting rank's
+            # word, so the ranks enter the gather together or not at all.
+            tp0_info = torch.tensor([self._pack_info(**local_fields)])
+        else:
+            tp0_info = self._gather_info(
+                **local_fields,
+                queue_timeout_expired=(
+                    self._queue_trigger_enabled
+                    and prev_state is not None
+                    and (time.perf_counter() - prev_state.start_time) * 1000.0
+                    >= self._max_delay_ms
+                ),
+            )
         global_prefillable = tp0_info[:, 0]
         global_token_watermark_force_allow = tp0_info[:, 1]
         global_running_batch = tp0_info[:, 2]
@@ -351,24 +379,28 @@ class PrefillDelayer:
         else:
             raise NotImplementedError
 
-    def _gather_info(
-        self,
+    @staticmethod
+    def _pack_info(
         local_prefillable: bool,
         local_token_watermark_force_allow: bool,
         running_batch: int = 0,
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
-    ):
+    ) -> list[int]:
+        """One rank's row of the gathered table."""
+        return [
+            int(local_prefillable),
+            int(local_token_watermark_force_allow),
+            running_batch,
+            max_prefill_bs,
+            waiting_queue_len,
+            int(queue_timeout_expired),
+        ]
+
+    def _gather_info(self, **local_fields):
         local_info = torch.tensor(
-            [
-                int(local_prefillable),
-                int(local_token_watermark_force_allow),
-                running_batch,
-                max_prefill_bs,
-                waiting_queue_len,
-                int(queue_timeout_expired),
-            ],
+            self._pack_info(**local_fields),
             device=self._gather_device,
             dtype=torch.int64,
         )

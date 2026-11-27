@@ -76,6 +76,7 @@ _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
 _FORCE_PUSH_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB.get()
+_MIN_PUSH_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MIN_PUSH_SIZE_KB.get() * 1024
 
 
 def _ceil_align(nbytes: int, align: int) -> int:
@@ -144,6 +145,7 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        tuned_push = max_push_size is None and _FORCE_PUSH_SIZE_KB is None
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -191,6 +193,16 @@ class CustomAllReduceV2:
             max_pull_bytes=self.max_pull_size,
             world_size=self.world_size,
         )._replace(num_pull_blocks=num_pull_blocks, num_push_blocks=num_push_blocks)
+        if (
+            tuned_push
+            and _MIN_PUSH_SIZE > self.max_push_size
+            and self.world_size in (4, 8)
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        ):
+            # Capacity only, raised after the clip: the reserve_push_capacity() a
+            # model makes for this size returns early, startup keeps one rendezvous.
+            self.max_push_size = _ceil_align(_MIN_PUSH_SIZE, _ALIGN_BYTES)
+            self.max_size = max(self.max_pull_size, self.max_push_size)
         self.override_algo: Optional[AllReduceAlgo] = None
         # (nbytes, dtype) -> (module, algo name, multicast) or None, for
         # eager calls under `_eager_plans_config`; rebuilt when config changes.

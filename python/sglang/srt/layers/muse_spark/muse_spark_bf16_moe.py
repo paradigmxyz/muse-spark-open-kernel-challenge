@@ -396,9 +396,17 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
-            return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+            from sglang.srt.layers.moe.moe_runner.triton_utils import (
+                get_config,
+                override_config,
             )
+
+            # a caller's own override wins, as it does over stock's file
+            tiles = get_config() or self._h200_tiles(hidden_states.shape[0])
+            with override_config(tiles):
+                return self._forward_triton(
+                    hidden_states, topk_scores, topk_ids, post_expert_norm
+                )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -502,6 +510,35 @@ class MuseSpark1xBf16Experts(nn.Module):
             ar_workspace=ar_workspace,
         )
         return output.to(hidden_states.dtype)
+
+    def _h200_tiles(self, m: int) -> Optional[dict]:
+        """Triton tiles timed on H200 for 32 local experts x 4,096, in place of the
+        entries stock's tuned file picks at 5..20 and above 2,560 rows; None: stock's."""
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.utils import get_device_name
+
+        if (
+            not (5 <= m <= 20 or m > 2560)
+            or (self.num_local_experts, self.intermediate_size) != (32, 4096)
+            or get_device_name() != "NVIDIA H200"
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return None
+        big = m > 20
+        tiles = {
+            "BLOCK_SIZE_M": 128 if big else 16,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8 if big else 1,
+            "num_warps": 8 if big else 4,
+            "num_stages": 3,
+        }
+        # stock's opt-in TMA load of B; under an override the down GEMM has no config
+        # of its own, so only the gate/up weights take it (no new buffer)
+        if big and envs.SGLANG_MUSE_SPARK_BF16_MOE_TMA.get():
+            tiles["USE_TMA"] = True
+        return tiles
 
     def _forward_triton(
         self,

@@ -98,6 +98,18 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            # A full prefill graph pads the captured body to its token bucket but
+            # not the eager tail: the two could disagree on the SP token floor.
+            if cfg.cuda_graph_config.prefill.backend == Backend.FULL:
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with the Marlin runner needs "
+                    "the breakable or the disabled prefill CUDA graph backend."
+                )
+            return
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -159,15 +171,24 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif moe_runner_backend == "marlin":
+            # The Marlin runner has no A2A dispatch.
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and (
+            enable_megamoe_for_layernorm_sp or moe_runner_backend != "marlin"
+        ):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or marlin without MegaMoE."
             )
     if attn_dp_enabled:
         raise ValueError(

@@ -11,6 +11,8 @@ from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 KB, MB = 1024, 1024 * 1024
 
 
@@ -306,7 +308,19 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            # 5th field = two_shot_push_threshold: in graphs 2shot_push is fastest from 128 KB to 4 MB
+            # (bf16 [T, 8192] / [T, 4096], T = 8..256, 8 x H200), same bits as the others. Opt-in.
+            graph=(
+                (
+                    64.00 * KB,
+                    64.00 * KB,
+                    32.00 * MB,
+                    Range(512 * KB, 128 * MB),
+                    4.000 * MB,
+                )
+                if envs.SGLANG_CUSTOM_ALL_REDUCE_V2_SM90_TP8_PUSH_ROW.get()
+                else (128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB))
+            ),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
         ),
     }

@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -399,3 +399,174 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _prompt_lookup_kernel(
+    tokens_ptr,
+    index_ptr,
+    powers_ptr,
+    rows_ptr,
+    last_ptr,
+    prompt_len_ptr,
+    drafts_ptr,
+    used_ptr,
+    limit_ptr,
+    extra_ptr,
+    len_ptr,
+    stride,
+    drafts_stride,
+    extra_stride,
+    width,
+    ngram: tl.constexpr,
+    NGRAM: tl.constexpr,
+    slots: tl.constexpr,
+    SLOTS: tl.constexpr,
+    BITS: tl.constexpr,
+    head: tl.constexpr,
+    LIMITED: tl.constexpr,
+):
+    """One program per request: a binary search of the row's sorted prompt n-grams."""
+    index = tl.program_id(0)
+    row = tl.load(rows_ptr + index).to(tl.int64)
+    base = tokens_ptr + row * stride
+    keys = index_ptr + row * stride
+    newest = tl.load(last_ptr + index).to(tl.int64)
+    prompt_len = tl.load(prompt_len_ptr + row)
+    # Match and next token lie in the prompt. The query is generated tokens only: a
+    # prompt tail would match where an earlier turn ended, not this reply.
+    limit = tl.where(newest - (ngram - 1) >= prompt_len, prompt_len - ngram, 0)
+    at = tl.arange(0, NGRAM)
+    inside = at < ngram
+    spot = tl.minimum(tl.maximum(newest - (ngram - 1) + at, 0), width - 1)
+    query = tl.load(base + spot, mask=inside, other=0)
+    weights = tl.load(powers_ptr + at, mask=inside, other=0)
+    code = tl.sum(query.to(tl.int64) * weights, axis=0)
+    # Keys are hash << BITS | start: the largest key <= `top` is the latest match.
+    top = (code >> (BITS + 1)) & ((1 << (63 - BITS)) - 1)
+    top = (top << BITS) | ((1 << BITS) - 1)
+    lo = limit * 0
+    hi = limit
+    for _ in tl.static_range(BITS):
+        mid = (lo + hi) // 2
+        below = (lo < hi) & (tl.load(keys + mid, mask=lo < hi, other=0) <= top)
+        lo = tl.where(below, mid + 1, lo)
+        hi = tl.where(below, hi, tl.minimum(mid, hi))
+    found = lo > 0
+    key = tl.load(keys + lo - 1, mask=found, other=0)
+    found = found & ((key >> BITS) == (top >> BITS))
+    start = tl.where(found, key & ((1 << BITS) - 1), -1)
+    # Tokens confirm the hash. A later n-gram with the same hash hides the match
+    # (about once in 1e8 steps): that step keeps the drafter's tokens.
+    seen = tl.load(base + start + at, mask=inside & found, other=0)
+    differ = tl.sum(((seen != query) & inside).to(tl.int32), axis=0)
+    start = tl.where(found & (differ == 0), start, -1)
+    slot = tl.arange(0, SLOTS)
+    source = start + ngram + slot
+    used = (start >= 0) & (source < prompt_len) & (slot < slots)
+    if LIMITED:
+        used = used & (slot < tl.load(limit_ptr + index))
+    copied = tl.load(base + source, mask=used, other=0)
+    tl.store(
+        drafts_ptr + index * drafts_stride + slot,
+        copied.to(drafts_ptr.dtype.element_ty),
+        mask=used & (slot < head),
+    )
+    tl.store(
+        extra_ptr + index * extra_stride + slot - head,
+        copied.to(extra_ptr.dtype.element_ty),
+        mask=used & (slot >= head),
+    )
+    tl.store(used_ptr + index * slots + slot, used.to(tl.uint8), mask=slot < slots)
+    tl.store(len_ptr + row, tl.sum(used.to(tl.int32), axis=0))
+
+
+def prompt_lookup_triton(
+    tokens: torch.Tensor,
+    index: torch.Tensor,
+    powers: torch.Tensor,
+    rows: torch.Tensor,
+    last: torch.Tensor,
+    prompt_len: torch.Tensor,
+    drafts: torch.Tensor,
+    ngram: int,
+    chain_len: torch.Tensor,
+    limit: Optional[torch.Tensor] = None,
+    extra: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """PromptLookup.propose on the device."""
+    bs, head = drafts.shape
+    spare = drafts if extra is None else extra
+    slots = head if extra is None else head + extra.shape[1]
+    used = torch.empty((bs, slots), dtype=torch.uint8, device=drafts.device)
+    width = tokens.shape[1]
+    _prompt_lookup_kernel[(bs,)](
+        tokens,
+        index,
+        powers,
+        rows,
+        last,
+        prompt_len,
+        drafts,
+        used,
+        rows if limit is None else limit,
+        spare,
+        chain_len,
+        tokens.stride(0),
+        drafts.stride(0),
+        spare.stride(0),
+        width,
+        ngram=ngram,
+        NGRAM=triton.next_power_of_2(ngram),
+        slots=slots,
+        SLOTS=triton.next_power_of_2(slots),
+        BITS=width.bit_length(),
+        head=head,
+        LIMITED=limit is not None,
+        num_warps=1,
+    )
+    return used.view(torch.bool)
+
+
+@triton.jit
+def _prompt_store_kernel(
+    tokens_ptr,
+    rows_ptr,
+    start_ptr,
+    block_ptr,
+    tokens_stride,
+    block_stride,
+    width,
+    slots: tl.constexpr,
+    SLOTS: tl.constexpr,
+):
+    index = tl.program_id(0)
+    row = tl.load(rows_ptr + index).to(tl.int64)
+    start = tl.load(start_ptr + index).to(tl.int64)
+    slot = tl.arange(0, SLOTS)
+    inside = (slot < slots) & (start + slot < width)
+    block = tl.load(block_ptr + index * block_stride + slot, mask=inside, other=0)
+    tl.store(
+        tokens_ptr + row * tokens_stride + start + slot,
+        block.to(tokens_ptr.dtype.element_ty),
+        mask=inside,
+    )
+
+
+def prompt_store_triton(
+    tokens: torch.Tensor, rows: torch.Tensor, start: torch.Tensor, block: torch.Tensor
+) -> None:
+    """`block` must be contiguous."""
+    bs, slots = block.shape
+    _prompt_store_kernel[(bs,)](
+        tokens,
+        rows,
+        start,
+        block,
+        tokens.stride(0),
+        slots,
+        tokens.shape[1],
+        slots=slots,
+        SLOTS=triton.next_power_of_2(slots),
+        num_warps=1,
+    )

@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper has no cluster boundary to absorb the gather, so it runs inline. H200 TP8, 8192 wide:
+# slice + gather beats the replicated GEMM by 5.4 us at 128 rows, 2.5 at 256 (larger: unmeasured, GEMM).
+_SM90_MAX_TOKENS = {4096: MAX_TOKENS, 8192: 256}
 _VEC = 8
 
 
@@ -72,7 +75,10 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    (arch := torch.cuda.get_device_capability(x.device)) == (10, 3)
+                    or (arch == (9, 0) and m <= _SM90_MAX_TOKENS[n])
+                )
             )
         )
         and weight.shape[1] == k

@@ -2482,6 +2482,13 @@ class Scheduler(
             get_last_batch=lambda: self.last_batch,
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            # With LoRA the drainer's clock decides which requests run (lora/lora_drainer.py), so ranks'
+            # delayer fields can differ: no word, and the delayer gathers on every pass, as stock's.
+            prefill_delayer=None if self.enable_lora else self.prefill_delayer,
+            hicache_round_skippable=self.hicache_ready_round_skippable,
+            note_hicache_round_skip=lambda skip: self.tree_cache.set_skip_ready_round(
+                skip
+            ),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3875,6 +3882,32 @@ class Scheduler(
         # todo hisparse, maybe other info to contain for the new batch
         return batch
 
+    def hicache_ready_round_skippable(self) -> bool:
+        """Asked on TP rank 0 as it broadcasts an empty request list: may every rank
+        skip this pass's HiCache ready-count round?
+
+        Yes when the round could reap nothing (the cache's answer) and nothing on
+        this rank can release or back up KV between the broadcast and the round:
+        no deferred request, flush or chunked abort, and no session to reap. Only
+        where every pass broadcasts once and then runs get_next_batch_to_run.
+        """
+        return (
+            self.enable_hierarchical_cache
+            and not self.enable_hicache_storage
+            and not get_memory().enable_flexkv
+            and not self.enable_unified_cache_external_linker
+            and not self.enable_lmcache
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and get_parallel().pp_size == 1
+            and not self.enable_pdmux
+            and self.recv_skipper is None
+            and not self._deferred_input_requests
+            and not self.flush_wrapper.has_pending
+            and self._pending_chunked_abort_req is None
+            and not self.session_controller.sessions
+            and self.tree_cache.ready_round_skippable()
+        )
+
     def _process_hicache_events(
         self, should_retry_storage_prefetch: bool = True
     ) -> None:
@@ -4173,15 +4206,73 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        # Under shortest-prefill-first a request that fits one batch is served
+        # ahead of a prompt that has to be chunked, and gets its first decode
+        # step before the prompt's next chunk. The prompt lets one batch go
+        # ahead before its first chunk and one between two chunks, no more. Not
+        # where steps must stay aligned across pipeline stages, PD nodes or DP
+        # ranks. It trades a long prompt's prefill time for the short requests'
+        # first output, so it is off by default
+        # (SGLANG_ENABLE_SHORT_PREFILL_AHEAD); Muse Spark turns it on.
+        short_ahead = (
+            envs.SGLANG_ENABLE_SHORT_PREFILL_AHEAD.get()
+            and get_schedule().schedule_policy == "shortest-prefill-first"
+            and chunked_prefill_size is not None
+            and get_parallel().pp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not get_parallel().attn_dp_enabled
+        )
+
+        def has_to_be_chunked(req: Req) -> bool:
+            return self.policy._shortest_prefill_work(req) > chunked_prefill_size
+
+        # A request owes its first decode step until that step's result is
+        # processed (under overlap, one pass after the step is launched). A
+        # chunk launched before then would hold the first output back.
+        step_owed = short_ahead and any(
+            req.whole_prefill and len(req.output_ids) <= 1 for req in running_batch.reqs
+        )
+        # A prompt that already let a batch go ahead is not held back again,
+        # neither by this rule nor by the delayer: it starts in the next
+        # prefill batch, after the step that is owed.
+        passed_over = short_ahead and any(req.sat_out for req in self.waiting_queue)
+        if passed_over:
+            adder.prefill_delayer_single_pass = None
+        resumed_req = self.chunked_req
+        num_sat_out = 0
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            chunk_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            if (
+                short_ahead
+                and chunk_limit is not None
+                and not self.chunked_req.sat_out
+                # One row stays reserved for the chunked request itself.
+                and self.get_num_allocatable_reqs(
+                    running_bs, running_batch=running_batch
+                )
+                > 1
+            ):
+                # The shorter waiting requests prefill in a batch of their own:
+                # inside the chunk their forward would take the chunk's time.
+                # Like a mid-chunk pass, it proceeds whatever the delayer says.
+                adder.rem_chunk_tokens -= chunk_limit
+                adder.prefill_delayer_single_pass = None
+                num_sat_out = 1
+            elif step_owed:
+                return None, running_batch
+            else:
+                adder.chunked_req_limit = chunk_limit
+                self.chunked_req.sat_out = False
+                self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        elif step_owed and passed_over:
+            return None, running_batch
+        num_resumed = len(adder.can_run_list)
 
         if self.enable_lora:
             running_loras = {
@@ -4223,7 +4314,7 @@ class Scheduler(
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+            if len(adder.can_run_list) + num_sat_out >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
                 running_batch=running_batch,
@@ -4267,9 +4358,17 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            # A prompt that has to be chunked starts neither beside requests
+            # admitted ahead of it nor ahead of an owed decode step, once.
+            hold_back = (
+                short_ahead
+                and not passed_over
+                and (step_owed or len(adder.can_run_list) > num_resumed)
+                and has_to_be_chunked(req)
+            )
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=self.chunked_req is not None or hold_back,
                 truncation_align_size=self.truncation_align_size,
             )
 
@@ -4302,6 +4401,26 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        if num_sat_out:
+            if adder.can_run_list:
+                self.chunked_req.sat_out = True
+            elif not step_owed:
+                # Nobody was admitted ahead of it, so the chunk keeps its turn.
+                num_sat_out = 0
+                adder.rem_chunk_tokens += chunk_limit
+                self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        elif (
+            short_ahead
+            and not passed_over
+            and self.chunked_req is None
+            and adder.new_chunked_req is None
+            and (step_owed or len(adder.can_run_list) > num_resumed)
+        ):
+            # The prompts that wait have let this batch, or the owed step, go
+            # ahead of them.
+            for req in self.waiting_queue:
+                req.sat_out = has_to_be_chunked(req)
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
@@ -4326,8 +4445,16 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        if self.chunked_req is not None:
-            self.chunked_req.inflight_middle_chunks += 1
+        # A chunked request that sat this batch out is not part of it.
+        batch_chunked_req = None if num_sat_out else self.chunked_req
+        if batch_chunked_req is not None:
+            batch_chunked_req.inflight_middle_chunks += 1
+        if short_ahead:
+            for req in can_run_list:
+                req.sat_out = False
+                req.whole_prefill = (
+                    req is not resumed_req and req is not self.chunked_req
+                )
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
@@ -4340,11 +4467,11 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            batch_chunked_req is None or len(can_run_list) != 1
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 

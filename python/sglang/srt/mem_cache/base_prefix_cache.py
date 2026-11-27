@@ -663,6 +663,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         raise NotImplementedError()
 
+    def ready_round_skippable(self) -> bool:
+        """Whether this pass's HiCache ready-count round could reap nothing."""
+        return False
+
+    def set_skip_ready_round(self, skip: bool) -> None:
+        """TP rank 0's ``ready_round_skippable`` answer for the coming pass."""
+
     def flush_pending_backups(self) -> None:
         """
         Submit queued host backups.

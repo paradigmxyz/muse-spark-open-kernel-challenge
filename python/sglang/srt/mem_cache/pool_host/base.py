@@ -11,12 +11,13 @@ from typing import Optional, TypeGuard
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_schedule
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,19 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+def write_back_staging_pages(page_size: int) -> int:
+    """Device pages staged per write-back pass: a prefill chunk is written back in one
+    burst, so sizing the buffer from the chunk cuts the passes (a launch and a copy batch each)."""
+    pages = envs.SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES.get()
+    if pages <= 0:
+        chunk = 0
+        if get_context().is_config_namespace_published("schedule"):
+            chunk = get_schedule().chunked_prefill_size or 0
+        # 16 passes per chunk; 1024 pages is the largest size measured.
+        pages = min(chunk // (16 * page_size), 1024)
+    return max(pages, _WRITE_BACK_STAGING_PAGE_CHUNK)
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

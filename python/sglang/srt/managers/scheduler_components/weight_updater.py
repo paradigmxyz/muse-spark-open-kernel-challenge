@@ -314,7 +314,14 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        for _, runner in self._select_runners(recv_req.selector):
+        runners = self._select_runners(recv_req.selector)
+        # Opening restores packed weights and closing can rerun the post-load hook: a runner that
+        # can't take an online update refuses the session here, before any runner is touched.
+        for _, runner in runners:
+            error = runner.weight_updater.weight_update_error()
+            if isinstance(error, str):
+                return BeginWeightUpdateReqOutput(success=False, message=error)
+        for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
         torch.distributed.barrier(group=self.tp_cpu_group)

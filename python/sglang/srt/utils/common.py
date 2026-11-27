@@ -2696,10 +2696,14 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    empty_word: Optional[List[int]] = None,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
     of dist_group argument).
+
+    `empty_word` is a one-item list. The source sends its value (<= 0) as the
+    size word of an empty list, and each receiver stores the word it got there.
     """
     device = torch.device(
         "cuda"
@@ -2711,7 +2715,8 @@ def broadcast_pyobj(
 
     if rank == src:
         if len(data) == 0:
-            tensor_size = torch.tensor([0], dtype=torch.long, device=device)
+            word = empty_word[0] if empty_word else 0
+            tensor_size = torch.tensor([word], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
             serialized_data = pickle.dumps(data)
@@ -2730,7 +2735,9 @@ def broadcast_pyobj(
         dist.broadcast(tensor_size, src=src, group=dist_group)
         size = tensor_size.item()
 
-        if size == 0:
+        if empty_word is not None:
+            empty_word[0] = min(size, 0)
+        if size <= 0:
             return []
 
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
