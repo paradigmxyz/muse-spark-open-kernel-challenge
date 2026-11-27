@@ -1440,7 +1440,10 @@ class FlashAttentionBackend(AttentionBackend):
 
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or self.kv_cache_is_mxfp8
+            or layer.k_scale is not None
+            or layer.v_scale is not None
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1469,7 +1472,11 @@ class FlashAttentionBackend(AttentionBackend):
             (layer.tp_v_head_num, layer.v_head_dim),
         )
         for buffer, shape in zip(buffers, shapes):
-            if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
+            if (
+                not buffer.is_contiguous()
+                or buffer.shape[1:] != shape
+                or buffer.stride()[-2:] != (shape[-1], 1)
+            ):
                 return None
         return (*buffers, locations)
 

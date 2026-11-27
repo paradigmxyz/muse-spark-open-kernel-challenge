@@ -81,9 +81,30 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
-        return out
+        return torch.empty((0, hidden), dtype=x.dtype, device=x.device)
+    from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_jit import (
+        fused_post_expert_norm_weighted_sum_jit,
+        post_expert_finalize_jit_eligible,
+    )
+
+    if post_expert_finalize_jit_eligible(
+        x,
+        topk_scores,
+        norm_weight,
+        apply_norm,
+        round_product,
+        slot_expert_ids,
+    ):
+        return fused_post_expert_norm_weighted_sum_jit(
+            x,
+            topk_scores,
+            norm_weight,
+            eps=eps,
+            weight_first=weight_first,
+            slot_expert_ids=slot_expert_ids,
+        )
+    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
         y = x
         if apply_norm:

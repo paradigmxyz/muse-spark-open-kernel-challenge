@@ -65,6 +65,8 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    cap = torch.cuda.get_device_capability(x.device)
+    sm90_max_tokens = 32
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -72,7 +74,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (cap == (10, 3) or (cap[0] == 9 and m <= sm90_max_tokens))
             )
         )
         and weight.shape[1] == k

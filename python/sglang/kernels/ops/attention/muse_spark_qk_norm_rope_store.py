@@ -109,8 +109,8 @@ def _qk_rms_norm_fwd_kernel(
         if FP8_KV_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
-        # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        # Slot zero is reserved for CUDA-graph padding; negative slots are SWA sentinels.
+        kv_mask = mask & (loc > 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(

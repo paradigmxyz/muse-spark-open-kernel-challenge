@@ -126,6 +126,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        self.register_buffer("_expert_map", None, persistent=False)
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -191,6 +192,22 @@ class MuseSpark1xBf16Experts(nn.Module):
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
+                if self.num_local_experts < self.num_experts:
+                    expert_map = torch.full(
+                        (self.num_experts,),
+                        -1,
+                        dtype=torch.int32,
+                        device=self.gate_up_proj.device,
+                    )
+                    expert_map[
+                        self.local_expert_offset : self.local_expert_offset
+                        + self.num_local_experts
+                    ] = torch.arange(
+                        self.num_local_experts,
+                        dtype=torch.int32,
+                        device=self.gate_up_proj.device,
+                    )
+                    self.register_buffer("_expert_map", expert_map, persistent=False)
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -385,6 +402,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -396,9 +414,16 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
-            return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+            output = self._forward_triton(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
+            if ar_workspace is not None:
+                torch.distributed.all_reduce(output, group=ar_workspace.group)
+            return output
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -509,24 +534,37 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        *,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
+        if topk_ids_are_local:
+            local_topk_ids = (
+                topk_ids
+                if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+                else topk_ids.to(torch.int32).contiguous()
+            )
+        else:
+            offset = self.local_expert_offset
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            ).to(torch.int32).contiguous()
+        scores_f32 = (
+            topk_scores
+            if topk_scores.dtype == torch.float32 and topk_scores.is_contiguous()
+            else topk_scores.to(torch.float32).contiguous()
         )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
             w2=self.down_proj,
             topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
+                topk_weights=scores_f32,
                 topk_ids=local_topk_ids,
                 router_logits=None,
             ),
@@ -536,11 +574,12 @@ class MuseSpark1xBf16Experts(nn.Module):
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
         return fused_post_expert_norm_weighted_sum(
             expert_output,
-            topk_scores,
+            scores_f32,
             norm_weight=weight,
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

@@ -28,7 +28,7 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -79,6 +79,8 @@ def all_gather_norm_residual_supported(
     ):
         return False
     if not _supports_clusters():
+        return False
+    if torch.cuda.get_device_capability()[0] == 9 and num_tokens > 32:
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
