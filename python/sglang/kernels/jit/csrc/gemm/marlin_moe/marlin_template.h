@@ -408,7 +408,7 @@ __global__ void Marlin(
       is_zp_float ? prob_n * prob_k / group_size / 8 : prob_n * prob_k / group_size / (pack_factor * 4);
   const int b_bias_expert_stride = prob_n / 8;
 
-  static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  static_assert(!kHasInactivePrefixCount || kExpertIdsAreSorted);
   int num_tokens_past_padded;
   int inactive_prefix_blocks = 0;
   if constexpr (kHasInactivePrefixCount) {

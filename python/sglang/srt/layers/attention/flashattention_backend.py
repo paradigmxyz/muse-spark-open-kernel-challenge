@@ -20,7 +20,10 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    PagedDecodeView,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -1369,6 +1372,72 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+
+    def paged_decode_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[PagedDecodeView]:
+        mode = forward_batch.forward_mode
+        metadata = self.forward_metadata
+        if not (
+            (mode.is_decode() or (mode.is_target_verify() and self.topk <= 1))
+            and self.fa_impl_ver == 3
+            and not self.kv_index_translator.is_translating
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and not self.use_mla
+            and not self.kv_cache_is_mxfp8
+            and not self.fa_skip_kv_cache
+            and not self.is_prefill_aware_swa
+            and self.local_attn_builder is None
+            and self._kv_shard_pool is None
+            and not layer.is_cross_attention
+            and layer.tp_v_head_num == layer.tp_k_head_num
+            and layer.v_head_dim == layer.head_dim
+            and layer.attn_type == AttentionType.DECODER
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and metadata.swa_spec_metadata is None
+        ):
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        kv_shape = (layer.tp_k_head_num, layer.head_dim)
+        if not (
+            k_cache.dtype == torch.float8_e4m3fn
+            and k_cache.shape[1:] == kv_shape
+            and v_cache.dtype == torch.float8_e4m3fn
+            and v_cache.shape[1:] == kv_shape
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
+        page_table, cache_loc = metadata.page_table, forward_batch.out_cache_loc
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table, cache_loc = metadata.swa_page_table, metadata.swa_out_cache_loc
+        if not (
+            page_table is not None
+            and page_table.ndim == 2
+            and page_table.stride(1) == 1
+            and cache_loc is not None
+            and cache_loc.ndim == 1
+            and cache_loc.is_contiguous()
+            and metadata.cache_seqlens_int32 is not None
+            and metadata.cache_seqlens_int32.ndim == 1
+            and metadata.cache_seqlens_int32.is_contiguous()
+        ):
+            return None
+        return PagedDecodeView(
+            k_cache=k_cache.view(k_cache.shape[0], -1),
+            v_cache=v_cache.view(v_cache.shape[0], -1),
+            cache_loc=cache_loc,
+            page_table=page_table,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            q_len=metadata.max_seq_len_q,
+            page_size=self.page_size,
+        )
 
     def get_paged_mha_kv_cache(
         self,

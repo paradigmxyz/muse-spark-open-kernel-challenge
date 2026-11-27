@@ -4,6 +4,7 @@ from abc import ABC
 from enum import Enum
 from typing import TYPE_CHECKING, Iterable, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -33,6 +34,18 @@ class SharedReadEnds(Enum):
     def max_of(items: Iterable[SharedReadEnds]) -> SharedReadEnds:
         # Ordered by lateness: the latest end covers every child.
         return max(items, key=lambda x: x.value)
+
+
+class PagedDecodeView(msgspec.Struct, frozen=True):
+    """One layer's FP8 KV cache and the step's paged-attention metadata."""
+
+    k_cache: torch.Tensor  # [slots, num_kv_heads * head_dim], fp8 e4m3
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor  # [tokens], the slot each new token's KV goes to
+    page_table: torch.Tensor  # [batch, pages] int32, logical to physical page
+    cache_seqlens: torch.Tensor  # [batch] int32, keys per request incl. new tokens
+    q_len: int  # new tokens per request
+    page_size: int
 
 
 class AttentionBackend(ABC):
@@ -300,6 +313,18 @@ class AttentionBackend(ABC):
         freezes the kernel pointers.
         """
         pass
+
+    def paged_decode_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[PagedDecodeView]:
+        """What a fused kernel needs to replace this step's KV store and causal
+        attention for ``layer`` on an FP8 paged cache, or None where the step
+        must go through ``forward()``.
+
+        A caller that takes the view stores the new tokens' KV at
+        ``cache_loc`` itself and does not call ``forward()`` for the layer.
+        """
+        return None
 
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
