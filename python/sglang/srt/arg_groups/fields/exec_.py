@@ -889,6 +889,11 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    muse_sm90_moe: A[
+        Literal["off", "grouped", "hybrid"],
+        "Select the Hopper BF16 x NVFP4 expert path for Muse. Hybrid uses dense BF16 "
+        "GEMMs for long eager prefills and grouped experts for the remaining batches.",
+    ] = "off"
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "
