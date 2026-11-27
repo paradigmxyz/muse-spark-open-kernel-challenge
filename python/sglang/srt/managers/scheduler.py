@@ -442,6 +442,12 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+def _muse_chunk_tail():
+    try:
+        from sglang.srt.layers.muse_spark.heads.serving import take_chunk_tail
+    except ImportError:
+        return None
+    return take_chunk_tail()
 
 
 class Scheduler(
@@ -2074,9 +2080,28 @@ class Scheduler(
             if self.gracefully_exit:
                 break
 
+            popped = bool(
+                self.chunked_req is not None
+                and self.result_queue
+                and self.last_batch is not None
+                and self.last_batch.forward_mode.is_extend()
+                and not self.require_mlp_sync
+            )
+            retention = False
+            if popped:
+                tail = _muse_chunk_tail()
+                if tail is not None:
+                    tail.synchronize()
+                    begin_retention = getattr(self.tree_cache, "begin_prefill_retention", None)
+                    retention = begin_retention is not None and begin_retention()
+                    popped = False
+                else:
+                    pop_and_process()
             # Receive requests
             self.ingest_requests()
             if self._engine_paused:
+                if retention:
+                    self.tree_cache.finish_prefill_retention()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2093,7 +2118,7 @@ class Scheduler(
 
             # If we do not need to overlap the current batch with the last batch,
             # we can process the last batch immediately.
-            if disable_overlap_for_batch:
+            if disable_overlap_for_batch and not popped:
                 pop_and_process()
                 # Opportunistic flush at the disable_overlap sync boundary:
                 # forward_stream is idle (prev forward drained, next not launched),
@@ -2106,17 +2131,32 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
-                batch_result = self.run_batch(batch)
+                _muse_chunk_tail()
+                note_launch = getattr(self.tree_cache, "note_forward_launch", None)
+                producer_fence = note_launch() if note_launch is not None else None
+                if retention and (not batch.forward_mode.is_extend() or batch.extend_num_tokens < 8192):
+                    self.tree_cache.finish_prefill_retention()
+                    retention = False
+                try:
+                    batch_result = self.run_batch(batch)
+                except BaseException:
+                    if retention:
+                        self.tree_cache.finish_prefill_retention()
+                    raise
+                if retention:
+                    self.tree_cache.finish_prefill_retention(producer_fence)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
+                if retention:
+                    self.tree_cache.finish_prefill_retention()
                 batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
             if self.last_batch:
-                if not disable_overlap_for_batch:
+                if not disable_overlap_for_batch and not popped:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -4131,6 +4171,10 @@ class Scheduler(
             running_batch,
             processed_tokens=self.processed_tokens_counter,
         )
+        if prefill_delayer_single_pass is not None and self.chunked_req is None:
+            prefill_delayer_single_pass.classify_cached_queue(
+                self.waiting_queue, self.chunked_prefill_size
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds

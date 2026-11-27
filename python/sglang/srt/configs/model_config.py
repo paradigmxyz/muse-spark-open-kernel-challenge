@@ -564,6 +564,7 @@ def get_num_indexer_layers(config) -> int:
 
 
 class ModelConfig:
+    dflash_draft_kv_on_swa: bool = False
     def __init__(
         self,
         model_path: str,
@@ -588,6 +589,7 @@ class ModelConfig:
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
+        dflash_draft_kv_on_swa: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -596,6 +598,8 @@ class ModelConfig:
         self.is_draft_model = is_draft_model
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
         self.speculative_algorithm = speculative_algorithm
+        self.dflash_draft_kv_on_swa = (dflash_draft_kv_on_swa and is_draft_model
+                                       and speculative_algorithm == "DFLASH")
         self.model_impl = model_impl
         self.sampling_defaults = sampling_defaults
         self.quantize_and_serve = quantize_and_serve
@@ -979,6 +983,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            dflash_draft_kv_on_swa=(is_draft_model and cfg.speculative_dflash_draft_kv_on_swa),
             **kwargs,
         )
 
@@ -1240,6 +1245,11 @@ class ModelConfig:
                         self.hf_text_config,
                     )
                 )
+        elif self.dflash_draft_kv_on_swa:
+            self.is_hybrid_swa = True
+            self.is_deepseek_v4_arch = False
+            self.swa_attention_layer_ids = list(range(self.num_hidden_layers))
+            self.full_attention_layer_ids = []
 
         self.has_attention_sinks = self._detect_attention_sinks()
 

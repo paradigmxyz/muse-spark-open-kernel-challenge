@@ -202,25 +202,27 @@ def graph_pool_user_scope(user: str) -> Iterator[None]:
 
 @contextmanager
 def graph_pool_replay_scope() -> Iterator[None]:
-    if not graph_pool_borrow_enabled():
-        yield
-        return
-    with graph_pool_user_scope("CUDA graph"):
-        if _get_graph_pool_borrow_state().check_pending:
-            _raise_on_live_borrows("graph replay")
-        yield
+    from sglang.srt.layers.muse_spark.heads.expert_workspace import scope
+    with scope(capture=False):
+        if not graph_pool_borrow_enabled():
+            yield
+            return
+        with graph_pool_user_scope("CUDA graph"):
+            if _get_graph_pool_borrow_state().check_pending:
+                _raise_on_live_borrows("graph replay")
+            yield
 
 
 @contextmanager
 def graph_pool_capture_scope() -> Iterator[None]:
-    if not graph_pool_borrow_enabled():
-        yield
-        return
-    with graph_pool_user_scope("CUDA graph"):
-        # Capture re-carves the pool's free space: the borrow extents go stale,
-        # so retire the borrow pool before capturing.
-        _teardown_borrow_pool()
-        yield
+    from sglang.srt.layers.muse_spark.heads.expert_workspace import scope
+    with scope(capture=True):
+        if not graph_pool_borrow_enabled():
+            yield
+            return
+        with graph_pool_user_scope("CUDA graph"):
+            _teardown_borrow_pool()
+            yield
 
 
 def find_free_graph_pool_runs(pool_id: Any) -> list[tuple[int, int]]:

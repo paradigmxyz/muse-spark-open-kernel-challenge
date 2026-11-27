@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdio>
 
 #include "hicache.cuh"
 #include "relayout.cuh"
@@ -71,6 +73,12 @@ inline void copy_page_first_pages_fallback(
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+  thread_local std::vector<char*> run_dst;
+  thread_local std::vector<const char*> run_src;
+  thread_local std::vector<size_t> run_bytes;
+  run_dst.clear();
+  run_src.clear();
+  run_bytes.clear();
   for (const auto tensor_id : irange(src_ptrs.size())) {
     RuntimeCheck(
         src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
@@ -81,13 +89,59 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
+      int64_t end = page_offset + 1;
+      while (end < num_pages && dst_indices_ptr[end * page_size] ==
+                 dst_indices_ptr[page_offset * page_size] + (end - page_offset) * page_size) {
+        ++end;
+      }
+      run_src.push_back(static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
+                        static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size));
+      run_dst.push_back(static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+                        static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size));
+      run_bytes.push_back(src_page_bytes * (end - page_offset));
+      page_offset = end;
     }
+  }
+  if (run_dst.empty()) return;
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+  int driver_version = 0;
+  auto copy_fn = get_cuda_memcpy_batch_async();
+  if (run_dst.size() > 1 && copy_fn != nullptr && cudaDriverGetVersion(&driver_version) == cudaSuccess &&
+      driver_version >= 12080) {
+    thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
+    thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
+    batch_dsts.assign(run_dst.begin(), run_dst.end());
+    batch_srcs.clear();
+    for (const char* p : run_src) batch_srcs.push_back(const_cast<char*>(p));
+    int device_id = 0;
+    RuntimeDeviceCheck(cudaGetDevice(&device_id));
+    std::vector<size_t> attrs_idxs(1, 0);
+    cudaMemcpyAttributes attrs{};
+    attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attrs.srcLocHint.type = cudaMemLocationTypeDevice;
+    attrs.srcLocHint.id = device_id;
+    attrs.dstLocHint.type = cudaMemLocationTypeHost;
+    attrs.dstLocHint.id = 0;
+    attrs.flags = 0;
+    const cudaError_t err = call_cuda_memcpy_batch_async(
+        copy_fn, batch_dsts.data(), batch_srcs.data(), run_bytes.data(), run_dst.size(), &attrs,
+        attrs_idxs.data(), 1, stream);
+    if (err == cudaSuccess) {
+      static std::atomic<bool> logged{false};
+      if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true)) {
+        size_t total = 0;
+        for (size_t b : run_bytes) total += b;
+        fprintf(stderr, "MUSE_HICACHE_BATCH runs=%zu pages=%lld bytes=%zu (one batched D2H copy)\n", run_dst.size(),
+                (long long)num_pages, total);
+      }
+      return;
+    }
+    (void)cudaGetLastError();
+  }
+#endif
+  for (size_t i = 0; i < run_dst.size(); ++i) {
+    RuntimeDeviceCheck(cudaMemcpyAsync(run_dst[i], run_src[i], run_bytes[i], cudaMemcpyDeviceToHost, stream));
   }
 }
 

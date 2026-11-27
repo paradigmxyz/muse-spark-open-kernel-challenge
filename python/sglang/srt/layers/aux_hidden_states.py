@@ -90,6 +90,13 @@ class AuxHiddenStatePacker:
         return self._buffer
 
 
+class RowShardedTaps:
+    enabled = False
+    rows: Optional[int] = None
+    @classmethod
+    def take(cls) -> Optional[int]:
+        rows, cls.rows = cls.rows, None
+        return rows
 # Both collectors accept borrowed values through capture; storage belongs to aux.
 AuxHiddenStateAccumulator = Union[AuxHiddenStateList, AuxHiddenStatePacker]
 

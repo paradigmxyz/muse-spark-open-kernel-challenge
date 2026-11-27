@@ -372,6 +372,28 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
         )
 
 
+def apply_muse_spark_prefill_cuda_graph_default(server_args: Any):
+    cfg = resolving_view(server_args)
+    if (
+        cfg.cuda_graph_backend_prefill is not None
+        or cfg.disable_prefill_cuda_graph
+        or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+    ):
+        return
+    arch = model_config_of(server_args).hf_config.architectures[0]
+    if arch == "MuseSparkForConditionalGeneration":
+        declare_resolution(
+            server_args,
+            "_apply_muse_spark_prefill_cuda_graph_default",
+            cuda_graph_backend_prefill=Backend.DISABLED,
+            hicache_write_policy="write_through",
+        )
+def apply_muse_spark_nccl_nvls_default(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.enable_nccl_nvls or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        return
+    if model_config_of(server_args).hf_config.architectures[0] == "MuseSparkForConditionalGeneration":
+        declare_resolution(server_args, "_apply_muse_spark_nccl_nvls_default", enable_nccl_nvls=True)
 def apply_muse_glimmer_prefill_cuda_graph_max_bs_default(server_args: Any):
 
     cfg = resolving_view(server_args)

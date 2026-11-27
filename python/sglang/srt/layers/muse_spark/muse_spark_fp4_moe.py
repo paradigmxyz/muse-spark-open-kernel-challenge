@@ -645,6 +645,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if hasattr(self, '_heads_state'):
+            from .heads.serving import fallback_experts
+            return fallback_experts(self, hidden_states, topk_scores, topk_ids, pre_expert_norm, ar_workspace)
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

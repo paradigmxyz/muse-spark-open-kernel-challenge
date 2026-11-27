@@ -141,6 +141,11 @@ class Spec(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    speculative_dflash_draft_kv_on_swa: A[
+        bool,
+        Arg(help="Resolved: all-SWA DFLASH draft KV follows the target SWA slots.",
+            no_cli=True, resolvable=True),
+    ] = False
     speculative_dsa_topk_backend: A[
         str,
         Arg(

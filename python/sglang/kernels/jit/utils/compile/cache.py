@@ -491,6 +491,7 @@ def _to_entries(
     inputs ``build_key`` covers.
     """
     seen: Dict[Tuple[str, str], _DepEntry] = {}
+    build_dir = build_dir.resolve()
     for candidate in dependencies:
         path = (
             candidate.resolve()

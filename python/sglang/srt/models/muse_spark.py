@@ -97,6 +97,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.models import muse_spark_last_rows
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -547,7 +548,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -608,11 +609,13 @@ class MuseSpark1xMoE(nn.Module):
                 top_k=self.top_k,
             )
         self.experts.post_expert_norm = post_expert_norm
+        self.experts._heads_layer_idx = layer_idx
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
+        self.add_module("_fused_routing_op", None)
 
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
@@ -1014,6 +1017,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
+        heads = getattr(self, "_heads", None)
+        if heads is not None:
+            out = heads.forward(positions, stream, attn_input, forward_batch)
+            if out is not None:
+                return out
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
         if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
@@ -1104,6 +1112,8 @@ class MuseSpark1xModel(nn.Module):
             self.layers.append(layer)
         for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
+        from sglang.srt.layers.muse_spark.heads import serving as fused_heads
+        fused_heads.register_layers(self.layers)
         self._sp_moe_dispatcher = None
         self._finalize_ar_workspace = None
         if is_cuda() and envs.SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR.get():
@@ -1208,22 +1218,61 @@ class MuseSpark1xModel(nn.Module):
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
-        if input_embeds is None and self.embed_norm is not None:
-            hidden_states = self.embed_norm(hidden_states)
         sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
         get_forward().set("sp_active", sp_active)
-        if sp_active:
-            hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
-        stream = hidden_states.to(self.residual_dtype)
-        attn_input = self.layers[0].self_attn_input_norm(stream)
+        from sglang.srt.layers.muse_spark.heads.serving import entry_norm
+        entry = None
+        if not sp_active and self.residual_dtype == torch.float32:
+            entry = entry_norm(self.embed_norm if input_embeds is None else None, self.layers[0].input_layernorm,
+                               hidden_states, self.operator_dtype)
+        if entry is not None:
+            stream, attn_input = entry
+        else:
+            if input_embeds is None and self.embed_norm is not None:
+                hidden_states = self.embed_norm(hidden_states)
+            if sp_active:
+                hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
+            stream = hidden_states.to(self.residual_dtype)
+            attn_input = self.layers[0].self_attn_input_norm(stream)
         aux_hidden_states = []
+        capture_mode = forward_batch.capture_hidden_mode
+        capture_taps = capture_mode is None or capture_mode.need_capture()
+        from sglang.srt.layers.aux_hidden_states import RowShardedTaps
+        from sglang.srt.layers.muse_spark.heads.serving import full_rows, later_turn_graphs, tap_rows
+        num_tokens = attn_input.shape[0]
+        RowShardedTaps.rows = None
+        out_rows = muse_spark_last_rows.last_layer_out_rows(self, forward_batch, num_tokens)
+        hidden_states = None
+        graphs = None if sp_active else later_turn_graphs(self.layers, self.layers_to_capture)
+        done, taps = -1, {}
         for layer_idx, layer in enumerate(self.layers):
+            if graphs is not None and layer_idx == graphs.lo:
+                out = graphs.run(positions, stream, attn_input, forward_batch, self.operator_dtype)
+                if out is not None:
+                    (stream, attn_input, taps), done = out, graphs.hi
+            if layer_idx <= done:
+                if capture_taps and layer_idx in taps:
+                    aux_hidden_states.append(tap_rows(taps[layer_idx], num_tokens))
+                continue
+            stream_rows = None
+            if stream.shape[0] != num_tokens and getattr(layer, "_heads", None) is None:
+                if out_rows is not None and layer is self.layers[-1] and muse_spark_last_rows.SP_STREAM_ROWS:
+                    stream_rows = muse_spark_last_rows.own_rows_sum(stream, out_rows[0])
+                else:
+                    stream = full_rows(stream, num_tokens)
+                attn_input = full_rows(attn_input, num_tokens)
+            if out_rows is not None and layer is self.layers[-1]:
+                hidden_states = muse_spark_last_rows.forward_last_layer(
+                    self, layer, positions, stream, attn_input, forward_batch, out_rows, stream_rows
+                )
+                break
             stream, attn_input = layer(positions, stream, attn_input, forward_batch)
-            if layer_idx in self.layers_to_capture:
+            if capture_taps and layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
-                aux_hidden_states.append(stream.to(self.operator_dtype))
-        norm_input = stream.to(self.operator_dtype)
-        hidden_states = self.norm(norm_input).to(self.operator_dtype)
+                aux_hidden_states.append(tap_rows(stream.to(self.operator_dtype), num_tokens))
+        if hidden_states is None:
+            norm_input = full_rows(stream.to(self.operator_dtype), num_tokens)
+            hidden_states = self.norm(norm_input).to(self.operator_dtype)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1298,7 +1347,8 @@ class MuseSparkTextForCausalLM(nn.Module):
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
         aux_hidden_states = None
-        if self.capture_aux_hidden_states:
+        capture_mode = forward_batch.capture_hidden_mode
+        if self.capture_aux_hidden_states and (capture_mode is None or capture_mode.need_capture()):
             hidden_states, aux_hidden_states = hidden_states
         if aux_hidden_states is not None and layernorm_sp.runs_sp(
             forward_batch.forward_mode
@@ -1635,6 +1685,8 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        from sglang.srt.layers.muse_spark.heads import serving as fused_heads
+        fused_heads.build_bf16_layers(self.model.language_model.layers)
 
 
 __all__ = [

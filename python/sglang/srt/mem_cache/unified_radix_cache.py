@@ -161,6 +161,7 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+HICACHE_ASYNC_WRITE_BACK = True
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -828,7 +829,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         ):
-            self.writing_check(write_back=True)
+            self.writing_check(write_back=True, blocking=not HICACHE_ASYNC_WRITE_BACK)
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
@@ -1036,7 +1037,7 @@ class UnifiedRadixCache(BasePrefixCache):
                             backup_kv, write_back=True
                         )
                         if written > 0:
-                            self.writing_check(write_back=True)
+                            self.writing_check(write_back=True, blocking=not HICACHE_ASYNC_WRITE_BACK)
                             self._demote(node_id, tracker)
                         elif self._drop_subtree_no_host(node_id, tracker):
                             logger.warning(
@@ -1713,6 +1714,15 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             written = len(host_indices)
         return written
+    def note_forward_launch(self) -> Optional[torch.cuda.Event]:
+        cc = self.cache_controller
+        if cc is None or cc.write_fence_stream is None:
+            return
+        ev = getattr(cc, "early_write_fence", None)
+        if ev is None:
+            ev = cc.early_write_fence = torch.cuda.Event()
+        ev.record(cc.write_fence_stream)
+        return ev
 
     @staticmethod
     def _backup_publish_node_ids(
@@ -3470,11 +3480,27 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def writing_check(
-        self, write_back: bool = False, finish_count: Optional[int] = None
+        self,
+        write_back: bool = False,
+        finish_count: Optional[int] = None,
+        blocking: bool = True,
     ) -> None:
         """Poll write-through completions."""
         cc = self.cache_controller
         if cc is None:
+            return
+        if write_back and not blocking and cc.write_fence_stream is not None:
+            cc.start_writing()
+            for ack in cc.ack_write_queue:
+                if ack.timing_enabled:
+                    ack.finish_event.synchronize()
+                else:
+                    cc.write_fence_stream.wait_event(ack.finish_event)
+                for ack_id in ack.node_ids:
+                    if ack_id in self.ongoing_write_through:
+                        self._finish_write_through_ack(ack_id)
+                self._log_write_ack_metrics(ack)
+            cc.ack_write_queue.clear()
             return
 
         if write_back:
@@ -3706,9 +3732,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
 
+    def begin_prefill_retention(self) -> bool:
+        cc = self.cache_controller
+        if cc is None or cc.page_size != 1 or cc.write_policy != "write_through" or cc.write_fence_stream is None:
+            return False
+        self._prefill_retention_deferred = True
+        return True
+    def finish_prefill_retention(self, producer_fence=None) -> None:
+        self._prefill_retention_deferred = False
+        cc = self.cache_controller
+        if not cc.write_queue:
+            return
+        count = len(cc.write_queue)
+        cc.start_writing(producer_fence=producer_fence)
+        if producer_fence is not None:
+            state = getattr(self, "_prefill_retention_batches", 0) + 1
+            self._prefill_retention_batches = state
+            if state == 1 or state % 128 == 0:
+                logger.info("MUSE_HICACHE_RETENTION_PIPELINE batches=%d ops=%d", state, count)
     def flush_pending_backups(self) -> None:
-        """Submit pending D2H backups as a merged operation."""
-        if self.linker is not None or self.cache_controller is None:
+        if (self.linker is not None or self.cache_controller is None
+                or getattr(self, "_prefill_retention_deferred", False)):
             return
         self.cache_controller.start_writing()
 
