@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import okc_prompt_lookup
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -614,6 +615,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Built in alloc_memory_pool, once the request table exists.
+        self._okc_lookup = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -680,6 +683,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                     None if self.use_compact_draft_cache else req_to_token_pool
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        # Every TP rank builds it: its self-test ends in one collective.
+        target_pool = req_to_token_pool
+        if target_pool is None:
+            target_pool = self.model_runner.req_to_token_pool
+        try:
+            num_slots = int(target_pool.req_to_token.shape[0])
+        except Exception:
+            num_slots = 0  # no request table: serve without the lookup
+        if num_slots > 0 and self._okc_lookup is None:
+            self._okc_lookup = okc_prompt_lookup.create(
+                num_slots=num_slots,
+                block_size=self.block_size,
+                device=self.device,
             )
 
     def init_attention_backends(self):
@@ -2419,6 +2436,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
             )
+            if self._okc_lookup is not None:
+                self._okc_lookup.load(
+                    reqs=batch.reqs,
+                    slots=batch.req_pool_indices,
+                    next_tokens=next_token_ids,
+                )
             return batch_output
 
         # Decode / target-verify stage.
@@ -2810,6 +2833,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._okc_lookup is not None:
+            self._okc_lookup.propose(
+                draft_tokens=draft_tokens,
+                slots=batch.req_pool_indices,
+                sampling_info=batch.sampling_info,
+                has_grammar=batch.has_grammar,
+                selector_sampled=self._selector_sample is not None,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2993,6 +3024,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+
+        if self._okc_lookup is not None:
+            self._okc_lookup.commit(
+                slots=batch.req_pool_indices,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
 
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=bonus,

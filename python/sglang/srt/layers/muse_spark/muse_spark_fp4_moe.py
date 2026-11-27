@@ -85,6 +85,9 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    # Our repacked experts, set by muse_spark_okc.experts_prepare; None runs stock code.
+    _okc_experts = None
+
     def __init__(
         self,
         *,
@@ -645,6 +648,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self._okc_experts is not None:
+            from sglang.srt.models import muse_spark_okc
+
+            return muse_spark_okc.experts_forward(
+                self, hidden_states, topk_scores, topk_ids, pre_expert_norm
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
