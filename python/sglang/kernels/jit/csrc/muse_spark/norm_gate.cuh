@@ -48,6 +48,8 @@ struct NormGateParams {
   uint32_t num_heads;
   uint32_t heads_per_group;
   float eps;
+  const int64_t* dst;
+  uint32_t rows, rank, tp, real;
 };
 
 /// \brief One kVecBytes vector per thread; a head_dim row spans kThreadsPerRow lanes.
@@ -74,7 +76,8 @@ template <
     bool kHasGate,
     bool kSingleGroup,
     bool kExact,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kPush = false>
 // Worth ~5%; unconstrained, ptxas buys registers this kernel does not need.
 __global__ __launch_bounds__(
     kWarpsPerBlock* device::kWarpThreads,
@@ -115,7 +118,9 @@ __global__ __launch_bounds__(
 
   Storage wv, gv, yv;
 
-  for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
+  for (uint32_t i = blockIdx.y; kExact ? i == blockIdx.y : i < params.num_tokens; i += gridDim.y) {
+    const uint32_t t = kPush ? (i % params.tp + params.rank + 1) % params.tp * params.rows + i / params.tp : i;
+    const uint32_t token = kPush ? min(t, params.real - 1) : t;
     Storage xv;
     xv.load(x_row + token * row_pitch, lane);
 
@@ -159,11 +164,13 @@ __global__ __launch_bounds__(
         acc.x *= sigmoid_gate(g.x);
         acc.y *= sigmoid_gate(g.y);
       }
-      yv[p] = cast<Packed>(acc);
+      yv[p] = cast<Packed>(kPush && t >= params.real ? fp32x2_t{0.0f, 0.0f} : acc);
     }
 
     if (kExact || head < num_heads) {
-      yv.store(y_row + token * row_pitch, lane);
+      yv.store(kPush ? (T*)params.dst[t / params.rows] + safe_head * kHeadDim +
+                           int64_t(t % params.rows * params.tp + params.rank) * row_pitch : y_row + token * row_pitch,
+               lane);
     }
   }
 }
@@ -222,13 +229,15 @@ struct NormGateKernel {
           kSingleGroup,
           kExact,
           kUsePDL>;
+      constexpr auto push_kernel = norm_gate_kernel<T, kHeadDim, kCfg.vec_bytes, kCfg.warps_per_block, kHasNorm,
+                                                    kHasWeight, kHasGate, kSingleGroup, kExact, kUsePDL, true>;
 
       constexpr uint32_t kRowsPerBlock = Trait::kRowsPerWarp * kCfg.warps_per_block;
       const uint32_t grid_x = host::div_ceil(params.num_heads, kRowsPerBlock);
       // gridDim.y is capped by the hardware limit; the kernel strides over tokens.
       const uint32_t grid_y = std::min<uint32_t>(params.num_tokens, 65535u);
       host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
-          .enable_pdl(kUsePDL)(kernel, params);
+          .enable_pdl(kUsePDL)(params.dst ? push_kernel : kernel, params);
     }
   }
 
@@ -304,7 +313,9 @@ struct NormGateKernel {
       int64_t num_heads,
       double eps,
       bool has_norm,
-      int64_t config_override) {
+      int64_t config_override,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> dst,
+      int64_t rank) {
     using namespace host;
 
     auto N = SymbolicSize{"num_rows"};
@@ -334,6 +345,11 @@ struct NormGateKernel {
         .heads_per_group = static_cast<uint32_t>(num_heads),
         .eps = static_cast<float>(eps),
     };
+    if (dst.has_value()) {
+      params.dst = static_cast<const int64_t*>(dst.value().data_ptr());
+      params.tp = dst.value().numel(), params.rank = rank, params.real = num_tokens;
+      params.rows = (num_tokens + params.tp - 1) / params.tp, params.num_tokens = params.rows * params.tp;
+    }
 
     constexpr int64_t kWideBytes = 32;
     const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % kWideBytes == 0; };

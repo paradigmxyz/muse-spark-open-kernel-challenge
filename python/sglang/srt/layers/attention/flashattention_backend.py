@@ -65,6 +65,14 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+from sglang.kernels.ops.attention import muse_spark_attention
+from sglang.kernels.ops.attention.muse_spark_attention import TILE_M, plan_num_splits
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+
+@cache_once
+def _gather_module():
+    return load_jit("fa3_gather_kv", cuda_files=["attention/fa3_gather_kv.cuh"], cuda_wrappers=[("run", "sglang::fa3_gather_kv_rows")])
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -112,6 +120,10 @@ class FlashAttentionMetadata:
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
     rel_bias_prep_cache: Optional[dict] = None
+    contiguous_kv: Optional[dict] = None
+    extend_split_plan: Optional[tuple | bool] = None
+    swa_split_plan: Optional[tuple] = None
+    stream_k_runs: Optional[list] = None
 
     # Encoder metadata
     # Cumulative sequence lengths for encoder key
@@ -351,6 +363,17 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        prefill = (self.use_sliding_window_kv_pool and getattr(getattr(model_runner, "model", None), "stable_prefill_swa_write_locations", False)
+                   and get_exec().graph.cuda_graph_config.prefill)
+        rows = prefill and max(prefill.bs or [prefill.max_bs or 0])
+        self._prefill_swa_write_loc = torch.zeros(rows, dtype=torch.int64, device=model_runner.device) if rows else None
+        self._split_kv_sm_margin = -torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count if (
+            self.fa_impl_ver == 3 and self.num_splits == 0 and device_capability[0] == 9 and self.kv_cache_dtype == torch.float8_e4m3fn
+            and (self.num_attention_heads, self.num_kv_heads, self.head_dim) == (16, 2, 64)) else 0
+        self._stream_k = (self._split_kv_sm_margin and self.page_size == 1 and not self.has_softcap
+                          and muse_spark_attention.module() is not None)
+        self._segment_swa_metadata = None
+        self.segment_swa_capturing = False
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -1274,6 +1297,11 @@ class FlashAttentionBackend(AttentionBackend):
             if self.use_sliding_window_kv_pool
             else None
         )
+        stable = self._prefill_swa_write_loc
+        if (swa_out_cache_loc is not None and stable is not None and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+                and swa_out_cache_loc.shape[0] <= stable.shape[0]):
+            swa_out_cache_loc = stable[: swa_out_cache_loc.shape[0]].copy_(swa_out_cache_loc)
+            stable[swa_out_cache_loc.shape[0] :].zero_()
         if _unified_read:
             # The plan's table covers this forward's reads, a verify's and a
             # draft decode's window included; the kernels bound each row by
@@ -1438,9 +1466,14 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def prefill_graph_write_locs_stable(self):
+        loc, stable = getattr(self.forward_metadata, "swa_out_cache_loc", None), self._prefill_swa_write_loc
+        return not self.use_sliding_window_kv_pool or (loc is not None and stable is not None and loc.data_ptr() == stable.data_ptr())
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        fp8_store = allow_fp8 and self.kv_cache_dtype == torch.float8_e4m3fn and not self.kv_cache_is_mxfp8 and layer.k_scale is None and layer.v_scale is None
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_store)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1473,6 +1506,97 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def supports_segment_swa(self):
+        return bool(self._split_kv_sm_margin and self.has_swa and self.use_sliding_window_kv_pool
+                    and not (self.use_mla or self.fa_skip_kv_cache or self.kv_index_translator.is_translating)
+                    and self._kv_shard_pool is None and self.local_attn_builder is None)
+
+    def attends_in_prefill_segment(self, layer):
+        return (self.segment_swa_capturing and layer.sliding_window_size is not None and layer.sliding_window_size > -1
+                and not layer.is_cross_attention and layer.attn_type == AttentionType.DECODER)
+
+    def _swa_one_split_band(self, layer, max_q):
+        return 832 <= max_q < 1280 and layer.sliding_window_size == 2047 and self._split_kv_sm_margin == -132
+
+    def _segment_swa_one_split(self, layers, max_q):
+        return all(self._swa_one_split_band(layer, max_q) or 2 * -(-max_q * 8 // TILE_M) >= -0.8 * self._split_kv_sm_margin for layer in layers)
+
+    def segment_swa_replayable(self, forward_batch, layers):
+        lens, md = forward_batch.extend_seq_lens_cpu, self._segment_swa_metadata
+        return bool(md is not None and lens and forward_batch.batch_size <= md.cache_seqlens_int32.shape[0] and forward_batch.encoder_lens is None
+                    and self._segment_swa_one_split(layers, max(lens)))
+
+    def segment_swa_min_query_tokens(self, layers, max_num_tokens):
+        return next((q for q in range(1, max_num_tokens + 1) if self._segment_swa_one_split(layers, q)), None)
+
+    def fill_segment_swa_metadata(self, forward_batch, max_num_tokens=0, pad_tail=0):
+        src, bs, rows = self.forward_metadata, forward_batch.batch_size, forward_batch.out_cache_loc.shape[0]
+        if self._segment_swa_metadata is None:
+            slots = self.req_to_token.shape[0]
+            zeros = lambda *shape, dtype=torch.int32: torch.zeros(shape, dtype=dtype, device=self.device)
+            self._segment_swa_metadata = FlashAttentionMetadata(cache_seqlens_int32=zeros(slots), cu_seqlens_q=zeros(slots + 1),
+                                                                cu_seqlens_k=zeros(slots + 1), swa_page_table=zeros(slots, self.max_num_pages))
+            self._segment_swa_out_loc, self._segment_swa_pad_rows = zeros(max_num_tokens, dtype=torch.int64), zeros(max_num_tokens, dtype=torch.bool)
+        m = self._segment_swa_metadata
+        m.cache_seqlens_int32[:bs].copy_(src.cache_seqlens_int32)
+        m.cache_seqlens_int32[bs:].zero_()
+        for dst, cu in ((m.cu_seqlens_q, src.cu_seqlens_q), (m.cu_seqlens_k, src.cu_seqlens_k)):
+            dst[: bs + 1].copy_(cu)
+            dst[bs + 1 :].copy_(cu[bs])
+        m.swa_page_table[:bs, : src.swa_page_table.shape[1]].copy_(src.swa_page_table)
+        n = src.swa_out_cache_loc.shape[0]
+        self._segment_swa_out_loc[:n].copy_(src.swa_out_cache_loc)
+        self._segment_swa_out_loc[n:].zero_()
+        real = rows if max_num_tokens else sum(forward_batch.extend_seq_lens_cpu)
+        self._segment_swa_pad_rows[:real].fill_(False)
+        self._segment_swa_pad_rows[real:].fill_(True)
+        if max_num_tokens:
+            m.swa_out_cache_loc, m.max_seq_len_q, m.max_seq_len_k = self._segment_swa_out_loc[:rows], rows, self.max_context_len
+            self._segment_swa_pad_tail, self.segment_swa_capturing = pad_tail, True
+
+    def _extend_split_plan(self, forward_batch, metadata, layer, max_seqlen_q, window_size, use_cascade_attn):
+        if metadata is self._segment_swa_metadata:
+            return 1, 0
+        swa = tuple(window_size) != (-1, -1)
+        if not self._split_kv_sm_margin or use_cascade_attn or swa and window_size[1]:
+            return self.num_splits, 0
+        sms, q_lens, k_lens = -self._split_kv_sm_margin, forward_batch.extend_seq_lens_cpu, forward_batch.seq_lens_cpu
+        plannable = (not forward_batch.forward_mode.is_target_verify() and metadata is not self.full_cg_prefill_metadata and q_lens is not None
+                     and not torch.cuda.is_current_stream_capturing())
+        if swa:
+            if metadata.swa_split_plan is None:
+                metadata.swa_split_plan = (1, 0) if plannable and (sms // 2 < 2 * sum(-(-q * 8 // TILE_M) for q in q_lens if q > 0) <= sms
+                                                                   or self._swa_one_split_band(layer, metadata.max_seq_len_q)) else (self.num_splits, 0)
+            return metadata.swa_split_plan
+        sm_margin = -sms if max_seqlen_q >= 384 else 0
+        if metadata.extend_split_plan is None:
+            metadata.extend_split_plan = plannable and k_lens is not None and plan_num_splits(q_lens, k_lens.tolist(), sms, sm_margin) or False
+        return metadata.extend_split_plan or (self.num_splits, sm_margin)
+
+    def _contiguous_kv(self, forward_batch, metadata, page_table, window_left):
+        cache = metadata.contiguous_kv = metadata.contiguous_kv or {}
+        if window_left not in cache:
+            q_lens, k_lens, n, cu_k, swa = forward_batch.extend_seq_lens_cpu, forward_batch.seq_lens_cpu, forward_batch.seq_lens_sum, metadata.cu_seqlens_k, window_left >= 0
+            cache[window_left] = None
+            if (self._split_kv_sm_margin and self.page_size == 1 and metadata.max_seq_len_q >= (8192 if swa else 384) and q_lens is not None
+                    and k_lens is not None and n is not None and not torch.cuda.is_current_stream_capturing()
+                    and metadata is not self.full_cg_prefill_metadata and metadata.swa_spec_metadata is None):
+                if swa:
+                    k_lens = torch.tensor(k_lens.tolist(), dtype=torch.int32)
+                    st = (k_lens - torch.tensor(q_lens) - window_left).clamp(min=0).int() // 160 * 160
+                    cu_k = torch.cat([torch.zeros(1, dtype=torch.int32), (k_lens - st).cumsum(0, dtype=torch.int32)])
+                    n = int(cu_k[-1])
+                if n <= 1 << 18 and (swa or n <= self.max_context_len):
+                    dev = page_table.device
+                    cu_k, st = cu_k.to(dev), st.to(dev) if swa else None
+                    rows = torch.arange(n, device=dev, dtype=torch.int32)
+                    reqs = torch.searchsorted(cu_k[1:], rows, right=True, out_int32=True)
+                    locs = rows - cu_k[reqs]
+                    if swa:
+                        locs += st[reqs]
+                    cache[window_left] = page_table[reqs, locs], cu_k
+        return cache[window_left]
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1500,6 +1624,7 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+        segment = self.attends_in_prefill_segment(layer)
 
         if k is not None:
             assert v is not None
@@ -1540,7 +1665,7 @@ class FlashAttentionBackend(AttentionBackend):
                         KVWriteLoc.for_layer(
                             forward_batch,
                             layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
+                            swa_loc=(self._segment_swa_metadata if segment else self.forward_metadata).swa_out_cache_loc,
                         ),
                         k,
                         v,
@@ -1549,7 +1674,7 @@ class FlashAttentionBackend(AttentionBackend):
                     )
 
         # Use precomputed metadata across all layers
-        metadata = self.forward_metadata
+        metadata = self._segment_swa_metadata if segment else self.forward_metadata
 
         # Calculate window size (can be moved to metadata if layer properties don't change)
         # we don't do layer.sliding_window_size - 1 since in model.get_attention_sliding_window_size() we already - 1
@@ -1574,7 +1699,7 @@ class FlashAttentionBackend(AttentionBackend):
             q_rope,
             k_rope,
             layer,
-            logical_batch_size=forward_batch.batch_size,
+            logical_batch_size=metadata.cache_seqlens_int32.shape[0] if segment else forward_batch.batch_size,
             kv_head_num=layer.tp_k_head_num,
             is_prefill=True,
         )
@@ -1785,6 +1910,22 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif ((plain := causal and not (use_local_attn or use_cascade_attn or return_lse or kwargs) and q.shape[0] == forward_batch.extend_num_tokens)
+                  and not is_swa_layer and self._stream_k and (runs := muse_spark_attention.runs(self, forward_batch, metadata))):
+                result = muse_spark_attention.extend(
+                    q, key_cache, value_cache, page_table, cache_seqlens, layer.scaling, runs, _fa_out, -self._split_kv_sm_margin)
+            elif plain and (kv := self._contiguous_kv(forward_batch, metadata, page_table, window_size[0])):
+                k, v = key_cache.view(-1, 2, 64), value_cache.view(-1, 2, 64)
+                k_rows, v_rows = k.new_empty((kv[0].shape[0], 2, 64)), v.new_empty((kv[0].shape[0], 2, 64))
+                _gather_module().run(k, v, kv[0], k_rows, v_rows, k.stride(0) // 16)
+                plan = (self._extend_split_plan(forward_batch, metadata, layer, max_seqlen_q, window_size, False)
+                        if max_seqlen_q < 8192 else (self.num_splits, 0 if is_swa_layer else self._split_kv_sm_margin))
+                result = flash_attn_varlen_func(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), k=k_rows, v=v_rows,
+                    cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=kv[1], max_seqlen_q=max_seqlen_q, max_seqlen_k=page_table.shape[1],
+                    softmax_scale=layer.scaling, causal=True, window_size=window_size, softcap=layer.logit_cap,
+                    num_splits=plan[0], sm_margin=plan[1], out=_fa_out,
+                )
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -1800,12 +1941,17 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=(plan := self._extend_split_plan(forward_batch, metadata, layer, max_seqlen_q, window_size, use_cascade_attn))[0],
+                    sm_margin=plan[1],
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
 
+            if segment:
+                rows = result.shape[0]
+                tail = min(self._segment_swa_pad_tail, rows)
+                result[rows - tail :].masked_fill_(self._segment_swa_pad_rows[rows - tail : rows].view(-1, 1, 1), 0)
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
                     raise RuntimeError("This extend path does not return an LSE.")

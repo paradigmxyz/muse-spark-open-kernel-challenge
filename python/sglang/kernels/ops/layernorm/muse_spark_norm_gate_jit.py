@@ -93,5 +93,7 @@ def rms_norm_gate(
         float(eps),
         bool(has_norm),
         int(config),
+        None,
+        0,
     )
     return out

@@ -24,6 +24,8 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_ep as ep
+from sglang.srt.layers.muse_spark import muse_spark_experts as large_batch
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
@@ -128,9 +130,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        rows = num_local_experts + ep.bf16_slots(num_local_experts, num_experts)
         self.gate_up_proj = nn.Parameter(
             torch.empty(
-                num_local_experts,
+                rows,
                 2 * intermediate_size,
                 expert_hidden_size,
             ),
@@ -138,7 +141,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.down_proj = nn.Parameter(
             torch.empty(
-                num_local_experts,
+                rows,
                 expert_hidden_size,
                 intermediate_size,
             ),
@@ -192,6 +195,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                large_batch.prepare_bf16_weights(self)
+                ep.bf16_arm(self)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -514,14 +519,15 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
+        local_topk_ids = h if (h := ep.bf16_plan(self, topk_ids)) is not None else torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
             topk_ids - offset,
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
+        big = large_batch.bf16_weights_supported(self, hidden_states)
+        expert_output = large_batch.bf16_weights_expert_outputs(self, hidden_states.contiguous(), local_topk_ids) if big else fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
             w2=self.down_proj,
@@ -531,6 +537,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self._bf16_weights_gemm_ready,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +548,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if big else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

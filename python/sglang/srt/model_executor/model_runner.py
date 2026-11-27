@@ -1000,6 +1000,9 @@ class ModelRunner:
         """Post-pool component wiring, split out of alloc_memory_pool so forks
         that build bespoke memory pools can reuse it after allocating them."""
         self.init_kv_index_translator()
+        if not self.is_draft_worker:
+            from sglang.srt.layers.layernorm_sp import reserve_after_kv_pool
+            reserve_after_kv_pool(model_config=self.model_config)
 
         # Must be called AFTER init_memory_pool so the pool object exists for
         # canary to monkey-patch, and BEFORE init_decode_cuda_graph so warmup
@@ -1081,6 +1084,9 @@ class ModelRunner:
                 self.memory_pool_config.max_running_requests = (
                     resize.capped_max_running_requests
                 )
+        if not self.is_draft_worker:
+            from sglang.srt.layers.layernorm_sp import reserve_after_kv_pool
+            reserve_after_kv_pool(model_config=self.model_config)
 
     def post_capture_elastic_ep_recover(self):
         join_process_groups()
@@ -1822,6 +1828,9 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if not self.is_draft_worker:
+            from sglang.srt.layers.muse_spark import muse_spark_ep
+            muse_spark_ep.on_forward(self.forward_pass_id)
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:

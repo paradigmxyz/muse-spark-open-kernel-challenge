@@ -111,7 +111,7 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    token_capacity = min(page_capacity, max(_WRITE_BACK_STAGING_PAGE_CHUNK, 4096 // page_size)) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -373,6 +373,8 @@ class MHATokenToKVPoolHost(HostKVCache):
         ):
             return
         page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        if write_back_staging is not None:
+            page_capacity = min(self.page_num, max(_WRITE_BACK_STAGING_PAGE_CHUNK, 4096 // self.page_size))
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

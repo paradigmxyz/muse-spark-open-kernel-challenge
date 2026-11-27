@@ -31,8 +31,30 @@ class MinFreeSlotsDelayer:
     with free slots does not wait for a congested peer.
     """
 
-    def __init__(self, min_free_slots: int):
+    def __init__(self, min_free_slots, hold_passes=0, scheduler=None):
         self._min_free_slots = min_free_slots
+        self._hold_passes, self._scheduler = hold_passes, scheduler
+        self._rate = self._arrivals = self._rate_ct = 0
+        self._held = {}
+
+    def on_arrival(self):
+        self._arrivals += 1
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        if running_bs > 0 and num_allocatable_reqs < self._min_free_slots:
+            return True
+        if self._hold_passes <= 0:
+            return False
+        passes = self._scheduler.forward_ct - self._rate_ct
+        if passes > 0:
+            keep = (1 - 1 / 64) ** passes
+            self._rate = self._rate * keep + self._arrivals / passes * (1 - keep)
+            self._arrivals, self._rate_ct = 0, self._scheduler.forward_ct
+        held = self._held = {r.rid: self._held.get(r.rid, 0) for r in self._scheduler.waiting_queue}
+        n = len(held)
+        if not (running_bs > 0 and 0 < n < num_allocatable_reqs and self._rate * (running_bs + n) > n
+                and max(held.values()) < self._hold_passes):
+            return False
+        for rid in held:
+            held[rid] += 1
+        return True

@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["target_top1_ptr"])
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,
@@ -142,7 +142,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["bonus_tokens_ptr", "prefix_lens_ptr", "req_pool_indices_ptr"])
 def _prepare_dflash_draft_block_contig_kernel(
     bonus_tokens_ptr,
     prefix_lens_ptr,
@@ -399,3 +399,37 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _dflash_grouped_conv_kernel(
+    hidden_ptr, delta_ptr, base_ptr, out_ptr, hidden_size, hidden_row_stride, delta_row_stride, delta_tap_stride,
+    base_tap_stride, out_row_stride, block_size, TAPS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < hidden_size
+    groups = cols // GROUP_SIZE
+    position = row % block_size
+    delta_row = delta_ptr + row * delta_row_stride + groups
+    x = tl.load(hidden_ptr + row * hidden_row_stride + cols, mask=mask)
+    coef = tl.load(base_ptr + cols, mask=mask).to(tl.float32) + tl.load(delta_row, mask=mask).to(tl.float32)
+    out = coef * x.to(tl.float32)
+    for tap in tl.static_range(1, TAPS):
+        coef = tl.load(base_ptr + tap * base_tap_stride + cols, mask=mask).to(tl.float32) + tl.load(
+            delta_row + tap * delta_tap_stride, mask=mask).to(tl.float32)
+        shifted = tl.load(hidden_ptr + (row - tap) * hidden_row_stride + cols, mask=mask & (position >= tap), other=0.0)
+        out = out + coef * shifted.to(tl.float32)
+    tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
+
+
+def dflash_grouped_conv(hidden_states, delta, base, block_size, group_size, taps):
+    num_tokens, hidden_size = hidden_states.shape
+    out = torch.empty_like(hidden_states)
+    if num_tokens:
+        _dflash_grouped_conv_kernel[(num_tokens, triton.cdiv(hidden_size, 1024))](
+            hidden_states, delta, base, out, hidden_size, hidden_states.stride(0), delta.stride(0), delta.stride(1),
+            base.stride(0), out.stride(0), block_size, TAPS=taps, GROUP_SIZE=group_size, BLOCK=1024,
+            num_warps=4 if num_tokens < 256 else 2,
+        )
+    return out

@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 _MIN_TOKENS_FOR_FUSED = 32
 
 
@@ -23,7 +24,10 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
@@ -73,6 +77,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out=None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,7 +86,8 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
@@ -102,7 +108,13 @@ def fused_post_expert_norm_weighted_sum(
         y = y * topk_scores.float().unsqueeze(-1)
         return y.sum(dim=1).to(x.dtype)
 
+    if tokens >= 448 and weight_first and (topk, hidden) == (8, 4096):
+        from sglang.srt.layers.muse_spark.muse_spark_sp_dispatch import _comm as c
+        if c is not None and x.data_ptr() == c.comb.data_ptr():
+            moe_rows().moe_finalize(x, topk_scores, norm_weight, out, eps)
+            return out
     block_h = triton.next_power_of_2(hidden)
+    pdl = is_arch_support_pdl()
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
@@ -118,10 +130,17 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        USE_PDL=pdl,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **({"launch_pdl": True} if pdl else {}),
     )
     return out
+
+
+@cache_once
+def moe_rows():
+    return load_jit("muse_spark_moe_rows", cuda_files=["muse_spark_prefill/moe_rows.cuh"], cuda_wrappers=[(n, "sglang::" + n) for n in ("moe_norm", "moe_finalize")])
 
 
 __all__ = ["fused_post_expert_norm_weighted_sum"]

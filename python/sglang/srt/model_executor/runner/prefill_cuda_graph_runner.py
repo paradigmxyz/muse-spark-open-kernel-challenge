@@ -691,6 +691,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 None,
             )
 
+        swa = {layer.sliding_window_size: layer for layer in self.attention_layers if layer is not None and layer.sliding_window_size not in (None, -1)}
+        self._segment_swa_layers, self._segment_swa_min_tokens = list(swa.values()), 1 << 62
+        if isinstance(self.backend, BreakableCudaGraphBackend) and swa and model_runner.attn_backend.supports_segment_swa():
+            self._segment_swa_min_tokens = model_runner.attn_backend.segment_swa_min_query_tokens(self._segment_swa_layers, self.max_num_tokens) or 1 << 62
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
 
@@ -745,6 +749,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
+            if forward_batch.logits_select_index is not None:
+                return forward_batch.logits_select_index.numel()
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
@@ -1096,7 +1102,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
-        return ShapeKey(size=num_tokens, variant_label=variant)
+        segment = (num_tokens >= self._segment_swa_min_tokens
+                   and ((counter := self.model_runner.token_to_kv_pool.layer_transfer_counter) is None or counter.consumer_index < 0)
+                   and self.model_runner.attn_backend.segment_swa_replayable(forward_batch, self._segment_swa_layers))
+        return ShapeKey(size=num_tokens, variant_label=variant, attention_variant="segment-swa" if segment else None)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
         """Allocate the stable chunk-metadata tensors shared by all variants."""
@@ -1734,6 +1743,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
             self.capture_one_shape(num_tokens)
+            if num_tokens >= self._segment_swa_min_tokens:
+                self.capture_one_shape(num_tokens, segment_swa=True)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1741,7 +1752,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         prefix_num_chunks=captured_n,
                     )
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(self, size, *, prefix_num_chunks=0, segment_swa=False):
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
@@ -1776,6 +1787,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if prefix_num_chunks
                 else None
             ),
+            attention_variant="segment-swa" if segment_swa else None,
         )
         if prefix_num_chunks:
             self._prepare_chunked_prefix_capture(
@@ -1829,6 +1841,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 post_warmup_hook()
         else:
             post_warmup_hook = getattr(attn_backend, "on_after_cuda_graph_warmup", None)
+        if segment_swa:
+            attn_backend.fill_segment_swa_metadata(
+                forward_batch, self.max_num_tokens, num_tokens - max((n for n in self.capture_num_tokens if n < num_tokens), default=0))
         self.backend.capture_one(
             shape_key,
             run_once,
@@ -1841,6 +1856,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             post_warmup_hook=post_warmup_hook,
         )
+        if segment_swa:
+            attn_backend.segment_swa_capturing = False
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
@@ -2043,6 +2060,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            logits_select_index=forward_batch.logits_select_index,
         )
         forward_batch.kv_loc_plan.bind_replay(
             static_forward_batch,
@@ -2135,6 +2153,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         shared_read_ends = self._prepare_forward_metadata_for_replay(
             metadata_forward_batch, static_forward_batch, shape_key
         )
+        if shape_key.attention_variant:
+            self.model_runner.attn_backend.fill_segment_swa_metadata(metadata_forward_batch)
+        self._replay_shape_key = shape_key
 
         return static_forward_batch, shared_read_ends
 
@@ -2354,7 +2375,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
-            shape_key = self._shape_key(static_num_tokens, forward_batch)
+            shape_key = self._replay_shape_key
             # The only variants this runner records are chunked-prefix ones.
             if shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)

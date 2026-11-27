@@ -24,7 +24,7 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+constexpr uint32_t kBlock = 512;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -35,7 +35,8 @@ struct Params {
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
   uint32_t rank;
-  const bf16_t* local;  // [M, N / world]
+  const bf16_t* local;
+  uint32_t num_splits;
   const bf16_t* b;      // [M, N] or null
   const bf16_t* c;      // [M, N] or null
   bf16_t* out;          // [M, N]
@@ -70,7 +71,22 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   // Bound the grid to the existing AR counters; larger batches use a stride.
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
-    uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
+    uint4 raw;
+    if (params.num_splits == 0) {
+      raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
+    } else {
+      const float* src = reinterpret_cast<const float*>(params.local) + local_elem;
+      const uint32_t split_stride = params.num_rows * kNLocal;
+      float4 a = *reinterpret_cast<const float4*>(src), b = *reinterpret_cast<const float4*>(src + 4);
+      for (uint32_t s = 1; s < params.num_splits; ++s) {
+        const float4 c = *reinterpret_cast<const float4*>(src + size_t(s) * split_stride);
+        const float4 d = *reinterpret_cast<const float4*>(src + size_t(s) * split_stride + 4);
+        a.x += c.x, a.y += c.y, a.z += c.z, a.w += c.w, b.x += d.x, b.y += d.y, b.z += d.z, b.w += d.w;
+      }
+      const bf16x2_t h[4] = {cast<bf16x2_t>(fp32x2_t{a.x, a.y}), cast<bf16x2_t>(fp32x2_t{a.z, a.w}),
+                             cast<bf16x2_t>(fp32x2_t{b.x, b.y}), cast<bf16x2_t>(fp32x2_t{b.z, b.w})};
+      raw = *reinterpret_cast<const uint4*>(h);
+    }
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
 #pragma unroll
@@ -135,15 +151,22 @@ struct MuseSparkAllGather {
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
+    uint32_t num_splits = 0;
+    if (local.dim() == 3) {
+      auto S = SymbolicSize{"num_splits"};
+      TensorMatcher({S, M, kNLocal}).with_dtype<fp32_t>().with_device(device).verify(local);
+      num_splits = static_cast<uint32_t>(S.unwrap());
+    } else {
+      TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
+    }
     if (b.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(b.value());
     if (c.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(c.value());
     TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes) * kWorld)
+        << "gathered rows exceed the push phase half (world_size slots)";
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
@@ -154,6 +177,7 @@ struct MuseSparkAllGather {
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
         .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .num_splits = num_splits,
         .b = b.has_value() ? static_cast<const bf16_t*>(b.value().data_ptr()) : nullptr,
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),

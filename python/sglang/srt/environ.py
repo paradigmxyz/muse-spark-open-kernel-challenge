@@ -1510,7 +1510,7 @@ class Envs:
     # (see sanitize_nan_logits).
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
     SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
-    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
+    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(256)
     # Compute input logprobs from logits via per-row logsumexp instead of
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.

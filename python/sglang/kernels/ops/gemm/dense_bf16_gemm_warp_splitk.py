@@ -34,7 +34,7 @@ _MMA_SHAPE = (16, 8, 16)
 _COMPUTE_WARPS = 4
 _A_LOADER_WARPS = 2
 _A_LOADER_THREADS = _A_LOADER_WARPS * 32
-_MAX_M = 32
+_MAX_M = 128
 # Ring depth cap: cold-read bandwidth saturates around 12 stages (96 KB in
 # flight), so deeper rings only enlarge the tactic space.
 _MAX_STAGES = 16

@@ -730,6 +730,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
+    logits_select_index: Optional[torch.Tensor] = None
     temperature: torch.Tensor = None
     top_p: torch.Tensor = None
 

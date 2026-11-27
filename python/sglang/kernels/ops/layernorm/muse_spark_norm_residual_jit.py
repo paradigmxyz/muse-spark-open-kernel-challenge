@@ -190,6 +190,10 @@ def fused_norm_residual(
             if supports_clusters and not pre_norm_bf16
             else 1
         )
+        if not pre_norm_bf16 and torch.version.hip is None and torch.cuda.get_device_capability(branch.device) == (9, 0):
+            cluster_size = 8 if m <= 16 else (4 if m <= 32 else 1)
+            while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+                cluster_size //= 2
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

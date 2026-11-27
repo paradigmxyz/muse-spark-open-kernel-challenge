@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+HOPPER_PROJECTION_MAX_TOKENS = 64
 MAX_TOKENS = 512
 _VEC = 8
 
@@ -65,6 +66,14 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    if torch.version.cuda and comm.world_size == 8 and n in (4096, 8192) and torch.cuda.get_device_capability(x.device) == (9, 0):
+        return (
+            1 <= m <= 2048
+            and weight.shape[1] == k
+            and min(m, 256) * n * 2 <= comm.max_push_size * (comm.world_size if m > HOPPER_PROJECTION_MAX_TOKENS else 1)
+            and comm.config.num_push_blocks >= 2
+            and weight.is_contiguous()
+        )
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -90,8 +99,10 @@ def all_gather(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
-        comm.obj, local.contiguous(), b, c, out
-    )
+    run = _jit_module(out.shape[1], comm.world_size).run
+    local = local.contiguous()
+    rows = comm.max_push_size * comm.world_size // (out.shape[1] * 2)
+    for i in range(0, out.shape[0], rows):
+        r = slice(i, i + rows)
+        run(comm.obj, local[..., r, :], b if b is None else b[r], c if c is None else c[r], out[r])
     return out

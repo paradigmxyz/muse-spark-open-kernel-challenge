@@ -57,6 +57,12 @@ class L2TransferEngine:
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
 
+    def prioritize_device_to_host(self):
+        if device_module is torch.cuda:
+            stream = device_module.Stream(priority=-1)
+            stream.wait_stream(self.device_to_host_stream)
+            self.device_to_host_stream = stream
+
     @staticmethod
     def _resolve_device_indices(transfer: L2Transfer) -> torch.Tensor:
         """Resolve controller IDs into this pool's device-buffer indices.

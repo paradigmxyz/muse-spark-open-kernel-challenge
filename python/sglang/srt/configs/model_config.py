@@ -1212,10 +1212,13 @@ class ModelConfig:
 
     def _derive_hybrid_model(self):
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
+        layer_types = getattr(self.hf_text_config, "layer_types", None) or ()
+        swa_only_draft = self.is_draft_model and self.speculative_algorithm == "DFLASH" and len(layer_types) > 0 and all(
+            kind == "sliding_attention" for kind in layer_types)
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
-            and not self.disable_hybrid_swa_memory
-        )
+            or swa_only_draft
+        ) and not self.disable_hybrid_swa_memory
         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
@@ -1233,7 +1236,9 @@ class ModelConfig:
                 for arch in self.hf_config.architectures
             )
 
-            if not self.is_deepseek_v4_arch:
+            if swa_only_draft:
+                self.swa_attention_layer_ids, self.full_attention_layer_ids = list(range(len(layer_types))), []
+            elif not self.is_deepseek_v4_arch:
                 self.swa_attention_layer_ids, self.full_attention_layer_ids = (
                     get_hybrid_layer_ids(
                         self.hf_config.architectures,
