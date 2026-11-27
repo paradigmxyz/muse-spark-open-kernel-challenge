@@ -33,6 +33,7 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    DFLASH_PROPOSAL = 18  # the block prompt lookup rewrote; rank-local state may differ
 
     @property
     def slug(self) -> str:
