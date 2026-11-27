@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+# Below this many tokens the kernel runs without FP contraction: each product rounds before it is added, as in the
+# unfused multiply and sum this path used to run as separate torch ops. Only the order of the FP32 sums differs.
 _MIN_TOKENS_FOR_FUSED = 32
 
 
@@ -84,24 +86,9 @@ def fused_post_expert_norm_weighted_sum(
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
-        y = x
-        if apply_norm:
-            f = y.float()
-            if norm_weight is not None and weight_first:
-                f = f * norm_weight.float()
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            elif norm_weight is not None:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-                f = f * norm_weight.float()
-            else:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            y = f
-        else:
-            y = y.float()
-        y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
-
+    unfused = (
+        tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product
+    )
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
@@ -120,6 +107,7 @@ def fused_post_expert_norm_weighted_sum(
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **({"enable_fp_fusion": False} if unfused else {}),
     )
     return out
 

@@ -38,6 +38,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        enable_deterministic_inference=cfg.enable_deterministic_inference,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -98,7 +99,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -118,6 +119,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    enable_deterministic_inference: bool = False,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -159,12 +161,23 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend not in ("flashinfer", "none"):
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "Muse Spark --enable-layernorm-sp requires --moe-a2a-backend "
+                "flashinfer, or none to run the experts on all-gathered rows."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        elif moe_a2a_backend == "none" and enable_deterministic_inference:
+            # With gathered experts, whether a forward runs SP depends on its token count.
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-a2a-backend none (experts "
+                "on all-gathered rows) is not batch-invariant; it cannot be combined "
+                "with --enable-deterministic-inference."
+            )
+        # Experts on all-gathered rows run the tensor-parallel MoE path unchanged.
+        gathered_experts = (
+            not enable_megamoe_for_layernorm_sp and moe_a2a_backend == "none"
+        )
+        if not gathered_experts and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

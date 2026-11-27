@@ -128,6 +128,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_bf16_skinny_gemm = None
+_use_bf16_skinny_gemm = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -305,6 +307,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _bf16_skinny_gemm, _use_bf16_skinny_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -315,6 +318,22 @@ def initialize_bf16_gemm_config() -> None:
         )
 
     backend = Bf16GemmBackend(backend_str)
+
+    _bf16_skinny_gemm = _use_bf16_skinny_gemm = None
+    if (
+        backend.is_auto()
+        and get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.bf16_skinny_gemm import (
+            bf16_skinny_gemm,
+            try_build,
+            use_bf16_skinny_gemm,
+        )
+
+        if try_build():
+            _bf16_skinny_gemm = bf16_skinny_gemm
+            _use_bf16_skinny_gemm = use_bf16_skinny_gemm
 
     if backend.is_gemv():
         if torch.cuda.get_device_capability()[0] not in (9, 12):
@@ -441,6 +460,16 @@ def _bf16_gemm_dispatch_impl(
         and weight.data_ptr() % 16 == 0
     ):
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _use_bf16_skinny_gemm is not None
+        and bias is None
+        # cuBLAS folds an addend into the GEMM's single rounding; keep that path on it.
+        and addend is None
+        and _use_bf16_skinny_gemm(x, weight)
+    ):
+        output = _bf16_skinny_gemm(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
@@ -611,6 +640,18 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        elif (
+            _use_bf16_skinny_gemm is not None
+            and bias is None
+            and not torch.compiler.is_compiling()
+            and _use_bf16_skinny_gemm(x, layer.weight)
+        ):
+            # Few-row BF16 inputs on SM90 under the auto backend: the kernel's own gate
+            # (dtype, rows, N, K, contiguity, alignment) decides; the rest keeps F.linear.
+            return _bf16_skinny_gemm(x.view(-1, x.shape[-1]), layer.weight).view(
+                *x.shape[:-1], -1
+            )
+
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
@@ -685,6 +726,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
+        if (
+            _use_bf16_skinny_gemm is not None
+            and bias is None
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and _use_bf16_skinny_gemm(x, layer.weight)
+        ):
+            # The kernel apply() picks for these inputs under the auto backend.
+            return _bf16_skinny_gemm(x, layer.weight, out=output)
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)

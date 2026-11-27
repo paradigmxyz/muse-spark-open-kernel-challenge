@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Archs that shard 4096/8192-wide projections up to MAX_TOKENS rows at TP4/TP8;
+# elsewhere only m <= SMALL_PROJECTION_MAX_TOKENS takes the sharded path.
+LARGE_PROJECTION_ARCHS = ((9, 0), (10, 3))
 _VEC = 8
 
 
@@ -45,6 +48,25 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def _deterministic_inference() -> bool:
+    from sglang.srt.runtime_context import get_exec
+
+    try:
+        exec_cfg = get_exec()
+    except ValueError:
+        return False
+    return bool(exec_cfg.deterministic.enable_deterministic_inference)
+
+
+def large_projection_arch(device: torch.device) -> bool:
+    capability = torch.cuda.get_device_capability(device)
+    # The column-sharded GEMM is not the batch-invariant mm, so deterministic
+    # inference keeps SM90 at the small-projection limit, as stock does.
+    if capability == (9, 0) and _deterministic_inference():
+        return False
+    return capability in LARGE_PROJECTION_ARCHS
 
 
 def gemm_ag_supported(
@@ -70,9 +92,12 @@ def gemm_ag_supported(
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
+                # Stock's large-projection allowlist is unchanged (TP4/TP8, 4096/8192 output widths); this patch
+                # only adds SM90 to LARGE_PROJECTION_ARCHS. The push-slot bound below (m * n * 2 bytes) caps the rows
+                # for either width, and any other shape keeps the stock path.
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_arch(x.device)
             )
         )
         and weight.shape[1] == k

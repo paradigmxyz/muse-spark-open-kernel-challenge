@@ -10,11 +10,13 @@ Used in MuseSpark1x attention for the output norm + gate path.
 
 from __future__ import annotations
 
+from typing import Optional, Tuple
+
 import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.ops.layernorm import _muse_spark_tuning
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
@@ -192,6 +194,30 @@ class FusedRMSNormGate(BaseFusedOp):
         # This inference-only view must not become a second registered Parameter.
         object.__setattr__(self, "_effective_weight", effective_weight)
         object.__setattr__(self, "_weight_cached", True)
+
+    def fused_epilogue(
+        self, num_tokens: int, g: Optional[torch.Tensor]
+    ) -> Optional[Tuple[Optional[torch.Tensor], torch.Tensor, float]]:
+        """``(weight or None, grouped gate view, eps)`` for a kernel that applies this op, with the JIT kernel's
+        arithmetic, to the BF16 ``[num_tokens, heads * head_dim]`` output it writes; None when it cannot."""
+        if not (self._use_o_norm and self._use_o_gate) or g is None:
+            return None
+        if self._head_dim != 64 or g.dtype != torch.bfloat16:
+            return None
+        if get_fused_op_backend() is not None:
+            return None
+        self._ensure_cached_weight()
+        weight = self._effective_weight
+        if weight is not None and (
+            weight.dtype != torch.bfloat16 or not weight.is_contiguous()
+        ):
+            return None
+        gate = g.unsqueeze(1) if g.dim() == 2 else g
+        if gate.dim() != 3 or gate.shape[0] != num_tokens or gate.stride(-1) != 1:
+            return None
+        if gate.shape[-1] % self._head_dim != 0:
+            return None
+        return weight, gate, self._eps
 
     def backend_eligible(
         self,

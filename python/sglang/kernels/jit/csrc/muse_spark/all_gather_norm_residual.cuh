@@ -114,7 +114,8 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
 
 }  // namespace muse_ag_norm
 
-// C > 1: one cluster per row; muse_spark_norm_residual_cluster's arithmetic.
+// C > 1: one cluster per row, muse_spark_norm_residual_cluster's arithmetic. kExactPreNorm squares the updated stream
+// in a second cluster reduction instead, as the row kernel does (equal to it up to FP32 summation order).
 template <
     int64_t kHidden,
     uint32_t kWorld,
@@ -123,7 +124,8 @@ template <
     bool kUsePDL,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kExactPreNorm>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_cluster_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -157,9 +159,14 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool has_pre_weight = norm.has_pre_weight;
 
   __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  __shared__ ReductionStorage4<kClusterSize, kExactPreNorm ? kNumWarps : 1> pre_reduction;
   if (threadIdx.x == 0) {
     ptx::mbar_init(&reduction.barrier, 1);
     ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    if constexpr (kExactPreNorm) {
+      ptx::mbar_init(&pre_reduction.barrier, 1);
+      ptx::mbar_arrive_expect_tx(&pre_reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -173,7 +180,8 @@ __global__ void __launch_bounds__(kNumThreads)
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
   fp32x2_t values[kPacks][kPairs];
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
-  fp32x2_t residual_terms[kPacks][kPairs];
+  fp32x2_t residual_terms[kPacks][kPairs];  // alpha * stream, or the stream itself with kExactPreNorm
+  fp32x2_t alpha_terms[kExactPreNorm ? kPacks : 1][kPairs];
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPacks];
 
@@ -241,28 +249,70 @@ __global__ void __launch_bounds__(kNumThreads)
           beta_value = beta_vector[part][lane];
         }
       }
-      const fp32x2_t residual = muse_ag_norm::mul_pair(alpha_value, stream_value);
-      const fp32x2_t scaled_branch = muse_ag_norm::mul_pair(beta_value, moment_value);
       values[pack][pair] = value;
-      residual_terms[pack][pair] = residual;
       beta_values[pack][pair] = beta_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
-      cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
-      cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
-      scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
-      scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      if constexpr (kExactPreNorm) {
+        residual_terms[pack][pair] = stream_value;
+        alpha_terms[pack][pair] = alpha_value;
+      } else {
+        const fp32x2_t residual = muse_ag_norm::mul_pair(alpha_value, stream_value);
+        const fp32x2_t scaled_branch = muse_ag_norm::mul_pair(beta_value, moment_value);
+        residual_terms[pack][pair] = residual;
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+        cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
+        cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
+        scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
+        scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      }
     }
   }
 
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();
   dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
-  const float post_rstd = math::rsqrt(branch_sum * kInvHidden + norm.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
-  const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + norm.pre_eps);
+  // The row kernel divides; the reciprocal differs from it unless kHidden is a power of two.
+  const float post_mean_sq = kExactPreNorm ? branch_sum / kHidden : branch_sum * kInvHidden;
+  const float post_rstd = math::rsqrt(post_mean_sq + norm.post_eps);
+  float pre_rstd;
+  if constexpr (!kExactPreNorm) {
+    const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+    pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + norm.pre_eps);
+  } else {
+    float pre_sum = 0.0f;
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        auto normed = muse_ag_norm::mul_pair(values[pack][pair], {post_rstd, post_rstd});
+        if constexpr (!kPostNormIsInputScale && kPostWeight) {
+          normed = muse_ag_norm::mul_pair(normed, post_w[pack][pair]);
+        }
+        normed = round_bf16(normed);
+        // The row kernel's expression, so both compile to the same rounding.
+        const fp32x2_t s = residual_terms[pack][pair];
+        fp32x2_t updated;
+        if constexpr (kGate) {
+          const fp32x2_t ga = alpha_terms[pack][pair];
+          const fp32x2_t gb = beta_values[pack][pair];
+          updated.x = ga.x * s.x + gb.x * normed.x;
+          updated.y = ga.y * s.y + gb.y * normed.y;
+        } else {
+          updated.x = s.x + normed.x;
+          updated.y = s.y + normed.y;
+        }
+        values[pack][pair] = updated;
+        pre_sum = fmaf(updated.x, updated.x, pre_sum);
+        pre_sum = fmaf(updated.y, updated.y, pre_sum);
+      }
+    }
+    float unused0 = 0.0f, unused1 = 0.0f, unused2 = 0.0f;
+    local_reduce(pre_sum, unused0, unused1, unused2, pre_reduction);
+    dsmem_reduce(pre_sum, unused0, unused1, unused2, pre_reduction, cluster_rank);
+    pre_rstd = math::rsqrt(pre_sum / kHidden + norm.pre_eps);
+  }
 
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
@@ -273,16 +323,19 @@ __global__ void __launch_bounds__(kNumThreads)
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
       const int lane = pair % kFPairs;
-      auto normed = values[pack][pair];
-      normed = muse_ag_norm::mul_pair(normed, {post_rstd, post_rstd});
-      if constexpr (!kPostNormIsInputScale && kPostWeight) {
-        const auto weight = post_w[pack][pair];
-        normed = muse_ag_norm::mul_pair(normed, weight);
+      fp32x2_t updated = values[pack][pair];
+      if constexpr (!kExactPreNorm) {
+        auto normed = values[pack][pair];
+        normed = muse_ag_norm::mul_pair(normed, {post_rstd, post_rstd});
+        if constexpr (!kPostNormIsInputScale && kPostWeight) {
+          const auto weight = post_w[pack][pair];
+          normed = muse_ag_norm::mul_pair(normed, weight);
+        }
+        normed = round_bf16(normed);
+        const auto beta_value = beta_values[pack][pair];
+        const auto residual = residual_terms[pack][pair];
+        updated = muse_ag_norm::fma_pair(beta_value, normed, residual);
       }
-      normed = round_bf16(normed);
-      const auto beta_value = beta_values[pack][pair];
-      const auto residual = residual_terms[pack][pair];
-      const fp32x2_t updated = muse_ag_norm::fma_pair(beta_value, normed, residual);
       new_stream_values[part][lane] = updated;
       fp32x2_t normalized = muse_ag_norm::mul_pair(updated, {pre_rstd, pre_rstd});
       if (has_pre_weight) {
@@ -511,10 +564,69 @@ template <
     bool kPostNormIsInputScale,
     bool kPrefetchWeights,
     bool kHasPostWeight,
-    bool kHasGate>
+    bool kHasGate,
+    bool kExactPreNorm>
 struct MuseSparkAllGatherNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static constexpr int64_t kNLocal = kHidden / kWorld;
+
+  // Clusters (C > 1) or blocks (C == 1) of this specialization the device keeps resident at once, 0 if it cannot
+  // launch here. Every cluster spins on rows the others push, so a launch must fit entirely.
+  static int64_t max_resident() {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return clear_error();
+    if constexpr (kClusterSize == 1) {
+      constexpr auto kernel = muse_spark_all_gather_norm_residual_row_kernel<
+          kHidden,
+          kWorld,
+          kNumThreads,
+          kUsePDL,
+          kPrefetchWeights,
+          kPostNormIsInputScale,
+          kHasPostWeight,
+          kHasGate>;
+      int per_sm = 0;
+      int num_sms = 0;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kNumThreads, 0) != cudaSuccess ||
+          cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        return clear_error();
+      }
+      return int64_t(per_sm) * num_sms;
+    } else {
+      constexpr auto kernel = muse_spark_all_gather_norm_residual_cluster_kernel<
+          kHidden,
+          kWorld,
+          kNumThreads,
+          kClusterSize,
+          kUsePDL,
+          kPostNormIsInputScale,
+          kHasPostWeight,
+          kHasGate,
+          kExactPreNorm>;
+      if (kClusterSize > 8 &&
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
+        return clear_error();
+      }
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeClusterDimension;
+      attr.val.clusterDim.x = kClusterSize;
+      attr.val.clusterDim.y = 1;
+      attr.val.clusterDim.z = 1;
+      cudaLaunchConfig_t config{};
+      config.gridDim = dim3(kClusterSize);
+      config.blockDim = dim3(kNumThreads);
+      config.attrs = &attr;
+      config.numAttrs = 1;
+      int num_clusters = 0;
+      if (cudaOccupancyMaxActiveClusters(&num_clusters, kernel, &config) != cudaSuccess) return clear_error();
+      return num_clusters;
+    }
+  }
+
+  static int64_t clear_error() {
+    (void)cudaGetLastError();
+    return 0;
+  }
 
   static void
   run(CommunicatorRef ref,
@@ -628,7 +740,8 @@ struct MuseSparkAllGatherNormResidual {
           kUsePDL,
           kPostNormIsInputScale,
           kHasPostWeight,
-          kHasGate>;
+          kHasGate,
+          kExactPreNorm>;
       [[maybe_unused]] static const bool cluster_configured = [kernel] {
         if constexpr (kClusterSize > 8) {
           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));

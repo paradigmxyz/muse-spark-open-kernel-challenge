@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
+    row_limits_summary,
+)
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
@@ -26,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_fp4_moe_sm90 as fused_sm90
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -34,7 +38,9 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark.sp_expert_exchange import sp_state_summary
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -60,6 +66,23 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+def _routed_experts_state() -> str:
+    """sp_state_summary plus the TP custom all-reduce's push slot (gemm_ag's row limit) and the AG + norm-residual row
+    limits, for the routed-experts log line; reads state only, no collective."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    parallel = get_parallel()
+    comm = parallel.tp_group.ca_comm if parallel.tp_size > 1 else None
+    if not isinstance(comm, CustomAllReduceV2) or comm.disabled:
+        return f"{sp_state_summary()}; TP custom all-reduce off"
+    return (
+        f"{sp_state_summary()}; TP custom all-reduce push slot "
+        f"{comm.max_push_size / 2**20:.2f} MiB, {row_limits_summary(comm)}"
+    )
 
 
 class _DirectDispatcher:
@@ -140,6 +163,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "--moe-runner-backend marlin, or with auto, which selects marlin "
                 "on SM80-SM90."
             )
+        # On SM90 the fused kernel replaces the Marlin path; weight processing turns it
+        # off for a layer whose block scales it cannot decode exactly.
+        self.use_fused_sm90 = self.use_marlin and fused_sm90.is_supported(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            params_dtype=self.params_dtype,
+        )
+        self.fused_sm90_fast_scales = True
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -407,8 +440,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes land on all global experts, so a local expert expects
+        # num_tokens * topk / global_num_experts of them; dividing by the local
+        # count overestimates by the EP size and picks too large a block.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -536,6 +573,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        fused_sm90.log_layer_counts_once(_routed_experts_state)
+        if self.use_fused_sm90:
+            return self._forward_fused_sm90(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm
+            )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
@@ -558,6 +600,79 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_fused_sm90(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        # The kernel's gather applies a plain weighted RMSNorm (rms_norm(x) * w) itself;
+        # any other pre-expert norm runs first, as in the Marlin path.
+        pre_norm_weight = _fusable_pre_norm_weight(pre_expert_norm)
+        if pre_expert_norm is not None and pre_norm_weight is None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return fused_sm90.fused_moe(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            w13=self.w13_weight,
+            w2=self.w2_weight,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2_global_scale=self.w2_weight_scale_2,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            local_expert_offset=self.local_expert_offset,
+            fast_scales=self.fused_sm90_fast_scales,
+            pre_norm_weight=pre_norm_weight,
+            pre_norm_eps=pre_expert_norm.eps if pre_norm_weight is not None else 0.0,
+        )
+
+    def can_pull_in_kernel(self, pre_expert_norm: Optional[nn.Module]) -> bool:
+        """Whether the fused SM90 path can read its inputs from the other ranks itself
+        (sp_expert_exchange): it applies the pre-expert norm only in its gather."""
+        return self.use_fused_sm90 and (
+            pre_expert_norm is None
+            or _fusable_pre_norm_weight(pre_expert_norm) is not None
+        )
+
+    def forward_fused_sm90_from_peers(
+        self,
+        peers: fused_sm90.PeerInputs,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module],
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if post_expert_norm is None:
+            raise ValueError(
+                "The fused SM90 MoE requires moe_use_post_expert_norm=True."
+            )
+        fused_sm90.log_layer_counts_once(_routed_experts_state)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        pre_norm_weight = _fusable_pre_norm_weight(pre_expert_norm)
+        return fused_sm90.fused_moe_from_peers(
+            peers,
+            topk_ids,
+            topk_scores,
+            w13=self.w13_weight,
+            w2=self.w2_weight,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2_global_scale=self.w2_weight_scale_2,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            local_expert_offset=self.local_expert_offset,
+            fast_scales=self.fused_sm90_fast_scales,
+            pre_norm_weight=pre_norm_weight,
+            pre_norm_eps=pre_expert_norm.eps if pre_norm_weight is not None else 0.0,
+            out=out,
         )
 
     def prepare_input(
@@ -726,6 +841,27 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+# The pre-expert norm's weight if the fused kernel can apply it (the kernel checks the same layout).
+def _fusable_pre_norm_weight(
+    pre_expert_norm: Optional[nn.Module],
+) -> Optional[torch.Tensor]:
+    # Lazy import to avoid circular import at module load.
+    from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+
+    # Exactly MuseSpark1xRMSNorm: subclasses may change the arithmetic the kernel reproduces.
+    if type(pre_expert_norm) is not MuseSpark1xRMSNorm:
+        return None
+    weight = pre_expert_norm._get_effective_weight()
+    if (
+        weight is not None
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+    ):
+        return weight
+    return None
 
 
 def finalize_with_post_expert_norm(

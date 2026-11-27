@@ -1747,7 +1747,11 @@ class RowParallelLinear(LinearBase):
         skip_all_reduce=False,
         forward_batch=None,
         output_tensor=None,
+        reduce_in_workspace=False,
     ):
+        """``reduce_in_workspace``: the caller uses the result before the next
+        all-reduce on this layer's group, so it may alias the custom all-reduce's
+        workspace; the GEMM then writes there and the all-reduce skips its copies."""
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
         if self.input_is_parallel:
             input_parallel = input_
@@ -1775,6 +1779,34 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
+        reduces = (
+            (self.reduce_results and tp_size > 1) or self.use_decode_attn_tp
+        ) and not skip_all_reduce
+        staged = None
+        if (
+            reduce_in_workspace
+            and reduces
+            and self.use_dp_attention_reduce
+            and output_tensor is None
+            and self.bias is None
+            and input_parallel.dim() == 2
+            and not should_skip_mlp_all_reduce()
+        ):
+            from sglang.srt.layers.quantization.unquant import (
+                UnquantizedLinearMethod,
+                get_bf16_gemm_backend,
+            )
+
+            # On CUDA under the auto backend, apply_into runs the GEMM apply() would.
+            if (
+                isinstance(self.quant_method, UnquantizedLinearMethod)
+                and get_bf16_gemm_backend().is_auto()
+            ):
+                staged = get_parallel().attn_tp_group.staged_all_reduce_input(
+                    (input_parallel.shape[0], self.output_size), input_parallel.dtype
+                )
+                output_tensor = staged
+
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:
@@ -1800,12 +1832,10 @@ class RowParallelLinear(LinearBase):
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
         # should not thread it into modules.
-        if (
-            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
-            and not skip_all_reduce
-            and not should_skip_mlp_all_reduce()
-        ):
-            if self.use_dp_attention_reduce:
+        if reduces and not should_skip_mlp_all_reduce():
+            if staged is not None:
+                output = get_parallel().attn_tp_group.all_reduce_staged(staged)
+            elif self.use_dp_attention_reduce:
                 output = get_parallel().attn_tp_group.all_reduce(output_parallel)
             else:
                 quantize_communications = (

@@ -89,7 +89,9 @@ def write_zeros_to_output(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+# EM (padded route count) and num_valid_tokens (top_k x M) set the tile mapping and the valid-row mask;
+# specializing on their divisibility by 16 compiles a second kernel the first time an odd M arrives.
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_kernel_gptq_awq(
     # Pointers to matrices
     a_ptr,
@@ -318,7 +320,9 @@ def fused_moe_kernel_gptq_awq(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+# EM (padded route count) and num_valid_tokens (top_k x M) set the tile mapping and the valid-row mask;
+# specializing on their divisibility by 16 compiles a second kernel the first time an odd M arrives.
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,

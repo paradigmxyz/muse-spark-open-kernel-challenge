@@ -319,6 +319,8 @@ class CustomAllReduceV2:
             counter=self._push_counter.view(-1, 1).view(torch.uint8),
             mc_workspace=mc_at(0),
         )
+        # This rank's pull buffer, where staged_input places an all-reduce input.
+        self._pull_workspace = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         pull_plane = None
         if self.pull_enabled:
             pull_plane = PullPlane(
@@ -452,6 +454,28 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staged_input(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as storage for an all-reduce input of ``shape``,
+        or None unless that input takes the multicast 2-shot pull.
+
+        Writing the input there and passing the view to ``custom_all_reduce`` skips
+        the copy into the workspace and the copy out of it. The sum comes back in
+        the same view, valid until the next all-reduce on this communicator.
+        """
+        if self.disabled or not self.pull_enabled or self.override_algo is not None:
+            return None
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if nbytes == 0 or nbytes % 16 or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
