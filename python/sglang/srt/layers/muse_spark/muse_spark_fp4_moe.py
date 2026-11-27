@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_bank_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -195,6 +196,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # Set by process_weights_after_loading when the expert bank replaces Marlin.
+        self.use_muse_bank = False
+        self.bank = None
+        if (
+            self.use_marlin
+            and capability in muse_spark_bank_moe.SUPPORTED_CAPABILITIES
+            and muse_spark_bank_moe.config().enabled
+        ):
+            # Compile while the checkpoint loads.
+            muse_spark_bank_moe.start_build(capability)
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -538,6 +549,18 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        muse_spark_bank_moe.log_status()
+        if self.use_muse_bank:
+            # The bank kernels fuse the norm validated at load (weight-first, eps 1e-8).
+            if post_expert_norm is not self.post_expert_norm:
+                raise ValueError("the Muse bank MoE fuses only its own post-expert norm")
+            return muse_spark_bank_moe.forward(
+                hidden_states=hidden_states,
+                topk_weights=topk_scores,
+                topk_ids=topk_ids,
+                bank=self.bank,
+                local_start=self.local_expert_offset,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

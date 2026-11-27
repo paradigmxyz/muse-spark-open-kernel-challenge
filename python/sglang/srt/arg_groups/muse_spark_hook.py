@@ -15,13 +15,17 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
-# Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets,
+# then the TP-split draft fc for this model's drafter.
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_OPT_DFLASH_SPLIT_FC, True),
+    # Takes effect only with --enable-mixed-chunk.
+    (envs.SGLANG_ENABLE_DFLASH_MIXED_VERIFY, True),
 )
 
 

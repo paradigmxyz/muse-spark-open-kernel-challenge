@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import dflash_mixed_verify
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -111,6 +112,8 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
+# Arbitrary: the mixed verify counters log after 1, 2, 4, ... steps, then every 1024.
+_MIXED_VERIFY_LOG_STEPS = 1024
 
 
 if TYPE_CHECKING:
@@ -410,6 +413,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
         self._logged_first_verify = False
+        # Resolved in init_attention_backends, once the target backend exists.
+        self._mixed_verify_tail_len = 1
+        # Rank-0 mixed verify counters: steps, tails, tokens the tails committed.
+        self._mixed_verify_ct = 0
+        self._mixed_verify_tail_ct = 0
+        self._mixed_verify_accept_token_ct = torch.zeros(
+            (), dtype=torch.int64, device=self.device
+        )
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -439,6 +450,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self.draft_model.enable_split_fc()
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -694,6 +706,37 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        self._mixed_verify_tail_len = self._resolve_mixed_verify_tail_len()
+
+    @property
+    def mixed_verify_tail_len(self) -> int:
+        return self._mixed_verify_tail_len
+
+    def _resolve_mixed_verify_tail_len(self) -> int:
+        features = get_exec().features
+        supported = (
+            envs.SGLANG_ENABLE_DFLASH_MIXED_VERIFY.get()
+            # Rejected tail slots are left to the next block over the shared mapping.
+            and not self.use_compact_draft_cache
+            and not self._need_mamba_verify_commit
+            and not self._is_domino
+            and self.lilicorr is None
+            and not get_parallel().attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and not get_exec().overlap.enable_two_batch_overlap
+            # Prefill rows go through the bare sampler, without the side effects
+            # of ModelRunner.sample or the target worker's post-sample step.
+            and not self.model_runner.ngram_embedding_manager.enabled
+            and not features.enable_watermark
+            and get_exec().moe.elastic_ep_backend is None
+            # Per-token captures would mix prefill rows with draft tokens.
+            and not features.enable_return_routed_experts
+            and not features.enable_return_indexer_topk
+            # The logits rows are selected in the eager tail of the prefill forward.
+            and get_exec().graph.cuda_graph_config.prefill.backend
+            in (Backend.BREAKABLE, Backend.DISABLED)
+        )
+        return self.block_size if supported else 1
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
@@ -2342,6 +2385,9 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
+        if batch.forward_mode.is_mixed() and batch.mix_running_tail_len > 1:
+            return self._forward_mixed_verify(batch, on_publish=on_publish)
+
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
@@ -2421,6 +2467,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             return batch_output
 
+        return self._forward_verify(
+            batch, on_publish=on_publish, grammar_barrier=grammar_barrier
+        )
+
+    def _forward_verify(
+        self,
+        batch: ScheduleBatch,
+        *,
+        on_publish,
+        grammar_barrier,
+        run_target=None,
+    ) -> GenerationBatchResult:
+        """Draft a block per request and verify it. ``run_target(draft_tokens)``
+        replaces the target verify forward: the mixed prefill path verifies its
+        tails inside its own forward."""
         # Decode / target-verify stage.
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
@@ -2836,50 +2897,53 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
         )
-        seq_lens_cpu_backup = batch.seq_lens_cpu
-        seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
-            # Verify host bound = committed prefix + one verify block (matches draft).
-            verify_host_seq_lens = seq_lens_cpu_backup + block_size
-            batch.seq_lens_cpu = verify_host_seq_lens
-            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
-        elif draft_input.nxt_kv_lens_cpu is not None:
-            batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-            batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+        if run_target is None:
+            seq_lens_cpu_backup = batch.seq_lens_cpu
+            seq_lens_sum_backup = batch.seq_lens_sum
+            if seq_lens_cpu_backup is not None:
+                # Verify host bound = committed prefix + one verify block (matches draft).
+                verify_host_seq_lens = seq_lens_cpu_backup + block_size
+                batch.seq_lens_cpu = verify_host_seq_lens
+                batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+            elif draft_input.nxt_kv_lens_cpu is not None:
+                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
+                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch,
-            self.target_worker,
-            defer_metadata_init=get_parallel().attn_dp_enabled,
-        )
-        batch.seq_lens_cpu = seq_lens_cpu_backup
-        batch.seq_lens_sum = seq_lens_sum_backup
+            verify_forward_batch, _ = verify_input.prepare_for_verify(
+                batch,
+                self.target_worker,
+                defer_metadata_init=get_parallel().attn_dp_enabled,
+            )
+            batch.seq_lens_cpu = seq_lens_cpu_backup
+            batch.seq_lens_sum = seq_lens_sum_backup
 
-        # Idle-DP guard: an idle rank's eager verify contributes raw scheduler
-        # counts while a graph-replaying rank assumes the padded bucket, so
-        # their DP-gather segment offsets disagree. Fall back to eager verify
-        # whenever any DP rank is idle this round.
-        if (
-            get_parallel().attn_dp_enabled
-            and verify_forward_batch.original_global_num_tokens_cpu is not None
-            and min(verify_forward_batch.original_global_num_tokens_cpu) == 0
-        ):
-            verify_forward_batch.can_run_decode_cuda_graph = False
+            # Idle-DP guard: an idle rank's eager verify contributes raw scheduler
+            # counts while a graph-replaying rank assumes the padded bucket, so
+            # their DP-gather segment offsets disagree. Fall back to eager verify
+            # whenever any DP rank is idle this round.
+            if (
+                get_parallel().attn_dp_enabled
+                and verify_forward_batch.original_global_num_tokens_cpu is not None
+                and min(verify_forward_batch.original_global_num_tokens_cpu) == 0
+            ):
+                verify_forward_batch.can_run_decode_cuda_graph = False
 
-        # Mixed-round guard: an extend rank's raw token counts disagree with
-        # the verify batch's spec-scaled counts on the DP-gather layout; run
-        # eager, symmetric with the idle guard above.
-        if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
-            verify_forward_batch.can_run_decode_cuda_graph = False
+            # Mixed-round guard: an extend rank's raw token counts disagree with
+            # the verify batch's spec-scaled counts on the DP-gather layout; run
+            # eager, symmetric with the idle guard above.
+            if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
+                verify_forward_batch.can_run_decode_cuda_graph = False
 
-        target_out = self.target_worker.forward_batch_generation(
-            batch=None,
-            forward_batch=verify_forward_batch,
-            is_verify=True,
-            skip_attn_backend_init=(
-                None if _is_npu or get_parallel().attn_dp_enabled else True
-            ),
-        )
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=verify_forward_batch,
+                is_verify=True,
+                skip_attn_backend_init=(
+                    None if _is_npu or get_parallel().attn_dp_enabled else True
+                ),
+            )
+        else:
+            target_out = run_target(draft_tokens)
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
@@ -3011,4 +3075,192 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
+        )
+
+    def _forward_mixed_verify(
+        self, batch: ScheduleBatch, *, on_publish
+    ) -> GenerationBatchResult:
+        """One target forward for a mixed batch whose running requests each carry
+        a draft block: prefill rows are sampled, tails go through the verify body."""
+        self._wait_for_fused_hicache_load(batch)
+        tail_len = batch.mix_running_tail_len
+        num_tails = len(batch.decoding_reqs)
+        num_prefill = len(batch.reqs) - num_tails
+        num_prefill_tokens = sum(batch.extend_lens[:num_prefill])
+        num_tail_tokens = num_tails * tail_len
+        # Each tail's input starts with its pending token (resolve_forward_inputs).
+        tail_ids = batch.input_ids[num_prefill_tokens:].view(num_tails, tail_len)
+        draft_input = make_draft_input_v2(
+            bonus_tokens=tail_ids[:, 0].contiguous(),
+            new_seq_lens=batch.seq_lens[num_prefill:] - tail_len,
+        )
+        # As prepare_for_decode sets them; its draft input did not survive the merge.
+        top_ks = [int(req.sampling_params.top_k) for req in batch.decoding_reqs]
+        draft_input.max_top_k = max(max(top_ks), 1)
+        draft_input.uniform_top_k_value = top_ks[0] if len(set(top_ks)) == 1 else None
+        tails = batch.mixed_running_tails(draft_input)
+        prefill_seq_lens = batch.seq_lens[:num_prefill]
+        logits_indices = async_h2d(
+            dflash_mixed_verify.mixed_logits_indices(
+                batch.extend_lens, num_tails, tail_len
+            ),
+            dtype=torch.int64,
+            device=self.device,
+        )
+        kv_loc_plan = prefill_hidden = prefill_tokens = new_seq_lens = None
+
+        def run_target(draft_tokens: torch.Tensor) -> GenerationBatchResult:
+            nonlocal kv_loc_plan, prefill_hidden, prefill_tokens
+            batch.input_ids = torch.cat(
+                [batch.input_ids[:num_prefill_tokens], draft_tokens.reshape(-1)]
+            )
+            out = self.target_worker.forward_batch_generation(
+                batch,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                return_kv_loc_plan=True,
+                is_verify=True,
+                extend_logits_indices=logits_indices,
+            )
+            kv_loc_plan, out.kv_loc_plan = out.kv_loc_plan, None
+            logits = out.logits_output.next_token_logits
+            hidden = out.logits_output.hidden_states
+            if hidden is None:
+                raise RuntimeError("DFLASH mixed verify requires target hidden states.")
+            assert logits.shape[0] == num_prefill + num_tail_tokens, logits.shape
+            prefill_hidden = hidden[:num_prefill_tokens]
+            prefill_tokens = self._sample_mixed_prefill_rows(
+                logits=logits[:num_prefill],
+                sampling_info=batch.sampling_info.select_rows(
+                    start=0, stop=num_prefill, reqs=batch.reqs[:num_prefill]
+                ),
+                seq_lens=prefill_seq_lens,
+            )
+            out.logits_output = LogitsProcessorOutput(
+                next_token_logits=logits[num_prefill:],
+                hidden_states=hidden[
+                    num_prefill_tokens : num_prefill_tokens + num_tail_tokens
+                ],
+            )
+            return out
+
+        def publish(tail_seq_lens: torch.Tensor) -> None:
+            nonlocal new_seq_lens
+            new_seq_lens = torch.cat(
+                [prefill_seq_lens, tail_seq_lens.to(prefill_seq_lens.dtype)]
+            )
+            if on_publish is not None:
+                on_publish(new_seq_lens)
+
+        tail_result = self._forward_verify(
+            tails, on_publish=publish, grammar_barrier=None, run_target=run_target
+        )
+        self._append_mixed_prefill_to_draft_kv(
+            batch=batch,
+            num_prefill=num_prefill,
+            target_hidden=prefill_hidden,
+            kv_loc_plan=kv_loc_plan,
+        )
+        self._maybe_log_mixed_verify(
+            num_tails=num_tails, accept_lens=tail_result.accept_lens
+        )
+
+        # Rows padded to the verify width; a prefill row commits its one sampled token.
+        tail_tokens = tail_result.next_token_ids.view(num_tails, tail_len)
+        prefill_tokens = prefill_tokens.to(tail_tokens.dtype)
+        prefill_rows = torch.nn.functional.pad(
+            prefill_tokens[:, None], (0, tail_len - 1)
+        )
+        accept_lens = tail_result.accept_lens
+        prefill_accept_lens = torch.ones(
+            num_prefill, dtype=accept_lens.dtype, device=accept_lens.device
+        )
+        bonus_tokens = tail_result.next_draft_input.bonus_tokens
+        return GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.cat([prefill_rows, tail_tokens]).reshape(-1),
+            accept_lens=torch.cat([prefill_accept_lens, accept_lens]),
+            can_run_cuda_graph=tail_result.can_run_cuda_graph,
+            next_draft_input=self._make_next_draft_input_decode(
+                bonus_tokens=torch.cat(
+                    [prefill_tokens, bonus_tokens.to(tail_tokens.dtype)]
+                ),
+                new_seq_lens=new_seq_lens,
+            ),
+            speculative_num_draft_tokens=tail_len,
+            new_seq_lens=new_seq_lens,
+        )
+
+    def _sample_mixed_prefill_rows(
+        self,
+        *,
+        logits: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Next tokens of a mixed batch's prefill rows, drawn as ModelRunner.sample
+        draws them for rows without penalties, grammar or custom logit processors."""
+        target_lp = self._target_logits_processor
+        deferred = target_lp is not None and target_lp.is_deferred_shard(logits)
+        if deferred and sampling_info.is_all_greedy:
+            next_token_ids = target_lp.deferred_argmax(logits)
+        else:
+            if deferred:
+                logits = target_lp.finish_deferred_gather(logits)
+            next_token_ids = self.target_worker.model_runner.sampler(
+                logits_output=LogitsProcessorOutput(next_token_logits=logits),
+                sampling_info=sampling_info,
+                return_logprob=False,
+                top_logprobs_nums=None,
+                token_ids_logprobs=None,
+                positions=seq_lens - 1,
+            )
+        return self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+
+    def _append_mixed_prefill_to_draft_kv(
+        self,
+        *,
+        batch: ScheduleBatch,
+        num_prefill: int,
+        target_hidden: torch.Tensor,
+        kv_loc_plan: KVLocPlan,
+    ) -> None:
+        """The prefill branch's draft-KV write, for the prefill rows that lead a
+        mixed batch's token layout."""
+        num_tokens = int(target_hidden.shape[0])
+        extend_lens = async_h2d(
+            batch.extend_lens[:num_prefill], dtype=torch.int32, device=self.device
+        )
+        prefix_lens = async_h2d(
+            batch.prefix_lens[:num_prefill], dtype=torch.int32, device=self.device
+        )
+        positions, _ = compute_position(
+            self.model_runner.prefill_attention_backend_str,
+            prefix_lens,
+            extend_lens,
+            num_tokens,
+        )
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=target_hidden,
+            cache_loc=self._draft_write_ids(kv_loc_plan)[:num_tokens],
+            positions=positions,
+            extend_lens=extend_lens,
+        )
+
+    def _maybe_log_mixed_verify(
+        self, *, num_tails: int, accept_lens: torch.Tensor
+    ) -> None:
+        # TP rank 0 only; one host read per logged step.
+        if self._target_tp_rank:
+            return
+        self._mixed_verify_ct += 1
+        self._mixed_verify_tail_ct += num_tails
+        self._mixed_verify_accept_token_ct += accept_lens.sum()
+        steps = self._mixed_verify_ct
+        if steps & (steps - 1) and steps % _MIXED_VERIFY_LOG_STEPS:
+            return
+        logger.info(
+            "DFLASH mixed verify: %d steps, %d tails, %.2f tokens per tail verify",
+            steps,
+            self._mixed_verify_tail_ct,
+            self._mixed_verify_accept_token_ct.item() / self._mixed_verify_tail_ct,
         )

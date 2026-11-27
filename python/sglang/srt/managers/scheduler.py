@@ -331,6 +331,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mixed_verify import mixed_verify_eligible
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -1376,6 +1377,18 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # Tokens per running request in a mixed batch: its pending token, or the
+        # draft block a speculative worker verifies there.
+        self.mixed_verify_tail_len = (
+            self.draft_worker.mixed_verify_tail_len
+            if self.is_mixed_chunk and isinstance(self.draft_worker, BaseSpecWorker)
+            else 1
+        )
+        if self.mixed_verify_tail_len > 1 and get_parallel().tp_rank == 0:
+            logger.info(
+                "Mixed chunked prefill: running requests verify %d-token draft blocks",
+                self.mixed_verify_tail_len,
+            )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1422,7 +1435,8 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
+        # Tails that verified a draft block inside the batch already had their step.
+        if is_extend and batch.mix_running_tail_len == 1:
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
@@ -4162,7 +4176,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * self.mixed_verify_tail_len if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4391,8 +4405,16 @@ class Scheduler(
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                # Tails carry a verify block only when every row samples plainly.
+                tail_len = (
+                    self.mixed_verify_tail_len
+                    if self.mixed_verify_tail_len > 1
+                    and mixed_verify_eligible(new_batch)
+                    and mixed_verify_eligible(running_batch)
+                    else 1
+                )
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_len=tail_len)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

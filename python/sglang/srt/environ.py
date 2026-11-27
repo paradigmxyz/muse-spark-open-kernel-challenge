@@ -1567,6 +1567,12 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the unquantized DFLASH draft fc GEMM over TP ranks (each reads 1/TP of the
+    # replicated weight) and multicast all-gather the slices; needs CustomAllReduceV2 multicast.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(False)
+    # With --enable-mixed-chunk, running DFLASH requests verify a full draft block
+    # inside the mixed prefill forward instead of committing one token there.
+    SGLANG_ENABLE_DFLASH_MIXED_VERIFY = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,9 +2032,17 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Target-verify attention on sm_90 (FA3, FP8 page-size-1 KV cache): fused QK-norm
+    # KV store, then JIT verify kernels with the output norm and gate (muse_spark_attn.py).
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
+    # Verify batches below this many requests keep FA3 after the fused store.
+    SGLANG_MUSE_SPARK_VERIFY_ATTENTION_MIN_BATCH = EnvInt(1)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # NVFP4 experts on sm_90 with the Marlin MoE runner: one weight bank, repacked at
+    # load in place of Marlin's, read by JIT kernels (muse_spark_bank_moe.py).
+    SGLANG_ENABLE_MUSE_SPARK_BANK_MOE = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3
