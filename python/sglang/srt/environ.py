@@ -1898,6 +1898,10 @@ class Envs:
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(False)
+    # Muse Spark NVFP4 experts on SM90: serve them with the grouped Triton/Gluon
+    # kernels from a tile-major layout instead of Marlin W4A16. The first layer
+    # checks the kernels against Marlin at load and keeps Marlin if they differ.
+    SGLANG_MUSE_SPARK_GROUPED_NVFP4_MOE = EnvBool(True)
     # DSpark static verify: record the post-verify engram history commit in the
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(False)

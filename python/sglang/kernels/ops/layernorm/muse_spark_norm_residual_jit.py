@@ -36,6 +36,15 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+# Thread-block clusters, and the distributed shared memory the cluster kernel
+# exchanges its partial RMS moments through, exist from SM90.
+_MIN_CLUSTER_ARCH_MAJOR = 9
+# SM90 / hidden_size 8192: the 16-CTA cluster kernel was selected over the
+# one-CTA kernel at 8, 16 and 32 rows on H200 (Open Kernel Challenge
+# muse_decode_layer solution, team bigboateng). Row counts outside that range
+# are unmeasured on SM90 and keep the one-CTA kernel.
+_SM90_CLUSTER_SIZE = 16
+_SM90_CLUSTER_TOKEN_RANGE = (8, 32)
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -49,12 +58,21 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     )
 
 
-def cluster_size_for_num_tokens(num_tokens: int) -> int:
-    """Return the measured GB300 decode dispatch policy."""
+def cluster_size_for_num_tokens(num_tokens: int, arch_major: int = 10) -> int:
+    """Return the decode dispatch policy for the GPU architecture.
+
+    SM10x follows the policy measured on GB300; SM90 uses clusters only in the
+    row range above; older architectures have no clusters.
+    """
     if num_tokens < 0:
         raise ValueError("num_tokens must be non-negative")
     if num_tokens == 0:
         return 1
+    if arch_major < _MIN_CLUSTER_ARCH_MAJOR:
+        return 1
+    if arch_major == 9:
+        low, high = _SM90_CLUSTER_TOKEN_RANGE
+        return _SM90_CLUSTER_SIZE if low <= num_tokens <= high else 1
     if num_tokens <= 8:
         return 16
     if num_tokens <= 16:
@@ -76,8 +94,10 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, arch_major: int = 10
+) -> int:
+    cluster_size = cluster_size_for_num_tokens(num_tokens, arch_major)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,11 +204,11 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        arch_major = torch.cuda.get_device_capability(branch.device)[0]
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
+            1
+            if pre_norm_bf16
+            else _cluster_size_for_shape(hidden_size, m, arch_major)
         )
 
     assert cluster_size is not None
