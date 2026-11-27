@@ -11,7 +11,7 @@ for the sigmoid path; see ``routing.cuh``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -35,12 +35,29 @@ def _warps_per_block(num_tokens: int) -> int:
     return 1 if num_tokens <= _LARGE_BATCH_TOKENS else 4
 
 
+class MarlinRouting(NamedTuple):
+    local_ids: torch.Tensor
+    sorted_slots: torch.Tensor
+    block_experts: torch.Tensor
+    padded_slots: torch.Tensor
+    workspace: torch.Tensor
+
+
 @cache_once
 def _jit_module(
-    topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
+    topk: int,
+    experts_per_lane: int,
+    norm_mode: int,
+    warps_per_block: int,
+    marlin: bool,
 ) -> Module:
     args = make_cpp_args(
-        topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
+        topk,
+        experts_per_lane,
+        norm_mode,
+        warps_per_block,
+        is_arch_support_pdl() and not marlin,
+        marlin,
     )
     return load_jit(
         "muse_spark_routing",
@@ -70,6 +87,10 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    *,
+    marlin_expert_map: Optional[torch.Tensor] = None,
+    marlin_routing: Optional[MarlinRouting] = None,
+    marlin_block_size: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
@@ -97,7 +118,8 @@ def fused_muse_spark_routing_jit(
         topk,
         _experts_per_lane(num_experts),
         norm_mode,
-        _warps_per_block(num_tokens),
+        4 if marlin_routing is not None else _warps_per_block(num_tokens),
+        marlin_routing is not None,
     )
     module.fused_muse_spark_routing(
         gating_output,
@@ -114,5 +136,8 @@ def fused_muse_spark_routing_jit(
         float(
             router_score_division_eps if router_score_division_eps is not None else 0.0
         ),
+        marlin_expert_map,
+        *(marlin_routing if marlin_routing is not None else (None,) * 5),
+        marlin_block_size,
     )
     return topk_weights_view, topk_ids_view, packed_view

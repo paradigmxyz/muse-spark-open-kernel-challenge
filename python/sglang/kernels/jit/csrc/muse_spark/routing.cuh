@@ -90,6 +90,17 @@ struct RoutingParams {
   float division_eps;
 };
 
+struct MarlinRoutingParams {
+  const int32_t* expert_map;
+  int32_t* local_ids;
+  int32_t* sorted_slots;
+  int32_t* block_experts;
+  int32_t* padded_slots;
+  int32_t* completion;
+  int block_size;
+  int block_shift;
+};
+
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
 /// of the weight in the low half. Matches ``_pack_id_weight`` in the Triton op.
 SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
@@ -99,8 +110,8 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+template <typename Trait, bool kUsePDL, bool kMarlin>
+SGL_DEVICE void route_row(const RoutingParams& params, const MarlinRoutingParams& marlin) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
   constexpr int kTopK = Trait::kTopK;
@@ -265,6 +276,9 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
         (params.local_expert_mapping != nullptr) ? params.local_expert_mapping[out_id] : static_cast<int32_t>(out_id);
     const float weight = out_score * inv_sum_scaled;
     params.topk_ids[token * params.stride_im + lane] = id;
+    if constexpr (kMarlin) {
+      marlin.local_ids[token * kTopK + lane] = marlin.expert_map[id];
+    }
     params.topk_weights[token * params.stride_wm + lane] = weight;
     if (params.packed_topk_ids != nullptr) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
@@ -272,9 +286,81 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   }
 }
 
+// Only the final arriving CTA builds the tile lists. It needs no resident
+// waiting CTAs. Marlin finalization masks nonlocal slots, so omit them here.
+SGL_DEVICE void align_marlin_routes(const MarlinRoutingParams& p, int slots) {
+  constexpr int kExperts = 32;
+  using device::warp::inclusive_sum;
+  __shared__ int counts[kExperts];
+  __shared__ int offsets[kExperts];
+  __shared__ bool last;
+  if (threadIdx.x < kExperts) counts[threadIdx.x] = 0;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int arrivals;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(arrivals) : "l"(p.completion) : "memory");
+    last = arrivals == static_cast<int>(gridDim.x) - 1;
+    // The consumer runs in stream order and reuses this word as a zero lock.
+    if (last) {
+      asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" : : "l"(p.completion) : "memory");
+    }
+  }
+  __syncthreads();
+  if (!last) return;
+
+  // At most 256 tokens * 8 slots. Each of 128 threads owns at most 16 slots.
+  int ranks[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int slot = threadIdx.x + i * 128;
+    ranks[i] = -1;
+    if (slot < slots) {
+      const int expert = p.local_ids[slot];
+      if (expert >= 0) ranks[i] = atomicAdd(&counts[expert], 1);
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < kExperts) {
+    const int expert = threadIdx.x;
+    const int count = counts[expert];
+    const int rounded = count + p.block_size - 1;
+    const int blocks = p.block_shift ? rounded >> p.block_shift : rounded / 48;
+    const int end_block = inclusive_sum<32>(blocks);
+    const int first_block = end_block - blocks;
+    const int end = end_block * p.block_size;
+    offsets[expert] = first_block * p.block_size;
+    if (expert == kExperts - 1) *p.padded_slots = end;
+    for (int block = first_block; block < end_block; ++block) p.block_experts[block] = expert;
+    // The scatter below writes the valid prefix of each expert. Fill only its
+    // disjoint padding, using the same out-of-range slot sentinel as stock.
+    for (int pos = offsets[expert] + count; pos < end; ++pos) p.sorted_slots[pos] = slots;
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    if (ranks[i] >= 0) {
+      const int slot = threadIdx.x + i * 128;
+      p.sorted_slots[offsets[p.local_ids[slot]] + ranks[i]] = slot;
+    }
+  }
+}
+
+template <typename Trait, bool kUsePDL, bool kMarlin>
+__global__ void routing_kernel(
+    const RoutingParams __grid_constant__ params, const MarlinRoutingParams __grid_constant__ marlin) {
+  route_row<Trait, kUsePDL, kMarlin>(params, marlin);
+  if constexpr (kMarlin) {
+    static_assert(Trait::kWarpsPerBlock == 4 && Trait::kTopK == 8);
+    align_marlin_routes(marlin, params.num_tokens * Trait::kTopK);
+  }
+}
+
 }  // namespace muse_spark
 
-template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL, bool kMarlin>
 void fused_muse_spark_routing(
     tvm::ffi::TensorView gating_output,                        // [T, E] fp32
     tvm::ffi::TensorView bias,                                 // [E] fp32
@@ -285,7 +371,14 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_expert_map,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_local_ids,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_sorted_slots,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_block_experts,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_padded_slots,
+    tvm::ffi::Optional<tvm::ffi::TensorView> marlin_workspace,
+    int marlin_block_size) {
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
@@ -351,9 +444,43 @@ void fused_muse_spark_routing(
 
   if (num_tokens == 0) return;
 
+  muse_spark::MarlinRoutingParams marlin{};
+  if constexpr (kMarlin) {
+    RuntimeCheck(num_tokens <= 256 && num_experts == 256, "Unsupported fused Marlin routing shape");
+    RuntimeCheck(!local_expert_mapping.has_value() && !num_valid_tokens.has_value(), "Expected global top-k IDs");
+    RuntimeCheck(
+        marlin_block_size == 8 || marlin_block_size == 16 || marlin_block_size == 32 || marlin_block_size == 48,
+        "Unsupported Marlin block size");
+    SymbolicSize Capacity{"aligned_slot_capacity"};
+    SymbolicSize Blocks{"aligned_block_capacity"};
+    SymbolicSize Workspace{"marlin_workspace"};
+    TensorMatcher({E}).with_dtype<int32_t>().with_device(device_).verify(marlin_expert_map.value());
+    TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(marlin_local_ids.value());
+    TensorMatcher({Capacity}).with_dtype<int32_t>().with_device(device_).verify(marlin_sorted_slots.value());
+    TensorMatcher({Blocks}).with_dtype<int32_t>().with_device(device_).verify(marlin_block_experts.value());
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(marlin_padded_slots.value());
+    TensorMatcher({Workspace}).with_dtype<int32_t>().with_device(device_).verify(marlin_workspace.value());
+    const int max_slots = num_tokens * kTopK;
+    const int max_padding = (max_slots < 32 ? max_slots : 32) * (marlin_block_size - 1);
+    RuntimeCheck(
+        Capacity.unwrap() >= max_slots + max_padding &&
+            Blocks.unwrap() * marlin_block_size >= Capacity.unwrap() && Workspace.unwrap() > 0,
+        "Fused Marlin routing buffers are too small");
+    marlin = {
+        static_cast<const int32_t*>(marlin_expert_map.value().data_ptr()),
+        static_cast<int32_t*>(marlin_local_ids.value().data_ptr()),
+        static_cast<int32_t*>(marlin_sorted_slots.value().data_ptr()),
+        static_cast<int32_t*>(marlin_block_experts.value().data_ptr()),
+        static_cast<int32_t*>(marlin_padded_slots.value().data_ptr()),
+        static_cast<int32_t*>(marlin_workspace.value().data_ptr()),
+        marlin_block_size,
+        marlin_block_size == 48 ? 0 : (marlin_block_size == 32 ? 5 : (marlin_block_size == 16 ? 4 : 3)),
+    };
+  }
+
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL, kMarlin>, params, marlin);
 }
 
 }  // namespace sglang

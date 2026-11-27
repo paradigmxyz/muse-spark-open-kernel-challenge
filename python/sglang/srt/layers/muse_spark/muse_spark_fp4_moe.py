@@ -38,6 +38,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.moe.muse_spark_routing_jit import MarlinRouting
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
     )
@@ -377,11 +378,67 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_block_size(self, num_tokens, topk, decode_or_verify):
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                break
+        # Use fewer padded rows on large decode/verify tiles under EP.
+        if decode_or_verify and self._expert_map is not None and block_size_m >= 48:
+            block_size_m -= 16
+        return block_size_m
+
+    def prepare_marlin_routing(self, router, logits, topk, decode_or_verify):
+        num_tokens, num_experts = logits.shape
+        if not (
+            decode_or_verify
+            and self.use_marlin
+            and self._sm_major == 9
+            and self._expert_map is not None
+            and self.num_local_experts == 32
+            and num_experts == self.global_num_experts == 256
+            and topk == 8
+            and 0 < num_tokens <= 256
+            and self._post_expert_norm_weight is not None
+            and router.local_expert_mapping is None
+            and router.num_valid_tokens is None
+        ):
+            return None
+
+        from sglang.kernels.ops.moe.muse_spark_routing_jit import MarlinRouting
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        block_size = self._marlin_block_size(num_tokens, topk, decode_or_verify)
+        slots = num_tokens * topk
+        capacity = slots + min(slots, self.num_local_experts) * (block_size - 1)
+        blocks = (capacity + block_size - 1) // block_size
+        options = {"device": logits.device, "dtype": torch.int32}
+        # The first workspace lock supplies the router's completion counter.
+        routing = MarlinRouting(
+            torch.empty((num_tokens, topk), **options),
+            torch.empty((blocks * block_size,), **options),
+            torch.empty((blocks,), **options),
+            torch.empty((1,), **options),
+            marlin_make_workspace(logits.device, max_blocks_per_sm=4),
+        )
+        scores, ids = router.forward_jit(
+            None,
+            logits,
+            topk,
+            True,
+            marlin_expert_map=self._expert_map,
+            marlin_routing=routing,
+            marlin_block_size=block_size,
+        )
+        return scores, ids, routing
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        decode_or_verify: bool = False,
+        marlin_routing: MarlinRouting | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -401,42 +458,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        block_size_m = self._marlin_block_size(num_tokens, topk, decode_or_verify)
         topk_weights = topk_scores.to(torch.float32).contiguous()
+        if marlin_routing is not None:
+            (
+                local_topk_ids,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                workspace,
+            ) = marlin_routing
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = local_topk_ids.contiguous()
+            if num_tokens == 1 and topk <= 32 and expert_map is None:
+                from sglang.kernels.ops.moe.moe_align_single_token import (
+                    moe_align_single_token,
+                )
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
-
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
-            )
-
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
+                sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_single_token(
                     local_topk_ids, block_size_m, return_inactive_prefix_count=True
                 )
-            )
-        else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
-
-        # Both aligners emit ascending block IDs with inactive blocks first;
-        # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+            else:
+                align_num_experts = (
+                    self.global_num_experts
+                    if expert_map is not None
+                    else self.num_local_experts
+                )
+                sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                    local_topk_ids,
+                    block_size_m,
+                    align_num_experts,
+                    return_inactive_prefix_count=expert_map is None,
+                )
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -524,6 +581,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        decode_or_verify: bool = False,
+        marlin_routing: MarlinRouting | None = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +599,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            decode_or_verify=decode_or_verify,
+            marlin_routing=marlin_routing,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +708,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        decode_or_verify: bool = False,
+        marlin_routing: MarlinRouting | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +718,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                decode_or_verify=decode_or_verify,
+                marlin_routing=marlin_routing,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
