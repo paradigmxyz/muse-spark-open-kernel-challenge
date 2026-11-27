@@ -121,7 +121,7 @@ class Memory(msgspec.Struct):
     hicache_write_policy: A[
         str,
         Arg(
-            help="The write policy of hierarchical cache.",
+            help="The write policy of hierarchical cache. Muse Spark models with a host cache tier default to write_back unless this flag is passed (hicache_hook.resolve_muse_spark_write_policy).",
             choices=["write_back", "write_through", "write_through_selective"],
         ),
     ] = "write_through"
