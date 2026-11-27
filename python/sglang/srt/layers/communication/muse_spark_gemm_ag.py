@@ -6,6 +6,9 @@ runs the bf16 GEMM dispatcher on its contiguous ``N / world`` row block of the
 weight (reading ``1 / world`` of the bytes), then one kernel multicast-stores the
 slice into every peer's CustomAllReduceV2 push workspace and Lamport-spins the
 full rows together. Any TP world size; needs the plane's multicast mapping.
+
+At prefill M (above ``MAX_TOKENS``), ``gemm_token_split`` splits the rows of
+``x`` across the ranks instead and all-gathers the output rows.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -69,3 +73,50 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_token_split_supported(
+    group: Optional[GroupCoordinator], x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether ``gemm_token_split`` should replace a replicated projection.
+
+    Above ``MAX_TOKENS`` (prefill) the replicated GEMM is compute bound, so
+    every rank repeating it wastes ``world - 1`` of the math; past the push
+    workspace the column-parallel gather above no longer applies either.
+    """
+    return (
+        group is not None
+        and group.world_size > 1
+        and torch.version.hip is None
+        and x.is_cuda
+        and x.dim() == 2
+        and x.shape[0] > MAX_TOKENS
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and weight.shape[1] == x.shape[1]
+    )
+
+
+def gemm_token_split(
+    group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T`` for an ``x`` that is identical on every rank of ``group``.
+
+    Each rank multiplies its contiguous block of ``ceil(M / world)`` rows by the
+    FULL replicated weight, then one all-gather assembles the rows everywhere.
+    """
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    world = group.world_size
+    m = x.shape[0]
+    rows = -(-m // world)
+    start = min(group.rank_in_group * rows, m)
+    end = min(start + rows, m)
+    local = bf16_gemm_dispatch(x[start:end].contiguous(), weight, None)
+    if end - start < rows:
+        # Only the last ranks of an uneven split; the padding rows are dropped.
+        local = torch.nn.functional.pad(local, (0, 0, 0, rows - (end - start)))
+    out = torch.empty(rows * world, weight.shape[0], dtype=x.dtype, device=x.device)
+    group.all_gather_into_tensor(out, local)
+    return out[:m]
