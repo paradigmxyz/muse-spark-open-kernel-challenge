@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import math
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -71,6 +74,62 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+logger = logging.getLogger(__name__)
+FA3_SPLIT_RULE = os.environ.get("SGLANG_FA3_SPLIT_RULE", "1") == "1"
+_FA3_BLOCK_M = 192
+_FA3_BLOCK_N = 160
+_FA3_MAX_SPLITS = 8
+_FA3_MAX_ROWS = 8192
+_FA3_PARTIAL_ROWS = 16384
+_FA3_SPLIT_GAIN = 0.95
+_FA3_TIE = 1.03
+_FA3_CALL_BLOCKS = 40
+_FA3_ROW_SPLIT_COST = 0.0039
+_FA3_LOCAL_MIN_ROWS = 0
+_fa3_split_logged = False
+def _fa3_cost(tiles: int, n_blocks: int, splits: int, num_sms: int, rows: int = 0) -> float:
+    waves = -(-tiles * splits // num_sms)
+    over = _FA3_ROW_SPLIT_COST * rows * splits if splits > 1 else 0.0
+    return _FA3_CALL_BLOCKS + waves * -(-n_blocks // splits) + over
+def _fa3_stock_splits(m_blocks, n_blocks, n_loaded, h_kv, num_sms, total_mblocks):
+    if total_mblocks >= 0.8 * num_sms or n_loaded <= 4:
+        return 1
+    eff = []
+    for s in range(1, min(128, num_sms, n_loaded) + 1):
+        waves = total_mblocks * s / num_sms
+        eff.append(waves / math.ceil(waves))
+    top = max(eff)
+    bound = next(s for s, e in enumerate(eff, 1) if e >= 0.85 * top)
+    if bound == 1:
+        return 1
+    per_sm = max(1, math.ceil(sum(m * n for m, n in zip(m_blocks, n_blocks)) * 1.1 * h_kv / num_sms))
+    return max(min(-(-max(n_blocks) // per_sm), bound), 1)
+def fa3_split_plan(q_lens, k_lens, q_per_kv: int, h_kv: int, window_left: int, num_sms: int = 132):
+    if not q_lens or len(q_lens) != len(k_lens) or len(q_lens) > 16 or min(q_lens) < 1:
+        return None
+    if max(q_lens) * q_per_kv <= 64:
+        return None
+    m_blocks = [-(-q * q_per_kv // _FA3_BLOCK_M) for q in q_lens]
+    n_blocks = [-(-k // _FA3_BLOCK_N) for k in k_lens]
+    local = window_left >= 0
+    n_loaded = max(n_blocks)
+    if local:
+        n_loaded = min(n_loaded, -(-(window_left + 1 + _FA3_BLOCK_M) // _FA3_BLOCK_N))
+    tiles = sum(m_blocks) * h_kv
+    rows = sum(q_lens)
+    total_mblocks = -(-rows * q_per_kv // _FA3_BLOCK_M) * h_kv
+    stock = _fa3_stock_splits(m_blocks, n_blocks, n_loaded, h_kv, num_sms, total_mblocks)
+    if local:
+        return 1 if stock > 1 and rows >= _FA3_LOCAL_MIN_ROWS else None
+    max_splits = max(1, min(_FA3_MAX_SPLITS, _FA3_PARTIAL_ROWS // rows))
+    cost = {s: _fa3_cost(tiles, n_loaded, s, num_sms, rows) for s in range(1, max_splits + 1)}
+    if stock not in cost:
+        cost[stock] = _fa3_cost(tiles, n_loaded, stock, num_sms, rows)
+    floor = min(cost.values())
+    best = min(s for s, c in cost.items() if c <= floor * _FA3_TIE)
+    if best != stock and cost[best] <= _FA3_SPLIT_GAIN * cost[stock]:
+        return best
+    return None
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -108,6 +167,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    fa3_splits: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -435,6 +495,48 @@ class FlashAttentionBackend(AttentionBackend):
             num_splits=self.num_splits,
         )
 
+    def _fa3_split_choice(self, metadata, forward_batch, layer, window_size):
+        plans = metadata.fa3_splits
+        if plans is None:
+            plans = metadata.fa3_splits = {}
+        window_left = window_size[0]
+        key = (window_left, metadata.max_seq_len_q)
+        plan = plans.get(key)
+        if plan is None:
+            plan = plans[key] = self._fa3_split_plan(metadata, forward_batch, layer, window_left)
+        if not plan:
+            return None
+        splits, sched, stream = plan
+        if sched is not None and stream != torch.cuda.current_stream():
+            return None
+        return splits, sched
+    def _fa3_split_plan(self, metadata, forward_batch, layer, window_left):
+        global _fa3_split_logged
+        q_lens = forward_batch.extend_seq_lens_cpu
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if (not q_lens or seq_lens_cpu is None or self._get_scheduler_metadata is None or self._disable_scheduler_metadata_precompute or self.is_draft_runner or
+         self.page_size != 1 or self.head_dim > 64 or self.kv_cache_dtype != torch.float8_e4m3fn or self.has_softcap or layer.logit_cap != 0 or metadata is self.full_cg_prefill_metadata
+         or metadata.cu_seqlens_q is None or metadata.max_seq_len_q != max(q_lens) or torch.cuda.is_current_stream_capturing()):
+            return False
+        k_lens = seq_lens_cpu.tolist()
+        bs = len(k_lens)
+        if (len(q_lens) != bs or metadata.cu_seqlens_q.shape[0] != bs + 1 or sum(q_lens) > _FA3_MAX_ROWS):
+            return False
+        q_per_kv = self.num_attention_heads // self.num_kv_heads
+        num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        splits = fa3_split_plan(list(q_lens), k_lens, q_per_kv, self.num_kv_heads, window_left, num_sms)
+        if splits is None:
+            return False
+        sched = None
+        if splits > 1:
+            sched = self._get_scheduler_metadata(batch_size=bs, max_seqlen_q=metadata.max_seq_len_q, max_seqlen_k=metadata.max_seq_len_k, num_heads=self.num_attention_heads,
+             num_heads_k=self.num_kv_heads, headdim=self.head_dim, cache_seqlens=metadata.cache_seqlens_int32, qkv_dtype=self.kv_cache_dtype, cu_seqlens_q=metadata.cu_seqlens_q,
+             page_size=self.page_size, causal=True, has_softcap=False, num_splits=splits,)
+            sched[:bs] = splits
+        if not _fa3_split_logged:
+            _fa3_split_logged = True
+            logger.info("FA3 split rule: window %d, %d requests, new %s, total %s -> %d splits", window_left, bs, list(q_lens), k_lens, splits,)
+        return splits, sched, torch.cuda.current_stream()
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
             raise ValueError(
@@ -1548,6 +1650,9 @@ class FlashAttentionBackend(AttentionBackend):
                         v_scale,
                     )
 
+        if getattr(layer, "kv_write_only", False):
+            self.get_paged_mha_kv_cache(layer)
+            return None
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
 
@@ -1785,7 +1890,28 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (self.fa_impl_ver == 3 and self.page_size == 1 and self.kv_cache_dtype == torch.float8_e4m3fn and not self.kv_cache_is_mxfp8 and not
+             is_swa_layer and causal and not layer.is_cross_attention and not use_local_attn and not use_cascade_attn and not return_lse and not kwargs and
+             page_table.shape[0] == 1 and q.shape[0] >= 8192 and metadata is not self.full_cg_prefill_metadata and forward_batch.seq_lens_cpu is not None and
+             page_table.shape[1] >= 32768):
+                rows = page_table[0]
+                k_rows = key_cache.view(-1, layer.tp_k_head_num * layer.head_dim)
+                v_rows = value_cache.view(-1, layer.tp_v_head_num * layer.v_head_dim)
+                result = flash_attn_with_kvcache(q=q.contiguous().view(1, -1, layer.tp_q_head_num, layer.head_dim), k_cache=k_rows.view(torch.uint8) .index_select(0,
+                 rows) .view(key_cache.dtype) .view(1, -1, layer.tp_k_head_num, layer.head_dim), v_cache=v_rows.view(torch.uint8) .index_select(0, rows) .view(value_cache.dtype)
+                 .view(1, -1, layer.tp_v_head_num, layer.v_head_dim), cache_seqlens=cache_seqlens, softmax_scale=layer.scaling, causal=True, window_size=window_size,
+                 softcap=layer.logit_cap, num_splits=self.num_splits, pack_gqa=True, out=(None if _fa_out is None else _fa_out.view(1, -1, layer.tp_q_head_num,
+                 layer.v_head_dim)), ver=self.fa_impl_ver,)
+                if isinstance(result, tuple):
+                    result = result[0]
+                result = result.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             else:
+                num_splits, split_sched = self.num_splits, None
+                if (FA3_SPLIT_RULE and self.fa_impl_ver == 3 and forward_batch.forward_mode == ForwardMode.EXTEND and causal and not (kwargs or use_local_attn
+                 or use_cascade_attn or return_lse) and metadata.swa_spec_metadata is None and not self.is_prefill_aware_swa and not layer.is_cross_attention):
+                    choice = self._fa3_split_choice(metadata, forward_batch, layer, window_size)
+                    if choice is not None:
+                        num_splits, split_sched = choice
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,7 +1926,8 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    scheduler_metadata=split_sched,
+                    num_splits=num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

@@ -12,8 +12,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (conv_finish_add_rmsnorm, selector_walk_triton,)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
@@ -61,7 +62,6 @@ try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
     _flashinfer_top_k = None
-
 
 def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
     # The selector's largest single cost: it reads the whole logits tensor.
@@ -385,6 +385,7 @@ class DFlashAttention(nn.Module):
                 table_qk_norm_rope_,
             )
 
+            q_out = qkv.new_empty((qkv.shape[0], self.q_size))
             table_qk_norm_rope_(
                 qkv,
                 positions,
@@ -395,8 +396,10 @@ class DFlashAttention(nn.Module):
                 self.num_kv_heads,
                 self.head_dim,
                 self.q_norm.variance_epsilon,
+                q_out=q_out,
             )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = q_out
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             # In-place QK kernels use weight directly; Gemma requires 1 + weight.
@@ -590,6 +593,15 @@ class DFlashGroupedConv(nn.Module):
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
         return self._convolve(hidden_states, coefficients, side=1)
 
+    def finish_add_norm(self, hidden_states: torch.Tensor, coefficients, residual: torch.Tensor, norm: nn.Module,) -> Tuple[torch.Tensor, torch.Tensor]:
+        base = self.base_kernel[1]
+        if (not is_batch_invariant_mode_enabled() and getattr(norm, "_quant_linear", None) is None and hidden_states.is_cuda and type(norm) is RMSNorm and not
+         norm.fp32_residual and not norm.cast_x_before_out_mul and norm.variance_size_override is None and norm.weight.dtype == torch.bfloat16 and hidden_states.dtype
+         == torch.bfloat16 and residual.dtype == torch.bfloat16 and hidden_states.is_contiguous() and residual.is_contiguous() and hidden_states.shape ==
+         residual.shape and base.is_contiguous() and base.dtype == torch.bfloat16 and coefficients.dtype == torch.bfloat16 and coefficients.stride(-1) == 1):
+            return (conv_finish_add_rmsnorm(hidden_states, coefficients, base, residual, norm.weight, norm.variance_epsilon, self.block_size, self.group_size,),
+             residual,)
+        return norm(self.finish(hidden_states, coefficients), residual)
 
 class DFlashDecoderLayer(nn.Module):
     attention_cls = DFlashAttention
@@ -632,14 +644,21 @@ class DFlashDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hidden_states, residual, _ = self.forward_deferred(positions, hidden_states, forward_batch, residual)
+        return hidden_states, residual
+    def forward_deferred(self, positions: torch.Tensor, hidden_states: torch.Tensor, forward_batch: ForwardBatch, residual: Optional[torch.Tensor], pending=None,
+     defer: bool = False,):
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
             if residual is None:
                 residual = hidden_states
-            return hidden_states, residual
+            return hidden_states, residual, pending
 
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
-        if residual is None:
+        if pending is not None:
+            conv, kernel = pending
+            hidden_states, residual = conv.finish_add_norm(hidden_states, kernel, residual, self.input_layernorm)
+        elif residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
@@ -655,17 +674,21 @@ class DFlashDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
         if attention_kernel is not None:
-            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
-
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            hidden_states, residual = self.attention_conv.finish_add_norm(attn_out, attention_kernel, residual, self.post_attention_layernorm)
+        else:
+            if attention_kernel is not None:
+                attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
 
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
         hidden_states = self.mlp(hidden_states)
         if mlp_kernel is not None:
+            if defer:
+                return hidden_states, residual, (self.mlp_conv, mlp_kernel)
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
-        return hidden_states, residual
+        return hidden_states, residual, None
 
 
 class DFlashDraftModel(nn.Module):
@@ -867,13 +890,19 @@ class DFlashDraftModel(nn.Module):
         hidden_states = input_embeds
         residual: Optional[torch.Tensor] = None
 
+        pending = None
+        fused = all(type(layer).forward is DFlashDecoderLayer.forward for layer in self.layers)
         for layer in self.layers:
-            hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
-            )
+            if fused:
+                hidden_states, residual, pending = layer.forward_deferred(positions, hidden_states, forward_batch, residual, pending, True)
+            else:
+                hidden_states, residual = layer(positions, hidden_states, forward_batch, residual)
 
         if hidden_states.numel() != 0:
-            if residual is None:
+            if pending is not None:
+                conv, kernel = pending
+                hidden_states, _ = conv.finish_add_norm(hidden_states, kernel, residual, self.norm)
+            elif residual is None:
                 hidden_states = self.norm(hidden_states)
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)

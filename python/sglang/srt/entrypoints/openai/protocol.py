@@ -2435,7 +2435,7 @@ class RequestResponseMetadata(BaseModel):
 
 @dataclass
 class MessageProcessingResult:
-    prompt: str
+    prompt: Union[str, Callable[[], str]]
     prompt_ids: Union[str, List[int]]
     image_data: Optional[Any]
     audio_data: Optional[Any]
@@ -2455,6 +2455,10 @@ class MessageProcessingResult:
     ] = None
     uses_response_template: bool = False
 
+    def prompt_text(self) -> str:
+        if not isinstance(self.prompt, str):
+            self.prompt = self.prompt()
+        return self.prompt
 
 class ToolCallProcessingResult(NamedTuple):
     """Result of processing tool calls in a response."""

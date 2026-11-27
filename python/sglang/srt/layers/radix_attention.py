@@ -36,6 +36,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
+    request_replay_stop,
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -58,6 +59,7 @@ class AttentionType(Enum):
 
 
 class RadixAttention(nn.Module):
+    kv_write_only = False
     def __init__(
         self,
         num_heads: int,
@@ -130,6 +132,9 @@ class RadixAttention(nn.Module):
             )
             if "k_rope" not in kwargs:
                 v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
+        if self.kv_write_only:
+            get_attn_backend().forward(q, k, v, self, forward_batch, save_kv_cache, **kwargs)
+            return None
         breakable_cg = is_in_breakable_cuda_graph()
         full_cg = is_in_full_prefill_graph()
         use_eager_attention = (
@@ -226,6 +231,9 @@ class RadixAttention(nn.Module):
                     save_kv_cache,
                     **kwargs,
                 )
+            if self.kv_write_only:
+                request_replay_stop()
+                return
             if idx_output is not None:
                 idx_result, result = result
                 if idx_result is not None:

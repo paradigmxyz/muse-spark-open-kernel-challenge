@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Optional
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
-from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import (declare_resolution, model_config_of, resolving_view,)
 from sglang.srt.runtime_context import attn_dp_enabled_of
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,9 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    local_default = not use_megamoe and _muse_local_experts_sp_default(server_args)
+    if local_default and not cfg.enable_layernorm_sp:
+        declare_resolution(server_args, "handle_layernorm_sp", enable_layernorm_sp=True)
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
             raise ValueError(
@@ -48,7 +51,6 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                     "--enable-megamoe-for-layernorm-sp is incompatible with "
                     "--enable-mixed-chunk: mixed batches bypass SP prefill."
                 )
-            from sglang.srt.arg_groups.overrides import declare_resolution
             from sglang.srt.model_executor.cuda_graph_config import (
                 Backend,
                 Phase,
@@ -98,6 +100,8 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_a2a_backend == "none":
+            return
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -106,6 +110,14 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
 
 
+def _muse_local_experts_sp_default(server_args: ServerArgs) -> bool:
+    cfg = resolving_view(server_args)
+    if (cfg.quantization != "modelopt_fp4" or cfg.moe_runner_backend != "marlin" or cfg.moe_a2a_backend != "none" or (cfg.tp_size, cfg.ep_size) not in ((4, 4),
+     (8, 8)) or cfg.pp_size != 1 or attn_dp_enabled_of(cfg) or cfg.speculative_algorithm not in (None, "DFLASH")):
+        return False
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+    architectures = model_config_of(server_args).hf_config.architectures
+    return bool(architectures) and is_muse_spark_architecture(architectures[0])
 def validate_layernorm_sp(
     *,
     architecture: Optional[str],
@@ -153,21 +165,25 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        local_experts = (moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp)
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif local_experts:
+            if moe_a2a_backend != "none":
+                raise ValueError("Muse Spark --enable-layernorm-sp with --moe-runner-backend " "marlin requires --moe-a2a-backend none.")
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not local_experts:
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "Muse Spark --enable-layernorm-sp requires --moe-runner-backend "
+                "flashinfer_trtllm, or marlin without MegaMoE."
             )
     if attn_dp_enabled:
         raise ValueError(

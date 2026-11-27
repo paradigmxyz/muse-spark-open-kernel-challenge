@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+_ZERO_OUTPUT = os.environ.get("SGLANG_L61_KV_ONLY", "1") != "0"
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
     """Segmented capture: graphs break at attention / mamba boundaries;
     attention metadata is recomputed at replay outside captured segments.
@@ -194,7 +196,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         if output is None:
             return None
         if torch.is_tensor(output):
-            return output.new_empty((size, *output.shape[1:]))
+            alloc = output.new_zeros if _ZERO_OUTPUT else output.new_empty
+            return alloc((size, *output.shape[1:]))
         if isinstance(output, PPProxyTensors):
             return PPProxyTensors(
                 {

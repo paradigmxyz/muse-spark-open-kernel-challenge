@@ -47,6 +47,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "request_replay_stop",
 ]
 
 
@@ -156,6 +157,10 @@ def _uninstall_wait_stream_hook():
             _original_wait_stream = None
 
 
+_replay_stop = False
+def request_replay_stop() -> None:
+    global _replay_stop
+    _replay_stop = True
 def _weak_ref_if_tensor(x):
     """Return a weak-ref view for nonempty accelerator tensors; recurse into
     tuples/lists and keep CPU, empty, and non-tensor values unchanged.
@@ -330,14 +335,19 @@ class BreakableCUDAGraph:
         self._deduped_cuda_graph = deduped_cuda_graph
 
     def replay(self) -> None:
+        global _replay_stop
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
+        _replay_stop = False
         try:
             for i, seg in enumerate(self._segments):
                 seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
+                    if _replay_stop:
+                        break
         finally:
+            _replay_stop = False
             _current_stream_var.reset(token)
 
     def _append_segment(self, graph, needs_instantiate: bool) -> None:

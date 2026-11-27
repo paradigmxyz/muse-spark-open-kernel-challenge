@@ -14,6 +14,7 @@ def _post_expert_norm_weighted_sum_kernel(
     s_ptr,
     out_ptr,
     ids_ptr,
+    rows_ptr,
     TOPK: tl.constexpr,
     H: tl.constexpr,
     eps,
@@ -21,6 +22,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    HAS_ROWS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -34,7 +36,10 @@ def _post_expert_norm_weighted_sum_kernel(
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
     for k in tl.static_range(TOPK):
-        base = (tok * TOPK + k) * H
+        if HAS_ROWS:
+            base = tl.load(rows_ptr + tok * TOPK + k).to(tl.int64) * H
+        else:
+            base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
@@ -73,14 +78,24 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    slot_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+
+    With slot_rows ([tokens, topk]) expert_output is [rows, hidden] and slot
+    (token, k) is read from row slot_rows[token, k]; slot_expert_ids is required
+    and marks the slots that hold a row.
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
+    if slot_rows is None:
+        tokens, topk, hidden = x.shape
+    else:
+        assert slot_expert_ids is not None
+        tokens, topk = slot_rows.shape
+        hidden = x.shape[-1]
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
@@ -109,6 +124,7 @@ def fused_post_expert_norm_weighted_sum(
         topk_scores.contiguous(),
         out,
         slot_expert_ids.contiguous() if slot_expert_ids is not None else x,
+        slot_rows.contiguous() if slot_rows is not None else x,
         TOPK=topk,
         H=hidden,
         eps=eps,
@@ -116,6 +132,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
         HAS_IDS=slot_expert_ids is not None,
+        HAS_ROWS=slot_rows is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,

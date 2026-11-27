@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -85,7 +86,10 @@ _INTRA_SPLIT_REGEX = (
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
+_PREFIX_CACHE_MAX_TOKENS = 1 << 22
 _plans = weakref.WeakKeyDictionary()
+_prefix_caches = weakref.WeakKeyDictionary()
+_prefix_lock = threading.Lock()
 _segment_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
@@ -317,6 +321,46 @@ def _cuts_at(token, added_tokens):
     )
 
 
+def prefix_cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    encode_kwargs = encode_kwargs or {}
+    plan = None
+    if (envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and isinstance(text, str) and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get() and not (set(encode_kwargs)
+     - {"add_special_tokens"})):
+        plan = _plan_for(tokenizer)
+    if plan is None or plan[2] is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    backend, specials_added, pattern = plan[:3]
+    if ((encode_kwargs.get("add_special_tokens", True) and specials_added) or backend.truncation is not None or backend.padding is not None or backend.encode_special_tokens):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    with _prefix_lock:
+        state = _prefix_caches.get(tokenizer)
+        if state is None:
+            added = [t.content for t in backend.get_added_tokens_decoder().values()]
+            state = _prefix_caches[tokenizer] = (OrderedDict(), {}, added)
+        cache, cuts, added = state
+        hit = next((k for k in reversed(cache) if text.startswith(k)), "")
+        head = cache.get(hit)
+    tail = text[len(hit) :]
+    end = 0
+    for m in pattern.finditer(tail):
+        token = m.group()
+        if token not in cuts:
+            cuts[token] = _cuts_at(token, added)
+        if cuts[token]:
+            end = m.end()
+    ids = head.tolist() if hit else []
+    new_ids = parallel_prompt_encode(tokenizer, tail[:end], encode_kwargs)
+    ids += new_ids
+    if end:
+        new_head = array("i", head) if hit else array("i")
+        new_head.extend(new_ids)
+        with _prefix_lock:
+            cache.pop(hit, None)
+            cache[text[: len(hit) + end]] = new_head
+            total = sum(map(len, cache.values()))
+            while total > _PREFIX_CACHE_MAX_TOKENS:
+                total -= len(cache.popitem(last=False)[1])
+    return ids + parallel_prompt_encode(tokenizer, tail[end:], encode_kwargs)
 class _SegmentEncoder:
     def __init__(self, plan):
         (
