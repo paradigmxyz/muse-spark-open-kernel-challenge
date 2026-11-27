@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace sglang {
@@ -142,8 +143,11 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    // One phase half ([world][M][N / world] bf16) spans world_size contiguous slots.
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes * push.world_size)
+        << "gathered rows exceed the push phase half " << push.slot_bytes * push.world_size;
+    CHECK_HOST(2 * push.world_size * push.slot_bytes <= std::numeric_limits<uint32_t>::max())
+        << "push plane exceeds the 32-bit offset range";
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
