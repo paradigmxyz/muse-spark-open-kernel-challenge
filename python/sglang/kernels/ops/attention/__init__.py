@@ -422,6 +422,17 @@ for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
     )
 del _fn
 
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:muse_spark_verify_attention",
+        # FP8 wgmma and CTA clusters: Hopper only.
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 # Muse Spark QK norm (+ RoPE, + KV store), built per layer: inventoried through
 # its class methods.
 for _bk in ("torch", "triton", "helion"):

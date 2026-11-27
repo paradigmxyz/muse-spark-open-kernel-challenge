@@ -26,9 +26,11 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_nvfp4_experts as experts_kernel
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -45,12 +47,25 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.layers.muse_spark.muse_spark_expert_replicas import ExpertReplicas
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+def _experts_kernel_post_norm(post_expert_norm: Optional[nn.Module]) -> bool:
+    # The persistent expert kernel has one post-expert norm built in.
+    from sglang.srt.layers.muse_spark.muse_spark_layers import (
+        MuseSpark1xRMSNormWithInputScale,
+    )
+
+    return (
+        isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+        and post_expert_norm.eps == experts_kernel.POST_NORM_EPS
+    )
 
 
 def _resolve_moe_runner_backend():
@@ -96,6 +111,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        post_expert_norm: Optional[nn.Module] = None,
     ) -> None:
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
@@ -140,6 +156,20 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "--moe-runner-backend marlin, or with auto, which selects marlin "
                 "on SM80-SM90."
             )
+        # The persistent kernel's fixed shape: an EP rank of 32 experts, 4096 wide,
+        # top-8, BF16, on Hopper.
+        self.use_experts_kernel = (
+            self.use_marlin
+            and envs.SGLANG_OPT_MUSE_SPARK_NVFP4_EXPERTS_KERNEL.get()
+            and capability == (9, 0)
+            and self.params_dtype == torch.bfloat16
+            and quant_config.group_size == 16
+            and num_local_experts == experts_kernel.NUM_LOCAL_EXPERTS
+            and hidden_size == experts_kernel.HIDDEN_SIZE
+            and intermediate_size == experts_kernel.HIDDEN_SIZE
+            and top_k == experts_kernel.TOP_K
+            and _experts_kernel_post_norm(post_expert_norm)
+        )
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -166,6 +196,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.register_buffer("_experts_kernel_post_norm_weight", None, persistent=False)
+        # Every rank's expert scales, by physical expert id; set after loading under
+        # --layernorm-sp-lend-experts.
+        self.register_buffer("experts_w13_scale_all", None, persistent=False)
+        self.register_buffer("experts_w2_scale_all", None, persistent=False)
+        # Every rank's experts_w13 / experts_w2, set with the scales; the peers' are
+        # views of their memory, not buffers.
+        self.experts_w13_peers: list[torch.Tensor] = []
+        self.experts_w2_peers: list[torch.Tensor] = []
+        # Set after loading under --layernorm-sp-expert-replicas.
+        self.replicas: Optional[ExpertReplicas] = None
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -218,6 +259,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._experts_kernel_post_norm_weight = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -233,6 +275,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._experts_kernel_post_norm_weight = self._post_expert_norm_weight.to(
+            torch.float32
+        ).contiguous()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -517,6 +562,36 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def experts_kernel_post_norm_weight(
+        self, post_expert_norm: nn.Module
+    ) -> torch.Tensor:
+        """The packed expert kernel's fp32 post-norm weight for ``post_expert_norm``."""
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return self._experts_kernel_post_norm_weight
+
+    def _forward_experts_kernel(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        replicas = self.replicas
+        return experts_kernel.muse_spark_nvfp4_experts(
+            hidden_states=hidden_states.contiguous(),
+            topk_ids=topk_ids.to(torch.int32).contiguous(),
+            topk_weights=topk_scores.to(torch.float32).contiguous(),
+            w13=self.experts_w13 if replicas is None else replicas.w13,
+            w2=self.experts_w2 if replicas is None else replicas.w2,
+            w13_scale=self.experts_w13_scale
+            if replicas is None
+            else replicas.w13_scale,
+            w2_scale=self.experts_w2_scale if replicas is None else replicas.w2_scale,
+            post_norm_weight=self._experts_kernel_post_norm_weight,
+            local_start=self.local_expert_offset,
+            replica_table=None if replicas is None else replicas.table,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,11 +613,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self.use_experts_kernel:
+            return self._forward_experts_kernel(
+                hidden_states=hidden_states, topk_scores=topk_scores, topk_ids=topk_ids
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

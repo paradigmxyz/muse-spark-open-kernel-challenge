@@ -311,6 +311,39 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        return scores
+
+
+class _LookupSelectorDraftSampler(_SelectorDraftSampler):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.greedy_mask = self.greedy_mask.byte()
+        self.lookup_plain = True
+
+    def __call__(self, hidden_states, input_ids):
+        self.lookup_scores = super().__call__(hidden_states, input_ids)
+
+    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
+        # lookup_plain: the worker's verdict that this batch's verify is a plain
+        # greedy argmax (set before every staging).
+        if sampling_info is None or not self.sampling_enabled:
+            super().stage_sampling_params(bs=bs, sampling_info=None)
+            if not self.lookup_plain:
+                self.greedy_mask[:bs].fill_(2)
+            return
+        torch.clamp(
+            sampling_info.temperatures.view(-1)[:bs].float(),
+            min=1e-5,
+            out=self.temperatures[:bs],
+        )
+        ks = sampling_info.top_ks.view(-1)[:bs]
+        staged = self.greedy_mask[:bs]
+        if self.lookup_plain and sampling_info.is_all_greedy:
+            torch.le(ks, 1, out=staged)
+        else:
+            # The stock walk treats 2 as greedy. Lookup vetoes it because a
+            # filtered batch can still take the sparse sampling verifier.
+            torch.mul(ks <= 1, 2, out=staged)
 
 
 class _DominoDraftSampler:
@@ -439,6 +472,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        target_model = target_worker.model_runner.model
+        if hasattr(target_model, "set_dflash_tap_projection"):
+            target_model.set_dflash_tap_projection(self.draft_model.shard_projection())
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -695,7 +731,84 @@ class DFlashWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _seed_lookup(self, req):
+        window = self.history.shape[1]
+        ids = req.full_untruncated_fill_ids
+        if len(ids) > window:
+            cut = len(ids) // window * window
+            ids = ids[cut:] + ids[-window:cut]
+        if ids:
+            src = torch.frombuffer(ids, dtype=torch.int64)
+            src = src.masked_fill((src < 0) | (src >= self.lookup_vocab), -1)
+            src = src.int().pin_memory()
+            self.history[req.kv.req_pool_idx, : len(ids)].copy_(src, non_blocking=True)
+
+    def _lookup_plain(self, batch) -> bool:
+        # Processors, penalties and masks see one request state at every row of a
+        # verify block; stop strings and a session's next prompt are taken per
+        # committed block. With any of them the emitted text depends on the
+        # proposals: no lookup.
+        info = batch.sampling_info
+        if batch.has_grammar:
+            return False
+        for req in batch.reqs:
+            params = req.sampling_params
+            if params.stop_strs or params.stop_regex_strs or req.session is not None:
+                return False
+        if info is None:
+            return True
+        penalizer = info.penalizer_orchestrator
+        return (
+            info.is_all_greedy
+            and not info.has_custom_logit_processor
+            and getattr(info, "acc_linear_penalties", None) is None
+            and getattr(info, "acc_additive_penalties", None) is None
+            and getattr(info, "acc_scaling_penalties", None) is None
+            and (penalizer is None or not penalizer.is_required)
+            and getattr(info, "grammar_mask", None) is None
+            and getattr(info, "logit_bias", None) is None
+            and info.sampling_mask_batch_indices is None
+        )
+
+    def _substitute_lookup(self, batch, tokens, greedy, scores):
+        anchors = batch.positions.view(-1, self.block_size)[:, 0]
+        self.lookup_ops.substitute_lookup(
+            self.history,
+            batch.req_pool_indices,
+            anchors,
+            self.lookup_best,
+            tokens,
+            greedy,
+            scores,
+        )
+
+    def _capture_lookup(self, runner, output, batch, num_tokens):
+        bs = len(batch.req_pool_indices)
+        tokens = self._draft_sampler.out[: bs * (self.block_size - 1)].view(bs, -1)
+        # The runner retains this output per graph key, including its exact lattice.
+        output._dflash_lookup_scores = self._draft_sampler.lookup_scores
+        self._substitute_lookup(
+            batch, tokens, self._draft_sampler.greedy_mask, output._dflash_lookup_scores
+        )
+
     def init_cuda_graphs(self):
+        self.history = None
+        if (
+            self.selector is not None
+            and self.block_size > 1
+            and is_cuda()
+            and envs.SGLANG_OPT_DFLASH_LOOKUP.get()
+        ):
+            from sglang.kernels.ops.speculative import dflash
+
+            self.lookup_ops = dflash
+            pool = self.model_runner.req_to_token_pool
+            rows = len(pool.req_to_token)
+            self.history = pool.req_to_token.new_full((rows, dflash.W), -1)
+            self.lookup_vocab = int(self.model_runner.model_config.vocab_size)
+            self.lookup_best = self.history.new_full((2, rows), -1)
+            self.lookup_store_block = 1 << (self.block_size - 1).bit_length()
+            pool.seed_dflash_lookup = self._seed_lookup
         target_dp_enabled = get_parallel().attn_dp_enabled
         with (
             draft_pp_context(),
@@ -745,6 +858,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                    if self.history is not None:
+                        self.draft_model_runner.capture_tail_hooks.append(
+                            self._capture_lookup
+                        )
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
@@ -915,7 +1032,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "(sampling_enabled=%s).",
                     self._selector_sampling_enabled,
                 )
-            return _SelectorDraftSampler(
+            sampler_cls = (
+                _LookupSelectorDraftSampler
+                if self.history is not None
+                else _SelectorDraftSampler
+            )
+            return sampler_cls(
                 draft_model=self.draft_model,
                 block_size=self.block_size,
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
@@ -1478,6 +1600,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head,
         anchor_token_ids: torch.Tensor,
         sampling_info,
+        lookup_batch=None,
     ) -> torch.Tensor:
         """The eager fallback for batches the draft graph cannot take."""
         draft_model = self.draft_model
@@ -1515,6 +1638,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
             self._selector_sample = (candidate_ids, q_rows)
+        elif self.history is not None and lookup_batch is not None:
+            self._substitute_lookup(lookup_batch, tokens, greedy_mask, scores)
         return tokens.view(bs, num_pred)
 
     def _selector_sampling_accept(
@@ -2419,6 +2544,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
             )
+            if self.history is not None:
+                n = len(batch.reqs) - len(batch.decoding_reqs or ())
+                for req in batch.reqs[:n]:
+                    if req is not batch.chunked_req:
+                        self._seed_lookup(req)
+                self.history[
+                    batch.req_pool_indices, new_seq_lens % self.history.shape[1]
+                ] = next_token_ids.int()
             return batch_output
 
         # Decode / target-verify stage.
@@ -2677,6 +2810,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._selector_sample = None
             if self._draft_sampler is not None:
                 # Consumed by the in-graph sample; must be staged before the replay.
+                if self.history is not None:
+                    self._draft_sampler.lookup_plain = self._lookup_plain(batch)
                 self._draft_sampler.stage_sampling_params(
                     bs=bs, sampling_info=batch.sampling_info
                 )
@@ -2759,6 +2894,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                     anchor_token_ids=block_ids[:, 0],
                     sampling_info=batch.sampling_info,
+                    lookup_batch=forward_batch if self._lookup_plain(batch) else None,
                 )
         elif self.lilicorr is not None:
             if (
@@ -2946,6 +3082,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
                 out_tokens=out_tokens,
                 commit_lens=commit_lens,
+            )
+
+        if self.history is not None:
+            self.lookup_ops.store_lookup[(bs,)](
+                self.history,
+                batch.req_pool_indices,
+                prefix_lens,
+                out_tokens,
+                commit_lens,
+                self.history.shape[1],
+                out_tokens.stride(0),
+                self.lookup_store_block,
             )
 
         if batch.return_logprob:

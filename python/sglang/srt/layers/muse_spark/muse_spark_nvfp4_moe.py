@@ -6,11 +6,19 @@ from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe.muse_spark_nvfp4_experts import (
+    kernel_global_scale,
+    muse_spark_nvfp4_experts_scratch,
+    pack_muse_spark_nvfp4_experts,
+)
+from sglang.srt.layers.muse_spark import muse_spark_expert_lending as expert_lending
+from sglang.srt.layers.muse_spark import muse_spark_expert_replicas as expert_replicas
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_parallel
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +146,50 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_experts_kernel(self, layer):
+        """Pack for the persistent expert kernel, with Marlin's effective weights."""
+        # The loader frees the previous layer's native tensors after its packing: release
+        # them first, or a packed tensor carved from such a block pins it.
+        torch.cuda.empty_cache()
+        replica_rows = get_parallel().layernorm_sp_expert_replicas
+        w13, w2 = pack_muse_spark_nvfp4_experts(
+            w13=layer.gate_up_proj.data,
+            w13_scale=layer.gate_up_proj_weight_scale.data,
+            w2=layer.down_proj.data,
+            w2_scale=layer.down_proj_weight_scale.data,
+            spare_rows=replica_rows,
+        )
+        # Marlin carries one global scale per expert: the gate column of w13's.
+        gate_scale = layer.gate_up_proj_weight_scale_2.data[:, 0]
+        w13_scale = kernel_global_scale(gate_scale)
+        w2_scale = kernel_global_scale(layer.down_proj_weight_scale_2.data)
+        if replica_rows:
+            layer.replicas = replicas = expert_replicas.allocate(
+                w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale
+            )
+            # The layer's tables are the banks' first rows: one copy of the experts.
+            w13, w2, w13_scale, w2_scale = (
+                bank[: w13_scale.shape[0]]
+                for bank in (w13, w2, replicas.w13_scale, replicas.w2_scale)
+            )
+        copy_or_rebind_param(module=layer, name="experts_w13", new_value=w13)
+        copy_or_rebind_param(module=layer, name="experts_w2", new_value=w2)
+        copy_or_rebind_param(
+            module=layer, name="experts_w13_scale", new_value=w13_scale
+        )
+        copy_or_rebind_param(module=layer, name="experts_w2_scale", new_value=w2_scale)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        muse_spark_nvfp4_experts_scratch(w13.device)
+        if get_parallel().layernorm_sp_lend_experts:
+            expert_lending.prepare(layer)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_experts_kernel:
+                return self._process_weights_for_experts_kernel(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

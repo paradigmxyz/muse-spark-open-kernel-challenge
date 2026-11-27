@@ -52,12 +52,18 @@ def freeze_gc(enable_cudagraph_gc: bool):
     """
     gc.collect()
     should_freeze = not enable_cudagraph_gc
+    gc_was_enabled = gc.isenabled()
     if should_freeze:
         gc.freeze()
+        # A collection can finalize a Triton kernel; unloading its module on a
+        # capturing stream is not permitted and invalidates the capture.
+        gc.disable()
     try:
         yield
     finally:
         if should_freeze:
+            if gc_was_enabled:
+                gc.enable()
             gc.unfreeze()
             gc.collect()
 

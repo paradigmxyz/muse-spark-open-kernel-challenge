@@ -1006,6 +1006,9 @@ class Envs:
     # not compatible with runtime weight updates or EPLB expert rearrangement,
     # both of which assume the checkpoint's halves layout.
     SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED = EnvBool(False)
+    # Muse Spark NVFP4 experts on Hopper: one persistent kernel per EP rank of 32 experts;
+    # other shapes, or False, run the Marlin chain.
+    SGLANG_OPT_MUSE_SPARK_NVFP4_EXPERTS_KERNEL = EnvBool(True)
     # Opt in to Beam's SM103 BF16 TP4/EP1 single-token MoE GEMV.
     # Requires SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.
     SGLANG_OPT_BEAM_DECODE_GEMV = EnvBool(False)
@@ -1565,8 +1568,14 @@ class Envs:
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+    # Muse Spark on Hopper: one kernel per 8-token verify attention block (QK-norm, FP8 KV
+    # write, attention, output gate); otherwise, or False, the stock chain.
+    SGLANG_OPT_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the unquantized DFLASH draft fc over the draft TP ranks and all-gather the slices.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(True)
+    SGLANG_OPT_DFLASH_LOOKUP = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1579,7 +1588,9 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # "rng": only the startup probes and the sites that draw random numbers; deterministic
+    # decisions are computed alike on every rank. Set "all" if TP ranks diverge.
+    SGLANG_SPEC_TP_SYNC = EnvStr("rng")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch

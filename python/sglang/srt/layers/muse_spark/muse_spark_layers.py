@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.muse_spark_rms_norm import (
+    can_use_rms_norm_torch_order,
+    rms_norm_torch_order,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -17,9 +21,19 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+
+def _rms_norm(
+    x: torch.Tensor, hidden_size: int, weight: Optional[torch.Tensor], eps: float
+) -> torch.Tensor:
+    # The JIT kernel is bit-identical to torch's fused kernel where it applies.
+    if _is_cuda and can_use_rms_norm_torch_order(x, weight):
+        return rms_norm_torch_order(x, weight=weight, eps=eps)
+    return F.rms_norm(x, (hidden_size,), weight, eps)
 
 
 class GainCenterType(enum.Enum):
@@ -114,7 +128,8 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
-        return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+        normed = _rms_norm(x, hidden_size=self.hidden_size, weight=weight, eps=self.eps)
+        return normed.to(dtype)
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
@@ -129,7 +144,8 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return torch.ops.sgl_kernel.l2norm_cpu(
                 x.reshape(-1, self.hidden_size), self.eps
             ).reshape(x.shape)
-        return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
+        normed = _rms_norm(x, hidden_size=self.hidden_size, weight=None, eps=self.eps)
+        return normed.to(dtype)
 
 
 class MuseSpark1xResidualConnection(nn.Module):

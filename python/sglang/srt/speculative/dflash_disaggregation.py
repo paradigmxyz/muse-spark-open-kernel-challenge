@@ -18,6 +18,11 @@ def build_dflash_disagg_draft_input(
     last_tokens_tensor: torch.Tensor,
     future_map: FutureMap,
 ) -> DFlashDraftInputV2:
+    seed = getattr(batch.req_to_token_pool, "seed_dflash_lookup", None)
+    if seed is not None:
+        for req in batch.reqs:
+            req.refresh_fill_ids()
+            seed(req)
     spec_info = make_draft_input_v2(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens,
