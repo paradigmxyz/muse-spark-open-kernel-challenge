@@ -19,6 +19,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.attention.muse_spark_decode_attn import (
+    MuseSparkDecodeAttention,
+)
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
@@ -95,7 +98,12 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_memory,
+    get_parallel,
+)
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -366,6 +374,98 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # Decode steps and verify blocks: QK norm, RoPE, cache write, attention
+        # and the gated output norm in one kernel. None keeps the stock path.
+        self._fused_decode_attn = (
+            MuseSparkDecodeAttention(
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                scaling=self.scaling,
+                sliding_window=sliding_window if sliding_window is not None else -1,
+                device=torch.device("cuda", torch.cuda.current_device()),
+            )
+            if is_cuda()
+            and get_device_capability()[0] == 9
+            and self.use_qk_norm
+            and self.use_o_norm
+            and self.use_o_gate
+            and MuseSparkDecodeAttention.supported(
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                eps=self.norm_eps,
+            )
+            else None
+        )
+
+    def _fused_decode_attention(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """The fused kernel's output, or None where it does not apply."""
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        mode = forward_batch.forward_mode
+        backend = get_attn_backend()
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.fa_impl_ver == 3
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and not backend.kv_cache_is_mxfp8
+            and backend.topk <= 1
+            and backend.local_attn_builder is None
+            and not backend.is_prefill_aware_swa
+            and backend._kv_shard_pool is None
+            and not backend.kv_index_translator.is_translating
+            and not get_memory().enable_unified_memory
+            and not get_exec().deterministic.enable_deterministic_inference
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and self.attn.logit_cap == 0
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        if mode.is_decode() and forward_batch.spec_info is None:
+            q_len = 1
+        elif mode.is_target_verify() and (
+            getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        ):
+            q_len = backend.speculative_num_draft_tokens
+        else:
+            return None
+        metadata = backend.forward_metadata
+        page_table = metadata.page_table
+        cache_loc = forward_batch.out_cache_loc
+        if self.attn.sliding_window_size >= 0 and backend.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+            cache_loc = metadata.swa_out_cache_loc
+        if (
+            page_table is None
+            or cache_loc is None
+            or metadata.pa_swa_page_table is not None
+            or metadata.swa_spec_metadata is not None
+        ):
+            return None
+        k_cache, v_cache = get_token_to_kv_pool().get_kv_buffer(self.layer_idx)
+        return self._fused_decode_attn(
+            qkv,
+            q_len=q_len,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            positions=positions,
+            cache_loc=cache_loc,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            page_size=backend.page_size,
+            cos_sin_cache=(
+                self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None
+            ),
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +510,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._fused_decode_attn is not None:
+            output = self._fused_decode_attention(qkv, positions, forward_batch)
+            if output is not None:
+                output, _ = self.o_proj(output)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
