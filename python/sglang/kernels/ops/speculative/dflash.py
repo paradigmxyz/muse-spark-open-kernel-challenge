@@ -6,6 +6,89 @@ import triton.language as tl
 
 
 @triton.jit
+def _pack_tp_candidates_kernel(
+    Values,
+    Ids,
+    Packed,
+    N,
+    K: tl.constexpr,
+    VS0,
+    VS1,
+    IS0,
+    IS1,
+    START,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row, col = index // K, index % K
+    value = tl.load(Values + row * VS0 + col * VS1, index < N, 0)
+    token_id = tl.load(Ids + row * IS0 + col * IS1, index < N, 0) + START
+    if value.dtype == tl.bfloat16:
+        # BF16 is the high half of an FP32 word, including subnormals.
+        bits = value.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+    else:
+        bits = value.to(tl.float32).to(tl.uint32, bitcast=True)
+    pair = (bits.to(tl.uint64) << 32) | token_id.to(tl.uint32).to(tl.uint64)
+    tl.store(Packed + index, pair.to(tl.int64, bitcast=True), index < N)
+
+
+@triton.jit
+def _unpack_tp_candidates_kernel(
+    Packed,
+    Values,
+    Ids,
+    Rows,
+    K: tl.constexpr,
+    Width: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row, col = index // Width, index % Width
+    # The collective concatenates rank-major shards. Top-k consumes them
+    # in row-major order, with each row's shards in ascending rank order.
+    src = (col // K * Rows + row) * K + col % K
+    pair = tl.load(Packed + src, row < Rows, 0).to(tl.uint64, bitcast=True)
+    value = (pair >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+    token_id = pair.to(tl.uint32).to(tl.int64)
+    tl.store(Values + index, value, row < Rows)
+    tl.store(Ids + index, token_id, row < Rows)
+
+
+def pack_tp_candidates(
+    values: torch.Tensor, ids: torch.Tensor, vocab_start: int
+) -> torch.Tensor:
+    """Pack one FP32 logit and one global uint32 token ID per int64 word."""
+    rows, k = values.shape
+    packed = torch.empty(rows * k, dtype=torch.int64, device=values.device)
+    block = 128
+    _pack_tp_candidates_kernel[(triton.cdiv(rows * k, block),)](
+        values,
+        ids,
+        packed,
+        rows * k,
+        k,
+        *values.stride(),
+        *ids.stride(),
+        vocab_start,
+        block,
+    )
+    return packed
+
+
+def unpack_tp_candidates(
+    packed: torch.Tensor, rows: int, k: int, tp_size: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    width = k * tp_size
+    values = torch.empty((rows, width), dtype=torch.float32, device=packed.device)
+    ids = torch.empty((rows, width), dtype=torch.int64, device=packed.device)
+    block = 128
+    _unpack_tp_candidates_kernel[(triton.cdiv(rows * width, block),)](
+        packed, values, ids, rows, k, width, block,
+    )
+    return values, ids
+
+
+@triton.jit
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,

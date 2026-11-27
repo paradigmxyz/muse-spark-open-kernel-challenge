@@ -221,8 +221,7 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        self._split2_weight_t = None
         self._split2_key = None
 
     @torch.no_grad()
@@ -233,16 +232,17 @@ class MuseSpark1xRouter(nn.Module):
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        # Adjacent column blocks let one GEMM compute both products. The BF16
+        # parts still have independent FP32 accumulators.
+        self._split2_weight_t = torch.cat((hi.t(), lo.t()), dim=1).contiguous()
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        acc = torch.mm(x, self._split2_weight_t, out_dtype=torch.float32)
+        hi, lo = acc.chunk(2, dim=1)
+        return hi + lo
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -823,6 +823,7 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        want_packed = not getattr(self.experts, "use_marlin", False)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,9 +834,11 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            routed = self._routing_op()(
+                None, router_logits, self.top_k, True, want_packed=want_packed
             )
+            topk_scores, topk_ids = routed[:2]
+            packed_topk_ids = routed[2] if want_packed else None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():

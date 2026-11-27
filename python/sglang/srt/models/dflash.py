@@ -12,7 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (
+    pack_tp_candidates,
+    selector_walk_triton,
+    unpack_tp_candidates,
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -48,11 +52,12 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 _is_npu = is_npu()
+_is_cuda = is_cuda()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
@@ -127,10 +132,10 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    tp = get_parallel().tp_size == 1
+    tp_size = get_parallel().tp_size
     num_org = (
         int(lm_head.org_vocab_size)
-        if tp
+        if tp_size == 1
         else int(lm_head.shard_indices.num_org_elements)
     )
     logits = _project_candidate_logits(
@@ -141,11 +146,26 @@ def candidate_topk(
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
         vals, ids = _radix_topk(logits, k)
-    if tp:
+    if tp_size == 1:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+    if (
+        _is_cuda
+        and vals.is_cuda
+        and 0 < lm_head.org_vocab_size <= 2**31
+        and vals.numel() > 0
+    ):
+        # Both fields travel in the same collective. Unpacking restores the
+        # exact input order and FP32 bits for the stock top-k and its tie handling.
+        packed = pack_tp_candidates(vals, ids, vocab_start)
+        gathered = tensor_model_parallel_all_gather(packed, dim=0)
+        gathered_vals, gathered_ids = unpack_tp_candidates(
+            gathered, vals.shape[0], k, tp_size
+        )
+    else:
+        global_ids = ids.long() + vocab_start
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
