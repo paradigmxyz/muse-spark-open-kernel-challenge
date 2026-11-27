@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_ngram import DFlashNgramProposer
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -117,6 +118,14 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+# Backport of the side-stream context projection from upstream sgl-project/sglang PR #48948
+# (https://github.com/sgl-project/sglang/pull/48948, "[Perf] dflash: Side-stream context projection",
+# python/sglang/srt/speculative/dflash_worker_v2.py only; its JIT commit kernel is not taken). The
+# draft KV write's projection of the verify hidden states is issued on a side stream as soon as the
+# verify returns, overlapping accept; same call on the same input, so results are unchanged. Upstream
+# gates it behind --speculative-overlap-ctx-projection; here a module constant, on by default.
+DFLASH_OVERLAP_CTX_PROJECTION = True
 
 _FusedKVMaterializeHelper = None
 
@@ -439,6 +448,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self._maybe_shard_draft_fc()
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -596,6 +606,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        # Side stream for the verify step's context projection; created on first use.
+        self._overlap_ctx_projection = DFLASH_OVERLAP_CTX_PROJECTION and is_cuda()
+        self._ctx_proj_stream: Optional[torch.cuda.Stream] = None
+        self._ctx_proj_pending: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]
+        ] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -614,6 +630,37 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt-lookup drafts from each request's own tokens (dflash_ngram.py); None = stock.
+        # Built at the first prefill: the request-to-token table does not exist yet at worker init.
+        self._ngram: Optional[DFlashNgramProposer] = None
+        self._ngram_tried = False
+
+    def _ngram_init(self) -> None:
+        """Build the proposer once; a failure on any TP rank keeps every rank on stock drafting."""
+        self._ngram_tried = True
+        prop = None
+        try:
+            prop = DFlashNgramProposer(
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                device=self.device,
+                block_size=int(self.block_size),
+                log_rank0=get_parallel().tp_rank == 0,
+                tp_group=get_parallel().tp_group,
+            )
+            ok = prop._agree("init", True)
+        except Exception as e:
+            logger.warning("DFLASH n-gram drafting unavailable: %s", e)
+            ok = False
+            try:
+                group = get_parallel().tp_group
+                if group is not None and int(group.world_size) > 1 and group.cpu_group is not None:
+                    import torch.distributed as dist
+
+                    flag = torch.tensor([0], dtype=torch.int32)
+                    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group.cpu_group)
+            except Exception as e2:
+                logger.warning("DFLASH n-gram vote failed: %s", e2)
+        self._ngram = prop if ok else None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +728,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+
+    def _maybe_shard_draft_fc(self) -> None:
+        # A draft on its own group (dp attention / CP collapse) can have idle peers; keep stock there.
+        if self.draft_parallel_layout.tp_group is not None or get_parallel().tp_size <= 1:
+            return
+        shard = getattr(self.draft_model, "shard_fc_for_tp", None)
+        if shard is None:
+            return
+        try:
+            with draft_tp_context(self.draft_parallel_layout):
+                sharded = shard()
+        except Exception as e:
+            logger.warning("DFLASH fc TP sharding failed; keeping it replicated: %s", e)
+            return
+        if sharded and get_parallel().tp_rank == 0:
+            logger.info("DFLASH draft fc sharded across TP (one all-gather per projection).")
 
     def init_attention_backends(self):
         with (
@@ -1818,6 +1881,68 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _start_ctx_projection(self, target_hidden: torch.Tensor) -> None:
+        """Issue the verify step's context projection on a side stream (upstream #48948).
+
+        A capture, a missing stream or any failure leaves nothing pending and the inline call runs.
+        A projection with a TP collective inside (the fc sharded across TP) stays inline: a collective
+        on a side stream could run concurrently with the verify argmax all-gather on the same group.
+        """
+        if not self._overlap_ctx_projection:
+            return
+        if target_hidden is None or target_hidden.numel() == 0:
+            return
+        if getattr(self.draft_model, "_fc_tp_group", None) is not None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        if self._ctx_proj_stream is None:
+            self._ctx_proj_stream = torch.cuda.Stream(device=self.device)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(self.device))
+        try:
+            with (
+                torch.cuda.stream(self._ctx_proj_stream),
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                self._ctx_proj_stream.wait_event(ready)
+                # The side stream reads a buffer the worker's stream produced; hold it until done.
+                target_hidden.record_stream(self._ctx_proj_stream)
+                projected = self.draft_model.project_target_hidden(target_hidden)
+                done = torch.cuda.Event()
+                done.record(self._ctx_proj_stream)
+        except Exception as e:
+            logger.warning(
+                "DFLASH side-stream context projection failed; "
+                "falling back to the inline projection: %s",
+                e,
+            )
+            self._overlap_ctx_projection = False
+            self._ctx_proj_pending = None
+            return
+        self._ctx_proj_pending = (target_hidden, projected, done)
+
+    def _take_ctx_projection(
+        self, target_hidden: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """The pending projection of ``target_hidden`` (matched by identity), after joining the side stream.
+
+        Any other tensor gets None and is projected inline, but the join still happens, so the side
+        stream never outlives a buffer the next verify replay may overwrite.
+        """
+        pending = self._ctx_proj_pending
+        if pending is None:
+            return None
+        self._ctx_proj_pending = None
+        started, projected, done = pending
+        current = torch.cuda.current_stream(self.device)
+        current.wait_event(done)
+        projected.record_stream(current)
+        if started is not target_hidden:
+            return None
+        return projected
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1926,7 +2051,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._take_ctx_projection(target_hidden)
+            if ctx_hidden is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2404,6 +2531,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            if not self._ngram_tried:
+                self._ngram_init()
+            if self._ngram is not None:
+                self._ngram.record_prefill(
+                    reqs=batch.reqs,
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=batch.prefix_lens,
+                    extend_lens=batch.extend_lens,
+                    input_ids=batch.input_ids,
+                    positions=positions,
+                    ctx_lens=ctx_lens,
+                )
             # The draft KV goes to the slots the target prefill just wrote.
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=logits_output.hidden_states,
@@ -2810,6 +2949,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Greedy rows only: a sampled verify needs the q the DFlash head drew from.
+        if (
+            self._ngram is not None
+            and not batch.has_grammar
+            and self._selector_sample is None
+            and _is_all_greedy(batch.sampling_info)
+        ):
+            self._ngram.propose(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                bonus=block_ids[:, 0].contiguous(),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2882,6 +3034,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError(
+                "DFLASH verify requires target hidden states, but got None."
+            )
+        hidden = hidden.view(bs, int(self.block_size), -1)
+        target_hidden = hidden.reshape(-1, hidden.shape[-1])
+        # Nothing between here and the draft KV write reads the hidden states; start their projection.
+        self._start_ctx_projection(target_hidden)
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
@@ -2956,6 +3117,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 chain_stride=block_size,
             )
 
+        if self._ngram is not None:
+            self._ngram.commit(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
+
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
             if new_seq_lens is None:
@@ -2973,18 +3142,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             on_publish(new_seq_lens)
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden = logits_output.hidden_states
-        if hidden is None:
-            raise RuntimeError(
-                "DFLASH verify requires target hidden states, but got None."
-            )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
         self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=target_hidden,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,

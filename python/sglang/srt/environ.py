@@ -1579,7 +1579,10 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # The greedy DFLASH accept is not broadcast: target_predict is an argmax over logits
+    # every rank already holds whole (all-gathered), so it is identical on every rank.
+    # Upstream main already defaults to "init" (context lines of PR #48948).
+    SGLANG_SPEC_TP_SYNC = EnvStr("all,-dflash-accept-greedy")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2029,9 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run the NVFP4 routed experts on the OKC W4A16 kernel instead of Marlin
+    # on SM90 (layers/moe/okc_muse_moe.py); unsupported layers keep Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_OKC_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

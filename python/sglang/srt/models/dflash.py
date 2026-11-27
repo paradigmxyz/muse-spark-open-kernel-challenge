@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -56,6 +57,14 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
+
+# The context projection fc (K*hidden -> hidden, about 671 MB for Muse DFlash2) is replicated on every
+# TP rank in stock. With this on, each rank keeps 1/tp of fc's output rows (the same weights, sliced
+# after loading, not in model_loader) and one all-gather rebuilds the full output: the same function,
+# 1/tp of the weight reads and FLOPs per rank. tp_size == 1 keeps the stock path.
+DFLASH_SHARD_FC = True
+# Tokens per GEMM + all-gather piece, bounding the gather buffer on long prefill chunks.
+DFLASH_SHARD_FC_CHUNK = 4096
 
 try:
     from flashinfer import top_k as _flashinfer_top_k
@@ -773,6 +782,7 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self._fc_tp_group = None
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -819,6 +829,45 @@ class DFlashDraftModel(nn.Module):
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return get_dflash_attention_sliding_window_size(self.config)
 
+    def shard_fc_for_tp(self) -> bool:
+        """Keep this rank's 1/tp of fc's output rows; call once after weights load, under the draft TP group."""
+        if not DFLASH_SHARD_FC or self._fc_tp_group is not None:
+            return False
+        if self.quantizable or not isinstance(self.fc, nn.Linear):
+            return False
+        # Subclasses that override the projection call fc themselves.
+        if type(self).project_target_hidden is not DFlashDraftModel.project_target_hidden:
+            return False
+        group = get_tp_group()
+        tp, rank = int(group.world_size), int(group.rank_in_group)
+        out = int(self.fc.out_features)
+        if tp <= 1 or out % tp:
+            return False
+        rows = out // tp
+        weight = self.fc.weight
+        shard = weight.data[rank * rows : (rank + 1) * rows].contiguous().clone()
+        self.fc.weight = nn.Parameter(shard, requires_grad=False)
+        self.fc.out_features = rows
+        del weight
+        self._fc_tp_group = group
+        return True
+
+    def _project_sharded_fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        group = self._fc_tp_group
+        tp = int(group.world_size)
+        rows = int(self.fc.out_features)
+        n = int(target_hidden.shape[0])
+        out = torch.empty((n, rows * tp), dtype=self.fc.weight.dtype, device=target_hidden.device)
+        for start in range(0, n, DFLASH_SHARD_FC_CHUNK):
+            piece = target_hidden[start : start + DFLASH_SHARD_FC_CHUNK]
+            m = int(piece.shape[0])
+            local = F.linear(piece, self.fc.weight).contiguous()
+            gathered = torch.empty((tp * m, rows), dtype=local.dtype, device=local.device)
+            group.all_gather_into_tensor(gathered, local)
+            # [tp, m, rows] -> [m, tp * rows]: rank r owns output columns r*rows .. (r+1)*rows.
+            out[start : start + m].view(m, tp, rows).copy_(gathered.view(tp, m, rows).transpose(0, 1))
+        return out
+
     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
         return self.embed_tokens
 
@@ -839,6 +888,8 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self._fc_tp_group is not None:
+            return self.hidden_norm(self._project_sharded_fc(target_hidden))
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

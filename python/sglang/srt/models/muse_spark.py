@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import okc_muse_proj
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -82,6 +83,7 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.attention import okc_muse_attn
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -238,6 +240,9 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = okc_muse_proj.router_split2(hidden_states, self.weight)
+        if out is not None:
+            return out
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -254,6 +259,9 @@ class MuseSpark1xRouter(nn.Module):
 class MuseSpark1xAttention(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
+        # Compile the OKC extensions while the checkpoint loads.
+        okc_muse_attn.prebuild_async()
+        okc_muse_proj.prebuild_async()
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
         self.head_dim = config.head_dim
@@ -410,6 +418,9 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        okc_out = okc_muse_attn.verify_attention(self, qkv, forward_batch)
+        if okc_out is not None:
+            return self.o_proj(okc_out)[0]
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)

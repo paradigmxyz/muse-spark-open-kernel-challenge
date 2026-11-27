@@ -94,6 +94,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         **extra_weight_attrs,
     ):
         """Allocate the serialized HF expert tensors without renaming them."""
+        backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_marlin():
+            from sglang.srt.layers.moe import okc_muse_moe
+
+            # Compile the OKC MoE extensions while the checkpoint loads.
+            okc_muse_moe.prebuild_async()
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
         for name, shape, dtype in (
@@ -142,6 +148,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            from sglang.srt.layers.moe import okc_muse_moe
+
+            # One weight copy per layer: the OKC kernel layout replaces Marlin's.
+            if okc_muse_moe.pack_layer(layer):
+                return
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
