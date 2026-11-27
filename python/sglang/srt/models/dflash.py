@@ -844,6 +844,16 @@ class DFlashDraftModel(nn.Module):
             projected = projected[0]
         return self.hidden_norm(projected)
 
+    def project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden`` for rows that every TP rank holds: each rank projects its block of output columns and the blocks are gathered."""
+        tp_size = get_parallel().tp_size
+        if self.quantizable or tp_size == 1 or self.fc.out_features % tp_size:
+            return self.project_target_hidden(target_hidden)
+        block = self.fc.out_features // tp_size
+        start = get_parallel().tp_rank * block
+        local = F.linear(target_hidden, self.fc.weight[start : start + block])
+        return self.hidden_norm(tensor_model_parallel_all_gather(local, dim=-1))
+
     @torch.no_grad()
     def forward(
         self,
@@ -1102,6 +1112,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         if self.is_nemotron_35_draft:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    def project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        return self.project_target_hidden(target_hidden)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

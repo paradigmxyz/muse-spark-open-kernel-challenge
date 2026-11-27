@@ -110,6 +110,7 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        self.output_unread = None
 
     def forward(
         self,
@@ -184,6 +185,17 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
+    def _writes_kv_only(self, forward_batch, k, save_kv_cache, idx_output, lse_output):
+        return (
+            self.output_unread is not None
+            and k is not None
+            and save_kv_cache
+            and idx_output is None
+            and lse_output is None
+            and self.output_unread(forward_batch)
+            and get_attn_backend().can_write_extend_kv_only(forward_batch)
+        )
+
     @eager_on_graph
     def _eager_attention(
         self,
@@ -207,7 +219,15 @@ class RadixAttention(nn.Module):
         if not return_lse:
             # A buffer from a capture that wanted an LSE keeps what it holds.
             lse_output = None
-        if n == 0:
+        if self._writes_kv_only(forward_batch, k, save_kv_cache, idx_output, lse_output):
+            with attention_input_scope(
+                forward_batch, output, n, kv_n, {}, cache_tokens=cache_n
+            ):
+                get_attn_backend().write_extend_kv_only(
+                    k[:kv_n], v[:kv_n], self, forward_batch
+                )
+            output.zero_()
+        elif n == 0:
             output.zero_()
             if idx_output is not None:
                 idx_output.zero_()

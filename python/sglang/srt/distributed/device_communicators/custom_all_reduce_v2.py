@@ -324,13 +324,14 @@ class CustomAllReduceV2:
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=(pull_workspaces := slice_all([pull_bytes], pull_offset)),
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
                 mc_workspace=mc_at(pull_offset),
                 mc_semaphore=mc_at(sem_offset),
             )
+            self._pull_workspace = pull_workspaces[self.rank]
         if not self.has_multicast or not self.pull_enabled:
             self.config = self.config._replace(num_mc_blocks=None)
 
@@ -595,3 +596,35 @@ def can_use_custom_all_reduce_v2(
         cls_name="CustomAllReduceV2",
     )
     return full_nvlink is True
+
+
+def _workspace_view(group, x: torch.Tensor) -> Optional[torch.Tensor]:
+    ca, nbytes = group.ca_comm, x.numel() * x.element_size()
+    if (
+        isinstance(ca, CustomAllReduceV2)
+        and not ca.disabled
+        and ca.override_algo is None
+        and not torch.compiler.is_compiling()
+        and not group._can_use_flashinfer_allreduce(x)
+        and group._resolve_outplace_all_reduce_method(x) == "ca"
+        and ca._pick_config(nbytes, ca._can_use_graph()).use_multicast
+    ):
+        return ca._pull_workspace[:nbytes].view(x.dtype).view(x.shape)
+    return None
+
+
+def all_reduce_in_workspace(group, input_: torch.Tensor) -> torch.Tensor:
+    """``group.all_reduce``; a multicast pull returns its workspace (no copy-out), valid until this rank's next pull."""
+    if (view := _workspace_view(group, input_)) is None:
+        return group.all_reduce(input_)
+    get_all_reduce_module(input_.dtype, group.world_size).all_reduce(group.ca_comm.obj, input_, "2shot_pull_ws", None, True)
+    return view
+
+
+def all_reduce_input(group, rows: int, cols: int, dtype) -> Optional[torch.Tensor]:
+    """The workspace as the output of the producer of a multicast pull's input (no copy-in), else None."""
+    ca, nbytes = group.ca_comm, rows * cols * dtype.itemsize
+    if not isinstance(ca, CustomAllReduceV2) or ca.disabled:
+        return None
+    if ca.pull_enabled and nbytes <= ca.max_pull_size:
+        return _workspace_view(group, ca._pull_workspace[:nbytes].view(dtype).view(rows, cols))

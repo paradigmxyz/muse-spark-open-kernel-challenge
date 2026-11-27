@@ -45,6 +45,7 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+  bool early_trigger = false;
 };
 
 namespace device::norm_residual {
@@ -118,6 +119,7 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
+  if (params.early_trigger) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
@@ -458,6 +460,7 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
+  if (params.early_trigger) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float branch_sum = 0.0f;
@@ -632,7 +635,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      bool early_trigger) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -687,6 +691,7 @@ struct MuseSparkNormResidual {
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
+        .early_trigger = early_trigger,
     };
     const auto device = device_.unwrap();
 

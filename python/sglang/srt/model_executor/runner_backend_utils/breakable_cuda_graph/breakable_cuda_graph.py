@@ -47,6 +47,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "run_segment_if",
 ]
 
 
@@ -327,6 +328,7 @@ class BreakableCUDAGraph:
     def __init__(self, deduped_cuda_graph=None) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._segment_guards: dict[int, Callable[[], bool]] = {}
         self._deduped_cuda_graph = deduped_cuda_graph
 
     def replay(self) -> None:
@@ -334,7 +336,9 @@ class BreakableCUDAGraph:
         token = _current_stream_var.set(stream)
         try:
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                guard = self._segment_guards.get(i)
+                if guard is None or guard():
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
@@ -460,3 +464,44 @@ class BreakableCUDAGraphCapture:
 def break_graph() -> None:
     """Insert a graph break. The @eager_on_graph decorator does the actual
     segment split; this function body intentionally does nothing."""
+
+
+def _no_break() -> None:
+    return None
+
+
+def run_segment_if(
+    body: Callable[[], Any],
+    *,
+    runs: Callable[[], bool],
+    on_skip: Callable[..., Any],
+    skip_args: tuple = (),
+) -> Any:
+    """Run ``body`` as its own captured segment, skipped at replay unless ``runs()`` (host, per replay; rank-uniform when ``body`` holds collectives)."""
+    capture = _current_capture_var.get()
+    if capture is None:
+        return body() if runs() else on_skip(None, *skip_args)
+
+    capture._end_current_segment()
+    graph = capture.cuda_graph
+    graph._break_fns.append(_no_break)
+    capture._begin_new_segment()
+    output = body()
+    capture._end_current_segment()
+
+    ran = [True]
+    captured_output = _weak_ref_if_tensor(output)
+    captured_args = tuple(_weak_ref_if_tensor(a) for a in skip_args)
+
+    def guard() -> bool:
+        ran[0] = bool(runs())
+        return ran[0]
+
+    def after_segment() -> None:
+        if not ran[0]:
+            on_skip(captured_output, *captured_args)
+
+    graph._segment_guards[len(graph._segments) - 1] = guard
+    graph._break_fns.append(after_segment)
+    capture._begin_new_segment()
+    return output

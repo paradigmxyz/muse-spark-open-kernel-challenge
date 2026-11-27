@@ -36,3 +36,42 @@ class MinFreeSlotsDelayer:
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
         return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+
+
+class ShortPrefillDelayer:
+    """Holds short prefills for a few passes while requests decode, so several later share one mixed chunk."""
+
+    def __init__(self, *, max_tokens: int, max_delay_passes: int, max_running: int):
+        self._max_tokens = max_tokens
+        self._max_delay_passes = max_delay_passes
+        self._max_running = max_running
+        self._hold_start_ct = 0
+        self._last_hold_ct: Optional[int] = None
+        self._release_next = False
+
+    def should_hold(
+        self, *, num_waiting: int, num_decoding: int, forward_ct: int
+    ) -> bool:
+        if (
+            self._release_next
+            or num_decoding < self._max_delay_passes
+            or num_waiting >= num_decoding
+            or num_waiting + num_decoding >= self._max_running
+        ):
+            self._release_next = False
+            self._last_hold_ct = None
+            return False
+        if self._last_hold_ct is None or forward_ct > self._last_hold_ct + 1:
+            self._hold_start_ct = forward_ct
+        if forward_ct - self._hold_start_ct >= self._max_delay_passes:
+            self._last_hold_ct = None
+            return False
+        self._last_hold_ct = forward_ct
+        return True
+
+    def release_next_pass(self) -> None:
+        self._release_next = True
+
+    def holds(self, req) -> bool:
+        uncached = len(req.full_untruncated_fill_ids) - req.num_matched_prefix_tokens
+        return uncached <= self._max_tokens

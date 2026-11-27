@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
     host_memory_budget_bytes,
+    write_back_staging_page_capacity,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -111,7 +112,19 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    bytes_per_page = (
+        page_size
+        * layer_num
+        * head_num
+        * (buffer_info.head_dim + buffer_info.v_head_dim)
+        * buffer_info.dtype.itemsize
+    )
+    token_capacity = (
+        write_back_staging_page_capacity(
+            page_num=page_capacity, bytes_per_page=bytes_per_page
+        )
+        * page_size
+    )
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +385,11 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = self.page_num
+        if write_back_staging is not None:
+            page_capacity = min(
+                page_capacity, write_back_staging[0].shape[0] // self.page_size
+            )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
@@ -383,8 +400,11 @@ class MHATokenToKVPoolHost(HostKVCache):
         if staging is None:
             return
         self.can_use_write_back_jit = True
-        self.staging_page_capacity = page_capacity
-        self.staging_token_capacity = page_capacity * self.page_size
+        self.staging_token_capacity = min(
+            staging[0].shape[0] - staging[0].shape[0] % self.page_size,
+            self.page_num * self.page_size,
+        )
+        self.staging_page_capacity = self.staging_token_capacity // self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
         )

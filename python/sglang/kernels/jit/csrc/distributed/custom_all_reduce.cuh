@@ -136,7 +136,7 @@ struct MultiCastImpl {
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kEarlyTrigger = false>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -174,6 +174,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
     }
   }
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   // poll from local
   void* poll_ptrs[kWorldSize];
@@ -215,7 +216,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
 /// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
 /// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
 /// the owner reads its own partial straight from the input.
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kEarlyTrigger = false>
 ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -255,6 +256,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       ptx::st_relaxed_16B(vec, push_ptr, j);
     }
   }
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   vec_t pos_zero_vec;
   Lamport::fill_pos_zero(pos_zero_vec.data());
@@ -408,7 +410,7 @@ inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
   return 1024u;
 }
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kEarlyTrigger = false>
 struct AllReduceKernel {
  private:
   using Tensor = tvm::ffi::Tensor;
@@ -421,10 +423,13 @@ struct AllReduceKernel {
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
-      const std::string algo,
+      std::string algo,
       const tvm::ffi::Optional<TensorView> graph_params_opt,
       const bool use_multicast) {
     using namespace host;
+    const bool keep = algo == "2shot_pull_ws";  // multicast 2shot_pull whose caller reads the sum in the workspace
+    if (keep) algo = "2shot_pull";
+    CHECK_HOST(!keep || (use_multicast && !graph_params_opt.has_value())) << "2shot_pull_ws is eager multicast only";
     const auto& comm = *comm_ref.get();
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
@@ -451,8 +456,8 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, kEarlyTrigger>
+                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, kEarlyTrigger>;
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {
@@ -515,8 +520,7 @@ struct AllReduceKernel {
           .enable_pdl(kUsePDL)(kernel, params);
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
-      // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && in.data_ptr() != local_workspace) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +539,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !keep) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

@@ -6,6 +6,9 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.muse_spark.muse_spark_fp4_grouped_moe import (
+    prepare_grouped_fp4_moe_weights,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -84,6 +87,8 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    _use_grouped_fp4 = False
+
     def create_weights(
         self,
         layer,
@@ -142,6 +147,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._use_grouped_fp4:
+                if prepare_grouped_fp4_moe_weights(layer):
+                    return None
+                layer.use_grouped_fp4 = False
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

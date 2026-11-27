@@ -4,7 +4,7 @@ import logging
 import os
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
 from sglang.srt.utils.hf_transformers_utils import get_config
@@ -64,6 +64,43 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+    # DFlash admissions wait for 12 free slots (stock auto: <= 4) so more new requests share one prefill chunk.
+    if cfg.min_free_slots_delay is None and cfg.pp_size == 1 and (cfg.speculative_algorithm or "").upper() in ("DFLASH", "DSPARK"):
+        declare_resolution(server_args, "apply_muse_spark_env_defaults", min_free_slots_delay=12)
+    _declare_mixed_chunk_default(server_args, cfg, arch)
+    _declare_decode_recv_interval_default(server_args, cfg, arch)
+    # SWA layers need one 2048-token window per request plus chunks in flight; 0.13 (stock 0.8) frees the rest.
+    if cfg.swa_full_tokens_ratio is None and not cfg.disable_hybrid_swa_memory:
+        declare_resolution(server_args, "apply_muse_spark_env_defaults", swa_full_tokens_ratio=0.13)
+
+
+def _declare_decode_recv_interval_default(server_args: Any, cfg: Any, arch: str) -> None:
+    # Poll every 4 steps: each poll is a TP-wide broadcast on the scheduler's critical path.
+    if cfg.scheduler_recv_interval != 1 or cfg.enable_dp_attention or cfg.pp_size > 1:
+        return
+    declare_resolution(
+        server_args, "apply_muse_spark_env_defaults", scheduler_recv_interval=4
+    )
+    logger.info(f"{arch}: scheduler_recv_interval=4.")
+
+
+def _declare_mixed_chunk_default(server_args: Any, cfg: Any, arch: str) -> None:
+    """Decode rows ride each prefill chunk; a later hook that forbids it still wins."""
+    if cfg.enable_mixed_chunk or cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+        return
+    if cfg.speculative_algorithm is not None:
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        if not SpeculativeAlgorithm.from_string(
+            cfg.speculative_algorithm
+        ).supports_mixed_chunk():
+            return
+    if cfg.enable_megamoe_for_layernorm_sp:
+        return
+    declare_resolution(
+        server_args, "apply_muse_spark_env_defaults", enable_mixed_chunk=True
+    )
+    logger.info(f"{arch}: mixed chunked prefill enabled.")
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

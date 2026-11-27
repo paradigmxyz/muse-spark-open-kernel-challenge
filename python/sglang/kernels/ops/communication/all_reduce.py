@@ -208,7 +208,8 @@ class IPCManager(tvm_ffi.Object):
 
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
-    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    pdl = is_arch_support_pdl()
+    args = make_cpp_args(dtype, world_size, pdl, pdl)  # early trigger iff PDL
     return load_jit(
         "custom_all_reduce",
         *args,
