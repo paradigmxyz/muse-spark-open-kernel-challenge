@@ -193,8 +193,127 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
+        or linear._sp_use_nccl
     ):
+        return False
+    return is_plain_half_linear(linear)
+_STORE_BARRIER_CHANNEL = 63
+class SymmetricAllGather:
+    def __init__(self, *, group, slot_bytes, device):
+        import torch.distributed._symmetric_memory as symm_mem
+        self._group_name = group.group_name
+        self._world_size = group.size()
+        self._rank = group.rank()
+        self._slots = {}
+        offset = 0
+        for name, nbytes in slot_bytes.items():
+            self._slots[name] = (offset, nbytes)
+            offset += ceil_align(nbytes, 16)
+        self._buffer = symm_mem.empty(offset, dtype=torch.uint8, device=device)
+        self._handle = symm_mem.rendezvous(self._buffer, self._group_name)
+        multicast = self._handle.multicast_ptr
+        agreed = torch.tensor([int(multicast != 0)], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(agreed, op=torch.distributed.ReduceOp.MIN, group=group)
+        self.available = bool(agreed.item())
+        self._peer_rows = {name: torch.tensor([self._handle.buffer_ptrs[r] + off for r in range(self._world_size)], dtype=torch.int64, device=device) for name, (off, _) in self._slots.items()}
+    def fits(self, shard, slot):
+        nbytes = shard.numel() * shard.element_size()
+        return nbytes * self._world_size <= self._slots[slot][1] and nbytes % 16 == 0
+    def gather(self, shard, slot):
+        offset, _ = self._slots[slot]
+        nbytes = shard.numel() * shard.element_size() * self._world_size
+        output = (self._buffer[offset : offset + nbytes] .view(shard.dtype) .view(shard.shape[0] * self._world_size, *shard.shape[1:]))
+        torch.ops.symm_mem.multimem_all_gather_out(shard.contiguous(), self._group_name, output)
+        return output
+    def own_rows(self, slot, like, shard_rows):
+        start = self._slots[slot][0] + self._rank * shard_rows * like.shape[1] * like.element_size()
+        return self._buffer[start:].view(like.dtype)[: shard_rows * like.shape[1]].view(shard_rows, like.shape[1])
+    def gathered(self, slot, like, *, shard_rows):
+        self._stores_done()
+        rows, offset = shard_rows * self._world_size, self._slots[slot][0]
+        nbytes = rows * like.shape[1] * like.element_size()
+        return self._buffer[offset : offset + nbytes].view(like.dtype).view(rows, like.shape[1])
+    def _stores_done(self):
+        from sglang.srt.distributed.device_communicators.pipelined_matmul_rs import (BARRIER_TIMEOUT_MS)
+        self._handle.barrier(channel=_STORE_BARRIER_CHANNEL, timeout_ms=BARRIER_TIMEOUT_MS)
+    def peer_rows(self, slot):
+        return self._peer_rows[slot]
+    def stored_routes(self, slot, tokens, top_k, hidden):
+        self._stores_done()
+        offset, _ = self._slots[slot]
+        rows = tokens * top_k
+        data = self._buffer[offset : offset + rows * (hidden * 2 + 4)]
+        routes = data[: rows * hidden * 2].view(torch.bfloat16).view(tokens, top_k, hidden)
+        return routes, data[rows * hidden * 2 :].view(torch.int32).view(tokens, top_k)
+    def has_slot(self, slot, nbytes):
+        return slot in self._slots and nbytes <= self._slots[slot][1]
+def create_symmetric_all_gather(*, slot_bytes, device):
+    if not hasattr(torch.ops.symm_mem, "multimem_all_gather_out") or get_parallel().nnodes > 1:
+        return None
+    gather = SymmetricAllGather(group=get_parallel().tp_group.device_group, slot_bytes=slot_bytes, device=device)
+    return gather if gather.available else None
+class PipelinedAllGatherMatmul:
+    min_tokens = 4096
+    def __init__(self, *, group, max_shard_bytes):
+        import torch.distributed._symmetric_memory as symm_mem
+        self._group_name = group.group_name
+        self._world_size = group.size()
+        self._max_shard_bytes = max_shard_bytes
+        own = symm_mem.empty(max_shard_bytes, dtype=torch.uint8, device=torch.cuda.current_device())
+        self._workspaces = (symm_mem.get_symm_mem_workspace(self._group_name, min_size=max_shard_bytes), symm_mem.rendezvous(own, self._group_name))
+        self._own = own
+        self._slot_ptrs = [ws.get_buffer(ws.rank, (16,), torch.uint8).data_ptr() for ws in self._workspaces]
+    def fits(self, shard):
+        nbytes = shard.numel() * shard.element_size()
+        return shard.shape[0] * self._world_size >= self.min_tokens and nbytes <= self._max_shard_bytes
+    def staging(self, rows, width, dtype, layer):
+        shard = torch.empty((rows, width), dtype=dtype, device="meta")
+        if not self.fits(shard):
+            return None
+        ws = self._workspaces[layer % 2]
+        return ws.get_buffer(ws.rank, shard.shape, dtype)
+    def _staged_matmul(self, shard, weight, ws):
+        from torch.distributed._symmetric_memory import _get_backend_stream
+        world = self._world_size
+        rank = ws.rank
+        weight_t = weight.t()
+        gathered = shard.new_empty(shard.shape[0] * world, shard.shape[1]).chunk(world)
+        out = shard.new_empty(shard.shape[0] * world, weight.shape[0])
+        out_shards = out.chunk(world)
+        main_stream, backend_stream = torch.accelerator.current_stream(), _get_backend_stream()
+        ws.barrier(channel=1)
+        backend_stream.wait_stream(main_stream)
+        torch.mm(shard, weight_t, out=out_shards[rank])
+        for step in range(1, world):
+            src = (step + rank) % world
+            with main_stream if step % 2 == 0 else backend_stream:
+                gathered[src].copy_(ws.get_buffer(src, shard.shape, shard.dtype))
+                torch.mm(gathered[src], weight_t, out=out_shards[src])
+        main_stream.wait_stream(backend_stream)
+        return out
+    def matmul(self, shard, weight):
+        if shard.data_ptr() in self._slot_ptrs:
+            return self._staged_matmul(shard, weight, self._workspaces[self._slot_ptrs.index(shard.data_ptr())])
+        _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(shard.contiguous(), [weight.t()], gather_dim=0, group_name=self._group_name, return_A=False)
+        return outputs[0]
+def create_pipelined_all_gather_matmul(*, qkv_projs, max_shard_bytes):
+    if not _HAS_TORCH_SYMM_MEM_FUSED or get_parallel().nnodes > 1:
+        return None
+    pipelined = PipelinedAllGatherMatmul(group=get_parallel().tp_group.device_group, max_shard_bytes=max_shard_bytes)
+    for linear in filter(is_plain_half_linear, qkv_projs):
+        linear.sp_pipelined_all_gather_matmul = pipelined
+    return pipelined
+def create_two_stage_head_matmul(*, o_projs, max_rows, out_width):
+    from sglang.srt.runtime_context import get_exec
+    group = get_parallel().tp_group.device_group
+    if (not _HAS_TORCH_SYMM_MEM_FUSED or get_parallel().nnodes > 1 or group.size() < 4 or group.size() % 2 or get_exec().deterministic.enable_deterministic_inference):
+        return None
+    from sglang.srt.distributed.device_communicators.pipelined_matmul_rs import (TwoStageHeadMatmul)
+    if max_rows < TwoStageHeadMatmul.min_tokens or not all(is_plain_half_linear(linear) and linear.weight.dtype == torch.bfloat16 for linear in o_projs):
+        return None
+    return TwoStageHeadMatmul(group=group, o_projs=o_projs, max_rows=max_rows, out_width=out_width, device=torch.device("cuda", torch.cuda.current_device()))
+def is_plain_half_linear(linear):
+    if linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -237,6 +356,12 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    pipelined = linear.sp_pipelined_all_gather_matmul
+    if pipelined is not None and pipelined.fits(input_parallel):
+        return pipelined.matmul(input_parallel, linear.weight)[:num_tokens]
+    all_gather = linear.sp_all_gather
+    if all_gather is not None and all_gather.fits(input_parallel, slot="hidden"):
+        return linear.quant_method.apply(linear, all_gather.gather(input_parallel, slot="hidden")[:num_tokens], bias)
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -279,6 +404,9 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
+    two_stage = linear.sp_two_stage_head_matmul
+    if two_stage is not None and linear.sp_pair_weight is not None and two_stage.fits(x, linear.sp_pair_weight):
+        return two_stage.matmul(x, linear)
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)

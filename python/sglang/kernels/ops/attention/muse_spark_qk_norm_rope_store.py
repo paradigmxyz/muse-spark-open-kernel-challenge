@@ -20,8 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
+from sglang.kernels.jit.utils import cache_once, get_jit_cuda_arch, is_arch_support_pdl, load_jit, make_cpp_args
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
@@ -126,11 +126,25 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+@cache_once
+def _is_hopper():
+    return is_arch_support_pdl() and get_jit_cuda_arch().major == 9
+@cache_once
+def _kv_store_module(num_q_heads, num_kv_heads, rope):
+    args = make_cpp_args(num_q_heads, num_kv_heads, rope, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_qk_norm_kv_store",
+        *args,
+        cuda_files=["muse_spark/qk_norm_kv_store.cuh"],
+        cuda_wrappers=[("run", f"muse_qk_norm_kv_store::run<{args}>")],
+    )
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
     num_warps was flat at 4 across the sweep.
     """
+    if n_rows >= 36864 and _is_hopper():
+        return 16, 1
     if n_rows < 1024:
         return 4, 4
     if n_rows < 8192:
@@ -368,6 +382,32 @@ class FusedQKNorm(BaseFusedOp):
         )
         return q_out, k_out
 
+    def extend_kv_store(self, qkv, positions, cos_sin_cache, kv_store):
+        k_cache, v_cache, loc, slot_map = kv_store
+        tokens, rope = qkv.shape[0], positions is not None
+        if not (
+            not self.is_torch_compile
+            and get_fused_op_backend() is None
+            and self.auto_selected_backend() is KernelBackend.TRITON
+            and self.backend_eligible(KernelBackend.TRITON, qkv, positions, cos_sin_cache)
+            and self._head_dim == 64
+            and qkv.dtype == torch.bfloat16
+            and qkv.stride(0) % 8 == 0
+            and qkv.data_ptr() % 16 == 0
+            and all(t is None or t.is_contiguous() for t in (positions, cos_sin_cache, loc, slot_map))
+            and all(t is None or t.dtype == torch.int64 for t in (positions, loc, slot_map))
+            and loc.shape[0] >= tokens
+            and (not rope or (positions.shape[0] >= tokens and cos_sin_cache.data_ptr() % 16 == 0))
+            and k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+            and k_cache.stride() == v_cache.stride()
+            and all(n % 8 == 0 for n in (k_cache.stride(0), k_cache.data_ptr(), v_cache.data_ptr()))
+        ):
+            return None
+        block_m, num_warps = _triton_config(tokens * (self._num_q_heads + self._num_kv_heads))
+        cols = min(8, block_m * 64 // (32 * num_warps))
+        q_out = torch.empty(tokens, self._num_q_heads * 64, dtype=torch.float8_e4m3fn, device=qkv.device)
+        _kv_store_module(self._num_q_heads, self._num_kv_heads, rope).run(qkv, positions if rope else loc, cos_sin_cache if rope else qkv, loc, slot_map, q_out, k_cache, v_cache, self._eps, cols)
+        return q_out
     def _helion_eligible(
         self,
         qkv: torch.Tensor,

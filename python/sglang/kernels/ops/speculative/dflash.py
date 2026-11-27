@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["target_top1_ptr"])
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,
@@ -294,6 +294,152 @@ def _selector_walk_kernel(
         previous = index
 
 
+@triton.jit
+def _rank_factor(s, cal_ptr, cls, top_k: tl.constexpr, prior: tl.constexpr):
+    rank = tl.sum((s[None, :] > s[:, None]).to(tl.int32), axis=1)
+    hit = tl.load(cal_ptr + cls * top_k + rank).to(tl.float32)
+    mass = tl.load(cal_ptr + (2 + cls) * top_k + rank).to(tl.float32)
+    return (hit + prior) / (mass + prior)
+@triton.jit
+def _selector_tree_kernel(scores_ptr, candidate_ptr, cal_ptr, tokens_ptr, parent_ptr, depth_ptr, cand_ptr, slots: tl.constexpr, top_k: tl.constexpr, rows_pow2: tl.constexpr, prior: tl.constexpr):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, top_k)
+    owners = tl.arange(0, rows_pow2)
+    flat = owners[:, None] * top_k + offsets[None, :]
+    first = tl.load(scores_ptr + row * slots * top_k * top_k + offsets).to(tl.float32)
+    factor = _rank_factor(first, cal_ptr, 0, top_k, prior)
+    first = tl.exp(first - tl.max(first, axis=0))
+    frontier = tl.where(owners[:, None] == 0, (first * factor / tl.sum(first, axis=0))[None, :], -1.0)
+    owner_depth = tl.where(owners == 0, 0, -1)
+    for k in tl.static_range(slots):
+        best = tl.max(tl.max(frontier, axis=1), axis=0)
+        pick = tl.min(tl.min(tl.where(frontier == best, flat, rows_pow2 * top_k), axis=1), axis=0)
+        owner = pick // top_k
+        cand = pick - owner * top_k
+        slot = tl.sum(tl.where(owners == owner, owner_depth, 0), axis=0)
+        tl.store(tokens_ptr + row * slots + k, tl.load(candidate_ptr + (row * slots + slot) * top_k + cand))
+        tl.store(parent_ptr + row * slots + k, owner)
+        tl.store(depth_ptr + row * slots + k, slot + 1)
+        tl.store(cand_ptr + row * slots + k, cand)
+        frontier = tl.where(flat == pick, -1.0, frontier)
+        owner_depth = tl.where(owners == k + 1, slot + 1, owner_depth)
+        nxt = tl.load(scores_ptr + ((row * slots + tl.minimum(slot + 1, slots - 1)) * top_k + cand) * top_k + offsets).to(tl.float32)
+        factor = _rank_factor(nxt, cal_ptr, 1, top_k, prior)
+        nxt = tl.exp(nxt - tl.max(nxt, axis=0))
+        nxt = best * nxt * factor / tl.sum(nxt, axis=0)
+        frontier = tl.where((owners[:, None] == k + 1) & (slot + 1 < slots), nxt[None, :], frontier)
+TREE_CAL_SCALE = 1 << 16
+_TREE_CAL_PRIOR = 64.0 * TREE_CAL_SCALE
+def selector_tree_triton(*, candidate_ids, scores, cal, tokens, parent, depth, cand):
+    batch, slots, top_k = candidate_ids.shape
+    _selector_tree_kernel[(batch,)](scores.contiguous(), candidate_ids.contiguous(), cal, tokens, parent, depth, cand, slots=slots, top_k=top_k, rows_pow2=triton.next_power_of_2(slots + 1), prior=_TREE_CAL_PRIOR, num_warps=1)
+@triton.jit
+def _tree_calibrate_kernel(scores_ptr, candidate_ptr, cand_ptr, perm_ptr, path_ptr, target_ptr, skip_ptr, cal_ptr, slots: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr, block_pow2: tl.constexpr, scale: tl.constexpr):
+    row = tl.program_id(0)
+    if tl.load(skip_ptr + row) != 0:
+        return
+    j = tl.arange(0, block_pow2)
+    plen = tl.sum((tl.load(path_ptr + row * block + j, mask=j < block, other=-1) >= 0).to(tl.int32), axis=0) - 1
+    offsets = tl.arange(0, top_k)
+    for d in tl.static_range(slots):
+        if d <= plen:
+            if d == 0:
+                s = tl.load(scores_ptr + row * slots * top_k * top_k + offsets).to(tl.float32)
+            else:
+                node = tl.load(perm_ptr + row * block + d).to(tl.int32) - 1
+                pc = tl.load(cand_ptr + row * slots + node)
+                s = tl.load(scores_ptr + ((row * slots + d) * top_k + pc) * top_k + offsets).to(tl.float32)
+            rank = tl.sum((s[None, :] > s[:, None]).to(tl.int32), axis=1)
+            p = tl.exp(s - tl.max(s, axis=0))
+            p = p / tl.sum(p, axis=0)
+            cls = 0 if d == 0 else 1
+            tl.atomic_add(cal_ptr + (2 + cls) * top_k + rank, (p * scale + 0.5).to(tl.int64))
+            hit = tl.load(candidate_ptr + (row * slots + d) * top_k + offsets) == tl.load(target_ptr + row * block + d)
+            tl.atomic_add(cal_ptr + cls * top_k + rank, tl.full((top_k,), scale, tl.int64), mask=hit)
+def tree_calibrate(*, scores, candidate_ids, cand, perm, path, target, skip, cal):
+    batch, slots, top_k = candidate_ids.shape
+    block = perm.shape[1]
+    _tree_calibrate_kernel[(batch,)](scores, candidate_ids, cand, perm, path, target, skip, cal, slots=slots, top_k=top_k, block=block, block_pow2=triton.next_power_of_2(block), scale=TREE_CAL_SCALE, num_warps=1)
+def chain_info(rows, block, device):
+    j = torch.arange(block, dtype=torch.int32, device=device)
+    return (((1 << (j + 1)) - 1) | (j << 8)).repeat(rows)
+@triton.jit
+def _tree_block_kernel(anchor_ptr, nodes_ptr, parent_ptr, depth_ptr, chain_ptr, copying_ptr, prefix_ptr, loc_ptr, table_ptr, table_size, tokens_ptr, info_ptr, pos_ptr, nodes: tl.constexpr, block_pow2: tl.constexpr, has_table: tl.constexpr):
+    row = tl.program_id(0)
+    block = nodes + 1
+    slots = tl.arange(0, block_pow2)
+    inside = slots < block
+    is_node = inside & (slots > 0)
+    copying = tl.load(copying_ptr + row) != 0
+    node_tok = tl.load(nodes_ptr + row * nodes + slots - 1, mask=is_node, other=0)
+    chain_tok = tl.load(chain_ptr + row * nodes + slots - 1, mask=is_node, other=0)
+    tok = tl.where(slots == 0, tl.load(anchor_ptr + row), tl.where(copying, chain_tok, node_tok))
+    masks = tl.where(slots == 0, 1, 0)
+    depths = tl.zeros([block_pow2], dtype=tl.int32)
+    for k in tl.static_range(nodes):
+        parent = tl.where(copying, k, tl.load(parent_ptr + row * nodes + k))
+        depth = tl.where(copying, k + 1, tl.load(depth_ptr + row * nodes + k))
+        mask = tl.sum(tl.where(slots == parent, masks, 0), axis=0) | (1 << (k + 1))
+        masks = tl.where(slots == k + 1, mask, masks)
+        depths = tl.where(slots == k + 1, depth, depths)
+    tl.store(tokens_ptr + row * block + slots, tok, mask=inside)
+    tl.store(info_ptr + row * block + slots, masks | (depths << 8), mask=inside)
+    tl.store(pos_ptr + row * block + slots, tl.load(prefix_ptr + row).to(tl.int64) + depths, mask=inside)
+    if has_table:
+        loc = tl.load(loc_ptr + row * block + slots, mask=inside, other=0).to(tl.int64)
+        loc = tl.minimum(tl.maximum(loc, 0), table_size - 1)
+        val = tl.where((tok >= 0) & (tok <= 0x7FFFFFFF), tok, -1).to(tl.int32)
+        tl.store(table_ptr + loc, val, mask=inside)
+def tree_block(*, anchor, nodes, parent, depth, chain, copying, prefix_lens, locs, table, info_out):
+    bs, n = nodes.shape
+    tokens = torch.empty((bs, n + 1), dtype=torch.int64, device=nodes.device)
+    pos = torch.empty((bs * (n + 1),), dtype=torch.int64, device=nodes.device)
+    _tree_block_kernel[(bs,)](anchor, nodes, parent, depth, chain, copying, prefix_lens, locs, tokens if table is None else table, 0 if table is None else table.shape[0], tokens, info_out, pos, nodes=n, block_pow2=triton.next_power_of_2(n + 1), has_table=table is not None, num_warps=1)
+    return tokens, pos
+@triton.jit
+def _tree_accept_kernel(tokens_ptr, info_ptr, target_ptr, loc_ptr, r2t_ptr, r2t_stride, rpi_ptr, prefix_ptr, cand_ptr, tgt_ptr, loc_out_ptr, perm_ptr, block: tl.constexpr, block_pow2: tl.constexpr):
+    row = tl.program_id(0)
+    slots = tl.arange(0, block_pow2)
+    inside = slots < block
+    tok = tl.load(tokens_ptr + row * block + slots, mask=inside, other=-1)
+    info = tl.load(info_ptr + row * block + slots, mask=inside, other=0)
+    tgt = tl.load(target_ptr + row * block + slots, mask=inside, other=-2)
+    depth = info >> 8
+    cur = 0
+    cur_depth = 0
+    walking = 1
+    order = tl.where(slots == 0, 0, -1)
+    for step in tl.static_range(block - 1):
+        want = tl.sum(tl.where(slots == cur, tgt, 0), axis=0)
+        child = inside & (slots > 0) & (depth == cur_depth + 1) & (((info >> cur) & 1) != 0)
+        hit = child & (tok == want) & (walking != 0)
+        found = tl.max(hit.to(tl.int32), axis=0)
+        s = tl.min(tl.where(hit, slots, block_pow2), axis=0)
+        order = tl.where(hit & (slots == s), step + 1, order)
+        cur = tl.where(found != 0, s, cur)
+        cur_depth = tl.where(found != 0, cur_depth + 1, cur_depth)
+        walking = walking & found
+    on_path = order >= 0
+    rest = (inside & ~on_path).to(tl.int32)
+    plen = tl.sum(on_path.to(tl.int32), axis=0)
+    pos = tl.where(on_path, order, plen + tl.cumsum(rest, axis=0) - rest)
+    out = row * block + pos
+    tl.store(cand_ptr + out, tl.where(on_path, tok, -1), mask=inside)
+    tl.store(tgt_ptr + out, tgt, mask=inside)
+    tl.store(loc_out_ptr + out, tl.load(loc_ptr + row * block + slots, mask=inside, other=0), mask=inside)
+    tl.store(perm_ptr + out, slots.to(tl.int64), mask=inside)
+    base = tl.load(rpi_ptr + row).to(tl.int64) * r2t_stride + tl.load(prefix_ptr + row).to(tl.int64)
+    ids = tl.load(r2t_ptr + base + slots, mask=inside, other=0)
+    tl.debug_barrier()
+    tl.store(r2t_ptr + base + pos, ids, mask=inside)
+def tree_accept(*, tokens, info, target, locs, req_to_token, req_pool_indices, prefix_lens):
+    bs, block = tokens.shape
+    cand = torch.empty_like(tokens)
+    tgt = torch.empty((bs, block), dtype=target.dtype, device=tokens.device)
+    loc_out = torch.empty((bs, block), dtype=locs.dtype, device=tokens.device)
+    perm = torch.empty((bs, block), dtype=torch.int64, device=tokens.device)
+    _tree_accept_kernel[(bs,)](tokens, info, target.contiguous(), locs.contiguous(), req_to_token, req_to_token.stride(0), req_pool_indices, prefix_lens, cand, tgt, loc_out, perm, block=block, block_pow2=triton.next_power_of_2(block), num_warps=1)
+    return cand, tgt, loc_out, perm
 def selector_walk_triton(
     *,
     candidate_ids,

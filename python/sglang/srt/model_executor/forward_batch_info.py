@@ -744,6 +744,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For multimodal
     mm_input_embeds: Optional[torch.Tensor] = None
 
+    mixed_verify_tail_rows: Optional[int] = None
     # Encoder-decoder cross-attention mask
     cross_attention_custom_mask: Optional[torch.Tensor] = None
 
@@ -1115,6 +1116,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
+            mixed_verify_tail_rows=(len(batch.decoding_reqs or []) if batch.forward_mode.is_mixed() and batch.mix_tail_width > 1 else None),
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,

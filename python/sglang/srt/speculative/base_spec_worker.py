@@ -167,6 +167,8 @@ class BaseSpecWorker(ABC):
         target's swa sub-pool; 0 when the target's own window covers them."""
         return 0
 
+    def mixed_verify_width(self, running_batch, prefill_batch=None):
+        return 1
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model

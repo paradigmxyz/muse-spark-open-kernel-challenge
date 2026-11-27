@@ -2524,6 +2524,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    mix_tail_width: int = 1
+    mix_verify_batch: Optional["ScheduleBatch"] = None
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -3264,9 +3266,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
+    def mix_with_running(self, running_batch: ScheduleBatch, width: int = 1):
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
+        self.mix_tail_width = width
+        self.mix_verify_batch = running_batch if width > 1 else None
 
         # Same invariant as convert_decode_to_extend: the caller ran
         # prepare_for_decode, so a tail's prefix is its row length - 1.
@@ -3293,16 +3297,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tail_base = torch.tensor(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
-                device=self.seq_lens.device,
-            )
+                pin_memory=is_pin_memory_available(self.seq_lens.device),
+            ).to(self.seq_lens.device, non_blocking=True)
+            offsets = torch.arange(width, dtype=torch.int64, device=self.seq_lens.device)
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
-                tail_base,
-            ].to(self.out_cache_loc.dtype)
+                running_batch.req_pool_indices.long().unsqueeze(1),
+                tail_base.unsqueeze(1) + offsets,
+            ].reshape(-1).to(self.out_cache_loc.dtype)
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
             running_seq_lens_cpu = torch.tensor(
-                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+                [int(r.seqlen) - 1 + width for r in running_batch.reqs], dtype=torch.int64
             )
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
@@ -3349,15 +3354,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
             # Spec seq_lens sit at the committed base (bonus token pending);
-            # this step commits it, so tails carry base + 1 or attention drops the row.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + width
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [width] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + width * running_bs
         # TODO (lianmin): Revisit this. It should be seq_len - 1
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
@@ -3420,7 +3424,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _new_tokens_required_next_decode_spec_v2(self, requests, page_size):
         """Tight estimate matching eagle_utils.eagle_prepare_for_decode allocation."""
-        reserve = get_alloc_reserve_per_decode()
+        from sglang.srt.speculative.prompt_lookup import get_dflash_alloc_reserve_per_decode
+        reserve = get_dflash_alloc_reserve_per_decode() if self.spec_algorithm.is_dflash() else get_alloc_reserve_per_decode()
         total = 0
         for r in requests:
             x = max(0, r.kv.kv_committed_len + reserve - r.kv.kv_allocated_len)

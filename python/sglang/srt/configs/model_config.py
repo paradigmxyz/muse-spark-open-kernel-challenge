@@ -952,7 +952,7 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
-        return ModelConfig(
+        config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -981,6 +981,16 @@ class ModelConfig:
             speculative_algorithm=cfg.speculative_algorithm,
             **kwargs,
         )
+        types = getattr(config.hf_text_config, "layer_types", None) or []
+        swa_ids = [i for i, t in enumerate(types) if t == "sliding_attention"]
+        if (is_draft_model and cfg.speculative_algorithm == "DFLASH" and not (cfg.disable_hybrid_swa_memory or cfg.enable_unified_memory) and not cfg.speculative_draft_window_size and swa_ids and not config.is_hybrid_swa):
+            from sglang.srt.arg_groups.model_override_base import model_config_of
+            if model_config_of(server_args).is_hybrid_swa:
+                config.is_hybrid_swa = config.draft_on_hybrid_swa_target = True
+                config.is_deepseek_v4_arch = False
+                config.swa_attention_layer_ids = swa_ids
+                config.full_attention_layer_ids = [i for i in range(len(types)) if i not in swa_ids]
+        return config
 
     def _derive_multimodal_cuda_graph_support(self, enable_multimodal: bool) -> None:
         """Declare graph capabilities before deriving shapes and validating config.

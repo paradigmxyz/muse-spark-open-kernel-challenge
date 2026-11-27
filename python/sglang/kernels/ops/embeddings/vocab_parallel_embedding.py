@@ -94,3 +94,19 @@ def vocab_parallel_embedding(
         num_warps=8,
     )
     return output
+@triton.jit(do_not_specialize=["first", "num_tokens"], do_not_specialize_on_alignment=["input_ptr"])
+def _vocab_parallel_embedding_pull_kernel(input_ptr, peer_weights_ptr, out_ptr, first, num_tokens, vocab_size, hidden_dim: tl.constexpr, rows_per_rank: tl.constexpr, BLOCK_H: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_dim
+    token = tl.load(input_ptr + first + row, mask=first + row < num_tokens, other=-1).to(tl.int64)
+    valid = (token >= 0) & (token < vocab_size)
+    owner = tl.where(valid, token // rows_per_rank, 0)
+    weight = tl.multiple_of(tl.load(peer_weights_ptr + owner).to(tl.pointer_type(out_ptr.dtype.element_ty)), 16)
+    vals = tl.load(weight + (token - owner * rows_per_rank) * hidden_dim + cols, mask=col_mask & valid, other=0.0)
+    tl.store(out_ptr + row.to(tl.int64) * hidden_dim + cols, vals + 0.0, mask=col_mask)
+def vocab_parallel_embedding_pull(input_, first, num_rows, vocab_size, peer_weights, weight):
+    output = weight.new_empty((num_rows, weight.shape[1]))
+    block_h = min(1024, triton.next_power_of_2(weight.shape[1]))
+    _vocab_parallel_embedding_pull_kernel[(num_rows, triton.cdiv(weight.shape[1], block_h))](input_, peer_weights, output, first, input_.numel(), vocab_size, weight.shape[1], weight.shape[0], BLOCK_H=block_h, num_warps=4)
+    return output

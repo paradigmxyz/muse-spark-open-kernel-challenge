@@ -451,6 +451,7 @@ def _prepare_fused_moe_run(
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
+    ignore_invalid_expert: bool = False,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
@@ -503,7 +504,7 @@ def _prepare_fused_moe_run(
         )
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, config["BLOCK_SIZE_M"], E
+        topk_ids, config["BLOCK_SIZE_M"], E, ignore_invalid_expert
     )
 
     return (
@@ -869,7 +870,7 @@ def _fused_moe_kernel_sequence(
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
-    del intermediate_cache1
+    del intermediate_cache1, gemm1_out
 
     intermediate_cache3 = torch.empty(
         (num_tokens, topk, w2.shape[1]),
@@ -1144,6 +1145,7 @@ def fused_experts_impl(
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
+        ignore_invalid_expert=no_combine and filter_expert and not no_combine_keep_router_weight,
     )
 
     return _fused_moe_kernel_sequence(

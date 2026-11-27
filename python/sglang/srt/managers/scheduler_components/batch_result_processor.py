@@ -291,6 +291,12 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            tail_tokens = None
+            num_prefill_rows = len(batch.reqs)
+            if result.mixed_tail_tokens is not None:
+                tail_tokens = result.mixed_tail_tokens.tolist()
+                tail_commit_lens = result.mixed_tail_commit_lens.tolist()
+                num_prefill_rows -= len(tail_tokens)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +366,18 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif tail_tokens is not None and i >= num_prefill_rows:
+                        j = i - num_prefill_rows
+                        req.kv.kv_committed_len += tail_commit_lens[j]
+                        req.spec_verify_ct += 1
+                        req.spec_num_correct_drafts += tail_commit_lens[j] - 1
+                        req.update_spec_correct_drafts_histogram(tail_commit_lens[j] - 1)
+                        for token_id in tail_tokens[j][: tail_commit_lens[j]]:
+                            req.output_ids.append(token_id)
+                            self._maybe_update_reasoning_tokens(req, token_id)
+                            req.update_finish_state()
+                            if req.finished():
+                                break
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -374,6 +392,7 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and tail_tokens is None
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():

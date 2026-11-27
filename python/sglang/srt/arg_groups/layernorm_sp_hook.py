@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,11 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        hopper=get_platform().is_sm90,
+        checkpoint_quantization=model_config_of(server_args).quantization,
     )
+    if get_platform().is_sm90 and not use_megamoe:
+        return
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
 
@@ -118,6 +122,8 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    hopper: bool = False,
+    checkpoint_quantization: Optional[str] = None,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -125,6 +131,14 @@ def validate_layernorm_sp(
         is_muse_spark_architecture,
     )
 
+    if hopper and is_muse_spark_architecture(architecture) and not enable_megamoe_for_layernorm_sp:
+        for supported, needs in (
+            ((tp_size, ep_size) in ((4, 4), (8, 8)), f"TP4/EP4 or TP8/EP8, got TP{tp_size}/EP{ep_size}"), ((quantization or checkpoint_quantization) == "modelopt_fp4", "a ModelOpt NVFP4 checkpoint"), (moe_a2a_backend == "none", "--moe-a2a-backend none"), (moe_runner_backend in ("auto", "marlin"), "--moe-runner-backend auto or marlin"), (not attn_dp_enabled, "no attention DP"),
+            (speculative_algorithm in (None, "DFLASH"), "DFLASH or no speculative decoding"), (pp_size == 1, "pipeline parallel size 1"),
+        ):
+            if not supported:
+                raise ValueError(f"Muse Spark --enable-layernorm-sp on Hopper requires {needs}.")
+        return
     if enable_megamoe_for_layernorm_sp and not is_muse_spark_architecture(architecture):
         raise ValueError("--enable-megamoe-for-layernorm-sp supports only Muse Spark.")
     if architecture not in SP_SUPPORTED_ARCHITECTURES:

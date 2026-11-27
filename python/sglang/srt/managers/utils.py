@@ -107,6 +107,8 @@ class GenerationBatchResult:
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
+    mixed_tail_tokens: Optional[torch.Tensor] = None
+    mixed_tail_commit_lens: Optional[torch.Tensor] = None
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
@@ -203,6 +205,9 @@ class GenerationBatchResult:
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)
 
+        if self.mixed_tail_tokens is not None:
+            self.mixed_tail_tokens = _async_d2h(self.mixed_tail_tokens)
+            self.mixed_tail_commit_lens = _async_d2h(self.mixed_tail_commit_lens)
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)
 

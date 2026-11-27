@@ -333,10 +333,15 @@ class BreakableCUDAGraph:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
+            skip = False
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if not skip:
+                    seg.replay()
                 if i < len(self._break_fns):
+                    _skip_next[0] = False
                     self._break_fns[i]()
+                skip = _skip_next[0]
+                _skip_next[0] = False
         finally:
             _current_stream_var.reset(token)
 
@@ -456,6 +461,9 @@ class BreakableCUDAGraphCapture:
         self._current_graph_needs_instantiate = False
 
 
+_skip_next = [False]
+def skip_next_segment():
+    _skip_next[0] = True
 @eager_on_graph
 def break_graph() -> None:
     """Insert a graph break. The @eager_on_graph decorator does the actual

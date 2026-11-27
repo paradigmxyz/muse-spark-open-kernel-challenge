@@ -26,15 +26,22 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.nvfp4_moe_sm90 import BorrowedExperts, DVKX_COLD_ROUTES, _PLAN_MAX_ROUTES, dvkx_supported, fp4_moe_sm90_dvkx, get_dvkx_workspace, nvfp4_moe_sm90_layout_supported, nvfp4_moe_sm90_wgmma, nvfp4_moe_sm90_wgmma_block_n
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    build_owner_combine,
     fused_post_expert_norm_weighted_sum,
+    owner_combine_supported, owner_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe.ep_balance import ExpertPeerWeights, ep_balance_supported
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_ep_replicas import LayerReplicas, ReplicaPlan, build_layer_replicas
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -153,6 +160,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "padding."
             )
 
+        self.use_sm90_layout = self.use_marlin and capability == (9, 0) and self.params_dtype == torch.bfloat16 and nvfp4_moe_sm90_layout_supported(num_rows=2 * intermediate_size, size_k=hidden_size, group_size=quant_config.group_size) and nvfp4_moe_sm90_layout_supported(num_rows=hidden_size, size_k=intermediate_size, group_size=quant_config.group_size)
+        self._dvkx_workspace = get_dvkx_workspace(torch.device("cuda", torch.cuda.current_device()), inter=intermediate_size) if self.use_sm90_layout else None
+        self.balance_across_ranks = False
+        self._peer_weights: Optional[ExpertPeerWeights] = None
+        self._ep_replicas: Optional[LayerReplicas] = None
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
         self._post_expert_norm: Optional[nn.Module] = None
@@ -377,11 +389,92 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def share_experts_with_peers(self):
+        ep_group = get_parallel().moe_ep_group
+        if not self.balance_across_ranks or ep_group.world_size == 1 or ep_group.world_size != get_parallel().tp_group.world_size or self.num_local_experts * ep_group.world_size != self.global_num_experts or not ep_balance_supported():
+            return
+        everywhere = torch.tensor([int(self.use_sm90_layout)], dtype=torch.int32, device=torch.cuda.current_device())
+        torch.distributed.all_reduce(everywhere, op=torch.distributed.ReduceOp.MIN, group=ep_group.device_group)
+        if not everywhere.item():
+            return
+        names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+        self._peer_weights = ExpertPeerWeights(tensors=[getattr(self, name).data for name in names], global_scales=(self.w13_weight_scale_2.data, self.w2_weight_scale_2.data), group=ep_group.device_group)
+        for name, view in zip(names, self._peer_weights.tensors):
+            getattr(self, name).data = view
+        torch.cuda.empty_cache()
+        if owner_combine_supported(self.top_k, self.hidden_size):
+            from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNormWithInputScale
+            weight_first = isinstance(self.post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+            build_owner_combine(self.top_k, self.hidden_size, ep_group.world_size, weight_first)
+        self._ep_replicas = build_layer_replicas(self._peer_weights, replicas=0 if get_exec().deterministic.enable_deterministic_inference else envs.SGLANG_MUSE_SPARK_EP_REPLICAS.get())
+        self._peer_weights.use_replicas(self._ep_replicas)
+    def plan_replicas(self, topk_ids):
+        if self._ep_replicas is None or topk_ids.shape[0] == 0 or topk_ids.numel() > _PLAN_MAX_ROUTES or not self.dvkx_serves(topk_ids.shape[0]):
+            return None
+        return self._ep_replicas.plan(topk_ids.to(torch.int32).contiguous())
+    @property
+    def routing_expert_map(self):
+        return self._expert_map if self.use_marlin and self._ep_replicas is None else None
+    def _sm90_expert_outputs(self, hidden_states, topk_ids, *, topk_ids_are_local, balanced, scatter_to=None, pull_rows=None, replica_plan=None):
+        block_n = nvfp4_moe_sm90_wgmma_block_n(topk_ids.numel() / self.global_num_experts)
+        slot_table = None
+        if replica_plan is not None:
+            local_topk_ids, slot_table = replica_plan
+            borrowed = None
+        elif balanced is not None:
+            local_topk_ids, borrowed = balanced
+        else:
+            local_topk_ids, borrowed = self._local_topk_ids(topk_ids, topk_ids_are_local), None
+        weights = dict(w13=self.w13_weight, w13_scale=self.w13_weight_scale, w13_global_scale=self.w13_weight_scale_2, w2=self.w2_weight, w2_scale=self.w2_weight_scale, w2_global_scale=self.w2_weight_scale_2)
+        if hidden_states.shape[0] == 0:
+            return (hidden_states.new_empty((0, local_topk_ids.shape[1], hidden_states.shape[1])), local_topk_ids)
+        num_borrowed = 0 if borrowed is None else borrowed.w13_codes.shape[0]
+        if slot_table is not None or (pull_rows is None and self.dvkx_serves(hidden_states.shape[0], num_borrowed=num_borrowed, scatter=scatter_to is not None)):
+            if balanced is not None:
+                self._peer_weights.stamp(end=False)
+            outputs = fp4_moe_sm90_dvkx(hidden_states, local_topk_ids, workspace=self._dvkx_workspace, borrowed=borrowed, scatter_to=scatter_to, slot_table=slot_table, **weights)
+            if balanced is not None:
+                self._peer_weights.stamp(end=True)
+            return outputs, local_topk_ids
+        if balanced is not None:
+            self._peer_weights.stamp(end=False)
+        outputs = nvfp4_moe_sm90_wgmma(hidden_states, local_topk_ids, local_expert_start=0, block_n=block_n, borrowed=borrowed, scatter_to=scatter_to, pull_rows=pull_rows, **weights)
+        if balanced is not None:
+            self._peer_weights.stamp(end=True)
+        return outputs, local_topk_ids
+    def forward_to_owners(self, hidden_states, topk_ids, *, owner_rows, balanced, pull_rows=None):
+        self._sm90_expert_outputs(hidden_states.contiguous(), topk_ids, topk_ids_are_local=False, balanced=balanced, scatter_to=owner_rows, pull_rows=pull_rows)
+    def dvkx_serves(self, num_tokens, *, num_borrowed=0, scatter=False):
+        return self.use_sm90_layout and self._dvkx_workspace is not None and dvkx_supported(num_tokens=num_tokens, top_k=self.top_k, num_local_experts=self.num_local_experts, hidden=self.w13_weight.shape[2] * 2, inter=self.w2_weight.shape[2] * 2, num_borrowed=num_borrowed, scatter=scatter)
+    def owns_routes_of(self, num_tokens, post_expert_norm):
+        if not (self.use_marlin and self._peer_weights is not None and post_expert_norm is not None):
+            return False
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        block_n = nvfp4_moe_sm90_wgmma_block_n(num_tokens * self.top_k / self.global_num_experts)
+        return self._post_expert_norm_weight is not None and block_n >= 64 and owner_combine_supported(self.top_k, self.hidden_size)
+    def combine_owned_routes(self, routes, route_ranks, topk_scores, *, rank, world_size):
+        return owner_norm_weighted_sum(routes, route_ranks, topk_scores, rank=rank, world_size=world_size, norm_weight=self._post_expert_norm_weight, eps=self._post_expert_norm_eps, weight_first=self._post_expert_norm_weight_first)
+    def plan_balance(self, topk_ids, *, owners):
+        if self._peer_weights is None or not self.use_sm90_layout:
+            return None
+        cold = topk_ids.numel() < DVKX_COLD_ROUTES * self.global_num_experts and self.dvkx_serves(topk_ids.shape[0], scatter=owners)
+        if cold and self._peer_weights.replicas is None:
+            return None
+        rows_per_expert = topk_ids.numel() / self.global_num_experts
+        return self._peer_weights.balance(topk_ids, block_n=nvfp4_moe_sm90_wgmma_block_n(rows_per_expert), owners=owners, pulls=not cold)
+    def _local_topk_ids(self, topk_ids, topk_ids_are_local):
+        from sglang.srt.layers.moe.token_dispatcher.standard import _map_topk_ids_to_local_experts
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None and not topk_ids_are_local:
+            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, self._expert_map)
+        return local_topk_ids.contiguous()
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_ids_are_local: bool = False, balanced: Optional[tuple[torch.Tensor, BorrowedExperts]] = None, replica_plan: Optional[ReplicaPlan] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -401,8 +494,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
+        if self.use_sm90_layout:
+            return self._sm90_expert_outputs(hidden_states, topk_ids, topk_ids_are_local=topk_ids_are_local, balanced=balanced, replica_plan=replica_plan)
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
@@ -524,6 +619,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False, balanced: Optional[tuple[torch.Tensor, BorrowedExperts]] = None, out: Optional[torch.Tensor] = None, replica_plan: Optional[ReplicaPlan] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +635,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, topk_ids_are_local=topk_ids_are_local, balanced=balanced, replica_plan=replica_plan,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -551,6 +647,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +741,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False, balanced: Optional[tuple[torch.Tensor, BorrowedExperts]] = None, out: Optional[torch.Tensor] = None, replica_plan: Optional[ReplicaPlan] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +750,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local, balanced=balanced, out=out, replica_plan=replica_plan,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

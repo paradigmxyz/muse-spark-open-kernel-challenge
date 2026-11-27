@@ -306,8 +306,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(2 * MB, 128 * MB), 2 * MB),
+            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB), 2 * MB),
         ),
     }
 

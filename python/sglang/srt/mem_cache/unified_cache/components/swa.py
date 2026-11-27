@@ -1014,14 +1014,19 @@ class SWAComponent(TreeComponent):
         if self.cache.is_mamba_enabled:
             return None
 
+        hold_back = None
+        held_end = (token_ids_len - 64) // self.cache.page_size * self.cache.page_size
+        if (not is_finished and held_end - req.kv.get_evicted_seqlen(self.component_type) >= self.sliding_window_size + int(self.tree_core.is_eagle) and req.kv.swa_evict_floor <= held_end and self.cache.session.borrowed_slot(req) is None):
+            inserted = max(req.kv.cache_protected_len, req.kv.cache_inserted_len) + int(self.tree_core.is_eagle)
+            hold_back = max(token_ids_len - 64, inserted)
         branching_seqlen = req.swa_branching_seqlen
         if branching_seqlen is None or branching_seqlen <= req.kv.cache_protected_len:
-            return None
+            return hold_back
 
         # An EAGLE key with N bigrams spans N + 1 raw tokens.
         effective_cache_len = branching_seqlen + int(self.tree_core.is_eagle)
         if effective_cache_len > token_ids_len:
-            return None
+            return hold_back
 
         # Record the logical SWA branch boundary for insertion.
         insert_params.swa_branching_seqlen = branching_seqlen
@@ -1058,6 +1063,11 @@ class SWAComponent(TreeComponent):
         if insert_result is not None and insert_result.swa_branch_inserted:
             req.swa_branching_seqlen = None
 
+        if is_finished and insert_result is not None:
+            from sglang.srt.mem_cache.radix_cache import RadixKey
+            key = RadixKey(req.origin_input_ids, req.extra_key, is_bigram=self.tree_core.is_eagle, cache_salt=req.cache_salt).page_aligned(self.cache.page_size)
+            if len(key) > 0:
+                self.cache.touch_prefix(key)
         # Free unused SWA slots after inserting the branch.
         if (
             not is_finished

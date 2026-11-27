@@ -76,7 +76,7 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     return tl.where(val < -FP8_MAX, -FP8_MAX, val).to(DTYPE)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["loc_2d_ptr"])
 def set_kv_buffer_prefix_valid_tiled_fp8(
     src_k_ptr,
     src_v_ptr,

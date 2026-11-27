@@ -1421,6 +1421,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self._is_full_backend and forward_batch.mixed_verify_tail_rows:
+            return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -2061,6 +2063,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_forward_batch.encoder_swa_compress_rows = (
             forward_batch.encoder_swa_compress_rows
         )
+        static_forward_batch.mixed_verify_tail_rows = forward_batch.mixed_verify_tail_rows
         static_forward_batch = self.model_runner.prepare_dummy_forward_batch(
             static_forward_batch
         )

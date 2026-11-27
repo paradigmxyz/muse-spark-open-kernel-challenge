@@ -23,15 +23,19 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_ctx"])
 def _fused_norm_rope_kernel_stacked(
     kv_ptr,  # [total_ctx, n_layers, kv_size * 2]
     k_norm_weight_ptr,  # [n_layers, head_dim]
     eps_ptr,  # [n_layers]
     cos_sin_cache_ptr,  # [max_pos, rotary_dim]
     positions_ptr,  # [total_ctx]
-    k_out_ptr,  # [n_layers, total_ctx, num_kv_heads, head_dim]
-    v_out_ptr,  # [n_layers, total_ctx, num_kv_heads, head_dim]
+    k_out_ptr,
+    v_out_ptr,
+    rows_ptr,
+    row_map_ptr,
+    commit_len_ptr,
+    block,
     kv_stride_ctx,
     kv_stride_layer,
     k_norm_weight_stride_layer,
@@ -63,16 +67,25 @@ def _fused_norm_rope_kernel_stacked(
     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
     v_base = kv_base + kv_size + head_id * head_dim
+    out_row = ctx_id
+    if rows_ptr is not None:
+        if ctx_id % block >= tl.load(commit_len_ptr + ctx_id // block):
+            return
+        out_row = tl.load(rows_ptr + ctx_id)
+        if row_map_ptr is not None:
+            out_row = tl.load(row_map_ptr + out_row)
+        k_out_ptr = tl.load(k_out_ptr + layer_id).to(tl.pointer_type(kv_ptr.dtype.element_ty))
+        v_out_ptr = tl.load(v_out_ptr + layer_id).to(tl.pointer_type(kv_ptr.dtype.element_ty))
     k_write = (
         k_out_ptr
         + layer_id * k_out_stride_layer
-        + ctx_id * k_out_stride_ctx
+        + out_row * k_out_stride_ctx
         + head_id * k_out_stride_head
     )
     v_write = (
         v_out_ptr
         + layer_id * v_out_stride_layer
-        + ctx_id * v_out_stride_ctx
+        + out_row * v_out_stride_ctx
         + head_id * v_out_stride_head
     )
 
@@ -134,8 +147,8 @@ def _fused_norm_rope_stacked(
     rotary_dim: int,
     k_out: Optional[torch.Tensor] = None,
     v_out: Optional[torch.Tensor] = None,
+    cache_rows: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused RMSNorm + RoPE materialization for all layers."""
     if kv.ndim != 3:
         raise ValueError(
             "Invalid stacked fused KV projection shape: "
@@ -209,24 +222,22 @@ def _fused_norm_rope_stacked(
                 f"expected device={kv.device}, dtype={kv.dtype}."
             )
 
+    out = (k_out, v_out, None, None, None, 1, *k_out.stride()[:3], *v_out.stride()[:3])
+    if cache_rows is not None:
+        k_ptrs, v_ptrs, strides, rows, row_map, commit_lens = cache_rows
+        out = (k_ptrs, v_ptrs, rows, row_map, commit_lens, rows.shape[1], 0, *strides, 0, *strides)
     _fused_norm_rope_kernel_stacked[(total_ctx, num_kv_heads, n_layers)](
         kv,
         k_norm_weight,
         eps,
         cos_sin_cache,
         positions,
-        k_out,
-        v_out,
+        *out[:6],
         kv.stride(0),
         kv.stride(1),
         k_norm_weight.stride(0),
         cos_sin_cache.stride(0),
-        k_out.stride(0),
-        k_out.stride(1),
-        k_out.stride(2),
-        v_out.stride(0),
-        v_out.stride(1),
-        v_out.stride(2),
+        *out[6:],
         total_ctx,
         n_layers,
         num_kv_heads,
@@ -391,8 +402,8 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        cache_rows: Optional[tuple] = None,
     ) -> None:
-        """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return
@@ -452,6 +463,7 @@ class FusedKVMaterializeHelper:
             self.rotary_dim,
             k_out=tmp_k,
             v_out=tmp_v,
+            cache_rows=cache_rows,
         )
-        for layer_idx in range(self.n_layers):
+        for layer_idx in range(self.n_layers if cache_rows is None else 0):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])

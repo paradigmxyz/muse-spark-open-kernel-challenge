@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
 
+_TRITON_CHUNK_TOKENS = 8192
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
 _EPILOGUE_TILE_M = 128
@@ -396,6 +397,10 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
+            n = -(-hidden_states.shape[0] // _TRITON_CHUNK_TOKENS)
+            if n > 1:
+                parts = [self._forward_triton(rows, scores, ids, post_expert_norm) for rows, scores, ids in zip(hidden_states.tensor_split(n), topk_scores.tensor_split(n), topk_ids.tensor_split(n))]
+                return torch.cat(parts)
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
             )
@@ -541,6 +546,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

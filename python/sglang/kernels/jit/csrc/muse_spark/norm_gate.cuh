@@ -48,6 +48,9 @@ struct NormGateParams {
   uint32_t num_heads;
   uint32_t heads_per_group;
   float eps;
+  void* __restrict__ y_partner;
+  uint32_t shard_rows;
+  uint32_t parity;
 };
 
 /// \brief One kVecBytes vector per thread; a head_dim row spans kThreadsPerRow lanes.
@@ -115,7 +118,12 @@ __global__ __launch_bounds__(
 
   Storage wv, gv, yv;
 
-  for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
+  for (uint32_t step = blockIdx.y; kExact ? step == blockIdx.y : step < params.num_tokens; step += gridDim.y) {
+    uint32_t token = step;
+    if (params.shard_rows != 0) {
+      const uint32_t blocks = params.num_tokens / params.shard_rows;
+      token = step % blocks * params.shard_rows + step / blocks;
+    }
     Storage xv;
     xv.load(x_row + token * row_pitch, lane);
 
@@ -163,7 +171,14 @@ __global__ __launch_bounds__(
     }
 
     if (kExact || head < num_heads) {
-      yv.store(y_row + token * row_pitch, lane);
+      T* y_dst = y_row + token * row_pitch;
+      if (params.shard_rows != 0) {
+        const uint32_t block = token / params.shard_rows;
+        const int64_t pair_row = static_cast<int64_t>(block / 2) * params.shard_rows + token % params.shard_rows;
+        y_dst = static_cast<T*>(block % 2 == params.parity ? params.y : params.y_partner) +
+                (pair_row * 2 + params.parity) * row_pitch + static_cast<int64_t>(safe_head) * kHeadDim;
+      }
+      yv.store(y_dst, lane);
     }
   }
 }
@@ -304,7 +319,10 @@ struct NormGateKernel {
       int64_t num_heads,
       double eps,
       bool has_norm,
-      int64_t config_override) {
+      int64_t config_override,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> y_partner,
+      int64_t shard_rows,
+      int64_t parity) {
     using namespace host;
 
     auto N = SymbolicSize{"num_rows"};
@@ -362,6 +380,14 @@ struct NormGateKernel {
     }
     if (weight.has_value()) {
       vec32_ok = vec32_ok && aligned(params.weight);
+    }
+    if (y_partner.has_value()) {
+      TensorMatcher({N, D}).with_strides({D, 1}).with_dtype<T>().with_device(device).verify(y_partner.value());
+      RuntimeCheck(shard_rows > 0 && num_tokens % (2 * shard_rows) == 0 && (parity == 0 || parity == 1));
+      params.y_partner = y_partner.value().data_ptr();
+      params.shard_rows = static_cast<uint32_t>(shard_rows);
+      params.parity = static_cast<uint32_t>(parity);
+      vec32_ok = vec32_ok && aligned(params.y_partner);
     }
 
     if (num_tokens == 0) return;

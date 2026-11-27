@@ -357,6 +357,7 @@ class LogitsMetadata:
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
 
+    mixed_verify_tail_rows: int = 0
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -419,6 +420,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            mixed_verify_tail_rows=forward_batch.mixed_verify_tail_rows or 0,
         )
 
     def compute_dp_attention_metadata(self):
@@ -720,6 +722,11 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            num_tail_rows = logits_metadata.mixed_verify_tail_rows
+            if num_tail_rows > 0:
+                tail = int(sum(logits_metadata.extend_seq_lens_cpu[-num_tail_rows:]))
+                total = last_index[-1:] + 1
+                last_index = torch.cat([last_index[:-num_tail_rows], total - tail + torch.arange(tail, device=last_index.device)])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1020,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or logits_metadata.mixed_verify_tail_rows > 0)
             ):
                 return logits
             return self._gather_softcap_fused(

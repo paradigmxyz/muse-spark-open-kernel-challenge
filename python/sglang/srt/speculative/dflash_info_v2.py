@@ -144,7 +144,8 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        from sglang.srt.speculative.prompt_lookup import get_dflash_alloc_reserve_per_decode
+        reserve = get_dflash_alloc_reserve_per_decode()
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
@@ -152,6 +153,10 @@ class DFlashDraftInputV2(SpecInput):
             reserve=reserve,
             page_size=page_size,
         )
+        row_limit = batch.req_to_token_pool.req_to_token.shape[1] // page_size * page_size
+        if max(nxt_kv_lens) > row_limit:
+            nxt_kv_lens = [max(cur, min(nxt, row_limit)) for cur, nxt in zip(cur_kv_lens, nxt_kv_lens)]
+            num_needed_tokens = sum(nxt - cur for cur, nxt in zip(cur_kv_lens, nxt_kv_lens))
 
         max_top_k = 1
         uniform_top_k_value = None

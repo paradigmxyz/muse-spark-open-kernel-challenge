@@ -35,6 +35,8 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+def split_projection_preferred(device=None):
+    return torch.cuda.get_device_capability(device) in ((9, 0), (10, 3))
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -71,8 +73,8 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and split_projection_preferred(x.device)
+                and (m * n * 2 <= 4 * 1024 * 1024 if torch.cuda.get_device_capability(x.device) == (9, 0) else n in (4096, 8192))
             )
         )
         and weight.shape[1] == k

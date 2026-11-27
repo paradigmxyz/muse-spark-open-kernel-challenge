@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -124,7 +125,41 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    _SM90_REPACK_EXPERTS_PER_PASS = 4
+    def _process_weights_for_sm90_layout(self, layer):
+        from sglang.kernels.ops.moe.nvfp4_moe_sm90 import _dvkx_module, block_scales_are_positive_normal, build_wgmma_kernels, repack_nvfp4_block_scales, repack_nvfp4_codes
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import nvfp4_marlin_process_global_scale
+        tensors = (("gate_up_proj", "gate_up_proj_weight_scale", True), ("down_proj", "down_proj_weight_scale", False))
+        if not all(block_scales_are_positive_normal(getattr(layer, scale_name)) for _, scale_name, _ in tensors):
+            logging.getLogger(__name__).warning("NVFP4 block scales that are not positive normal E4M3: this MoE layer keeps the Marlin kernels.")
+            return False
+        step = self._SM90_REPACK_EXPERTS_PER_PASS
+        for codes_name, scale_name, gated in tensors:
+            codes = getattr(layer, codes_name).data
+            scales = getattr(layer, scale_name).data
+            for e in range(0, codes.shape[0], step):
+                codes[e : e + step] = repack_nvfp4_codes(codes[e : e + step], gated=gated)
+                scales[e : e + step] = repack_nvfp4_block_scales(scales[e : e + step], gated=gated)
+        for alias, native in self._MARLIN_PARAM_ALIASES:
+            value = getattr(layer, native).data
+            if alias.endswith("_scale_2"):
+                if alias == "w13_weight_scale_2" and value.dim() == 2:
+                    value = value[:, 0]
+                value = nvfp4_marlin_process_global_scale(value.to(layer.params_dtype)).contiguous()
+            del layer._parameters[native]
+            setattr(layer, alias, torch.nn.Parameter(value, requires_grad=False))
+        _dvkx_module()
+        build_wgmma_kernels()
+        return True
     def _process_weights_for_marlin(self, layer):
+        if layer.use_sm90_layout:
+            if self._process_weights_for_sm90_layout(layer):
+                result = None
+            else:
+                layer.use_sm90_layout = False
+                result = self._process_weights_for_marlin(layer)
+            layer.share_experts_with_peers()
+            return result
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
