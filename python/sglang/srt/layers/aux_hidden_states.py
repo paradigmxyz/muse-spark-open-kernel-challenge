@@ -37,9 +37,13 @@ class AuxHiddenStatePacker:
     carries one, so every graph size aliases it instead of pinning its own.
     """
 
-    def __init__(self, num_captures: int, out: Optional[torch.Tensor] = None) -> None:
+    def __init__(
+        self, num_captures: int, out: Optional[torch.Tensor] = None,
+        *, output_dtype: Optional[torch.dtype] = None,
+    ) -> None:
         self._num_captures = int(num_captures)
         self._buffer = out
+        self._output_dtype = output_dtype
         self._feature_size: Optional[int] = None
         self._idx = 0
 
@@ -56,12 +60,14 @@ class AuxHiddenStatePacker:
         if self._feature_size is None:
             self._feature_size = feature_size
             shape = (*like.shape[:-1], feature_size * self._num_captures)
+            dtype = like.dtype if self._output_dtype is None else self._output_dtype
             if self._buffer is None:
-                self._buffer = like.new_empty(shape)
-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
+                self._buffer = (like.new_empty(shape) if self._output_dtype is None
+                                else like.new_empty(shape, dtype=dtype))
+            elif self._buffer.shape != shape or self._buffer.dtype != dtype:
                 raise ValueError(
                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
+                    f"{self._buffer.dtype}, captures need {shape} {dtype}"
                 )
         start = self._idx * self._feature_size
         self._idx += 1

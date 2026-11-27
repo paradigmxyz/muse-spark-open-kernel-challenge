@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    large_projection_arch,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -46,14 +47,20 @@ from sglang.srt.configs.muse_spark import (
     should_skip_weight_loading,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
-from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker, pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
     reserve_projection_workspace,
+)
+from sglang.srt.layers.communication.muse_spark_token_sliced import (
+    token_sliced_linear, reduce_scatter_linear_gather,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -89,13 +96,15 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_forward, get_memory, get_parallel, get_context, get_disagg, get_schedule, process_model_config,
+)
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -367,6 +376,40 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+    def _q_output_dtype(self, qkv, forward_batch):
+        """Admit only published target SM90 FA3 ordinary-E4M3 decode/verify."""
+        parallel = get_parallel()
+        backend = get_attn_backend()
+        if (
+            not envs.SGLANG_MUSE_SPARK_Q_ONLY_FP8.get()
+            or type(self) is not MuseSpark1xAttention
+            or not qkv.is_cuda or qkv.dtype != torch.bfloat16
+            or qkv.ndim != 2 or qkv.stride(-1) != 1
+            or self.head_dim != 64 or self._fused_qk_norm is None
+            or (self.rotary_emb is not None and (
+                self.rotary_emb.is_neox_style
+                or self.rotary_emb.cos_sin_cache.dtype != torch.float32
+                or self.rotary_emb.cos_sin_cache.shape[-1] != self.head_dim
+                or not self.rotary_emb.cos_sin_cache.is_contiguous()))
+            or type(backend) is not FlashAttentionBackend
+            or backend.fa_impl_ver != 3 or backend.use_mla
+            or backend.kv_cache_dtype != torch.float8_e4m3fn
+            or backend.kv_cache_dtype_str in ("auto", "mxfp8")
+            or get_token_to_kv_pool().dtype != torch.float8_e4m3fn
+            or self.attn.k_scale is not None or self.attn.v_scale is not None
+            or self.attn.is_cross_attention
+            or forward_batch.dcp_kv_mask is not None
+            or not (forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify())
+            or is_cp_active(forward_batch)
+            or parallel.attn_tp_size != 8 or parallel.attn_cp_size != 1
+            or parallel.dcp_size != 1 or parallel.enable_prefill_cp
+            or get_forward().sp_active
+            or torch.cuda.get_device_capability(qkv.device) != (9, 0)
+        ):
+            return None
+        return torch.float8_e4m3fn
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -423,12 +466,14 @@ class MuseSpark1xAttention(nn.Module):
             and (self.rotary_emb is None or fuse_rope)
             else None
         )
+        q_output_dtype = self._q_output_dtype(qkv, forward_batch) if kv_store is None else None
         if fuse_rope:
             q, k = self._fused_qk_norm(
-                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store
+                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store,
+                q_output_dtype=q_output_dtype
             )
         elif self._fused_qk_norm is not None:
-            q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
+            q, k = self._fused_qk_norm(qkv, kv_store=kv_store, q_output_dtype=q_output_dtype)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
@@ -547,12 +592,18 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and large_projection_arch()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
-            reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
+            # Preserve the stock SM103 single reservation. Hopper needs
+            # per-width bounds: pooler <=512 rows, unpooler <=64 rows.
+            widths = (
+                (max(self.expert_hidden_size, self.hidden_size),)
+                if torch.cuda.get_device_capability() == (10, 3)
+                else (self.expert_hidden_size, self.hidden_size)
             )
+            for width in widths:
+                reserve_projection_workspace(ca_comm, width)
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -665,12 +716,73 @@ class MuseSpark1xMoE(nn.Module):
             return self._forward_dp_attention(hidden_states, forward_batch)
         return self._forward_tp(hidden_states, router_input, forward_batch)
 
+    def _prefill_projection_group(self, hidden_states, forward_batch):
+        """Choose one rank-consistent target EXTEND sequence, including capture."""
+        if (
+            _is_cpu
+            or not envs.SGLANG_MUSE_SPARK_TARGET_PREFILL_SLICED.get()
+            or type(self) is not MuseSpark1xMoE
+            or forward_batch is None
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or get_schedule().enable_mixed_chunk
+            or not self.nvfp4_checkpoint
+            or self.use_megamoe
+            or self.tp_size != 8 or self.ep_size != 8 or self.moe_tp_size != 1
+            or hidden_states.ndim != 2 or hidden_states.shape[0] < 4096
+            or hidden_states.shape[1] != 8192
+            or not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or get_forward().sp_active
+            or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or envs.SGLANG_USE_1STAGE_ALLREDUCE.get()
+            or type(self.pre_expert_proj) is not nn.Linear
+            or type(self.post_expert_proj) is not nn.Linear
+        ):
+            return None
+        for linear, shape in ((self.pre_expert_proj, (4096, 8192)),
+                              (self.post_expert_proj, (8192, 4096))):
+            if (linear.bias is not None or tuple(linear.weight.shape) != shape
+                or (linear.out_features, linear.in_features) != shape
+                or linear.weight.dtype != torch.bfloat16
+                or linear.weight.device != hidden_states.device
+                or not linear.weight.is_contiguous()):
+                return None
+        target = get_context().config_bag("parallel")
+        parallel = get_parallel()
+        if (
+            target.attn_cp_size != 1 or target.enable_prefill_cp
+            or parallel.tp_size != 8 or parallel.attn_tp_size != 8
+            or parallel.moe_ep_size != 8 or parallel.moe_tp_size != 1
+            or parallel.dp_size != 1 or parallel.attn_dp_size != 1
+            or parallel.attn_dp_enabled or parallel.attn_cp_size != 1
+            or parallel.dcp_size != 1 or parallel.pp_size != 1
+            or parallel.enable_prefill_cp or parallel.enable_layernorm_sp
+            or get_disagg().enable_pdmux
+            or process_model_config().hf_config.architectures != ["MuseSparkForConditionalGeneration"]
+        ):
+            return None
+        group = parallel.tp_group
+        if type(group) is not GroupCoordinator:
+            return None
+        comm = group.pynccl_comm
+        if (
+            type(comm) is not PyNcclCommunicator or not comm.available
+            or group.world_size != 8 or group.rank_in_group != parallel.tp_rank
+            or comm.world_size != group.world_size or comm.rank != group.rank_in_group
+            or comm.device != hidden_states.device
+            or group.pymscclpp_comm is not None or group.is_symmetric_memory_enabled()
+            or torch.cuda.get_device_capability(hidden_states.device) != (9, 0)
+        ):
+            return None
+        return group
+
     def _forward_tp(
         self,
         hidden_states: torch.Tensor,
         router_input: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
+        projection_group = self._prefill_projection_group(hidden_states, forward_batch)
         ar_workspace = self.finalize_ar_workspace
         # All TP ranks must select the same reduction owner.
         if ar_workspace is not None and not (
@@ -709,12 +821,19 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            projection_group=projection_group,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output, already_reduced=ar_workspace is not None, projection_group=projection_group
+        )
 
     def _reduce_and_unpool(
-        self, output: torch.Tensor, *, already_reduced: bool = False
+        self, output: torch.Tensor, *, already_reduced: bool = False, projection_group=None
     ) -> torch.Tensor:
+        if projection_group is not None and not already_reduced:
+            return reduce_scatter_linear_gather(
+                output, self.post_expert_proj.weight, projection_group, bf16_gemm_dispatch
+            )
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
             self.tp_size > 1
@@ -774,6 +893,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        projection_group=None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -808,10 +928,14 @@ class MuseSpark1xMoE(nn.Module):
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
+            if projection_group is not None:
+                expert_input = token_sliced_linear(
+                    hidden_states, self.pre_expert_proj.weight, projection_group, bf16_gemm_dispatch
+                )
+            elif (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and large_projection_arch(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -1198,6 +1322,29 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
 
+    def _use_packed_aux_capture(self):
+        """Keep one output structure across buckets after capture IDs are installed."""
+        ids = self.layers_to_capture
+        if (
+            not envs.SGLANG_MUSE_SPARK_PACKED_AUX_CAPTURE.get()
+            or self.operator_dtype != torch.bfloat16
+            or self.residual_dtype != torch.float32
+            or not ids or len(set(ids)) != len(ids)
+            or any(i < 0 or i >= len(self.layers) for i in ids)
+        ):
+            return False
+        parallel = get_parallel()
+        target = get_context().config_bag("parallel")
+        return (
+            parallel.tp_size == 8 and parallel.attn_tp_size == 8
+            and parallel.moe_ep_size == 8 and parallel.moe_tp_size == 1
+            and parallel.dp_size == 1 and parallel.attn_dp_size == 1
+            and not parallel.attn_dp_enabled and parallel.attn_cp_size == 1
+            and parallel.dcp_size == 1 and parallel.pp_size == 1
+            and not parallel.enable_layernorm_sp and not parallel.enable_prefill_cp
+            and target.attn_cp_size == 1 and not target.enable_prefill_cp
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1216,16 +1363,23 @@ class MuseSpark1xModel(nn.Module):
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
         stream = hidden_states.to(self.residual_dtype)
         attn_input = self.layers[0].self_attn_input_norm(stream)
-        aux_hidden_states = []
+        packed_aux = self._use_packed_aux_capture()
+        aux_hidden_states = (
+            AuxHiddenStatePacker(len(self.layers_to_capture), output_dtype=self.operator_dtype)
+            if packed_aux else []
+        )
         for layer_idx, layer in enumerate(self.layers):
             stream, attn_input = layer(positions, stream, attn_input, forward_batch)
             if layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
-                aux_hidden_states.append(stream.to(self.operator_dtype))
+                if packed_aux:
+                    aux_hidden_states.capture(stream)
+                else:
+                    aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
         if aux_hidden_states:
-            return hidden_states, aux_hidden_states
+            return hidden_states, (aux_hidden_states.finalize() if packed_aux else aux_hidden_states)
         return hidden_states
 
 

@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config as _row_launch_config,
     norm_residual_launch_config,
 )
 
@@ -26,9 +27,18 @@ if TYPE_CHECKING:
 _VEC = 8
 
 
-@cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _launch_config(
+    hidden_size: int, num_tokens: int, world_size: int, capability: tuple[int, int]
+) -> tuple[int, int, bool]:
+    """Use the stock Hopper row geometry only for the bounded TP8 unpooler."""
+    if capability == (9, 0):
+        if world_size == 8 and hidden_size == 8192 and 1 <= num_tokens <= 8:
+            threads, prefetch = _row_launch_config(hidden_size, num_tokens)
+            return 1, threads, prefetch
+        raise RuntimeError("unsupported Hopper all-gather norm-residual shape")
+    if capability[0] < 10:
+        raise RuntimeError("all-gather norm-residual requires a supported architecture")
+    return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
 
 
 @cache_once
@@ -78,11 +88,10 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
-        return False
+    capability = torch.cuda.get_device_capability()
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
+        cluster_size, _, _ = _launch_config(
+            hidden_size, num_tokens, comm.world_size, capability
         )
     except RuntimeError:
         return False
@@ -106,7 +115,9 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(
+        hidden_size, num_tokens, comm.world_size, torch.cuda.get_device_capability()
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

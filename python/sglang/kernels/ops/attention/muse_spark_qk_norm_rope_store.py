@@ -49,6 +49,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    FP8_Q_OUTPUT: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -122,7 +123,13 @@ def _qk_rms_norm_fwd_kernel(
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    q_value = x
+    if FP8_Q_OUTPUT:
+        # Match the ordinary BF16 output followed by the backend E4M3 cast.
+        q_value = x.to(QKV.dtype.element_ty).to(tl.float32)
+        q_value = tl.where(q_value != q_value, q_value,
+                           tl.minimum(tl.maximum(q_value, -FP8_MAX), FP8_MAX))
+    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], q_value, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
@@ -177,6 +184,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
@@ -185,6 +194,7 @@ class FusedQKNorm(BaseFusedOp):
         attention backend would otherwise do in its own kernel. Cache scales
         must be unity.
         """
+        self._validate_q_output_dtype(q_output_dtype)
         q, k = self._slices(qkv)
         d = self._head_dim
         normed = [
@@ -197,7 +207,19 @@ class FusedQKNorm(BaseFusedOp):
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
-        return normed[0], normed[1]
+        return self._format_q(normed[0], q_output_dtype), normed[1]
+
+    @staticmethod
+    def _validate_q_output_dtype(q_output_dtype):
+        if q_output_dtype not in (None, torch.float8_e4m3fn):
+            raise ValueError("q_output_dtype must be None or torch.float8_e4m3fn")
+
+    @classmethod
+    def _format_q(cls, q, q_output_dtype):
+        cls._validate_q_output_dtype(q_output_dtype)
+        if q_output_dtype is None or q.dtype == q_output_dtype:
+            return q
+        return q.float().clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(q_output_dtype)
 
     def _store_kv(self, qkv, normed: list, kv_store) -> None:
         """Reference KV-cache write; an FP8 pool saturates as the kernel does.
@@ -233,6 +255,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -240,8 +264,9 @@ class FusedQKNorm(BaseFusedOp):
         which is where the remaining CPU work for this op is.
         """
         if qkv.dtype not in (torch.bfloat16, torch.float16):
-            return self.forward_native(qkv, positions, cos_sin_cache, kv_store)
+            return self.forward_native(qkv, positions, cos_sin_cache, kv_store, q_output_dtype=q_output_dtype)
 
+        self._validate_q_output_dtype(q_output_dtype)
         q, k = self._slices(qkv)
         d = self._head_dim
         normed = [
@@ -254,7 +279,7 @@ class FusedQKNorm(BaseFusedOp):
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
-        return normed[0], normed[1]
+        return self._format_q(normed[0], q_output_dtype), normed[1]
 
     def _rope_native(self, normed, positions, cos_sin_cache):
         d = self._head_dim
@@ -276,11 +301,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> bool:
+        self._validate_q_output_dtype(q_output_dtype)
         if not super().backend_eligible(backend, qkv):
             return False
         if backend is KernelBackend.HELION:
-            return self._helion_eligible(qkv, positions, cos_sin_cache, kv_store)
+            return self._helion_eligible(qkv, positions, cos_sin_cache, kv_store, q_output_dtype=q_output_dtype)
         if backend is not KernelBackend.TRITON:
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
@@ -306,8 +334,10 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store, q_output_dtype=q_output_dtype)
 
     def _forward_triton(
         self,
@@ -315,16 +345,19 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
+        self._validate_q_output_dtype(q_output_dtype)
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
+            dtype=torch.float8_e4m3fn if fp8_kv or q_output_dtype is not None else qkv.dtype,
             device=qkv.device,
         )
         k_out = torch.empty(
@@ -363,6 +396,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FP8_Q_OUTPUT=q_output_dtype is not None,
             num_warps=num_warps,
             **pdl,
         )
@@ -374,11 +408,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> bool:
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
-            helion_supported(qkv)
+            q_output_dtype is None
+            and helion_supported(qkv)
             and (kv_store is None or kv_store[0].dtype == qkv.dtype)
             and qkv.shape[0] > 0
             and qkv.dtype == torch.bfloat16
@@ -402,9 +439,15 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        q_output_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
 
+        self._validate_q_output_dtype(q_output_dtype)
+        if q_output_dtype is not None:
+            return self.forward_native(qkv, positions, cos_sin_cache, kv_store,
+                                       q_output_dtype=q_output_dtype)
         from sglang.kernels.jit.utils.helion_runtime import (
             run_pinned_helion,
         )

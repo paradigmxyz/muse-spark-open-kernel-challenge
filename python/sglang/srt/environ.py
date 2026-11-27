@@ -1048,6 +1048,7 @@ class Envs:
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
+    SGLANG_FA3_VERIFY_SCHEDULER_REUSE = EnvBool(True)
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
     SGLANG_AMD_USE_FLYDSL_MEGA_MOE = EnvBool(False)
@@ -1567,6 +1568,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_DFLASH_CONTEXT_PROJECTION_AG = EnvBool(True)
+    SGLANG_DFLASH_CONTEXT_PROJECTION_TOKEN_SLICED = EnvBool(True)
+    SGLANG_DFLASH_BOUNDED_READ_METADATA = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2030,14 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Repack Muse Spark's NVFP4 experts for the persistent SM90 wgmma kernel (False:
+    # keep the Marlin repack).
+    SGLANG_ENABLE_MUSE_SPARK_WGMMA_EXPERTS = EnvBool(True)
+    # Bounded H200 projection GEMM + gather; reserve during construction.
+    SGLANG_MUSE_SPARK_HOPPER_PROJECTION_AG = EnvBool(True)
+    SGLANG_MUSE_SPARK_TARGET_PREFILL_SLICED = EnvBool(True)
+    SGLANG_MUSE_SPARK_PACKED_AUX_CAPTURE = EnvBool(True)
+    SGLANG_MUSE_SPARK_Q_ONLY_FP8 = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
@@ -2177,6 +2189,13 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+
+    # ===================================================================
+    # DFLASH prompt lookup
+    # ===================================================================
+    # DFLASH verify blocks take a request's own earlier continuation (prompt lookup) when its last
+    # tokens match an earlier span of its prompt or output at least this long (0 = never).
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
 
 
 envs = Envs()
