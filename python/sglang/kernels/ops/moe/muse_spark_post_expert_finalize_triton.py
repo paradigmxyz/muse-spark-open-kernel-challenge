@@ -79,7 +79,12 @@ def fused_post_expert_norm_weighted_sum(
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
     """
-    x = expert_output.contiguous()
+    # Identity guard: .contiguous() returns self when the tensor already
+    # is contiguous, so this only skips a call that provably would have
+    # returned its input unchanged.
+    x = expert_output
+    if not x.is_contiguous():
+        x = x.contiguous()
     tokens, topk, hidden = x.shape
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
@@ -103,10 +108,14 @@ def fused_post_expert_norm_weighted_sum(
         return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
+    # Same identity guard as above, for the scores argument.
+    scores = topk_scores
+    if not scores.is_contiguous():
+        scores = scores.contiguous()
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
-        topk_scores.contiguous(),
+        scores,
         out,
         slot_expert_ids.contiguous() if slot_expert_ids is not None else x,
         TOPK=topk,

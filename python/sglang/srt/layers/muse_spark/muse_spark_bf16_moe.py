@@ -519,14 +519,31 @@ class MuseSpark1xBf16Experts(nn.Module):
             topk_ids - offset,
             -1,
         )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        # The .to()/.contiguous() guards below are value-identical to the
+        # unconditional calls they replace: .to(dtype) returns self when the
+        # dtype already matches and .contiguous() returns self when the
+        # tensor is already contiguous, so each guard only skips a call
+        # that provably would have returned its input unchanged. Ops, order
+        # and dtypes seen by fused_experts are unchanged for every input.
+        if local_topk_ids.dtype != torch.int32:
+            local_topk_ids = local_topk_ids.to(torch.int32)
+        if not local_topk_ids.is_contiguous():
+            local_topk_ids = local_topk_ids.contiguous()
+
+        if not hidden_states.is_contiguous():
+            hidden_states = hidden_states.contiguous()
+        topk_weights = topk_scores
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
 
         expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
+            hidden_states=hidden_states,
             w1=self.gate_up_proj,
             w2=self.down_proj,
             topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
+                topk_weights=topk_weights,
                 topk_ids=local_topk_ids,
                 router_logits=None,
             ),

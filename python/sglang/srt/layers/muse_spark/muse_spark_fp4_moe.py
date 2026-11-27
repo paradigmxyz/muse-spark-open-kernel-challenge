@@ -166,6 +166,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.register_buffer("_marlin_workspace", None, persistent=False)
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -394,18 +395,32 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        hidden_states = hidden_states.contiguous()
+        if not hidden_states.is_contiguous():
+            hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
+        # The dtype/contiguity guards in this block are value-identical to
+        # the unconditional calls they replace: .to(dtype) returns self
+        # when the dtype already matches and .contiguous() returns self
+        # when the tensor is already contiguous, so each guard only skips
+        # a call that provably would have returned its input unchanged.
+        # Ops, order and dtypes seen downstream are unchanged.
+        local_topk_ids = topk_ids
+        if local_topk_ids.dtype != torch.int32:
+            local_topk_ids = local_topk_ids.to(torch.int32)
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
+        if not local_topk_ids.is_contiguous():
+            local_topk_ids = local_topk_ids.contiguous()
+        topk_weights = topk_scores
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
@@ -436,7 +451,23 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Hoisted Marlin workspace (plan I5): the workspace is a small
+        # device-sized lock/scratch array (SM count x 4 int32) that both
+        # GEMMs below share; stock rebuilt it on every call (a
+        # get_device_properties query plus a fresh torch.zeros). Cache one
+        # per layer and re-zero it in place, so the GEMMs observe exactly
+        # the all-zeros entry state stock gave them. Only the tensor's
+        # address becomes stable across calls, which is also what CUDA
+        # graph capture wants; its size depends on the device alone,
+        # never on the batch shapes.
+        workspace = self._marlin_workspace
+        if workspace is None or workspace.device != hidden_states.device:
+            workspace = marlin_make_workspace(
+                hidden_states.device, max_blocks_per_sm=4
+            )
+            self._marlin_workspace = workspace
+        else:
+            workspace.zero_()
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,

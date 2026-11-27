@@ -516,13 +516,21 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
         )
     else:
         # Spec decoding case: less padding for smaller batch sizes
-        capture_bs = (
-            list(range(1, 9, 1))
-            + list(range(10, 33, 2))
-            + list(range(40, 65, 4))
-            + list(range(72, 257, 8))
-            + list(range(272, max_bs + 1, 16))
-        )
+        if max_bs <= 32:
+            # Small decode caps (e.g. --cuda-graph-max-bs-decode 32):
+            # capture every batch size so a live batch never pads up to
+            # the next even bucket, which would run a phantom request row
+            # through every layer. Real rows keep identical math; only
+            # the set of captured buckets changes.
+            capture_bs = list(range(1, max_bs + 1))
+        else:
+            capture_bs = (
+                list(range(1, 9, 1))
+                + list(range(10, 33, 2))
+                + list(range(40, 65, 4))
+                + list(range(72, 257, 8))
+                + list(range(272, max_bs + 1, 16))
+            )
 
     capture_bs = [bs for bs in capture_bs if bs <= max_bs]
 
