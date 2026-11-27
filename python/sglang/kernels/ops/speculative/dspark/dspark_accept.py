@@ -16,6 +16,8 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
+    build_speculative_verify_target_probs_from_topk,
+    build_speculative_verify_target_probs_on_topk,
 )
 from sglang.srt.utils import is_npu
 
@@ -91,6 +93,11 @@ class AcceptSampling:
         )
 
 
+# Top-k target rows reach the sampler as their support's probabilities, not as dense
+# [rows, vocab] rows; NPU's sampler reads the dense rows.
+_TARGET_PROBS_ON_SUPPORT = not _is_npu
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -102,23 +109,70 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    target_topk: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    if not sampling_info.need_top_k_sampling and not sampling_info.need_top_p_sampling:
+    # Ids off which every target row is zero (top-k sampling), for the sampler's scans.
+    target_support = None
+    # With _TARGET_PROBS_ON_SUPPORT: the rows' probabilities on target_support (topk
+    # order) and the vocabulary width, in place of dense target rows.
+    support_probs = None
+    vocab_width = None
+    if target_topk is not None:
+        # The rows' top-k scaled logits, gathered from the TP vocab shards.
+        topk_logits, topk_indices, vocab_size = target_topk
+        target_support = topk_indices
+        if _TARGET_PROBS_ON_SUPPORT:
+            support_probs = build_speculative_verify_target_probs_on_topk(
+                topk_logits=topk_logits,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                vocab_size=vocab_size,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+            )
+            vocab_width = vocab_size
+        else:
+            target_probs = build_speculative_verify_target_probs_from_topk(
+                topk_logits=topk_logits,
+                topk_indices=topk_indices,
+                vocab_size=vocab_size,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                bs=bs,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+            )
+    elif (
+        not sampling_info.need_top_k_sampling and not sampling_info.need_top_p_sampling
+    ):
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
             rows_per_request=verify_num_draft_tokens,
         ).view(bs, verify_num_draft_tokens, -1)
+    elif _TARGET_PROBS_ON_SUPPORT:
+        # Dense rows only when the sparse top-k path does not apply (then no support).
+        target_probs, target_support, support_probs = (
+            build_speculative_verify_target_probs(
+                next_token_logits=target_logits,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                bs=bs,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                return_topk_probs=True,
+            )
+        )
+        vocab_width = int(target_logits.shape[-1])
     else:
-        target_probs = build_speculative_verify_target_probs(
+        target_probs, target_support = build_speculative_verify_target_probs(
             next_token_logits=target_logits,
             sampling_info=sampling_info,
             draft_token_num=verify_num_draft_tokens,
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            return_topk_indices=True,
         )
     (
         retrieve_index,
@@ -143,6 +197,20 @@ def _accept_sampling_core(
     if block_verification:
         # Startup validation rejects NPU, whose sampler has no block mode.
         sampling_fn = partial(sampling_fn, block_verification=True)
+    if target_support is not None and not _is_npu:
+        # Sorted, so the sampler's CDF over the ids runs in vocabulary order.
+        sorted_ids, order = target_support.sort(dim=-1)
+        target_support = sorted_ids.to(torch.int32).view(
+            bs, verify_num_draft_tokens, -1
+        )
+        sampling_fn = partial(sampling_fn, target_support=target_support)
+        if support_probs is not None:
+            target_probs = support_probs.gather(-1, order).view(
+                bs, verify_num_draft_tokens, -1
+            )
+            sampling_fn = partial(
+                sampling_fn, target_probs_on_support=True, vocab_size=vocab_width
+            )
     sampling_fn(
         predicts=predicts,
         accept_index=accept_index,
@@ -180,6 +248,7 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    target_topk: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -193,6 +262,7 @@ def accept_sampling(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        target_topk=target_topk,
     )
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)

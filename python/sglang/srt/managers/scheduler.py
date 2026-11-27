@@ -1143,7 +1143,12 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        # Hopper SP: pick the projections' overlap on this node before capture bakes it in.
+        from sglang.srt.layers import layernorm_sp
+
+        layernorm_sp.tune_overlap()
         self.init_all_cuda_graphs()
+        layernorm_sp.log_overlap_choice()
 
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:

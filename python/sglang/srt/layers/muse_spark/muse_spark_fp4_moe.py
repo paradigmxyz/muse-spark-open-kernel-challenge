@@ -128,6 +128,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Replaces Marlin's layout where the OKC expert kernels run; see muse_spark_okc_moe.
+        self.okc_bank = None
+        # Set by muse_spark_okc_moe.bind_layer for a layer the OKC kernels serve.
+        self.okc_bound = False
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()

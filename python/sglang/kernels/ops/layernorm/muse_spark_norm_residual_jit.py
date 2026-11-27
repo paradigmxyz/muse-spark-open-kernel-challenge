@@ -36,6 +36,10 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+# Hopper: rows up to which the auto policy uses a CTA cluster (0 = never); set by startup
+# tuning (layernorm_sp.tune_sm90_clusters). 8 is the portable cluster limit.
+_SM90_CLUSTER_ROWS = 0
+_SM90_MAX_CLUSTER = 8
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -78,6 +82,18 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
 
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     cluster_size = cluster_size_for_num_tokens(num_tokens)
+    while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+        cluster_size //= 2
+    return cluster_size
+
+
+def _auto_cluster_size(device, hidden_size: int, num_tokens: int) -> int:
+    major = torch.cuda.get_device_capability(device)[0]
+    if major >= 10:
+        return _cluster_size_for_shape(hidden_size, num_tokens)
+    if major != 9 or num_tokens > _SM90_CLUSTER_ROWS:
+        return 1
+    cluster_size = min(_cluster_size_for_shape(hidden_size, num_tokens), _SM90_MAX_CLUSTER)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,11 +200,8 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
+            1 if pre_norm_bf16 else _auto_cluster_size(branch.device, hidden_size, m)
         )
 
     assert cluster_size is not None

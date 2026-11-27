@@ -1567,6 +1567,14 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Block verification for sampled DFLASH drafts when
+    # --speculative-use-block-verification is not given; False keeps token-wise.
+    SGLANG_ENABLE_DFLASH_BLOCK_VERIFICATION = EnvBool(True)
+    # Split the unquantized DFLASH draft fc over the TP ranks: each computes its
+    # column slice of the replicated weight and the slices are all-gathered.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(True)
+    # Prompt-lookup drafts for DFLASH (dflash_prompt_lookup.py).
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2034,8 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # ATT7 fused attention on Hopper target-verify steps (muse_spark_att7.py).
+    SGLANG_ENABLE_MUSE_SPARK_ATT7_VERIFY = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
