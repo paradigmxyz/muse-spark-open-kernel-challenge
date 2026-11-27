@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
 _MIN_TOKENS_FOR_FUSED = 32
 
 
@@ -23,6 +25,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -30,6 +33,8 @@ def _post_expert_norm_weighted_sum_kernel(
 
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
@@ -73,11 +78,13 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    launch_pdl: bool = False,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
-    when combining an already normalized low-precision tensor.
+    when combining an already normalized low-precision tensor. launch_pdl makes
+    the kernel a PDL launch, for a producer that triggers it early.
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
@@ -103,6 +110,8 @@ def fused_post_expert_norm_weighted_sum(
         return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
+    use_pdl = launch_pdl and is_arch_support_pdl()
+    pdl = {"USE_PDL": True, "launch_pdl": True} if use_pdl else {}
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
@@ -120,6 +129,7 @@ def fused_post_expert_norm_weighted_sum(
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **pdl,
     )
     return out
 

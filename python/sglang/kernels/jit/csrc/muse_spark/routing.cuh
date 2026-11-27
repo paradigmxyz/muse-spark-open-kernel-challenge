@@ -99,48 +99,19 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
+/// \brief Routes one token row held by one warp: lane `lane` holds experts `v * 128 + lane * 4 + j` at slot
+/// `v * 4 + j` (`-inf` past `num_experts`), as `routing_kernel` loads; also used by `router_topk.cuh`.
 template <typename Trait, bool kUsePDL>
-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+SGL_DEVICE void route_row(
+    const RoutingParams& params,
+    const int token,
+    const int lane,
+    float (&score)[Trait::kExpertsPerLane],
+    int (&expert)[Trait::kExpertsPerLane]) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
   constexpr int kTopK = Trait::kTopK;
   constexpr int kGroupExperts = 4 * kWarpThreads;
-
-  const int lane = threadIdx.x % kWarpThreads;
-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
-  if (token >= params.num_tokens) return;
-
-  // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
-    if (lane < kTopK) {
-      params.topk_ids[token * params.stride_im + lane] = -1;
-      // The Triton op emits the id sentinel with a zero weight half.
-      if (params.packed_topk_ids != nullptr) {
-        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
-      }
-    }
-    return;
-  }
-
-  PDLWaitPrimary<kUsePDL>();
-
-  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
-  float score[kEPL];
-  int expert[kEPL];
-
-#pragma unroll
-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
-    const int base = v * kGroupExperts + lane * 4;
-    float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
-    score[v * 4 + 0] = g.x;
-    score[v * 4 + 1] = g.y;
-    score[v * 4 + 2] = g.z;
-    score[v * 4 + 3] = g.w;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      expert[v * 4 + j] = base + j;
-  }
 
 #pragma unroll
   for (int s = 0; s < kEPL; ++s)
@@ -270,6 +241,52 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
   }
+}
+
+template <typename Trait, bool kUsePDL>
+__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int kEPL = Trait::kExpertsPerLane;
+  constexpr int kTopK = Trait::kTopK;
+  constexpr int kGroupExperts = 4 * kWarpThreads;
+
+  const int lane = threadIdx.x % kWarpThreads;
+  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
+  if (token >= params.num_tokens) return;
+
+  // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
+  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+    if (lane < kTopK) {
+      params.topk_ids[token * params.stride_im + lane] = -1;
+      // The Triton op emits the id sentinel with a zero weight half.
+      if (params.packed_topk_ids != nullptr) {
+        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
+      }
+    }
+    return;
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+  float score[kEPL];
+  int expert[kEPL];
+
+#pragma unroll
+  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+    const int base = v * kGroupExperts + lane * 4;
+    float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
+    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    score[v * 4 + 0] = g.x;
+    score[v * 4 + 1] = g.y;
+    score[v * 4 + 2] = g.z;
+    score[v * 4 + 3] = g.w;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      expert[v * 4 + j] = base + j;
+  }
+
+  route_row<Trait, kUsePDL>(params, token, lane, score, expert);
 }
 
 }  // namespace muse_spark

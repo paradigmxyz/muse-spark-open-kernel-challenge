@@ -70,6 +70,10 @@ def _jit_rmsnorm_module(hidden_size: int, dtype: torch.dtype) -> Module:
     )
 
 
+def is_supported_jit_rmsnorm_hidden_size(hidden_size: int) -> bool:
+    return _is_supported_rmsnorm_hidden_size(hidden_size)
+
+
 def is_supported_jit_fused_add_rmsnorm_hidden_size(hidden_size: int) -> bool:
     return hidden_size > 0 and hidden_size % 16 == 0 and hidden_size <= 8192
 

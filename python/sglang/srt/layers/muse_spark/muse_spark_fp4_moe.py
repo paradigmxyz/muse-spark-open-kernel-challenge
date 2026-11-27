@@ -30,6 +30,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.muse_spark.expert_placement import count_routes
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
@@ -51,6 +52,11 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Hopper-kernel layers with BF16 parameters are reordered at load into P6S (repack_nvfp4_experts_to_p6s_), which
+# Marlin cannot read: the verify kernel runs up to _HOPPER_P6S_VERIFY_MAX_TOKENS, the wgmma kernel above. H200
+# EP8, 8-token verify blocks (judge routings), wgmma vs verify kernel: 1.23 / 1.05 / 1.07 at 16 / 24 / 32 tokens,
+# 0.96 at 40, 0.94 at 48-80, 0.995 at 96, 0.80 at 128; 33-39 unmeasured. Re-tune when either kernel changes.
+_HOPPER_P6S_VERIFY_MAX_TOKENS = 32
 
 
 def _resolve_moe_runner_backend():
@@ -153,6 +159,23 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "padding."
             )
 
+        self.use_hopper_moe = False
+        if self.use_marlin and self._sm_major == 9:
+            from sglang.kernels.ops.moe.hopper_nvfp4_moe import (
+                hopper_nvfp4_moe_supports,
+            )
+
+            self.use_hopper_moe = hopper_nvfp4_moe_supports(
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+            )
+        # Set by the quant method once the experts are in the P6S layout.
+        self.experts_p6s = False
+        # Prefill routes per slot for expert_placement, or None.
+        self.register_buffer("expert_counts", None, persistent=False)
+
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
         self._post_expert_norm: Optional[nn.Module] = None
@@ -184,6 +207,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self.quant_method._repack_experts_p6s = (
+            self.use_hopper_moe and self.params_dtype == torch.bfloat16
+        )
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -377,6 +403,46 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _p6s_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_marlin_expert_outputs`` on experts in the P6S layout, which only the Hopper kernels read."""
+        from sglang.kernels.ops.moe.hopper_nvfp4_moe import (
+            hopper_nvfp4_moe,
+            hopper_nvfp4_moe_verify,
+        )
+
+        if hidden_states.dtype != torch.bfloat16:
+            raise ValueError(
+                f"Experts repacked to P6S take BF16 activations, got {hidden_states.dtype}"
+            )
+        hidden_states = hidden_states.contiguous()
+        num_tokens = hidden_states.shape[0]
+        local_topk_ids = topk_ids.to(torch.int32).contiguous()
+        if num_tokens == 0:
+            return (
+                hidden_states.new_empty((0, topk_ids.shape[1], hidden_states.shape[1])),
+                local_topk_ids,
+            )
+        if self.expert_counts is not None:
+            count_routes(self.expert_counts, local_topk_ids)
+        run = (
+            hopper_nvfp4_moe_verify
+            if num_tokens <= _HOPPER_P6S_VERIFY_MAX_TOKENS
+            else hopper_nvfp4_moe
+        )
+        return run(
+            hidden_states=hidden_states,
+            topk_ids=local_topk_ids,
+            expert_map=self._expert_map,
+            w13_weight=self.w13_weight,
+            w13_weight_scale=self.w13_weight_scale,
+            w13_weight_scale_2=self.w13_weight_scale_2,
+            w2_weight=self.w2_weight,
+            w2_weight_scale=self.w2_weight_scale,
+            w2_weight_scale_2=self.w2_weight_scale_2,
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -384,6 +450,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if self.experts_p6s:
+            return self._p6s_expert_outputs(hidden_states, topk_ids)
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -551,6 +619,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                # The verify kernel triggers the finalize at its start; after the wgmma kernel,
+                # a PDL launch took 1.002-1.004 of the time at 40-128 tokens (H200).
+                launch_pdl=self.experts_p6s
+                and hidden_states.shape[0] <= _HOPPER_P6S_VERIFY_MAX_TOKENS,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,

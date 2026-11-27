@@ -12,12 +12,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -827,8 +829,14 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, replicated_comm=None
+    ) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size.
+
+        ``replicated_comm`` is the communicator of a TP group whose ranks all hold
+        this ``target_hidden``; each rank may then compute a column slice.
+        """
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,9 +847,15 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        # A rank reads 1 / world of the [hidden, 5 x hidden] weight, which dominates up to MAX_TOKENS rows.
+        if gemm_ag_supported(
+            replicated_comm, target_hidden, self.fc.weight, any_width=True
+        ):
+            projected = gemm_ag(replicated_comm, target_hidden, self.fc.weight)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -1076,7 +1090,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, replicated_comm=None
+    ) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )

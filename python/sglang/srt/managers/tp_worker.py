@@ -25,6 +25,7 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark.expert_placement import expert_placement
 from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqInput,
     GetWeightsByNameReqInput,
@@ -667,6 +668,8 @@ class TpModelWorker(BaseTpWorker):
 
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
+        if not self.is_draft_worker and (placement := expert_placement()) is not None:
+            placement.before_forward(forward_batch.input_ids.shape[0])
 
         if self.is_dllm():
             return self._forward_batch_generation_dllm(forward_batch, batch)

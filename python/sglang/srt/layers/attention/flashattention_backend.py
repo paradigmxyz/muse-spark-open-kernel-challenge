@@ -11,6 +11,13 @@ from sglang.kernels.ops.attention.metadata import (
     prepare_swa_spec_page_table_triton,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
+from sglang.kernels.ops.attention.hopper_fp8_attention import (
+    hopper_fp8_prefill_attention,
+    hopper_fp8_prefill_attention_supports,
+    hopper_fp8_verify_attention,
+    hopper_fp8_verify_attention_supports,
+    tile_capacity,
+)
 from sglang.kernels.ops.attention.suffix_attention_merge import (
     can_use_fused_suffix_attention_merge,
     merge_suffix_attention_in_place,
@@ -378,6 +385,21 @@ class FlashAttentionBackend(AttentionBackend):
         # scheduler_metadata unset uses the existing per-layer metadata path.
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
+        )
+        # Hopper FP8 page-size-1 verify / extend run on hopper_fp8_{verify,prefill}_attention; their KV splits follow
+        # the batch size, so deterministic mode (num_splits 1) keeps FA3.
+        self._fp8_prefill_kernel_enabled = (
+            self.fa_impl_ver == 3
+            and device_capability == (9, 0)
+            and self.num_splits == 0
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and not self.use_mla
+            and self.page_size == 1
+            and self._kv_shard_pool is None
+        )
+        self._fp8_verify_kernel_enabled = (
+            self._fp8_prefill_kernel_enabled and self.topk <= 1
         )
 
     def _maybe_init_local_attn_builder(
@@ -1438,9 +1460,16 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1569,6 +1598,45 @@ class FlashAttentionBackend(AttentionBackend):
             if is_swa_layer
             else (-1, -1)
         )
+        has_extra_inputs = (
+            sinks is not None
+            or score_mod is not None
+            or rel_bias is not None
+            or q_descale is not None
+            or return_lse
+            or cp_active
+        )
+        if self._can_use_fp8_verify_kernel(
+            q=q,
+            layer=layer,
+            forward_batch=forward_batch,
+            metadata=metadata,
+            causal=causal,
+            has_extra_inputs=has_extra_inputs,
+        ):
+            return self._forward_fp8_verify(
+                q=q,
+                layer=layer,
+                forward_batch=forward_batch,
+                metadata=metadata,
+                window_left=window_size[0],
+            )
+        if self._can_use_fp8_prefill_kernel(
+            q=q,
+            layer=layer,
+            forward_batch=forward_batch,
+            metadata=metadata,
+            causal=causal,
+            window_left=window_size[0],
+            has_extra_inputs=has_extra_inputs,
+        ):
+            return self._forward_fp8_prefill(
+                q=q,
+                layer=layer,
+                forward_batch=forward_batch,
+                metadata=metadata,
+                window_left=window_size[0],
+            )
         q, q_rope, k_rope, fa_k_descale, fa_v_descale = self.prepare_paged_mha_query(
             q,
             q_rope,
@@ -2067,6 +2135,196 @@ class FlashAttentionBackend(AttentionBackend):
                 raise RuntimeError("This extend path does not return an LSE.")
             return o, extend_lse
         return o
+
+    def _fp8_kernel_takes(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        causal: bool,
+        has_extra_inputs: bool,
+    ) -> bool:
+        """What the Hopper FP8 verify and prefill kernels both need of a call."""
+        return (
+            causal
+            and not has_extra_inputs
+            and not layer.is_cross_attention
+            and layer.logit_cap == 0
+            and layer.k_scale is None
+            and q.dtype == torch.bfloat16
+            and not self.fa_skip_kv_cache
+            and forward_batch.dcp_kv_mask is None
+            and metadata.image_token_ranges is None
+            and metadata.swa_spec_metadata is None
+            and (
+                self.local_attn_builder is None
+                or not self.local_attn_builder.applies(layer, metadata)
+            )
+        )
+
+    def _can_use_fp8_verify_kernel(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        causal: bool,
+        has_extra_inputs: bool,
+    ) -> bool:
+        return (
+            self._fp8_verify_kernel_enabled
+            and forward_batch.forward_mode.is_target_verify()
+            and self._fp8_kernel_takes(
+                q=q,
+                layer=layer,
+                forward_batch=forward_batch,
+                metadata=metadata,
+                causal=causal,
+                has_extra_inputs=has_extra_inputs,
+            )
+            # A ragged verify layout gives requests different draft counts.
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and q.shape[0]
+            == metadata.cache_seqlens_int32.shape[0] * self.speculative_num_draft_tokens
+            and hopper_fp8_verify_attention_supports(
+                num_q_heads=layer.tp_q_head_num,
+                num_kv_heads=layer.tp_k_head_num,
+                head_dim=layer.head_dim,
+                v_head_dim=layer.v_head_dim,
+                query_len=self.speculative_num_draft_tokens,
+                page_size=self.page_size,
+            )
+        )
+
+    def _can_use_fp8_prefill_kernel(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        causal: bool,
+        window_left: int,
+        has_extra_inputs: bool,
+    ) -> bool:
+        if not (
+            self._fp8_prefill_kernel_enabled
+            and (
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                or forward_batch.forward_mode.is_mixed()
+            )
+            and self._fp8_kernel_takes(
+                q=q,
+                layer=layer,
+                forward_batch=forward_batch,
+                metadata=metadata,
+                causal=causal,
+                has_extra_inputs=has_extra_inputs,
+            )
+            # Full prefill graphs bake length upper bounds, which would size tiles for every slot's whole context.
+            and metadata is not self.full_cg_prefill_metadata
+            and hopper_fp8_prefill_attention_supports(
+                num_q_heads=layer.tp_q_head_num,
+                num_kv_heads=layer.tp_k_head_num,
+                head_dim=layer.head_dim,
+                v_head_dim=layer.v_head_dim,
+                page_size=self.page_size,
+            )
+        ):
+            return False
+        # H200 (16 query / 2 KV heads): windowed layers gain from 8 K new tokens, lose up to 3% at 1.5 K; full layers
+        # gain at every size measured (640 to 16 K tokens on 0 to 80 K keys).
+        if window_left >= 0 and q.shape[0] < 8192:
+            return False
+        # The gathered tiles copy each request's visible keys; above this (arbitrary) size FA3 runs.
+        num_requests = metadata.cache_seqlens_int32.shape[0]
+        cap = tile_capacity(metadata.max_seq_len_q, metadata.max_seq_len_k, window_left)
+        return num_requests * layer.tp_k_head_num * cap * 16384 <= (256 << 20)
+
+    def _fp8_kernel_inputs(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+    ):
+        """The page table (the SWA pool's for a windowed layer), the flat K and V caches and ``out``."""
+        page_table = metadata.page_table
+        if layer.sliding_window_size > -1 and self.use_sliding_window_kv_pool:
+            if metadata.swa_page_table is not None:
+                page_table = metadata.swa_page_table
+            else:
+                page_table = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    page_table
+                ).to(torch.int32)
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        out = forward_batch._attn_output
+        if out is not None:
+            out = out.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        return page_table, key_cache.flatten(0, 1), value_cache.flatten(0, 1), out
+
+    def _forward_fp8_prefill(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        window_left: int,
+    ) -> torch.Tensor:
+        page_table, key_cache, value_cache, out = self._fp8_kernel_inputs(
+            layer=layer, forward_batch=forward_batch, metadata=metadata
+        )
+        # The queries rounded as prepare_paged_mha_query rounds them for FA3.
+        q8 = q.to(torch.float8_e4m3fn).contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        o = hopper_fp8_prefill_attention(
+            q8,
+            key_cache,
+            value_cache,
+            page_table,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            max_seqlen_q=metadata.max_seq_len_q,
+            max_seqlen_k=metadata.max_seq_len_k,
+            softmax_scale=layer.scaling,
+            window_left=window_left,
+            out=out,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _forward_fp8_verify(
+        self,
+        *,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        window_left: int,
+    ) -> torch.Tensor:
+        page_table, key_cache, value_cache, out = self._fp8_kernel_inputs(
+            layer=layer, forward_batch=forward_batch, metadata=metadata
+        )
+        # A SWA table translated in _fp8_kernel_inputs is the previous kernel's output.
+        translated = (
+            layer.sliding_window_size > -1
+            and self.use_sliding_window_kv_pool
+            and metadata.swa_page_table is None
+        )
+        o = hopper_fp8_verify_attention(
+            q.reshape(-1, layer.tp_q_head_num, layer.head_dim),
+            key_cache,
+            value_cache,
+            page_table,
+            metadata.cache_seqlens_int32,
+            softmax_scale=layer.scaling,
+            window_left=window_left,
+            out=out,
+            early_gather=not translated,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def forward_decode(
         self,

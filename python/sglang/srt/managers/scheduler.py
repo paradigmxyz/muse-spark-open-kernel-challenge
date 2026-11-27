@@ -204,6 +204,7 @@ from sglang.srt.managers.overlap_utils import (
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
     resolve_forward_inputs,
+    settled_committed_seq_lens_cpu,
 )
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
@@ -4664,7 +4665,13 @@ class Scheduler(
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
                 if not gpu_only_lens:
-                    self.future_map.resolve_seq_lens_cpu(batch)
+                    self.future_map.resolve_seq_lens_cpu(
+                        batch,
+                        committed_seq_lens_cpu=settled_committed_seq_lens_cpu(
+                            batch=batch,
+                            pending_batches=[b for b, _ in self.result_queue],
+                        ),
+                    )
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 

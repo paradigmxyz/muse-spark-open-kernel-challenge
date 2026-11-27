@@ -33,6 +33,29 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Max tokens above SMALL_PROJECTION_MAX_TOKENS for sliced pooler / unpooler, by capability and output width.
+# (9, 0): measured on 8 H200s (TP8): N=4096 wins through 512; N=8192 wins through 128
+# (10.2 vs 19.0 us at 32, 17.6 vs 20.6 us at 128) and loses at 256 (27.4 vs 26.3 us).
+_SLICED_PROJECTION_MAX_TOKENS = {
+    (10, 3): {4096: MAX_TOKENS, 8192: MAX_TOKENS},
+    (9, 0): {4096: MAX_TOKENS, 8192: 128},
+}
+
+
+def sliced_projection_widths(device: Optional[torch.device] = None) -> tuple:
+    return tuple(
+        _SLICED_PROJECTION_MAX_TOKENS.get(
+            torch.cuda.get_device_capability(device), {}
+        ).keys()
+    )
+
+
+def sliced_projection_max_tokens(
+    width: int, device: Optional[torch.device] = None
+) -> int:
+    return _SLICED_PROJECTION_MAX_TOKENS.get(
+        torch.cuda.get_device_capability(device), {}
+    ).get(width, 0)
 
 
 @cache_once
@@ -48,8 +71,13 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    any_width: bool = False,
 ) -> bool:
+    """``any_width``: slice above SMALL_PROJECTION_MAX_TOKENS at every width, for a
+    projection whose weight read outweighs its gather at every M up to MAX_TOKENS."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -71,8 +99,7 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (any_width or m <= sliced_projection_max_tokens(n, x.device))
             )
         )
         and weight.shape[1] == k

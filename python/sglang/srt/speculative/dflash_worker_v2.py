@@ -14,6 +14,12 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
 )
+from sglang.kernels.ops.speculative.dflash_lookup import (
+    LOOKUP_MAX_MATCH,
+    dflash_lookup_and_record,
+    lookup_num_scan_chunks,
+    write_lookup_history,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
@@ -108,7 +114,15 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    async_h2d,
+    flatten_arrays_to_int64_tensor,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_pin_memory_available,
+    is_xpu,
+)
 
 _is_npu = is_npu()
 
@@ -427,6 +441,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
+        self._target_ca_comm = get_parallel().tp_group.ca_comm
         with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
             bundle = build_draft_tp_worker(
                 server_args=server_args,
@@ -535,6 +550,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             mask_token_id=self._mask_token_id_override,
         )
         target_model = self._target_worker.model_runner.model
+        # A sequence-parallel target prefill then returns draft context, not taps.
+        self._target_projects_context = hasattr(
+            target_model, "set_dflash_context_projection"
+        )
+        if self._target_projects_context:
+            target_model.set_dflash_context_projection(self._project_target_hidden)
         self._noise_embed_scale = (
             float(target_model.get_dflash_noise_embedding_scale())
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
@@ -615,6 +636,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
 
+        self._lookup_min_match = int(get_spec().speculative_dflash_lookup_min_match)
+        if self._lookup_min_match > LOOKUP_MAX_MATCH:
+            raise ValueError(
+                "--speculative-dflash-lookup-min-match must be at most "
+                f"{LOOKUP_MAX_MATCH}, got {self._lookup_min_match}."
+            )
+        # [req_to_token rows, max_context_len] int32: the token at each KV position.
+        self._lookup_history: Optional[torch.Tensor] = None
+        self._lookup_match_keys: Optional[torch.Tensor] = None
+        # Per history row, the rid whose tokens it holds; None when not yet written.
+        self._lookup_row_rids: List[Optional[str]] = []
+
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
             module
@@ -681,6 +714,47 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if self._lookup_min_match > 0:
+            req_to_token = req_to_token_pool.req_to_token
+            num_rows, width = req_to_token.shape
+            self._lookup_history = torch.zeros_like(req_to_token)
+            self._lookup_match_keys = torch.empty(
+                (num_rows, lookup_num_scan_chunks(width)),
+                dtype=torch.int64,
+                device=req_to_token.device,
+            )
+            self._lookup_row_rids = [None] * num_rows
+
+    def _write_lookup_history(self, batch: ScheduleBatch) -> None:
+        """Copy each request's prompt tokens into its history row, from position 0
+        the first time the row serves the request (cached prefixes included)."""
+        rows, starts, lengths, parts = [], [], [], []
+        for req, prefix_len, extend_len in zip(
+            batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
+        ):
+            row = req.kv.req_pool_idx
+            start = prefix_len if self._lookup_row_rids[row] == req.rid else 0
+            self._lookup_row_rids[row] = req.rid
+            # A mixed-in decode row may lag on the host; its decode steps wrote it.
+            tokens = req.full_untruncated_fill_ids[start : prefix_len + extend_len]
+            if len(tokens) > 0:
+                rows.append(row)
+                starts.append(start)
+                lengths.append(len(tokens))
+                parts.append(tokens)
+        if not parts:
+            return
+        offsets = [sum(lengths[:i]) for i in range(len(lengths))]
+        write_lookup_history(
+            history=self._lookup_history,
+            tokens=flatten_arrays_to_int64_tensor(
+                parts, self.device, pin=is_pin_memory_available(self.device)
+            ),
+            segments=async_h2d(
+                rows + starts + lengths + offsets, dtype=torch.int64, device=self.device
+            ).view(4, -1),
+            max_length=max(lengths),
+        )
 
     def init_attention_backends(self):
         with (
@@ -1818,6 +1892,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """The draft's context projection, callable from inside the target forward."""
+        with draft_tp_context(self.draft_parallel_layout):
+            return self.draft_model.project_target_hidden(target_hidden)
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1827,8 +1906,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        ``projected`` marks ``target_hidden`` as draft context the target already
+        projected, ``[tokens, hidden]``.
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1926,7 +2009,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                target_hidden
+                if projected
+                else self.draft_model.project_target_hidden(
+                    target_hidden, replicated_comm=self._target_ca_comm
+                )
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2383,6 +2472,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
                     "but got None."
                 )
+            if self._lookup_history is not None:
+                self._write_lookup_history(batch)
 
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
@@ -2410,6 +2501,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=self._target_projects_context
+                and self._target_worker.model_runner.model.returns_dflash_context(
+                    batch.forward_mode
+                ),
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -2810,6 +2905,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._lookup_history is not None:
+            dflash_lookup_and_record(
+                history=self._lookup_history,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                match_keys=self._lookup_match_keys[:bs],
+                min_match=self._lookup_min_match,
+                # Sampled verify needs the drafter's own q for every draft.
+                apply_lookup=_is_all_greedy(batch.sampling_info),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (

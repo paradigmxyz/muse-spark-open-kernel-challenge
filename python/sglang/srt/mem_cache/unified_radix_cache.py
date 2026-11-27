@@ -153,6 +153,14 @@ def _c128_transfer_num_pages(transfers: Sequence[PoolTransfer], page_size: int) 
     return num_pages
 
 
+def _agreed_acks_at_head(ack_queue: list, agreed_acks: tuple) -> int:
+    # Between a sync and its use acks leave the queue only by a full drain or reset,
+    # so the agreed acks are either all still at the head or all gone.
+    if agreed_acks and ack_queue and ack_queue[0] is agreed_acks[0]:
+        return len(agreed_acks)
+    return 0
+
+
 COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
     ComponentType.FULL: FullComponent,
     ComponentType.MAMBA: MambaComponent,
@@ -305,6 +313,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        # Own gloo group for the deferred ready-count sync; None keeps it blocking.
+        self._ready_sync_group: Optional[torch.distributed.ProcessGroup] = None
+        # (work, counts, write-ack snapshot, load-ack snapshot) of the previous loop.
+        self._pending_ready_sync: Optional[tuple] = None
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -590,6 +602,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        self._ready_sync_group = self._create_ready_sync_group()
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
@@ -3409,6 +3422,70 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def _create_ready_sync_group(self) -> Optional[torch.distributed.ProcessGroup]:
+        # The ranks _all_reduce_attn_groups reduces over; None keeps the sync blocking.
+        if (
+            self.cache_controller is None
+            or self.pp_size > 1
+            or self.host_memory_mode != "cache"
+        ):
+            return None
+        cp = self.attn_cp_group
+        if cp is not None and torch.distributed.get_world_size(group=cp) > 1:
+            return None
+        tp = self.attn_tp_group
+        if tp is None or torch.distributed.get_world_size(group=tp) <= 1:
+            tp = self.tp_group if self.tp_world_size > 1 else None
+        if tp is None:
+            return None
+        return torch.distributed.new_group(
+            torch.distributed.get_process_group_ranks(tp),
+            backend="gloo",
+            use_local_synchronization=True,
+        )
+
+    def _start_ready_sync(self) -> None:
+        cc = self.cache_controller
+        num_write = self._count_ready_acks(cc.ack_write_queue)
+        num_load = self._count_ready_acks(cc.ack_load_queue)
+        write_acks = tuple(cc.ack_write_queue[:num_write])
+        load_acks = tuple(cc.ack_load_queue[:num_load])
+        digest = self.tree_core.write_back_duplicate_reclaim_digest
+        counts = torch.tensor(
+            [len(write_acks), len(load_acks), digest, -digest],
+            dtype=torch.int64,
+            device="cpu",
+        )
+        work = torch.distributed.all_reduce(
+            counts,
+            op=torch.distributed.ReduceOp.MIN,
+            group=self._ready_sync_group,
+            async_op=True,
+        )
+        self._pending_ready_sync = (work, counts, write_acks, load_acks)
+
+    def _finish_ready_sync(self) -> None:
+        if self._pending_ready_sync is None:
+            return
+        work, counts, write_acks, load_acks = self._pending_ready_sync
+        self._pending_ready_sync = None
+        work.wait()
+        num_write, num_load, digest_min, neg_digest_max = map(int, counts.tolist())
+        assert digest_min == -neg_digest_max, (
+            "write_back duplicate-reclaim victims diverged across TP ranks"
+        )
+        cc = self.cache_controller
+        self.writing_check(
+            finish_count=_agreed_acks_at_head(
+                ack_queue=cc.ack_write_queue, agreed_acks=write_acks[:num_write]
+            )
+        )
+        self.loading_check(
+            finish_count=_agreed_acks_at_head(
+                ack_queue=cc.ack_load_queue, agreed_acks=load_acks[:num_load]
+            )
+        )
+
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -3672,6 +3749,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
+
+        # Every rank uses loop N's sync in loop N + 1, never as soon as it lands,
+        # so all ranks retire the same acks in the same loop.
+        self._finish_ready_sync()
+        if self._ready_sync_group is not None and not self.enable_storage:
+            self._start_ready_sync()
+            return
 
         (
             write_finish_count,
