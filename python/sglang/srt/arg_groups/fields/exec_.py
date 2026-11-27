@@ -713,7 +713,11 @@ class ExecComm(msgspec.Struct):
         bool, "Enable layerwise NVTX profiling annotations for the model."
     ] = False
     enable_nccl_nvls: A[
-        bool, "Enable NCCL NVLS for prefill heavy requests when available."
+        bool,
+        Arg(
+            help="Enable NCCL NVLS for prefill heavy requests when available.",
+            resolvable=True,
+        ),
     ] = False
     enable_symm_mem: A[
         bool,

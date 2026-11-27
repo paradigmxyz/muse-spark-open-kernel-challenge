@@ -229,7 +229,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=self._expert_device(),
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -249,6 +249,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
+
+    def _expert_device(self) -> torch.device:
+        experts = getattr(self, "w4a16_moe", None)
+        return experts.w13.device if experts is not None else self.gate_up_proj.device
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -538,6 +542,18 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        experts = getattr(self, "w4a16_moe", None)
+        if experts is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return experts.forward(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                self._post_expert_norm_weight_first,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

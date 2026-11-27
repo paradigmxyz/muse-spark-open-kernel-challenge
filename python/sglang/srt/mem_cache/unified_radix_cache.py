@@ -353,13 +353,18 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
+        from sglang.srt.managers import shm_sync
+
+        # the same reduction through shared memory when enabled (single node), else gloo
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
+                if not shm_sync.try_all_reduce(tensor, op, group):
+                    torch.distributed.all_reduce(tensor, op=op, group=group)
                 reduced = True
         if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+            if not shm_sync.try_all_reduce(tensor, op, self.tp_group):
+                torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
 
     def _drain_async_work(self):
         """

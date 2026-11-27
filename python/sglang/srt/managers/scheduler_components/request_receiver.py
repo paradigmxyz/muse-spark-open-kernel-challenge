@@ -203,6 +203,20 @@ class SchedulerRequestReceiver:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
+                from sglang.srt.managers import shm_sync
+
+                if shm_sync.enabled():
+                    # the same broadcast through shared memory (gloo above the buffer size)
+                    recv_reqs = shm_sync.broadcast_pyobj(
+                        recv_reqs,
+                        tp_group.rank,
+                        tp_group.cpu_group,
+                        tp_group.ranks[0],
+                        lambda d: broadcast_pyobj(
+                            d, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0]
+                        ),
+                    )
+                    return recv_reqs
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,
                     tp_group.rank,

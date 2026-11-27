@@ -1926,7 +1926,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            from sglang.srt.layers.muse_spark_sm90 import dflash_fc
+
+            ctx_hidden = dflash_fc.project_target_hidden(self.draft_model, target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2341,9 +2343,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
+        from sglang.srt.layers.muse_spark_sm90 import eplb
+
+        if eplb.enabled():
+            # online expert placement (Muse Spark SM90 MoE): every rank reaches this on the same step, between forwards
+            eplb.maybe_rebalance()
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if eplb.enabled():
+                eplb.note_prefill_tokens(sum(batch.extend_lens) if batch.extend_lens else 0)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,

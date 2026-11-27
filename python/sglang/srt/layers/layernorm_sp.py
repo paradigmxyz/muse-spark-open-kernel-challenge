@@ -39,6 +39,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
@@ -61,12 +62,31 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
+    global _muse_sm90_sp
     architectures = model_config.hf_config.architectures
+    _muse_sm90_sp = bool(
+        architectures
+        and is_muse_spark_architecture(architectures[0])
+        and envs.SGLANG_MUSE_SPARK_SM90_SP_PREFILL.get()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
     get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
+        (get_parallel().enable_layernorm_sp or _muse_sm90_sp)
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+
+
+_muse_sm90_sp = False
+
+
+def muse_sm90_sp_enabled() -> bool:
+    """Muse Spark on SM90 runs SP prefill by default, with plain NCCL all-gather /
+    reduce-scatter around cuBLAS GEMMs and the replicated-token expert path (all
+    tokens gathered, local experts, outputs reduce-scattered) instead of the
+    Blackwell CUTLASS collectives and FlashInfer A2A dispatcher."""
+    return _muse_sm90_sp
 
 
 def layernorm_sp_enabled() -> bool:
@@ -195,6 +215,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
+        return False
+    if _muse_sm90_sp:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 

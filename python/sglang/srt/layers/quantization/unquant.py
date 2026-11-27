@@ -418,6 +418,16 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+# Optional small-M BF16 GEMM for bias-free projections, registered by a model for its tuned
+# shapes (Muse Spark on SM90); returns None for shapes it does not cover.
+_small_m_linear = None
+
+
+def register_small_m_linear(fn) -> None:
+    global _small_m_linear
+    _small_m_linear = fn
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -449,6 +459,13 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _small_m_linear is not None
+        and bias is None
+        and addend is None
+        and (output := _small_m_linear(x, weight)) is not None
+    ):
+        return output
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -611,6 +628,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if _small_m_linear is not None and bias is None and not torch.compiler.is_compiling():
+            output = _small_m_linear(x, layer.weight)
+            if output is not None:
+                return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
