@@ -22,6 +22,19 @@
 #include <sgl_kernel/scalar_type.hpp>
 
 #include "../marlin/dequant.h"
+// NVFP4 weights for BF16 activations are stored with the bits of each 32-bit word
+// permuted at load (marlin_utils_fp4._permute_nvfp4_bits_for_bf16_), so 8 integer ops
+// place the sign and magnitude bits of 4 values straight into two bf16x2 fragments; the
+// result equals the generic FP4 path's frag_b0 / frag_b1 bit for bit, and the scale
+// multiply below is unchanged.
+__device__ __forceinline__ void nvfp4_permuted_to_bf16(int q, uint32_t* b0, uint32_t* b1) {
+  const uint32_t r = (uint32_t)q, P = 0x81C081C0u, X = 0x6C006C00u, K = 0x21000004u;
+  const unsigned long long w = (unsigned long long)(r & X) * K;
+  b0[0] = r & P;
+  b0[1] = (r << 6) & P;
+  b1[0] = (r << 3) & P;
+  b1[1] = ((uint32_t)w | (uint32_t)(w >> 32)) & P;
+}
 #include "../marlin/marlin.cuh"
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
@@ -1341,7 +1354,13 @@ __global__ void Marlin(
       FragB frag_b1;
       int b_quant_0, b_quant_1;
 
-      if constexpr (w_type_id == host::kFE2M1f.id()) {
+      constexpr bool nvfp4_bf16 = w_type_id == host::kFE2M1f.id() && s_type_id == host::kFE4M3fn.id() &&
+                                  std::is_same<scalar_t2, nv_bfloat162>::value;
+      if constexpr (nvfp4_bf16) {
+        b_quant_0 = b_quant_1 = 0;
+        nvfp4_permuted_to_bf16(frag_b_quant[k2][0][j], reinterpret_cast<uint32_t*>(&frag_b0),
+                               reinterpret_cast<uint32_t*>(&frag_b1));
+      } else if constexpr (w_type_id == host::kFE2M1f.id()) {
         b_quant_1 = frag_b_quant[k2][0][j];
         b_quant_0 = b_quant_1 << 8;
       } else if constexpr (w_type.size_bits() == 4) {
@@ -1354,8 +1373,10 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      if constexpr (!nvfp4_bf16) {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);
