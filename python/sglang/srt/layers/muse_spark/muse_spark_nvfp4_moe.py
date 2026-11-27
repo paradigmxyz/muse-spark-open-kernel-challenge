@@ -136,6 +136,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        layer.bind_mk_moe()
         return result
 
     def process_weights_after_loading(self, layer):

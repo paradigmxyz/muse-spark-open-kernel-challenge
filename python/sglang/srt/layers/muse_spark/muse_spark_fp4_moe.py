@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -29,8 +30,17 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.muse_mk_moe import (
+    MK_EXPERTS,
+    MK_HIDDEN,
+    MK_INTER,
+    MK_MAX_TOKENS,
+    MK_TOP_K,
+    mk_shared,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -45,6 +55,8 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -128,6 +140,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self._mk_moe = None
+        self._mk_layer = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -538,11 +552,28 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            self._mk_moe is not None
+            and self._post_expert_norm_weight is not None
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= MK_MAX_TOKENS
+        ):
+            return self._mk_moe.forward(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self.local_expert_offset,
+                self.num_local_experts,
+                self._mk_layer,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                self._post_expert_norm_weight_first,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -559,6 +590,35 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    @torch.no_grad()
+    def bind_mk_moe(self) -> None:
+        """Serve up to MK_MAX_TOKENS tokens from the repacked Marlin tensors with the MK kernels; stock Marlin serves the rest."""
+        if not (envs.SGLANG_MUSE_MK_MOE.get() and self.use_marlin):
+            return
+        if (
+            self.num_local_experts != MK_EXPERTS
+            or self.hidden_size != MK_HIDDEN
+            or self.intermediate_size_per_partition != MK_INTER
+            or self.top_k != MK_TOP_K
+        ):
+            return
+        try:
+            mk_moe = mk_shared(self.w13_weight.device)
+            mk_layer = mk_moe.bind_layer(
+                self.w13_weight.data,
+                self.w13_weight_scale.data,
+                self.w13_weight_scale_2.data,
+                self.w2_weight.data,
+                self.w2_weight_scale.data,
+                self.w2_weight_scale_2.data,
+            )
+        except Exception:
+            # A failed JIT build or an unexpected tensor layout must not take the server down; stock Marlin serves.
+            logger.warning("MK MoE unavailable, using the stock Marlin MoE", exc_info=True)
+            return
+        self._mk_moe = mk_moe
+        self._mk_layer = mk_layer
 
     def prepare_input(
         self,

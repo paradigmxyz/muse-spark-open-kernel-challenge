@@ -224,6 +224,7 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._proj_mk = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -238,8 +239,12 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        self._build_split2()
         x = hidden_states.to(torch.bfloat16)
+        if self._proj_mk is not None:
+            out = self._proj_mk.run(x)
+            if out is not None:
+                return out
+        self._build_split2()
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
@@ -513,6 +518,8 @@ class MuseSpark1xMoE(nn.Module):
         self.gate = MuseSpark1xRouter(
             self.hidden_size, self.num_experts, dtype=router_dtype
         )
+        self._proj_pool = None
+        self._proj_unpool = None
 
         if self.expert_hidden_size != self.hidden_size:
             if _is_cpu:
@@ -735,7 +742,12 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            unpooled = (
+                None if self._proj_unpool is None else self._proj_unpool.run(output)
+            )
+            if unpooled is None:
+                unpooled = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = unpooled
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -816,9 +828,13 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = (
+                    None if self._proj_pool is None else self._proj_pool.run(hidden_states)
                 )
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -1635,6 +1651,47 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        self._bind_proj_mk()
+
+    @torch.no_grad()
+    def _bind_proj_mk(self) -> None:
+        """Bind the public compressed-weight projection kernels once per layer, after loading (never during CUDA-graph capture).
+
+        Stock weights are kept for prefill and for every shape the kernels do not serve; any failure leaves the stock path."""
+        if not (envs.SGLANG_MUSE_PROJ_MK.get() and is_cuda() and not _is_cpu):
+            return
+        try:
+            from sglang.srt.layers.muse_proj_mk import bind_projection
+
+            kinds = {k.strip() for k in envs.SGLANG_MUSE_PROJ_MK_KINDS.get().split(",") if k.strip()}
+            handles = []
+
+            def bind(name, weight):
+                if name not in kinds:
+                    return None
+                handle = bind_projection(name, weight.data)
+                if handle is not None:
+                    handles.append(handle)
+                return handle
+
+            for layer in self.model.language_model.layers:
+                attn = layer.self_attn
+                attn.qkv_proj._proj_mk = bind("qkv_gate", attn.qkv_proj.weight)
+                attn.o_proj._proj_mk = bind("o", attn.o_proj.weight)
+                mlp = layer.mlp
+                if isinstance(mlp, MuseSpark1xMoE):
+                    if mlp.pre_expert_proj is not None:
+                        mlp._proj_pool = bind("pooler", mlp.pre_expert_proj.weight)
+                        mlp._proj_unpool = bind("unpooler", mlp.post_expert_proj.weight)
+                    mlp.gate._proj_mk = bind("router", mlp.gate.weight)
+            torch.cuda.empty_cache()
+            logger.info(
+                "Muse projection kernels bound: %d weights, %.2f GB extra per GPU",
+                len(handles),
+                sum(h.extra_bytes for h in handles) / 2**30,
+            )
+        except Exception:
+            logger.warning("Muse projection kernels unavailable, using the stock path", exc_info=True)
 
 
 __all__ = [
