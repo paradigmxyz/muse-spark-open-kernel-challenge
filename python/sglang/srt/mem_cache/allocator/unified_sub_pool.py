@@ -831,8 +831,9 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
             if not self.lazy_compaction:
                 return self._take_physical_eager(num_pages)
 
-            # Lazy: slice the GPU free list (no D2H).
             n_drain = min(num_pages, int(self._free_phys_pages.shape[0]))
+            if n_drain > 0:
+                self._wait_hicache_transfers()
             need_more = num_pages - n_drain
 
             # Extend first (state untouched on failure), then drain holes.
@@ -2153,9 +2154,10 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
         physical_pages = (
             free_index.detach().to(torch.int64)[:: self.page_size] // self.page_size
         )
-        self._wait_hicache_transfers()
-        if self.forward_stream is not None and not self.lazy_compaction:
-            torch.cuda.current_stream().wait_stream(self.forward_stream)
+        if not self.lazy_compaction:
+            self._wait_hicache_transfers()
+            if self.forward_stream is not None:
+                torch.cuda.current_stream().wait_stream(self.forward_stream)
         virtual_pages = self.physical_to_virtual[physical_pages]
         bound_mask = virtual_pages >= 0
         self.virtual_to_physical.index_fill_(0, virtual_pages[bound_mask], -1)
@@ -2369,6 +2371,8 @@ class FloatMultiEndedAllocator(MultiEndedAllocator):
         if num_pages <= 0:
             return torch.empty(0, dtype=torch.int64, device=self.device)
         n_drain = min(num_pages, self._hole_pages())
+        if n_drain > 0:
+            self._wait_hicache_transfers()
         need_more = num_pages - n_drain
 
         fresh: Optional[torch.Tensor] = None
@@ -2494,7 +2498,6 @@ class FloatMultiEndedAllocator(MultiEndedAllocator):
         physical_pages = (
             free_index.detach().to(torch.int64)[:: self.page_size] // self.page_size
         )
-        self._wait_hicache_transfers()
         virtual_pages = self.physical_to_virtual[physical_pages]
         bound_pages = virtual_pages[virtual_pages >= 0]
         self.virtual_to_physical.index_fill_(0, bound_pages, -1)

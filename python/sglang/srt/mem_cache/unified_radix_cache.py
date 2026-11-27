@@ -196,6 +196,18 @@ class _OngoingPrefetch(NamedTuple):
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
 
 
+class _ReadySyncRound(NamedTuple):
+    work: torch.distributed.Work
+    counts: torch.Tensor
+    digest: int
+    def start_driver(self) -> None:
+        work = self.work
+        def _drive() -> None:
+            try:
+                work.wait()
+            except BaseException:
+                pass
+        threading.Thread(target=_drive, daemon=True).start()
 class UnifiedRadixCache(BasePrefixCache):
     def __init__(
         self,
@@ -305,6 +317,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        self._pending_ready_sync: Optional[_ReadySyncRound] = None
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -3409,6 +3422,63 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def _ready_sync_group(self):
+        if (
+            not envs.SGLANG_HICACHE_PIPELINED_READY_SYNC.get()
+            or self.cache_controller is None
+            or self.pp_size > 1
+            or self.enable_storage
+            or self.host_memory_mode == "buffer_only"
+        ):
+            return None
+        groups = [
+            g
+            for g in (self.attn_cp_group, self.attn_tp_group)
+            if g is not None and torch.distributed.get_world_size(group=g) > 1
+        ]
+        if not groups and self.tp_world_size > 1:
+            groups = [self.tp_group]
+        return groups[0] if len(groups) == 1 else None
+    def _check_hicache_events_pipelined(self) -> None:
+        cc = self.cache_controller
+        write_finish_count = load_finish_count = 0
+        pending = self._pending_ready_sync
+        self._pending_ready_sync = None
+        if pending is not None:
+            pending.work.wait()
+            values = list(map(int, pending.counts.tolist()))
+            assert pending.digest == values[2] and pending.digest == -values[3], (
+                "write_back duplicate-reclaim victims diverged across TP ranks"
+            )
+            write_finish_count, load_finish_count = values[0], values[1]
+        self.writing_check(finish_count=write_finish_count)
+        self.loading_check(finish_count=load_finish_count)
+        digest = self.tree_core.write_back_duplicate_reclaim_digest
+        counts = torch.tensor(
+            [
+                self._count_ready_acks(cc.ack_write_queue),
+                self._count_ready_acks(cc.ack_load_queue),
+                digest,
+                -digest,
+            ],
+            dtype=torch.int64,
+            device="cpu",
+        )
+        work = torch.distributed.all_reduce(
+            counts,
+            op=torch.distributed.ReduceOp.MIN,
+            group=self._ready_sync_group(),
+            async_op=True,
+        )
+        pending = _ReadySyncRound(work, counts, digest)
+        pending.start_driver()
+        self._pending_ready_sync = pending
+        if not getattr(self, "_logged_pipelined_ready_sync", False):
+            self._logged_pipelined_ready_sync = True
+            logger.info(
+                "HiCache ready-count consensus pipelined (one step behind, "
+                "side-thread wait driver)"
+            )
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -3673,14 +3743,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
 
-        (
-            write_finish_count,
-            load_finish_count,
-            storage_queue_sizes,
-            extra_pool_names,
-        ) = self._sync_hicache_ready_counts()
-        self.writing_check(finish_count=write_finish_count)
-        self.loading_check(finish_count=load_finish_count)
+        if self._ready_sync_group() is not None:
+            self._check_hicache_events_pipelined()
+            storage_queue_sizes = ()
+        else:
+            (
+                write_finish_count,
+                load_finish_count,
+                storage_queue_sizes,
+                extra_pool_names,
+            ) = self._sync_hicache_ready_counts()
+            self.writing_check(finish_count=write_finish_count)
+            self.loading_check(finish_count=load_finish_count)
 
         if self.enable_storage and storage_queue_sizes:
             n_storage_hit, n_ack_prefetch, n_backup, n_release = storage_queue_sizes[:4]

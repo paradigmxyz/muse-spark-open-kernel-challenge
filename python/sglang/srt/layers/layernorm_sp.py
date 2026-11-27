@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -45,6 +46,8 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -196,6 +199,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
         or linear.bias is not None
     ):
         return False
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] != 10:
+        return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
@@ -241,21 +246,61 @@ def column_parallel_g_matmul(
     return linear.quant_method.apply(linear, gathered, bias)
 
 
-def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
-    """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
 
-    Computes ``input_ @ weight.T`` and reduce-scatters (sum) the result across the
-    TP group along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. The token
-    dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
-    exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
-    multicast reduce-scatter epilogue; other models retain their existing path.
-    """
+
+def wmov_route_fires(num_tokens: int, forward_mode) -> bool:
+    """Single source of truth for whether the WMOV token-pull route will
+    handle this o_proj call. The model forward uses it to skip its own
+    (captured) norm-gate -- the consumer re-applies the op to the pulled
+    rows -- and the route uses the same predicate, so the two can never
+    drift. Extends-only: the consumer waits on the break hooks' publishes,
+    which only run in SP prefill."""
+    st = _wmov
+    if st is None or not st.pull_ok:
+        return False
+    if not runs_sp(forward_mode) or _wmov_full_graph():
+        return False
+    padded = ceil_align(num_tokens, st.world)
+    return _WMOV_MIN_TOKENS <= padded <= _WMOV_MAX_TOKENS
+
+
+def _wmov_current_mode():
+    try:
+        from sglang.srt.model_executor.runner_utils.forward_batch import (
+            get_forward_batch,
+        )
+
+        return get_forward_batch().forward_mode
+    except Exception:
+        return None
+
+
+def wmov_stage_gate(layer_id: int, op, gate: torch.Tensor) -> None:
+    st = _wmov
+    n = gate.shape[0]
+    if n > st.gate_buf.shape[0] or gate.shape[-1] != st.d:
+        raise RuntimeError(f"wmov gate {tuple(gate.shape)} vs d={st.d}")
+    st.gate_ops[layer_id] = op
+    st.gate_buf[:n].copy_(gate)
+
+
+def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
     num_tokens = x.shape[0]
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    st = _wmov
+    if (
+        st is not None
+        and bias is None
+        and getattr(linear, "_wmov_layer", None) is not None
+        and x.shape[1] == st.d
+        and x.dtype is torch.bfloat16
+        and wmov_route_fires(num_tokens, _wmov_current_mode())
+    ):
+        return _wmov_forward(linear, x, padded, st)
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -283,3 +328,515 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output
+
+
+
+_WMOV_WORLDS = (4, 8)
+_WMOV_MIN_TOKENS = 8192
+_WMOV_MAX_TOKENS = 16384
+
+
+class _Wmov:
+    pass
+
+
+_wmov: Optional[_Wmov] = None
+_wmov_tried = False
+
+
+def _wmov_cudart():
+    try:
+        import ctypes
+        import glob as _glob
+        import os as _os
+
+        root = _os.path.dirname(_os.path.dirname(torch.__file__))
+        cands = _glob.glob(
+            _os.path.join(root, "nvidia/cuda_runtime/lib/libcudart.so*")
+        ) + ["/usr/local/cuda/lib64/libcudart.so"]
+        for _p in cands:
+            try:
+                lib = ctypes.CDLL(_p)
+                break
+            except OSError:
+                continue
+        else:
+            return None
+        lib.cudaMemcpy2DAsync.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.cudaMemcpyAsync.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.cudaGetErrorString.argtypes = [ctypes.c_int]
+        lib.cudaGetErrorString.restype = ctypes.c_char_p
+        return lib
+    except Exception:
+        return None
+
+
+def _wmov_gather(st, layer, slot, stream):
+    dst = st.full[slot].data_ptr()
+    off = layer * st.slot_bytes
+    for i in range(st.world):
+        s = (st.rank + i) % st.world  # stagger ingress
+        rc = st.lib.cudaMemcpy2DAsync(
+            dst + s * st.row_b, st.dpitch, st.ptrs[s] + off, st.row_b,
+            st.row_b, st.rows, 4, stream.cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(  # rank-uniform: peers hit the same fault
+                f"wmov CE pull rc={rc} "
+                + st.lib.cudaGetErrorString(rc).decode()
+            )
+
+
+def init_wmov_gather(layers) -> None:
+    global _wmov, _wmov_tried
+    if _wmov_tried:
+        logger.info("wmov gather init skipped: already tried")
+        return
+    _wmov_tried = True
+    try:
+        layers = list(layers)
+        parallel = get_parallel()
+        world = parallel.tp_size
+        w = layers[0].weight if layers else None
+        ok = bool(
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] != 10
+            and world in _WMOV_WORLDS
+            and layers
+            and layers[0].bias is None
+            and layers[0].tp_group is not None
+            and layers[0].tp_group.world_size == world
+            and w is not None
+            and w.dim() == 2
+            and w.dtype is torch.bfloat16
+        )
+        if not ok:
+            logger.info(
+                "wmov gather init parked: world=%s layers=%d bias=%s "
+                "tp_group=%s tp_world=%s w=%s",
+                world, len(layers),
+                None if not layers else layers[0].bias,
+                None if not layers else layers[0].tp_group,
+                None if not layers or layers[0].tp_group is None
+                else layers[0].tp_group.world_size,
+                None if w is None else (tuple(w.shape), str(w.dtype)),
+            )
+        st = None
+        if ok:
+            try:
+                st = _wmov_setup(layers, world, parallel)
+            except Exception as e:
+                logger.info("wmov gather setup failed: %s", e)
+                st = None
+        flag = torch.full(
+            (1,), int(st is not None), dtype=torch.int32,
+            device=torch.cuda.current_device(),
+        )
+        group = parallel.tp_group.device_group
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=group
+        )
+        if not int(flag.item()):
+            logger.info(
+                "wmov gather init parked: setup failed on a peer (MIN=0)"
+            )
+            return
+        torch.distributed.barrier(group=group)
+        try:
+            _wmov_gather(st, 0, 0, st.stream)
+            st.stream.synchronize()
+        except Exception as e:
+            logger.info("wmov gather prefill failed: %s", e)
+            flag.fill_(0)
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=group
+        )
+        if not int(flag.item()):
+            logger.info(
+                "wmov gather init parked: pre-gather failed on a peer (MIN=0)"
+            )
+            return
+        _wmov = st
+        logger.info(
+            "wmov gather engaged: world=%d layers=%d shard=[%d,%d] "
+            "arena=%.2f GiB fullbuf=%.2f GiB token_plane=break_a2a",
+            world, len(layers), st.rows, st.d,
+            len(layers) * st.slot_bytes / 2**30,
+            2 * st.full[0].numel() * 2 / 2**30,
+        )
+    except Exception as e:
+        logger.warning("wmov gather init failed (%s); the gbar path stays", e)
+        _wmov = None
+
+
+def _wmov_setup(layers, world: int, parallel) -> _Wmov:
+    from torch._C._distributed_c10d import _SymmetricMemory
+
+    group = layers[0].tp_group
+    dev = torch.device("cuda", torch.cuda.current_device())
+    rows, d = layers[0].weight.shape
+    slot_bytes = rows * d * 2
+    raw8 = _SymmetricMemory.empty_strided_p2p(
+        (len(layers) * slot_bytes,), (1,), torch.uint8, dev,
+        parallel.tp_group.device_group.group_name,
+    )
+    symm = _SymmetricMemory.rendezvous(raw8.view(torch.bfloat16))
+    arena = raw8.view(torch.bfloat16).view(len(layers), rows, d)
+    for i, linear in enumerate(layers):
+        old = linear.weight.data
+        linear.weight.data = arena[i]
+        arena[i].copy_(old)  # same shape/stride/values: decode stays bitwise
+        del old
+        linear._wmov_layer = i
+    torch.cuda.empty_cache()
+    st = _Wmov()
+    st.group = group
+    st.world = world
+    st.rank = group.rank_in_group
+    st.n = len(layers)
+    st.d = d
+    st.rows = rows
+    st.row_b = d * 2
+    st.dpitch = world * d * 2
+    st.slot_bytes = slot_bytes
+    st.ptrs = [int(p) for p in symm.buffer_ptrs]
+    st.full = [
+        torch.empty(rows, world * d, device=dev, dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    smax = _WMOV_MAX_TOKENS // world
+    st.recv = torch.empty(_WMOV_MAX_TOKENS, d, device=dev,
+                          dtype=torch.bfloat16)
+    st.xbuf = torch.empty(smax, world * d, device=dev, dtype=torch.bfloat16)
+    st.outbuf = torch.empty(smax, world * d, device=dev,
+                            dtype=torch.bfloat16)
+    st.dev = torch.cuda.current_device()
+    st.stream = torch.cuda.Stream()
+    st.lib = _wmov_cudart()
+    if st.lib is None:
+        raise RuntimeError("libcudart with cudaMemcpy2DAsync unavailable")
+    st.gate_buf = torch.empty(
+        _WMOV_MAX_TOKENS, d, device=dev, dtype=torch.bfloat16
+    )
+    st.gate_ops = {}
+    st.pull_ok = True  # the break a2a needs no probe
+    return st
+
+
+def _wmov_forward(linear, x: torch.Tensor, padded: int, st: _Wmov):
+    S = padded // st.world
+    st.xbuf[:S].view(S, st.world, st.d).copy_(
+        st.recv[:padded].view(st.world, S, st.d).permute(1, 0, 2)
+    )
+    out = st.outbuf[:S]
+    torch.mm(st.xbuf[:S], st.full[linear._wmov_layer % 2].t(), out=out)
+    return out
+
+
+_wmov_pending = -1
+
+
+def wmov_stream_capturing() -> bool:
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            _is_stream_capturing,
+        )
+
+        return _is_stream_capturing(torch.cuda.current_stream())
+    except Exception:
+        return bool(torch.cuda.is_current_stream_capturing())
+
+
+def _wmov_full_graph() -> bool:
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_full_prefill_graph,
+    )
+
+    return is_in_full_prefill_graph()
+
+
+def wmov_attention_break(layer_id: int, num_tokens: int, forward_mode) -> None:
+    st = _wmov
+    if st is None:
+        return
+    if st.pull_ok and not getattr(st, "warmed", False):
+        st.warmed = True
+        st.group.all_to_all_single(st.recv.view(-1), st.gate_buf.view(-1))
+    if num_tokens < _WMOV_MIN_TOKENS:
+        return
+    if not runs_sp(forward_mode) or _wmov_full_graph():
+        return
+    global _wmov_pending
+    cur = torch.cuda.current_stream()
+    if _wmov_pending == layer_id % st.n:
+        cur.wait_stream(st.stream)  # W(L) ready; o_proj(L) follows this break
+    nxt = (layer_id + 1) % st.n
+    st.stream.wait_stream(cur)
+    _wmov_gather(st, nxt, nxt % 2, st.stream)
+    _wmov_pending = nxt
+    _flip_attention_break(layer_id, cur)
+
+
+def wmov_warmup() -> None:
+    st = _wmov
+    if st is None or not st.pull_ok or getattr(st, "warmed", False):
+        return
+    st.warmed = True
+    st.group.all_to_all_single(st.recv.view(-1), st.gate_buf.view(-1))
+    torch.cuda.synchronize()
+    _init_flip_moe()
+
+
+def _wmov_publish_rows(layer_id: int, output: torch.Tensor, forward_mode):
+    st = _wmov
+    op = st.gate_ops.get(layer_id)
+    n = output.shape[0]
+    if (
+        op is None
+        or forward_mode is None
+        or not wmov_route_fires(n, forward_mode)
+    ):
+        return output
+    return op(output.view(n, -1), st.gate_buf[:n])
+
+
+def wmov_attention_publish(
+    layer_id: int, output: torch.Tensor, forward_mode=None
+) -> None:
+    st = _wmov
+    if st is None or not st.pull_ok:
+        return
+    if (
+        output is None
+        or output.shape[0] < _WMOV_MIN_TOKENS
+        or _wmov_full_graph()
+    ):
+        return
+    n = output.shape[0]
+    rows = _wmov_publish_rows(layer_id, output, forward_mode)
+    if rows is not output:
+        if n % st.world:
+            raise RuntimeError(f"wmov a2a rows {n} not divisible by {st.world}")
+        st.group.all_to_all_single(st.recv[:n].view(-1), rows.reshape(-1))
+
+
+class _FlipMoE:
+    pass
+
+
+_flip: Optional[_FlipMoE] = None
+_flip_reg: list = []
+
+
+def register_flip_moe(layer_experts) -> None:
+    global _flip_reg
+    _flip_reg = list(layer_experts)
+    for lid, exp in _flip_reg:
+        exp._flip_layer_id = lid
+
+
+def _flip_plan_cap2(hist: list[int], world: int = 8, cap: int = 2):
+    pl = [float(sum(hist[r * 32 : (r + 1) * 32])) for r in range(world)]
+    if sum(pl) <= 0.0:
+        return [-1] * 256, [-1] * 256
+    used = [0] * world
+    tgt = [-1] * 256
+    slot = [-1] * 256
+    for _ in range(cap * world):
+        o = max(range(world), key=lambda r: pl[r])
+        dst = -1
+        best_l = 1e30
+        for r in range(world):
+            if r != o and used[r] < cap and pl[r] < best_l:
+                best_l = pl[r]
+                dst = r
+        if dst < 0 or pl[o] <= pl[dst]:
+            break
+        best_e, best_obj = -1, pl[o]
+        base = o * 32
+        for e in range(base, base + 32):
+            if tgt[e] >= 0 or hist[e] <= 0:
+                continue
+            mv = hist[e] * 0.5
+            obj = pl[o] - mv if (pl[o] - mv) > (pl[dst] + mv) else (pl[dst] + mv)
+            if obj < best_obj - 1e-6:
+                best_obj = obj
+                best_e = e
+        if best_e < 0:
+            break
+        tgt[best_e] = dst
+        slot[best_e] = used[dst]
+        used[dst] += 1
+        mv = hist[best_e] * 0.5
+        pl[o] -= mv
+        pl[dst] += mv
+    return tgt, slot
+
+
+def _init_flip_moe() -> None:
+    global _flip
+    if _flip is not None or not _flip_reg or _wmov is None:
+        return
+    try:
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        parallel = get_parallel()
+        world = parallel.tp_size
+        rank = parallel.tp_group.rank_in_group
+        dev = torch.device("cuda", torch.cuda.current_device())
+        group = parallel.tp_group.device_group
+        lib = _wmov.lib
+        ok = bool(world == 8 and lib is not None and _flip_reg)
+        st = None
+        if ok:
+            try:
+                st = _FlipMoE()
+                st.world, st.rank, st.lib = world, rank, lib
+                st.ptrs, st.raws, st.symms = {}, {}, {}
+                st.gs13, st.gs2 = {}, {}
+                st.hdev, st.hhost, st.hev, st.seen = {}, {}, {}, {}
+                w13_sh = w2_sh = None
+                for lid, exp in _flip_reg:
+                    w13, w2 = exp.w13_w4a16.data, exp.w2_w4a16.data
+                    n13, n2 = w13.numel(), w2.numel()
+                    w13_sh, w2_sh = tuple(w13.shape), tuple(w2.shape)
+                    st.w13_eb, st.w2_eb, st.w2_off = n13 // 32, n2 // 32, n13
+                    raw = _SymmetricMemory.empty_strided_p2p(
+                        (n13 + n2,), (1,), torch.uint8, dev, group.group_name
+                    )
+                    symm = _SymmetricMemory.rendezvous(raw)
+                    raw[:n13].copy_(w13.reshape(-1))
+                    raw[n13:].copy_(w2.reshape(-1))
+                    exp.w13_w4a16.data = raw[:n13].view(w13_sh)
+                    exp.w2_w4a16.data = raw[n13:].view(w2_sh)
+                    del w13, w2
+                    torch.cuda.current_stream().synchronize()
+                    torch.cuda.empty_cache()
+                    st.raws[lid], st.symms[lid] = raw, symm
+                    st.ptrs[lid] = [int(p) for p in symm.buffer_ptrs]
+                    g13 = torch.empty((world, 32), dtype=torch.float32, device=dev)
+                    g2 = torch.empty((world, 32), dtype=torch.float32, device=dev)
+                    torch.distributed.all_gather_into_tensor(g13, exp.w13_w4a16_scale_2.data.contiguous(), group=group)
+                    torch.distributed.all_gather_into_tensor(g2, exp.w2_w4a16_scale_2.data.contiguous(), group=group)
+                    st.gs13[lid] = g13.view(-1).cpu().tolist()
+                    st.gs2[lid] = g2.view(-1).cpu().tolist()
+                    st.hdev[lid] = torch.zeros(256, dtype=torch.int32, device=dev)
+                    st.hhost[lid] = torch.zeros(256, dtype=torch.int32, pin_memory=True)
+                    st.hev[lid] = torch.cuda.Event()
+                    st.seen[lid] = 0
+                torch.cuda.empty_cache()
+                st.w13s = [torch.empty((2, *w13_sh[1:]), dtype=torch.uint8, device=dev) for _ in range(2)]
+                st.w2s = [torch.empty((2, *w2_sh[1:]), dtype=torch.uint8, device=dev) for _ in range(2)]
+                st.gs13s = [torch.ones((2,), dtype=torch.float32, device=dev) for _ in range(2)]
+                st.gs2s = [torch.ones((2,), dtype=torch.float32, device=dev) for _ in range(2)]
+                st.ptgt = [torch.full((256,), -1, dtype=torch.int32, device=dev) for _ in range(2)]
+                st.pslot = [torch.full((256,), -1, dtype=torch.int32, device=dev) for _ in range(2)]
+                st.ptgt_h = {lid: torch.full((256,), -1, dtype=torch.int32, pin_memory=True) for lid in st.ptrs}
+                st.pslot_h = {lid: torch.full((256,), -1, dtype=torch.int32, pin_memory=True) for lid in st.ptrs}
+                st.gs13_h = {lid: torch.ones((2,), dtype=torch.float32, pin_memory=True) for lid in st.ptrs}
+                st.gs2_h = {lid: torch.ones((2,), dtype=torch.float32, pin_memory=True) for lid in st.ptrs}
+                st.plan_ev = {lid: torch.cuda.Event() for lid in st.ptrs}
+                st.plan_busy = {lid: False for lid in st.ptrs}
+                st.last_plan = {lid: ([-1] * 256, [-1] * 256) for lid in st.ptrs}
+                st.stream = torch.cuda.Stream(device=dev)
+                st.pending = -1
+                st.moves_issued = 0
+                st.live_logged = False
+            except Exception as e:
+                logger.info("flip moe setup failed: %s", e)
+                st = None
+        flag = torch.full((1,), int(st is not None), dtype=torch.int32, device=dev)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
+        if not int(flag.item()):
+            logger.info("flip moe parked (MIN=0)")
+            return
+        torch.distributed.barrier(group=group)
+        _flip = st
+        stg_gb = 2 * (st.w13s[0].numel() + st.w2s[0].numel()) / 2**30
+        logger.info("flip moe engaged: world=%d layers=%d cap=2 staging=%.3f GiB", world, len(st.ptrs), stg_gb)
+    except Exception as e:
+        logger.warning("flip moe init failed (%s)", e)
+        _flip = None
+
+
+def flip_get_ctx(layer_id: int, m: int):
+    st = _flip
+    if st is None or m < _WMOV_MIN_TOKENS or layer_id not in st.ptrs:
+        return None
+    if not getattr(get_forward(), "sp_active", False) or _wmov_full_graph():
+        return None
+    b = layer_id & 1
+    return (
+        st.w13s[b], st.w2s[b], st.gs13s[b], st.gs2s[b],
+        st.ptgt[b], st.pslot[b], st.hdev[layer_id],
+        st.hhost[layer_id].data_ptr(), st.rank,
+    )
+
+
+def _flip_attention_break(layer_id: int, cur: torch.cuda.Stream) -> None:
+    st = _flip
+    if st is None:
+        return
+    if st.pending == layer_id:
+        cur.wait_stream(st.stream)
+        st.pending = -1
+    prev = layer_id - 1
+    nxt = layer_id + 1
+    if prev in st.ptrs or nxt in st.ptrs:
+        st.stream.wait_stream(cur)
+    if prev in st.ptrs:
+        with torch.cuda.stream(st.stream):
+            st.hhost[prev].copy_(st.hdev[prev], non_blocking=True)
+            st.hdev[prev].zero_()
+        st.hev[prev].record(st.stream)
+        st.seen[prev] += 1
+    if nxt not in st.ptrs:
+        return
+    b = nxt & 1
+    can_write_h = (not st.plan_busy[nxt]) or st.plan_ev[nxt].query()
+    if can_write_h and st.seen[nxt] > 0 and st.hev[nxt].query():
+        tgt, slot = _flip_plan_cap2(st.hhost[nxt].tolist(), st.world, 2)
+        st.last_plan[nxt] = (tgt, slot)
+    else:
+        tgt, slot = st.last_plan[nxt]
+    if can_write_h:
+        st.ptgt_h[nxt].copy_(torch.tensor(tgt, dtype=torch.int32))
+        st.pslot_h[nxt].copy_(torch.tensor(slot, dtype=torch.int32))
+    cs = st.stream.cuda_stream
+    ptrs = st.ptrs[nxt]
+    w13d, w2d = st.w13s[b].data_ptr(), st.w2s[b].data_ptr()
+    gs13_all, gs2_all = st.gs13[nxt], st.gs2[nxt]
+    nm = 0
+    for e in range(256):
+        if tgt[e] == st.rank:
+            s = slot[e]
+            o, le = e >> 5, e & 31
+            src = ptrs[o]
+            rc1 = st.lib.cudaMemcpyAsync(w13d + s * st.w13_eb, src + le * st.w13_eb, st.w13_eb, 4, cs)
+            rc2 = st.lib.cudaMemcpyAsync(w2d + s * st.w2_eb, src + st.w2_off + le * st.w2_eb, st.w2_eb, 4, cs)
+            if rc1 or rc2:
+                raise RuntimeError(f"flip CE pull rc={rc1}/{rc2}")
+            if can_write_h:
+                st.gs13_h[nxt][s] = gs13_all[e]
+                st.gs2_h[nxt][s] = gs2_all[e]
+            nm += 1
+    st.moves_issued += nm
+    with torch.cuda.stream(st.stream):
+        st.ptgt[b].copy_(st.ptgt_h[nxt], non_blocking=True)
+        st.pslot[b].copy_(st.pslot_h[nxt], non_blocking=True)
+        if nm:
+            st.gs13s[b].copy_(st.gs13_h[nxt], non_blocking=True)
+            st.gs2s[b].copy_(st.gs2_h[nxt], non_blocking=True)
+    st.plan_ev[nxt].record(st.stream)
+    st.plan_busy[nxt] = True
+    st.pending = nxt
+    if not st.live_logged and st.moves_issued > 0:
+        st.live_logged = True
+        logger.info("flip moe live rank=%d layer=%d cum_pulls=%d", st.rank, nxt, st.moves_issued)

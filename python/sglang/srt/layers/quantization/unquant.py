@@ -128,6 +128,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_swapab_gemm = None
+_use_hopper_swapab_gemm = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -316,6 +318,20 @@ def initialize_bf16_gemm_config() -> None:
 
     backend = Bf16GemmBackend(backend_str)
 
+    if (
+        backend.is_auto()
+        and _is_cuda
+        and torch.cuda.get_device_capability() == (9, 0)
+        and envs.SGLANG_ENABLE_HOPPER_BF16_SWAPAB_GEMM.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        global _hopper_swapab_gemm, _use_hopper_swapab_gemm
+        from sglang.kernels.ops.gemm.hopper_bf16_swapab_gemm import (
+            hopper_bf16_swapab_gemm,
+            use_hopper_bf16_swapab_gemm,
+        )
+        _hopper_swapab_gemm = hopper_bf16_swapab_gemm
+        _use_hopper_swapab_gemm = use_hopper_bf16_swapab_gemm
     if backend.is_gemv():
         if torch.cuda.get_device_capability()[0] not in (9, 12):
             raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper) or SM12x")
@@ -423,6 +439,7 @@ def _bf16_gemm_dispatch_impl(
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
@@ -449,16 +466,31 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _use_hopper_swapab_gemm is not None
+        and bias is None
+        and x.is_contiguous()
+        and _use_hopper_swapab_gemm(x.view(-1, x.shape[-1]), weight)
+    ):
+        output = _hopper_swapab_gemm(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
-        assert bias is None
+        assert bias is None and out is None
         return torch.addmm(addend, x, weight.t(), out=addend)
+    elif out is not None:
+        assert x.dim() == 2 and bias is None
+        return torch.mm(x, weight.t(), out=out)
     else:
         return F.linear(x, weight, bias)
 
     if addend is not None:
         output.add_(addend)
+    if out is not None:
+        out.copy_(output)
+        return out
     return output
 
 
@@ -533,6 +565,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return F.linear(x, layer.weight, bias)
 
@@ -574,6 +607,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
@@ -608,9 +642,24 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # token dim under Dynamo and recompile per shape bucket; the
                 # opaque op resolves it at runtime with concrete shapes,
                 # keeping the per-shape kernel choice.
+                assert out is None
                 return bf16_gemm_dispatch(x, layer.weight, bias)
-            return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+            return _bf16_gemm_dispatch_impl(x, layer.weight, bias, out=out)
 
+        elif (
+            _hopper_swapab_gemm is not None
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.bfloat16
+            and not layer.weight.requires_grad
+        ):
+            if torch.compiler.is_compiling():
+                assert out is None
+                return bf16_gemm_dispatch(x, layer.weight, bias)
+            return _bf16_gemm_dispatch_impl(x, layer.weight, bias, out=out)
+        if out is not None:
+            return _bf16_gemm_dispatch_impl(x, layer.weight, bias, out=out)
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

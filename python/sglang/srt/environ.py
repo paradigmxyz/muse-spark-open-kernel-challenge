@@ -371,6 +371,7 @@ class Envs:
     # Source IP for outgoing TCP IPC connects, so an allowlisting peer sees it.
     SGLANG_ZMQ_SOURCE_IP = EnvStr(None)
     SGLANG_USE_MESSAGE_QUEUE_BROADCASTER = EnvBool(True)
+    SGLANG_USE_SHM_REQUEST_BROADCAST = EnvBool(True)
     SGLANG_TCP_STORE_PORT = EnvInt(29600)
     # Base port hint for ephemeral sockets (ZMQ, SHM broadcaster, etc.).
     # When set, get_open_port() and shm_broadcast search upwards from this
@@ -638,6 +639,7 @@ class Envs:
     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    SGLANG_FA3_FP8_VERIFY_KERNEL = EnvBool(True)
 
     # ===================================================================
     # Scheduler token budgeting and admission
@@ -825,6 +827,7 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    SGLANG_HICACHE_PIPELINED_READY_SYNC = EnvBool(True)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -1349,6 +1352,7 @@ class Envs:
     # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
     # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
+    SGLANG_ENABLE_HOPPER_BF16_SWAPAB_GEMM = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -2024,11 +2028,14 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_PLACEMENT = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_GEMV = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

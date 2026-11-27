@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+logger = logging.getLogger(__name__)
+_W4A16_LOGGED = False
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +84,14 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _weight_first_post_norm(post_expert_norm) -> bool:
+    from sglang.srt.layers.muse_spark.muse_spark_layers import (
+        MuseSpark1xRMSNormWithInputScale,
+    )
+    return (
+        isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+        and post_expert_norm.weight is not None
+    )
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -138,10 +149,74 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_w4a16(self, layer) -> None:
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe import (
+            global_scale_for_kernel,
+            make_state,
+            pack_muse_w4a16_weight,
+            packed_weight_shape,
+        )
+        w13_scale_2 = layer.gate_up_proj_weight_scale_2
+        if w13_scale_2.dim() == 2:
+            if w13_scale_2.shape[1] >= 2 and not torch.allclose(
+                w13_scale_2[:, 0], w13_scale_2[:, 1]
+            ):
+                logger.warning_once(
+                    "w1_weight_scale_2 must match w3_weight_scale_2. "
+                    "Accuracy may be affected."
+                )
+            w13_scale_2 = w13_scale_2[:, 0]
+        device = layer.gate_up_proj.device
+        mats = (
+            ("w13_w4a16", "gate_up_proj", "gate_up_proj_weight_scale", True),
+            ("w2_w4a16", "down_proj", "down_proj_weight_scale", False),
+        )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        outs = [
+            torch.empty(
+                packed_weight_shape(getattr(layer, weight)),
+                dtype=torch.uint8,
+                device=device,
+            )
+            for _, weight, _, _ in mats
+        ]
+        for (name, weight, scale, gated), out in zip(mats, outs):
+            pack_muse_w4a16_weight(
+                getattr(layer, weight).data,
+                getattr(layer, scale).data,
+                gated=gated,
+                out=out,
+            )
+            del layer._parameters[weight], layer._parameters[scale]
+            layer.register_parameter(name, torch.nn.Parameter(out, requires_grad=False))
+        del outs
+        for name, scale_2 in (
+            ("w13_w4a16_scale_2", w13_scale_2),
+            ("w2_w4a16_scale_2", layer.down_proj_weight_scale_2),
+        ):
+            layer.register_parameter(
+                name,
+                torch.nn.Parameter(
+                    global_scale_for_kernel(scale_2.data), requires_grad=False
+                ),
+            )
+        for native in ("gate_up_proj_weight_scale_2", "down_proj_weight_scale_2"):
+            del layer._parameters[native]
+        layer.w4a16_state = make_state(device)
+        global _W4A16_LOGGED
+        if not _W4A16_LOGGED:
+            _W4A16_LOGGED = True
+            logger.info("Muse Spark routed experts: fused SM90 W4A16 MoE kernel")
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "use_w4a16_moe", False) and _weight_first_post_norm(
+                getattr(layer, "post_expert_norm", None)
+            ):
+                return self._process_weights_for_w4a16(layer)
+            layer.use_w4a16_moe = False
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

@@ -16,7 +16,10 @@ from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
-from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -56,6 +59,7 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
+_FC_SPLIT_MIN_TOKENS = 1
 
 try:
     from flashinfer import top_k as _flashinfer_top_k
@@ -143,9 +147,11 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    global_ids = ids.to(torch.int32) + int(lm_head.shard_indices.org_vocab_start_index)
+    packed = torch.cat((vals.float().view(torch.int32), global_ids), dim=-1)
+    gp = tensor_model_parallel_all_gather(packed, dim=-1).view(vals.shape[0], -1, 2, k)
+    gathered_vals = gp[:, :, 0, :].reshape(vals.shape[0], -1).contiguous().view(torch.float32)
+    gathered_ids = gp[:, :, 1, :].reshape(vals.shape[0], -1).long()
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -579,7 +585,13 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        if hidden_states.dtype == torch.bfloat16 and self.kernel_projection.weight.dtype == torch.bfloat16:
+            from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+            hs2 = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+            proj = bf16_gemm_dispatch(hs2, self.kernel_projection.weight, None)
+        else:
+            proj = self.kernel_projection(hidden_states)
+        coefficients = proj.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -774,6 +786,20 @@ class DFlashDraftModel(nn.Module):
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
+        self._fc_tp_slice: Optional[Tuple[torch.Tensor, int, int]] = None
+        tp_size = int(get_parallel().tp_size)
+        if (
+            not self.quantizable
+            and tp_size > 1
+            and self.fc.in_features % tp_size == 0
+        ):
+            k_slice = self.fc.in_features // tp_size
+            tp_rank = int(get_parallel().tp_rank)
+            self._fc_tp_slice = (
+                self.fc.weight[:, tp_rank * k_slice : (tp_rank + 1) * k_slice],
+                k_slice,
+                tp_rank,
+            )
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
         # checkpoint weights are loaded.
@@ -839,7 +865,15 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        fc_tp_slice = self._fc_tp_slice
+        if fc_tp_slice is not None and int(target_hidden.shape[0]) >= _FC_SPLIT_MIN_TOKENS:
+            w_slice, k_slice, tp_rank = fc_tp_slice
+            partial = F.linear(
+                target_hidden[:, tp_rank * k_slice : (tp_rank + 1) * k_slice], w_slice
+            )
+            projected = tensor_model_parallel_all_reduce(partial)
+        else:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)

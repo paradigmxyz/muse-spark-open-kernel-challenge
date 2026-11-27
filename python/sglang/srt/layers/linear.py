@@ -609,21 +609,29 @@ class ColumnParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_column_parallel_weight(loaded_weight)
 
-    def forward(self, input_):
+    def forward(self, input_, out=None):
         bias = self.bias if not self.skip_bias_add else None
 
         # Megatron SP "g": the input is this rank's [M_pad/tp, K] sequence shard;
         # all-gather to the full sequence and matmul. Participants (qkv/gate_up)
         # have gather_output=False, so there is no output all-gather to reconcile.
+        assert out is None or (not self.gather_output and getattr(self, "_sp_g_optout", False))
         _, tp_size = get_group_rank_size(self.tp_group)
-        if get_forward().sp_active and tp_size > 1:
+        if (
+            get_forward().sp_active
+            and tp_size > 1
+            and not getattr(self, "_sp_g_optout", False)
+        ):
             output = layernorm_sp.column_parallel_g_matmul(self, input_, bias)
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
         # Matrix multiply.
         assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self, input_, bias)
+        if out is None:
+            output_parallel = self.quant_method.apply(self, input_, bias)
+        else:
+            output_parallel = self.quant_method.apply(self, input_, bias, out=out)
         if self.gather_output:
             # All-gather across the partitions.
             if self.parallel_group == "replicated":

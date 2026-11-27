@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -60,6 +61,27 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+def _use_w4a16_moe(
+    *,
+    use_marlin: bool,
+    hidden_size: int,
+    intermediate_size: int,
+    num_local_experts: int,
+    top_k: int,
+    params_dtype: torch.dtype,
+) -> bool:
+    if not use_marlin or not envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE.get():
+        return False
+    if params_dtype != torch.bfloat16:
+        return False
+    from sglang.kernels.ops.moe.muse_spark_w4a16_moe import is_supported
+    return is_supported(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_local_experts,
+        top_k=top_k,
+        is_gated=True,
+    )
 
 
 class _DirectDispatcher:
@@ -131,6 +153,14 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_w4a16_moe = _use_w4a16_moe(
+            use_marlin=self.use_marlin,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            params_dtype=self.params_dtype,
+        )
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -218,6 +248,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._post_expert_norm_weight_f32 = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -233,6 +264,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._post_expert_norm_weight_f32 = self._post_expert_norm_weight.float()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -517,6 +549,31 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        pre_permuted_xp: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe import muse_spark_w4a16_moe
+        return muse_spark_w4a16_moe(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.w13_w4a16,
+            self.w2_w4a16,
+            self.w13_w4a16_scale_2,
+            self.w2_w4a16_scale_2,
+            self._post_expert_norm_weight_f32,
+            self.w4a16_state,
+            local_expert_offset=self.local_expert_offset,
+            eps=self._post_expert_norm_eps,
+            pre_permuted_xp=pre_permuted_xp,
+            flip_ctx=__import__("sglang.srt.layers.layernorm_sp", fromlist=["flip_get_ctx"]).flip_get_ctx(
+                getattr(self, "_flip_layer_id", -1), hidden_states.shape[0]
+            ),
+        )
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,7 +581,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        pre_permuted_xp: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        assert pre_permuted_xp is None or self.use_w4a16_moe, (
+            "pre-permuted Xp requires the staged W4A16 path"
+        )
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -538,6 +600,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_w4a16_moe:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if not self._post_expert_norm_weight_first:
+                raise ValueError(
+                    "The fused W4A16 MoE implements the weight-first post-expert "
+                    "norm only; set SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE=0."
+                )
+            return self._forward_w4a16(
+                hidden_states, topk_scores, topk_ids, pre_permuted_xp
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -644,6 +717,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        pre_permuted_xp: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +726,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                pre_permuted_xp=pre_permuted_xp,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
