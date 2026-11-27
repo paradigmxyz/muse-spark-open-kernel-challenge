@@ -307,10 +307,18 @@ def fused_marlin_moe(
     intermediate_cache3 = intermediate_cache13[: M * topk * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
 
+    # Atomic-add accumulation is only used for prefill (M > 32); small-M
+    # decode uses the workspace-lock reduction, which writes every output
+    # element exactly once. (Upstream already made the shared cache
+    # torch.empty, so there is no zero-init left to skip here.)
     use_atomic_add = (
-        hidden_states.dtype == torch.half
-        or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
-    ) and (not is_mxfp4_marlin)
+        (
+            hidden_states.dtype == torch.half
+            or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
+        )
+        and (not is_mxfp4_marlin)
+        and M > 32
+    )
 
     intermediate_cache1 = moe_wna16_marlin_gemm(
         hidden_states,
@@ -437,9 +445,24 @@ def fused_marlin_moe(
         if routed_scaling_factor is None:
             routed_scaling_factor = 1.0
 
-        moe_sum_reduce(
-            intermediate_cache3,
-            output,
-            routed_scaling_factor,
-        )
+        if (
+            routed_scaling_factor == 1.0
+            and intermediate_cache3.dtype == torch.bfloat16
+            and intermediate_cache3.is_contiguous()
+            and output.is_contiguous()
+            and intermediate_cache3.shape[-1] % 8 == 0
+        ):
+            # Plain sum over topk (routed scale is 1.0 for Muse); the JIT
+            # vectorized pass is faster than moe_sum_reduce_kernel_general
+            # (see the timings noted in the MXFP4 branch above). Same guard
+            # as the MXFP4 path.
+            from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum
+
+            moe_topk_sum(intermediate_cache3, output)
+        else:
+            moe_sum_reduce(
+                intermediate_cache3,
+                output,
+                routed_scaling_factor,
+            )
         return output
