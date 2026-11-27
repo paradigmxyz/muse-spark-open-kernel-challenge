@@ -13,6 +13,8 @@ from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
+    propose_lookup_drafts,
+    selector_walk_triton,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
@@ -276,6 +278,7 @@ class _SelectorDraftSampler:
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
+        self.expected_accept = torch.empty((max_bs,), device=device)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -301,12 +304,13 @@ class _SelectorDraftSampler:
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
+        tokens, q_rows = selector_walk_triton(
             candidate_ids=candidate_ids,
             scores=scores,
             uniforms=self.uniforms[:bs].uniform_(),
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
+            expected_accept=self.expected_accept[:bs],
         )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
@@ -438,6 +442,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
+        self._lookup_history = None
+        self._lookup_min_match = envs.SGLANG_DFLASH_LOOKUP_MIN_MATCH.get()
+        self._lookup_max_expected_accept = (
+            envs.SGLANG_DFLASH_LOOKUP_MAX_EXPECTED_ACCEPT.get()
+        )
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
@@ -741,6 +750,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             if capture_decode_cuda_graph:
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                if self._lookup_min_match > 0 and isinstance(
+                    self._draft_sampler, _SelectorDraftSampler
+                ):
+                    # Each request's tokens by position, on its req_to_token row.
+                    req_to_token = self.model_runner.req_to_token_pool.req_to_token
+                    self._lookup_history = torch.zeros_like(req_to_token)
+                    self._lookup_match_ends = torch.full_like(req_to_token[:, 0], -1)
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
@@ -750,6 +766,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+    def _record_lookup_history(self, batch: ScheduleBatch) -> None:
+        lens = zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
+        for req, prefix_len, extend_len in lens:
+            n = prefix_len + extend_len
+            ids = torch.frombuffer(req.full_untruncated_fill_ids, dtype=torch.int64)
+            self._lookup_history[req.kv.req_pool_idx, :n].copy_(
+                ids[:n].int().pin_memory(), non_blocking=True
+            )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1926,7 +1951,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            # An SP target that holds the draft's sharded projector hands over context
+            # features that are already projected; every other target's are projected here.
+            target = getattr(self.model_runner, "model", None)
+            draft = self.draft_model
+            projected = bool(getattr(target, "aux_shard_projector", None)) and (
+                target_hidden.shape[-1] == int(draft.config.hidden_size)
+            )
+            ctx_hidden = target_hidden
+            if not projected:
+                ctx_hidden = draft.project_target_hidden(target_hidden)
+                if hasattr(target, "aux_shard_projector") and hasattr(
+                    draft, "shard_projector"
+                ):
+                    # Built at the first prefill, once the KV pool is sized (it stays out of it).
+                    target.aux_shard_projector = draft.shard_projector()
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2414,6 +2453,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._lookup_history is not None:
+                self._record_lookup_history(batch)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2808,8 +2849,24 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ).view(bs, int(self.block_size) - 1)
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        if self._lookup_history is not None:
+            propose_lookup_drafts(
+                history=self._lookup_history,
+                rows=batch.req_pool_indices,
+                ends=prefix_lens,
+                bonus_tokens=draft_input.bonus_tokens.view(-1),
+                drafts=draft_next,
+                expected_accept=self._draft_sampler.expected_accept[:bs],
+                match_ends=self._lookup_match_ends,
+                out=draft_tokens,
+                min_match=self._lookup_min_match,
+                # Only an in-graph walk wrote this step's expected accept (0: not read).
+                max_expected_accept=self._lookup_max_expected_accept
+                * draft_out.can_run_graph,
+            )
+        else:
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
+            draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (

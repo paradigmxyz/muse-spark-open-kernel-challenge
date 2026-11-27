@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -9,6 +9,11 @@ from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
     prepare_swa_spec_page_table_triton,
+)
+from sglang.kernels.ops.attention.muse_spark_verify_attention import (
+    verify_attention,
+    verify_attention_rows,
+    verify_attention_supported,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
 from sglang.kernels.ops.attention.suffix_attention_merge import (
@@ -20,6 +25,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -45,6 +51,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
+    max_prefill_buffer_tokens,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
@@ -65,6 +72,61 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+# FA3's query block (kBlockM) on SM90 for head_dim <= 64.
+_FA3_SM90_QUERY_BLOCK = 192
+# Keys a saved round of the SMs must cover for one more FA call to pay.
+# Measured on H200 (FP8 KV, head_dim 64); re-tune when the kernel changes.
+_EXTEND_QUERY_SPLIT_MIN_KEYS = 8192
+# Token-key pairs of a prefill batch, and new tokens per key, from which gathering
+# its keys for FA3's contiguous kernel pays for the copy. Measured on H200.
+_EXTEND_KV_GATHER_MIN_PAIRS = 1 << 28
+_EXTEND_KV_GATHER_MIN_TOKENS_PER_KEY = 2048
+
+
+def _plan_extend_query_calls(
+    seq_lens: list[int],
+    prefix_lens: list[int],
+    *,
+    num_sms: int,
+    num_heads: int,
+    num_kv_heads: int,
+) -> Optional[list[tuple[int, int]]]:
+    """``(query blocks, num_splits)`` per FA call of a long-prefix prefill, or None.
+
+    FA3 runs equal tiles on one persistent CTA per SM; the tiles past a multiple of the
+    SM count go in calls with their keys split (SplitKV) to fill the SMs once: FA3's
+    precision, not the single call's bits.
+    """
+    block = _FA3_SM90_QUERY_BLOCK
+    group = num_heads // num_kv_heads
+    # The paged call packs a kv head's q heads into the query rows, so a cut after
+    # a multiple of `block` tokens is a block boundary for any group.
+    tiles_per_block = [
+        num_kv_heads * -(-min(block, n - row) * group // block)
+        for n in seq_lens
+        for row in range(0, n, block)
+    ]
+    tiles = sum(tiles_per_block)
+    # Blocks per call: the whole rounds, then at most half a round of tiles each.
+    sizes, counts, limit = [0], [0], tiles // num_sms * num_sms
+    for t in tiles_per_block:
+        if counts[-1] + t > limit:
+            sizes.append(0)
+            counts.append(0)
+            limit = num_sms // 2
+        sizes[-1] += 1
+        counts[-1] += t
+    # FA3 keeps a call whole from 0.8 of the SMs in tiles.
+    if len(sizes) < 2 or counts[0] < 0.8 * num_sms or max(counts[1:]) > limit:
+        return None
+    splits = [num_sms // t for t in counts[1:]]
+    saved_rounds = (
+        -(-tiles // num_sms) - -(-counts[0] // num_sms) - sum(1 / s for s in splits)
+    )
+    if saved_rounds * min(prefix_lens) < _EXTEND_QUERY_SPLIT_MIN_KEYS * len(splits):
+        return None
+    return list(zip(sizes, [0, *splits]))
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -108,6 +170,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # Target verify: {layer kind: [first layer of the kind, its scheduler metadata]}.
+    verify_schedules: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -124,6 +188,11 @@ class FlashAttentionMetadata:
     encoder_page_table: torch.Tensor = None
 
     local_attn_metadata: Optional[LocalAttentionMetadata] = None
+
+    # Prefill as the FA calls of _plan_extend_calls, or None for the single paged call.
+    extend_calls: Optional[list] = None
+    # Cache slots of the batch's keys, gathered per layer for those calls, or None.
+    extend_kv_index: Optional[torch.Tensor] = None
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
@@ -334,6 +403,39 @@ class FlashAttentionBackend(AttentionBackend):
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
+        # SMs a round of FA3's persistent kernel fills (192-row query blocks up to
+        # head_dim 64 on SM90), or 0 where its tile rounds are not planned here.
+        round_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self.fa_impl_ver == 3
+            and device_capability[0] == 9
+            and self.head_dim <= 64
+            else 0
+        )
+        # 0 where prefill queries stay in one call.
+        self._extend_round_sms = (
+            round_sms if envs.SGLANG_ENABLE_FA3_PREFILL_QUERY_SPLIT.get() else 0
+        )
+        # Verify batch sizes whose full-attention layers take verify_attention.
+        self._verify_fused_rows = verify_attention_rows(
+            round_sms if envs.SGLANG_ENABLE_FA3_FUSED_VERIFY_ATTENTION.get() else 0
+        )
+        # Most K/V bytes a prefill batch may copy per layer to read its keys through
+        # FA3's contiguous kernel; 0 keeps the paged call. Off where the page table
+        # is re-based after the copy is planned (KV shard pool, encoder prefix).
+        self._extend_kv_gather_bytes = (
+            envs.SGLANG_FA3_PREFILL_KV_GATHER_MAX_MB.get() << 20
+            if round_sms and self._kv_shard_pool is None and not self.is_encoder_decoder
+            else 0
+        )
+        # Prefill sliding-window write ids, the sink (id 0) past them, at the address a
+        # fused FP8 K/V store captured in a prefill graph reads; empty for other pools.
+        fp8_swa = self.use_sliding_window_kv_pool and self.kv_cache_dtype.itemsize == 1
+        self._prefill_swa_out_cache_loc = torch.zeros(
+            max_prefill_buffer_tokens() if fp8_swa else 0,
+            dtype=torch.int64,
+            device=self.device,
+        )
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -405,6 +507,96 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _extend_kv_gather_index(self, metadata, lens, keys) -> Optional[torch.Tensor]:
+        """Cache slots of a prefill batch's keys in batch order, when copying them
+        once per layer for FA3's contiguous kernel pays; None otherwise. The
+        contiguous kernel loads keys in bulk instead of row by row through the
+        page table; same output bits in every call compared (H200, FP8, 2 x 64)."""
+        pairs, total = sum(n * k for n, k in zip(lens, keys)), sum(keys)
+        key_bytes = 2 * self.num_kv_heads * self.head_dim * self.kv_cache_dtype.itemsize
+        table = metadata.page_table
+        if (
+            self.kv_index_translator.is_translating  # table not translated yet
+            or total * key_bytes > self._extend_kv_gather_bytes
+            or pairs < _EXTEND_KV_GATHER_MIN_PAIRS
+            or pairs < _EXTEND_KV_GATHER_MIN_TOKENS_PER_KEY * total
+            or table.shape[1] < max(keys)
+        ):
+            return None
+        return torch.cat([table[i, :k] for i, k in enumerate(keys)]).long()
+
+    def _plan_extend_calls(self, forward_batch: ForwardBatch, metadata, device):
+        """The FA calls of a prefill batch from the query split and/or gathered keys,
+        each the same attention for its rows, causal over the keys up to its last row:
+        ``[(row0, row1, seq0, seq1, cu_seqlens_q, cache_seqlens, max_seqlen_q,
+        num_splits, kv_rows, cu_seqlens_k, max_seqlen_k)]``, ``kv_rows`` the
+        call's ``(first, end)`` rows of the gathered keys or None for a paged
+        call. None for the single paged call."""
+        lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if not lens or prefix_lens is None or not all(lens):
+            return None
+        block = _FA3_SM90_QUERY_BLOCK
+        # num_splits != 0 pins SplitKV (deterministic inference): no query split.
+        plan = (
+            _plan_extend_query_calls(
+                lens,
+                prefix_lens,
+                num_sms=self._extend_round_sms,
+                num_heads=self.num_attention_heads,
+                num_kv_heads=self.num_kv_heads,
+            )
+            if self._extend_round_sms and self.num_splits == 0
+            else None
+        )
+        keys = [p + n for p, n in zip(prefix_lens, lens)]
+        metadata.extend_kv_index = self._extend_kv_gather_index(metadata, lens, keys)
+        gathered = metadata.extend_kv_index is not None
+        if plan is None:
+            if not gathered:
+                return None
+            plan = [(sum(-(-n // block) for n in lens), 0)]
+        calls, flat = [], []
+        seq = row = first_row = 0
+        for size, num_splits in plan:
+            q_lens, k_lens, seq0, row0 = [], [], seq, first_row
+            while size and seq < len(lens):
+                end = min(row + size * block, lens[seq])
+                size -= -(-(end - row) // block)
+                q_lens.append(end - row)
+                k_lens.append(prefix_lens[seq] + end)
+                first_row += end - row
+                seq, row = (seq + 1, 0) if end == lens[seq] else (seq, end)
+            n = len(q_lens)
+            kv_start = sum(keys[:seq0])
+            kv_rows = (kv_start, kv_start + sum(k_lens)) if gathered else None
+            calls.append(
+                (
+                    row0,
+                    first_row,
+                    seq0,
+                    n,
+                    max(q_lens),
+                    num_splits,
+                    kv_rows,
+                    max(k_lens),
+                )
+            )
+            for values in (q_lens, k_lens):
+                flat += [0, *(sum(values[: i + 1]) for i in range(n))]
+            flat += k_lens
+        flat = torch.tensor(flat, dtype=torch.int32, device=device)
+        out, at = [], 0
+        for row0, row1, seq0, n, max_q, num_splits, kv_rows, max_k in calls:
+            cu_q, cu_k = flat[at : at + n + 1], flat[at + n + 1 : at + 2 * n + 2]
+            k_lens = flat[at + 2 * n + 2 : at + 3 * n + 2]
+            out.append(
+                (row0, row1, seq0, seq0 + n, cu_q, k_lens, max_q, num_splits)
+                + (kv_rows, cu_k, max_k)
+            )
+            at += 3 * n + 2
+        return out
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -595,6 +787,16 @@ class FlashAttentionBackend(AttentionBackend):
                 self.topk,
                 self.speculative_num_steps,
             )[self.speculative_step_id]
+        buffer = self._prefill_swa_out_cache_loc
+        n = 0 if locations is None else locations.shape[0]
+        if (
+            0 < n <= len(buffer)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # A K/V store captured in a prefill graph keeps the address of its write ids.
+            buffer[:n].copy_(locations)
+            buffer[n:].zero_()
+            locations = buffer[:n]
         return locations
 
     def _init_full_cg_decode_metadata(
@@ -1220,6 +1422,9 @@ class FlashAttentionBackend(AttentionBackend):
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
+                metadata.extend_calls = self._plan_extend_calls(
+                    forward_batch, metadata, device
+                )
 
             if self.is_prefill_aware_swa:
                 self._pa_swa_prefill_lens[
@@ -1438,9 +1643,17 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # An FP8 pool qualifies only unscaled, as set_kv_buffer then casts K/V as is.
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1493,6 +1706,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        last_rows_only: bool = False,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1550,6 +1764,22 @@ class FlashAttentionBackend(AttentionBackend):
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
+        if last_rows_only:  # q is each request's last row; the keys stay the batch's.
+            # These lay out the rows by other metadata than cu_seqlens_q.
+            assert not (
+                cp_active
+                or self.fa_skip_kv_cache
+                or metadata.local_attn_metadata is not None
+                or metadata.swa_spec_metadata is not None
+                or metadata.image_token_ranges is not None
+            ), "last_rows_only: unsupported attention path"
+            bs = forward_batch.batch_size
+            metadata = replace(
+                metadata,
+                cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=q.device),
+                max_seq_len_q=1,
+                extend_calls=None,
+            )
 
         # Calculate window size (can be moved to metadata if layer properties don't change)
         # we don't do layer.sliding_window_size - 1 since in model.get_attention_sliding_window_size() we already - 1
@@ -1785,7 +2015,135 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                metadata.extend_calls is not None
+                and causal
+                and not (is_swa_layer or use_local_attn or use_cascade_attn)
+                and not (return_lse or layer.is_cross_attention)
+                and _fa_out is not None
+                and not kwargs
+                and q.shape[0] == metadata.extend_calls[-1][1]
+            ):
+                q_rows = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                # Token-major [keys, heads, head_dim] copies for the contiguous calls.
+                kv = None
+                if (
+                    metadata.extend_kv_index is not None
+                    and key_cache.is_contiguous()
+                    and value_cache.is_contiguous()
+                ):
+                    kv = tuple(
+                        cache.view(-1, *cache.shape[-2:]).index_select(
+                            0, metadata.extend_kv_index
+                        )
+                        for cache in (key_cache, value_cache)
+                    )
+                for (
+                    row0,
+                    row1,
+                    seq0,
+                    seq1,
+                    cu_q,
+                    k_lens,
+                    max_q,
+                    num_splits,
+                    kv_rows,
+                    cu_k,
+                    max_k,
+                ) in metadata.extend_calls:
+                    if kv is None:
+                        flash_attn_with_kvcache(
+                            q=q_rows[row0:row1],
+                            k_cache=key_cache,
+                            v_cache=value_cache,
+                            page_table=page_table[seq0:seq1],
+                            cache_seqlens=k_lens,
+                            cu_seqlens_q=cu_q,
+                            max_seqlen_q=max_q,
+                            softmax_scale=layer.scaling,
+                            causal=True,
+                            softcap=layer.logit_cap,
+                            num_splits=num_splits or self.num_splits,
+                            out=_fa_out[row0:row1],
+                            ver=self.fa_impl_ver,
+                        )
+                        continue
+                    self.flash_attn_varlen_func(
+                        q=q_rows[row0:row1],
+                        k=kv[0][kv_rows[0] : kv_rows[1]],
+                        v=kv[1][kv_rows[0] : kv_rows[1]],
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        max_seqlen_q=max_q,
+                        max_seqlen_k=max_k,
+                        softmax_scale=layer.scaling,
+                        causal=True,
+                        softcap=layer.logit_cap,
+                        num_splits=num_splits or self.num_splits,
+                        out=_fa_out[row0:row1],
+                    )
+                result = _fa_out
+            elif (
+                cache_seqlens.shape[0] in self._verify_fused_rows
+                and forward_batch.forward_mode.is_target_verify()
+                # A pinned num_splits (deterministic inference): FA3 is batch invariant.
+                and self.num_splits == 0
+                and causal
+                and not (is_swa_layer or use_local_attn or use_cascade_attn)
+                and not (return_lse or kwargs or layer.logit_cap)
+                # Whole blocks of max_seqlen_q tokens: a ragged layout packs shorter ones.
+                and forward_batch.spec_info.ragged_verify_layout is None
+                and verify_attention_supported(
+                    q=q,
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    seq_lens=cache_seqlens,
+                    q_len=max_seqlen_q,
+                )
+            ):
+                result = verify_attention(
+                    q=q,
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    page_table=page_table,
+                    seq_lens=cache_seqlens,
+                    out=_fa_out,
+                    scale=layer.scaling,
+                )
             else:
+                if (
+                    self._get_scheduler_metadata is not None
+                    and not self._disable_scheduler_metadata_precompute
+                    and forward_batch.forward_mode.is_target_verify()
+                    and causal
+                    and not (use_local_attn or self.topk > 1 or layer.logit_cap)
+                ):
+                    # FA3's tile schedule follows the lengths and head shape, not the layer:
+                    # the first layer of a kind computes it, the others skip their prepare.
+                    shared = metadata.verify_schedules = metadata.verify_schedules or {}
+                    kind = (
+                        window_size,
+                        layer.tp_q_head_num,
+                        layer.tp_k_head_num,
+                        layer.head_dim,
+                    )
+                    if shared.setdefault(kind, [layer, None])[0] is layer:
+                        shared[kind][1] = self._get_scheduler_metadata(
+                            batch_size=cache_seqlens.shape[0],
+                            max_seqlen_q=max_seqlen_q,
+                            max_seqlen_k=page_table.shape[1] * self.page_size,
+                            num_heads=layer.tp_q_head_num,
+                            num_heads_k=layer.tp_k_head_num,
+                            headdim=layer.head_dim,
+                            cache_seqlens=cache_seqlens,
+                            qkv_dtype=q.dtype,
+                            cu_seqlens_q=cu_seqlens_q,
+                            page_size=self.page_size,
+                            causal=True,
+                            window_size=window_size,
+                            num_splits=self.num_splits,
+                        )
+                    kwargs["scheduler_metadata"] = shared[kind][1]
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,

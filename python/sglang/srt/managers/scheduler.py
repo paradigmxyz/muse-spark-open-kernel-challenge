@@ -1355,6 +1355,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_max_queue = (
+            get_schedule().prefill_decode_interval_max_queue
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1404,6 +1407,15 @@ class Scheduler(
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs:
+            self._prefill_decode_interval_remaining = 0
+            return False
+
+        # Pending long prompts (a chunked prefill, or a waiting queue) go first; the
+        # interval only batches short turns. Both inputs are identical on every TP rank.
+        max_queue = getattr(self, "prefill_decode_interval_max_queue", 0)
+        if max_queue > 0 and (
+            self.chunked_req is not None or len(self.waiting_queue) >= max_queue
+        ):
             self._prefill_decode_interval_remaining = 0
             return False
 

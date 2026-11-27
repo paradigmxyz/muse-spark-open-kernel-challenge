@@ -552,5 +552,8 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "layernorm_sp_min_tokens",
+    "prefill_decode_interval_max_queue",
+    "api_server_busy_poll",
 )
 # fmt: on

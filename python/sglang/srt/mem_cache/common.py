@@ -433,6 +433,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)
     req.lock = None
+    if checkpoint and tree_cache.supports_swa():
+        # The unlock leaves the window behind the prompt at its pre-lock LRU
+        # position; the next turn of the conversation resumes from it.
+        tree_cache.touch_prefix(_req_radix_key(tree_cache, req, req.origin_input_ids))
     _release_overallocated_kv_indices(
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )

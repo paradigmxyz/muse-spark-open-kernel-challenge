@@ -454,6 +454,28 @@ class LogitsMetadata:
         )
 
 
+def reads_last_rows_only(
+    forward_batch: ForwardBatch,
+    *,
+    aux_hidden_states: bool,
+    metadata: Optional[LogitsMetadata] = None,
+) -> bool:
+    """Whether LogitsProcessor.forward reads the final hidden states only at each
+    request's last row; ``aux_hidden_states``: the model passes captured aux states."""
+    if metadata is None:
+        metadata = LogitsMetadata.from_forward_batch(forward_batch)
+    return (
+        metadata.forward_mode == ForwardMode.EXTEND
+        and not metadata.extend_return_logprob
+        and not (
+            metadata.capture_hidden_mode.is_full()
+            and (not aux_hidden_states or get_exec().features.aux_hidden_state_capture)
+        )
+        and forward_batch.token_indices_to_pool is None
+        and forward_batch.multi_item_delimiter_indices is None
+    )
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -548,10 +570,18 @@ class LogitsProcessor(nn.Module):
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
+        read_rows = None
         if isinstance(logits_metadata, ForwardBatch):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
-            logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
+            metadata = LogitsMetadata.from_forward_batch(logits_metadata)
+            if reads_last_rows_only(
+                logits_metadata,
+                aux_hidden_states=aux_hidden_states is not None,
+                metadata=metadata,
+            ):
+                read_rows = torch.cumsum(metadata.extend_seq_lens, dim=0) - 1
+            logits_metadata = metadata
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -566,6 +596,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm=hidden_states_before_norm,
             input_ids=input_ids,
             forward_mode=logits_metadata.forward_mode,
+            read_rows=read_rows,
         )
 
         if self.expected_aux_hidden_states is not None:

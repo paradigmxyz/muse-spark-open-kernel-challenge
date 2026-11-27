@@ -62,27 +62,37 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    sp_flags = get_flags().sp
+    sp_flags.enabled = bool(
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    sp_flags.min_tokens = get_parallel().layernorm_sp_min_tokens
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, *, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill of at least
+    ``--layernorm-sp-min-tokens`` replicated (unsharded) tokens.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    re-execute on graph replay, so the flag is stale there. Pass the token
+    count the captured body saw (the padded graph bucket on replay); without
+    one the threshold is not applied.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    sp_flags = get_flags().sp
+    return (
+        sp_flags.enabled
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= sp_flags.min_tokens)
+    )
 
 
 class _SPForwardState:
@@ -128,13 +138,44 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+def sp_reduce_scatter(partial: torch.Tensor) -> torch.Tensor:
+    """g-bar without a matmul: sum the replicated-length ``[M, h]`` partials
+    over the TP group and keep this rank's ``[M_pad/tp, h]`` sequence shard."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return partial
+    num_tokens = partial.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        partial = torch.nn.functional.pad(partial, (0, 0, 0, padded - num_tokens))
+    output = partial.new_empty((padded // tp_size, *partial.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, partial.contiguous())
+    return output
+
+
+def sp_exit_gather(
+    hidden_states: torch.Tensor,
+    num_tokens: int,
+    rows: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """g: all-gather the per-rank shards back to the full sequence along dim 0,
-    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+    then narrow to ``num_tokens`` (dropping the entry-scatter padding). With
+    ``rows`` (the only ones read) just those come from their owners, the other
+    rows of the result left unwritten."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
         return hidden_states[:num_tokens]
+    if rows is not None:
+        size = hidden_states.shape[0]
+        local = rows - tp_group.rank_in_group * size
+        own = ((local >= 0) & (local < size))[:, None]
+        picked = torch.where(own, hidden_states[local.clamp(0, size - 1)], 0)
+        output = hidden_states.new_empty((num_tokens, *hidden_states.shape[1:]))
+        picks = torch.arange(len(rows), device=rows.device)
+        output[rows] = tp_group.all_gather(picked[None], dim=0)[rows // size, picks]
+        return output
     hidden_states = hidden_states.contiguous()
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
@@ -149,17 +190,19 @@ def maybe_exit_gather(
     hidden_states_before_norm: Optional[torch.Tensor],
     input_ids: Optional[torch.Tensor],
     forward_mode,
+    read_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Undo the sequence sharding before the LM head, and leave the region.
 
     No-op unless this forward runs SP. The token count comes from ``input_ids``
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
+    ``read_rows``: the only rows of ``hidden_states`` the caller reads.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, num_tokens=input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
-    hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
+    hidden_states = sp_exit_gather(hidden_states, num_tokens, rows=read_rows)
     if hidden_states_before_norm is not None:
         hidden_states_before_norm = sp_exit_gather(
             hidden_states_before_norm, num_tokens=num_tokens
@@ -187,7 +230,7 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
+    Muse Spark on Blackwell selects CUTLASS; others keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
@@ -230,11 +273,13 @@ def column_parallel_g_matmul(
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
+        # Unused gathered input: return_A=False skips torch's copy of the local shard.
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=False,
         )
         return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
@@ -279,7 +324,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

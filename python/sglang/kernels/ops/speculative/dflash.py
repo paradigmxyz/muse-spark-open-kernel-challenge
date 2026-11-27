@@ -257,6 +257,7 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    expected_accept_ptr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
 ):
@@ -267,6 +268,8 @@ def _selector_walk_kernel(
     temperature = tl.load(temperatures_ptr + row)
     greedy = tl.load(greedy_ptr + row) != 0
     previous = 0
+    reach = 1.0
+    expected_accept = 0.0
     for slot in range(slots):
         base = (row * slots + slot) * top_k
         scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(
@@ -280,6 +283,9 @@ def _selector_walk_kernel(
             hit = tl.where(has_nan, is_nan, scores == best)
             index = tl.min(tl.where(hit, offsets, top_k), axis=0)
             probabilities = tl.where(offsets == index, 1.0, 0.0)
+            # Selector softmax of the argmax: chance this slot is right given the last.
+            reach *= 1.0 / tl.sum(tl.exp(scores - best), axis=0)
+            expected_accept += reach
         else:
             scaled = scores / temperature
             exponentials = tl.exp(scaled - tl.max(scaled, axis=0))
@@ -292,6 +298,9 @@ def _selector_walk_kernel(
         tl.store(q_ptr + base + offsets, probabilities)
         tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
         previous = index
+    # Sampled rows never switch to lookup drafts.
+    expected_accept = tl.where(greedy, expected_accept, float("inf"))
+    tl.store(expected_accept_ptr + row, expected_accept)
 
 
 def selector_walk_triton(
@@ -301,12 +310,15 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    expected_accept=None,
 ):
     batch, slots, top_k = candidate_ids.shape
     tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
     q_rows = torch.empty(
         (batch, slots, top_k), dtype=torch.float32, device=scores.device
     )
+    if expected_accept is None:
+        expected_accept = torch.empty((batch,), device=scores.device)
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -315,11 +327,75 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        expected_accept,
         slots=slots,
         top_k=top_k,
         num_warps=1,
     )
     return tokens, q_rows
+
+
+@triton.jit
+def _lookup_scan_kernel(
+    history_ptr, history_stride, rows_ptr, ends_ptr, bonus_ptr, match_ends_ptr,
+    MIN_MATCH: tl.constexpr, CHUNK: tl.constexpr,
+):  # fmt: skip
+    # match_ends[b] = the last p < end whose MIN_MATCH tokens equal those ending at end.
+    b = tl.program_id(0)
+    end = tl.load(ends_ptr + b)
+    pos = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    if (tl.program_id(1) * CHUNK < end) & (end >= MIN_MATCH):
+        history_ptr += tl.load(rows_ptr + b).to(tl.int64) * history_stride
+        alive = (pos < end) & (pos >= MIN_MATCH - 1)
+        key = tl.load(bonus_ptr + b)
+        for back in tl.static_range(MIN_MATCH):
+            if back > 0:
+                key = tl.load(history_ptr + end - back)
+            alive &= tl.load(history_ptr + pos - back, mask=alive, other=-1) == key
+        tl.atomic_max(match_ends_ptr + b, tl.max(tl.where(alive, pos, -1), axis=0))
+
+
+@triton.jit
+def _lookup_splice_kernel(
+    history_ptr, history_stride, rows_ptr, ends_ptr, bonus_ptr, match_ends_ptr,
+    drafts_ptr, expected_accept_ptr, out_ptr, max_expected_accept, BLOCK: tl.constexpr,
+):  # fmt: skip
+    b = tl.program_id(0)
+    end = tl.load(ends_ptr + b)
+    history_ptr += tl.load(rows_ptr + b).to(tl.int64) * history_stride
+    bonus_token = tl.load(bonus_ptr + b)
+    match_end = tl.load(match_ends_ptr + b)
+    cols = tl.arange(0, BLOCK)
+    tokens = tl.load(drafts_ptr + b * (BLOCK - 1) + cols - 1, mask=cols > 0)
+    eal = tl.load(expected_accept_ptr + b, mask=max_expected_accept > 0, other=0)
+    use = (match_end >= 0) & (eal < max_expected_accept)
+    # What followed the match, repeating with its period past the bonus token.
+    index = match_end + 1 + (cols - 1) % (end - match_end)
+    copied = tl.load(history_ptr + index, mask=use & (index < end), other=bonus_token)
+    tokens = tl.where(cols == 0, bonus_token, tl.where(use, copied, tokens))
+    tl.store(out_ptr + b * BLOCK + cols, tokens)
+    # The verify window; its uncommitted tail is rewritten before a scan reads it.
+    tl.store(history_ptr + end + cols, tokens.to(tl.int32))
+    tl.store(match_ends_ptr + b, -1)
+
+
+def propose_lookup_drafts(
+    *, history, rows, ends, bonus_tokens, drafts, expected_accept, match_ends, out,
+    min_match, max_expected_accept,
+):  # fmt: skip
+    """out[b] = bonus, drafts, or what followed the latest earlier occurrence of its last
+    min_match tokens if its walk expects < max_expected_accept correct drafts."""
+    args = (history, history.stride(0), rows, ends, bonus_tokens, match_ends)
+    grid = (out.shape[0], triton.cdiv(history.shape[1], 2048))
+    _lookup_scan_kernel[grid](*args, MIN_MATCH=min_match, CHUNK=2048, num_warps=8)
+    _lookup_splice_kernel[grid[:1]](
+        *args,
+        drafts.contiguous(),
+        expected_accept,
+        out,
+        max_expected_accept,
+        BLOCK=out.shape[1],
+    )
 
 
 @triton.jit

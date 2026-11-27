@@ -558,3 +558,19 @@ register_kernel(
         ),
     )
 )
+# Muse Spark kernels built for SM 9.0 (sm_90a) only.
+for _mod, _fn in [
+    ("muse_spark_verify_attention", "verify_attention"),
+    ("muse_spark_qk_norm_rope_store_fp8", "qk_norm_rope_store_fp8"),
+]:
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_mod}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _mod, _fn

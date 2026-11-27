@@ -48,7 +48,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -683,6 +683,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # True when the target may call project_target_hidden on its rank-local SP rows.
+    supports_pre_gather_target_hidden_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,14 +761,35 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        # Set when `fc` is column-parallel; gathers the projected hidden columns.
+        self._fc_gatherer = None
+        self._shard_projector = None
         if self.quantizable:
-            fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
                 self.num_context_features * hidden_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
                 prefix=fc_prefix,
+            )
+        elif self._shards_context_projection(hidden_size):
+            from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+                MultimemAllGatherer,
+                recommended_max_tokens,
+            )
+
+            # Every TP rank projects the same target rows (SINGLE_GROUP), so each
+            # reads only its hidden columns of the weight; prefill gathers via NCCL.
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                quant_config=None,
+                prefix=fc_prefix,
+            )
+            self._fc_gatherer = MultimemAllGatherer(
+                max_tokens=recommended_max_tokens(include_prefill=False, floor=512)
             )
         else:
             self.fc = nn.Linear(
@@ -803,6 +826,40 @@ class DFlashDraftModel(nn.Module):
                 ),
             )
 
+    def _shards_context_projection(self, hidden_size: int) -> bool:
+        tp_size = get_parallel().tp_size
+        return (
+            is_cuda()
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+            and not self.supports_pre_gather_target_hidden_projection
+        )
+
+    def _project_context(self, context_features: torch.Tensor) -> torch.Tensor:
+        """``fc`` over [N, K * hidden_size] features, gathered to full rows."""
+        if self._fc_gatherer is not None:
+            # The rows are TP-replicated already, so bypass forward's SP input gather.
+            return self._fc_gatherer(F.linear(context_features, self.fc.weight))
+        projected = self.fc(context_features)
+        return projected[0] if self.quantizable else projected
+
+    def shard_projector(self):
+        """``project_target_hidden`` for the token shards of a sequence-parallel target,
+        None if ``fc`` is not sharded. The column-parallel ``fc`` needs an all-gather of
+        the K captures; with the full weight (gathered here, once) each rank projects
+        its own rows and the target gathers 1 / K of the bytes."""
+        if self._fc_gatherer is None or self.num_context_features < 2:
+            return None
+        if self._shard_projector is not None:
+            return self._shard_projector
+        shard, group = self.fc.weight.detach(), get_parallel().tp_group
+        weight = shard.new_empty((shard.shape[0] * group.world_size, shard.shape[1]))
+        group.all_gather_into_tensor(weight, shard)
+        self._shard_projector = lambda features: self.hidden_norm(
+            F.linear(features, weight)
+        )
+        return self._shard_projector
+
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
 
@@ -829,7 +886,7 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.num_context_features * int(self.config.hidden_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +896,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._project_context(target_hidden))
 
     @torch.no_grad()
     def forward(
@@ -962,6 +1016,9 @@ class DFlashDraftModel(nn.Module):
                         )
                     else:
                         expected_shape = tuple(param.shape)
+                        if self._fc_gatherer is not None and param is self.fc.weight:
+                            # The column-parallel loader keeps this rank's rows.
+                            expected_shape = (self.fc.output_size, self.fc.input_size)
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1077,9 +1134,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         return layer.input_layernorm(ctx_hidden)
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
-            self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
-        )
+        expected = self.num_context_features * int(self.config.hidden_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "Laguna DFLASH target_hidden feature dim mismatch. "
@@ -1098,10 +1153,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._project_context(fused))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

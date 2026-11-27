@@ -17,11 +17,21 @@ MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
 MUSE_SPARK_ENV_DEFAULTS = (
-    (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
+    # Off: with the sequence-parallel prefill segments, cudaGraphExecUpdate was seen to fail (error 910) at
+    # capture on a driver where the segments deduplicate. One executable per segment needs no update.
+    (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, False),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Long-context attention (flashattention_backend.py).
+    (envs.SGLANG_ENABLE_FA3_PREFILL_QUERY_SPLIT, True),
+    (envs.SGLANG_ENABLE_FA3_FUSED_VERIFY_ATTENTION, True),
+    (envs.SGLANG_FA3_PREFILL_KV_GATHER_MAX_MB, 64),
+    # Room for the replicated prefill all-reduces (o_proj of 4,096 tokens): above the
+    # workspace they leave the tuned multicast kernel for NCCL's ring.
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB, 64 * 1024),
+    (envs.SGLANG_DFLASH_LOOKUP_MIN_MATCH, 12),
 )
 
 
