@@ -4,6 +4,9 @@ import logging
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
+    is_short_request,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -783,16 +786,18 @@ class PrefillAdder:
         )
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
+        remaining = min(
+            (req.sampling_params.max_new_tokens - len(req.output_ids)),
+            CLIP_MAX_NEW_TOKENS,
+        )
+        if is_short_request(req):
+            # Short decodes are deterministic demand: reserve them in full so
+            # admission never books KV space they will certainly consume and
+            # later have to retract.
+            return remaining
         # Fixed-length requests cannot benefit from the early-EOS estimate.
         ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
-        return (
-            min(
-                (req.sampling_params.max_new_tokens - len(req.output_ids)),
-                CLIP_MAX_NEW_TOKENS,
-            )
-            * ratio
-        )
-
+        return remaining * ratio
     @property
     def rem_total_tokens(self):
         return self.memory_budget.remaining_total

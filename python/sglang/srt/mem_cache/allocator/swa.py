@@ -696,6 +696,26 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             if self.page_size > 1:
                 alloc.num_pages = int(sz) // self.page_size
         self.clear()
+        # d7 postmortem (oracle RED11 -> GREEN7): clear() rebuilds the free
+        # lists from the new sizes, but two holders keep stale pre-resize
+        # indices that free() (token.py, no range check) would hand back as
+        # poisoned slots -> async device-side assert at the first KV write
+        # after flush_cache, no Python traceback. Drain them here, while the
+        # pool is logically pristine (cold path, once, no sync cost):
+        # (1) full_to_swa_index_mapping is built once in __init__ and never
+        # resized; (2) per-request ring rows in req_to_token hold pre-shrink
+        # indices that a flush would release as stale frees.
+        need = size_full + self.page_size + 1
+        if self.full_to_swa_index_mapping.numel() != need:
+            self.full_to_swa_index_mapping = torch.zeros(
+                need, dtype=torch.int64, device=self.full_to_swa_index_mapping.device
+            )
+            self.full_to_swa_index_mapping[-1] = -1
+            # Pools hold the tensor by reference (registered in __init__);
+            # repoint them at the rebuilt mapping or they keep the old one.
+            self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        if self._swa_req_ring and self._req_to_token_pool is not None:
+            self._req_to_token_pool.req_to_token.zero_()
 
     def clear(self):
         self.swa_attn_allocator.clear()

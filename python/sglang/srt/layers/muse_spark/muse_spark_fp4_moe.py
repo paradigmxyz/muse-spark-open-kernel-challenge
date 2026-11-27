@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -51,6 +52,8 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_moe_runner_backend():
@@ -98,6 +101,47 @@ class MuseSpark1xFp4Experts(nn.Module):
         params_dtype: Optional[torch.dtype] = None,
     ) -> None:
         super().__init__()
+        # -- static EPLB replicas on
+        # the NVFP4 Marlin EP path. When a layout is active this rank owns
+        # ``num_local_physical`` contiguous *physical* slots instead of the
+        # contiguous logical shard; the replica weights are gathered by the
+        # model's ``_copy_expert_stack`` and the forward picks replicas with
+        # the rank-invariant ``row % num_valid`` rule, so all ranks always
+        # agree on which physical slot serves a (token, expert) pair. The
+        # whole block is all-or-nothing: on any exception the counts are
+        # restored and the module behaves exactly as unpatched.
+        self._static_replica_map = None
+        self._static_replica_num_valid = None
+        self._static_eplb_physical_base = 0
+        _orig_local_experts = num_local_experts
+        _orig_local_offset = local_expert_offset
+        try:
+            if num_local_experts != num_experts and (
+                _resolve_moe_runner_backend().is_marlin()
+            ):
+                from sglang.srt.layers.muse_spark.muse_spark_static_eplb import (
+                    get_static_eplb_layout,
+                )
+
+                _layout = get_static_eplb_layout(num_experts, num_local_experts)
+                if _layout is not None:
+                    _ep_rank = local_expert_offset // num_local_experts
+                    _replica_map, _num_valid = _layout.replica_maps()
+                    num_local_experts = _layout.num_local_physical
+                    local_expert_offset = _ep_rank * _layout.num_local_physical
+                    self._static_eplb_physical_base = local_expert_offset
+                    self._static_replica_map = _replica_map
+                    self._static_replica_num_valid = _num_valid
+        except Exception:
+            logger.exception(
+                "static EPLB layout failed for NVFP4 experts; continuing "
+                "with the unpatched contiguous layout"
+            )
+            num_local_experts = _orig_local_experts
+            local_expert_offset = _orig_local_offset
+            self._static_replica_map = None
+            self._static_replica_num_valid = None
+            self._static_eplb_physical_base = 0
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.
         self.num_experts = num_local_experts
@@ -168,7 +212,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
         expert_map = None
-        if num_local_experts != num_experts:
+        # 11.11. P0-Fix: mit aktivem static-EPLB ist num_local_experts die
+        # PHYSISCHEN Slots (z.B. 34) und local_expert_offset = ep_rank*34;
+        # der logische expert_map-Bau (Länge num_experts) würde dann auf dem
+        # letzten EP-Rank über den Tensor hinausschreiben (Slice 238:272 auf
+        # 256) und beim Modell-Init crashen. Der static-Pfad mappt die IDs
+        # selbst (_static_eplb_local_ids); expert_map bleibt dort None.
+        if self._static_replica_map is None and num_local_experts != num_experts:
             start = local_expert_offset
             expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
             expert_map[start : start + num_local_experts] = torch.arange(
@@ -377,6 +427,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _static_eplb_local_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Map logical top-k ids to this rank's local slots via the static table.
+
+        The physical replica serving a (token, expert) pair is picked by the
+        token row, exactly the rank-invariant rule of EPLB's dynamic dispatch
+        (``expert_location_dispatch._topk_ids_logical_to_physical_dynamic``:
+        ``replicas[row_index % num_valid]``). Every rank computes the same
+        physical id, only the owning rank keeps a local id and all others
+        mask to -1, so the masked-EP all-reduce sums each expert
+        contribution exactly once. No RNG and no communication enter the
+        pick, which is why it cannot desync the ranks.
+        """
+        replica_map = self._static_replica_map
+        num_valid = self._static_replica_num_valid
+        assert replica_map is not None and num_valid is not None
+        if replica_map.device != topk_ids.device:
+            replica_map = replica_map.to(topk_ids.device)
+            num_valid = num_valid.to(topk_ids.device)
+            self._static_replica_map = replica_map
+            self._static_replica_num_valid = num_valid
+        shape = topk_ids.shape
+        flat = topk_ids.reshape(-1)
+        slots = num_valid[flat]
+        rows_per_token = shape[-1] if topk_ids.dim() > 1 else 1
+        rows = (
+            torch.arange(flat.shape[0], device=flat.device, dtype=slots.dtype)
+            // rows_per_token
+        )
+        physical = replica_map[flat, rows % slots]
+        local = physical - self._static_eplb_physical_base
+        return torch.where(
+            (local >= 0) & (local < self.num_local_experts),
+            local,
+            torch.full_like(local, -1),
+        ).reshape(shape)
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -384,6 +470,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        # OKC full-regime: ersetzt Stock-Marlin fuer ALLE M (skinny + WGS/fat),
+        # wenn die Champion-Layouts beim Laden gebaut wurden.  Rohe Ausgaben;
+        # Norm + Combine bleiben Stock-Finalize (_forward_marlin, unveraendert).
+        state = getattr(self, "_full_regime_state", None)
+        if state is not None:
+            from sglang.srt.layers.muse_spark.muse_full_expert_regime import (
+                expert_outputs,
+            )
+            return expert_outputs(
+                hidden_states, topk_scores, topk_ids, state, self._expert_map
+            )
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -402,16 +499,25 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if self._static_replica_map is not None:
+            local_topk_ids = self._static_eplb_local_ids(local_topk_ids)
+        elif expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
+        # the static-replica path masks offloaded
+        # experts to -1 in local_topk_ids, so it needs the EP marlin
+        # specialization (kIsEP skips expert_id == -1 blocks; without it the
+        # kernel indexes w13/w2 at expert -1) and the EP +1 bucket convention
+        # in moe_align_block_size. Keying only on expert_map left is_ep=False
+        # whenever the server runs EP1-style with static replicas active.
+        ep_semantics = expert_map is not None or self._static_replica_map is not None
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
+        if num_tokens == 1 and topk <= 32 and not ep_semantics:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
             )
@@ -468,7 +574,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=topk,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=ep_semantics,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens,
             size_n=gemm1_n,
@@ -504,7 +610,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=ep_semantics,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens * topk,
             size_n=size_k,

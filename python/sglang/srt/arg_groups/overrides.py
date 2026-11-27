@@ -325,6 +325,23 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if cfg.swa_full_tokens_ratio is None:
+        # 7 of the 28 layers slide over a 2047-token window. The live SWA
+        # worst case at max_running_requests=32 (compute_swa_request_cap:
+        # window + eviction headroom per request, plus in-flight prefill
+        # chunks) is a few hundred thousand tokens, while the 0.8 fallback
+        # sizes the SWA pool at 0.8x the full pool -- tens of times the cap
+        # -- and starves the 21-layer full pool that carries the prefix
+        # cache. 0.1 keeps several times headroom over the request cap (the
+        # same value the DSV4 hybrid path uses as its tuned default,
+        # DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO) and leaves roughly a fifth
+        # more tokens for the full pool. An explicit
+        # --swa-full-tokens-ratio still wins.
+        logger.info(
+            "Default swa_full_tokens_ratio to 0.1 for Muse Spark "
+            "(7 sliding layers over a 2047-token window)"
+        )
+        overrides["swa_full_tokens_ratio"] = 0.1
     return overrides
 
 

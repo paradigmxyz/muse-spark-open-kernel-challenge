@@ -29,6 +29,7 @@ DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+_DFLASH_ZERO_DRAFT_PROB_BUFFERS: dict[tuple[Optional[int], int, Any], dict[str, Any]] = {}
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -343,6 +344,39 @@ def _get_or_create_chain_verify_buffers(
         accept_index,
         accept_token_num,
     )
+
+
+def _get_or_create_zero_draft_prob_buffer(
+    *,
+    rows: int,
+    cols: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Persistent read-only all-zero draft-probs buffer, grown by doubling.
+
+    `tree_speculative_sampling_target_only` consumes `draft_probs` read-only
+    (only predicts/accept_index/accept_token_num are mutable), so the
+    all-zero matrix can outlive a single verify step. Caching it removes the
+    per-step full-size zero fill. Must be created OUTSIDE any graph-pool
+    borrow scope because it outlives the step. Under CUDA graph capture the
+    module-level cache must not be filled at all: the tensor would land in the
+    graph's private pool, which is freed with the graph, leaving the cache
+    pointing at released memory. A fresh zeros tensor under capture is exactly
+    the stock behavior.
+    """
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return torch.zeros((int(rows), int(cols)), dtype=dtype, device=device)
+    key = (device.index, int(cols), dtype)
+    cached = _DFLASH_ZERO_DRAFT_PROB_BUFFERS.get(key)
+    cap_rows = 0 if cached is None else int(cached["cap_rows"])
+    if cap_rows < rows:
+        new_cap = max(int(rows), cap_rows * 2 if cap_rows > 0 else int(rows))
+        buf = torch.zeros((new_cap, int(cols)), dtype=dtype, device=device)
+        cached = {"cap_rows": int(new_cap), "buf": buf}
+        _DFLASH_ZERO_DRAFT_PROB_BUFFERS[key] = cached
+    assert cached is not None
+    return cached["buf"][: int(rows)]
 
 
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> List[int]:
@@ -975,6 +1009,15 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         device=device,
     )
 
+    # The zero draft-probs matrix outlives the step (persistent cache), so it
+    # must be created before the borrow scope, like the chain buffers above.
+    draft_probs_zero = _get_or_create_zero_draft_prob_buffer(
+        rows=bs * draft_token_num,
+        cols=int(next_token_logits.shape[-1]),
+        device=device,
+        dtype=torch.float32,
+    )
+
     # The full-vocabulary matrices die with this step, so their bytes may come
     # from the graph pool's idle storage. Anything outliving the scope is not.
     with borrow_graph_pool(user="DFLASH verify probabilities"):
@@ -1003,7 +1046,15 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             uniform_top_k_value=uniform_top_k_value,
             use_sparse_topk=use_sparse_topk,
         )
-        draft_probs = torch.zeros_like(target_probs)
+        # Read-only in the kernel: reuse the persistent zero matrix (fp32 is
+        # the gathered-logits dtype); fall back to a fresh fill otherwise.
+        draft_probs = (
+            draft_probs_zero[: target_probs.shape[0]]
+            if target_probs.dtype == torch.float32
+            and target_probs.shape[0] <= draft_probs_zero.shape[0]
+            and target_probs.shape[1] == draft_probs_zero.shape[1]
+            else torch.zeros_like(target_probs)
+        )
         candidates_i64 = (
             candidates
             if candidates.dtype == torch.int64

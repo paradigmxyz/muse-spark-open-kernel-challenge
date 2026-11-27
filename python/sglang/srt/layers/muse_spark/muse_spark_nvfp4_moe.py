@@ -6,11 +6,15 @@ from typing import cast
 
 import torch
 
+import logging
+
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +85,60 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _try_full_regime_replace(layer) -> bool:
+    """Baut die zwei Champion-Layouts und gibt die rohen Gewichte frei.
+
+    Erlaubte Zone (layers/): der Marlin-Repack wird nicht ausgefuehrt, die
+    nativen Parameter werden danach geloescht -- netto 0.00 GiB gegenueber
+    Stock (1728 MiB/Layer beide).  Nur der EP8-Contiguous-Pfad (expert_map,
+    32 lokale Experten, 4096x4096) wird ersetzt; static-EPLB/andere Formen
+    bleiben Stock-Marlin.  Prepars laufen eager beim Laden, nie unter Capture.
+    """
+    if getattr(layer, "_static_replica_map", None) is not None:
+        return False
+    em = getattr(layer, "_expert_map", None)
+    if em is None:
+        return False
+    try:
+        nz = (em >= 0).nonzero()
+        lo = int(nz[0].item())
+        cnt = int(nz.numel())
+        if not bool((em[lo:lo + cnt] == torch.arange(cnt, device=em.device)).all()):
+            return False
+        from sglang.srt.layers.muse_spark.muse_full_expert_regime import prepare
+        gs13 = layer.gate_up_proj_weight_scale_2
+        if gs13.dim() == 2:
+            # Gate-Spalte -- identisch zum Stock-Marlin-Kollaps
+            # (modelopt_quant.py: w13_weight_scale_2[:,0]); der gate/up-Gain
+            # wird durch die Stock-Post-RMSNorm exakt kompensiert.
+            gs13 = gs13[:, 0]
+        weights = {
+            "w13": layer.gate_up_proj,
+            "w13_sf": layer.gate_up_proj_weight_scale,
+            "w13_gs": gs13,
+            "w2": layer.down_proj,
+            "w2_sf": layer.down_proj_weight_scale,
+            "w2_gs": layer.down_proj_weight_scale_2,
+        }
+        state = prepare(weights, {"local_start": lo, "local_count": cnt})
+    except Exception:
+        logger.exception("OKC full-regime prepare failed; keeping stock Marlin")
+        return False
+    layer._full_regime_state = state
+    layer._full_regime_done = True
+    # Rohe NVFP4-Parameter freigeben (die Layouts sind gebaut); die Aliase
+    # zeigen auf dieselben Tensoren und werden ebenfalls entfernt.
+    for _, native in MuseSparkNvFp4FusedMoEMethod._MARLIN_PARAM_ALIASES:
+        if native in layer._parameters:
+            del layer._parameters[native]
+        elif hasattr(layer, native):
+            delattr(layer, native)
+    for alias, _ in MuseSparkNvFp4FusedMoEMethod._MARLIN_PARAM_ALIASES:
+        if hasattr(layer, alias):
+            delattr(layer, alias)
+    return True
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -125,6 +183,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # OKC full-regime: Champion-Layouts aus rohen NVFP4-Gewichten bauen und
+        # den Marlin-Repack UEBERSPRINGEN (Ersatz statt Kopie, memory-neutral:
+        # 2 Layouts a 864 MiB == Marlin-Masse 1728 MiB pro Layer).  Bei jedem
+        # Fehler bleibt Stock-Marlin aktiv (all-or-nothing pro Layer).
+        if getattr(layer, "_full_regime_done", False):
+            return None
+        if _try_full_regime_replace(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

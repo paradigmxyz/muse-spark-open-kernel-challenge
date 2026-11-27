@@ -638,6 +638,28 @@ class Envs:
     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    # Multiplier on pre_model_load_memory for the non-static runtime slack
+    # that the KV pool budget holds back (kv_cache_configurator
+    # ._profile_available_bytes and the post-capture resize in
+    # kv_pool_runtime). Negative (default) = stock behaviour: the slack is
+    # pre_model_load_memory * (1 - mem_fraction_static). A positive value
+    # replaces (1 - mem_fraction_static) with that multiplier at BOTH sites;
+    # it is clamped to KV_SLACK_MULTIPLIER_FLOOR (0.10) so the pool can never
+    # be sized below the OOM-safety margin (verification run: 21.1 GiB
+    # non-static reserve at 0.15 on the target GPU; known non-static consumers are
+    # ~1.2 GiB ctx+NCCL + ~0.44 GiB patch allocations). Muse Spark defaults
+    # this to 0.10 (see muse_spark_hook.MUSE_SPARK_ENV_DEFAULTS): the stock
+    # 0.15 slack is charged twice (pre-capture budget + post-capture resize)
+    # and strands ~20 GiB/GPU nobody uses.
+    SGLANG_KV_SLACK_MULTIPLIER = EnvFloat(-1.0)
+    # Poll the async HiCache event queues only every N-th forward step
+    # instead of every step (unified_radix_cache.check_hicache_events).
+    # The skip is gated purely on the rank-deterministic scheduler
+    # forward_ct counter -- never on rank-local queue state -- so all TP
+    # ranks enter (or skip) the poll collective together; a per-rank skip
+    # would desync the gloo all_reduce and deadlock. 1 = stock behaviour
+    # (poll every step). Muse Spark defaults this to 8.
+    SGLANG_HICACHE_POLL_INTERVAL = EnvInt(1)
 
     # ===================================================================
     # Scheduler token budgeting and admission
@@ -2026,6 +2048,27 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Use the experimental FlyDSL split-K paged GQA kernel for Muse Spark's
+    # short-window decode layers on gfx950.
+    SGLANG_MUSE_FLYDSL_DECODE = EnvBool(False)
+    # Disable the multicast push all-reduce and fall back to the NCCL path.
+    SGLANG_DISABLE_MULTIMEM_PUSH_AR = EnvBool(False)
+    # Kill switch for the custom small-M BF16 GEMV / FP32-router kernels.
+    SGLANG_DISABLE_MUSE_PROJ_GEMV = EnvBool(False)
+    # Override for the custom Triton push all-reduce dispatch:
+    # "1stage"/"oneshot" or "2stage"/"twoshot"; empty keeps the auto dispatch.
+    SGLANG_CUSTOM_ALLREDUCE_ALGO = EnvStr("")
+    # Static EPLB replicas for the Muse Spark NVFP4 Marlin experts.
+    SGLANG_MUSE_STATIC_EPLB = EnvBool(True)
+    # Number of redundant physical expert slots in the static EPLB table.
+    SGLANG_MUSE_STATIC_EPLB_REDUNDANT = EnvInt(16)
+    # Static routing table for the EPLB replicas: inline JSON or a JSON path.
+    SGLANG_MUSE_STATIC_EPLB_JSON = EnvStr("")
+    # Requests whose max_new_tokens is at most this count get the short-request
+    # scheduling bias (new-token-ratio tracker). 0 disables; the Muse Spark
+    # profile keeps this off so admission stays on the stock path unless a
+    # scored run opts in explicitly.
+    SGLANG_MUSE_SHORT_REQ_MAX_NEW_TOKENS = EnvInt(0)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -274,8 +274,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if req.finished():
             self._request_session_finish(req.rid)
 
-    def check_hicache_events(self) -> None:
-        """Poll LMCache retrieve/store futures at the scheduler safe point."""
+    def check_hicache_events(self, poll: bool = True) -> None:
+        """Poll LMCache retrieve/store futures at the scheduler safe point.
+
+        The poll-skip argument is ignored: these futures gate request
+        progress, so the sweep keeps running every step."""
         load_flows = [
             flow
             for flow in self._external_flows.values()

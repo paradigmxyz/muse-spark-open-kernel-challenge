@@ -15,6 +15,7 @@
 
 import dataclasses
 import logging
+import time
 from contextlib import contextmanager
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -518,9 +519,53 @@ class LogitsProcessor(nn.Module):
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
-            skip_entry_sync=True,
+            # Triage 2026-11-17 (d9, toolchain-lead dual-instance finding):
+            # this bf16 gatherer is the SECOND instance of the same
+            # hang-capable machinery — the eager TP logits gather at the
+            # __call__ site rides it under DFLASH prewarm at concurrency 16.
+            # Kernel-level RED8 (unanimous launch, barrier never clears) is
+            # unreachable by decision-logic fixes (d6 proved that), and the
+            # d6 always-vote additionally puts a blocking CPU-group vote on
+            # this eager hot path, which can itself stall if graph/eager
+            # state diverges across ranks. Ride the stock
+            # all_gather_into_tensor line until the multicast kernel has an
+            # on-GPU soak harness; see _verify_logits_gatherer below.
+            enabled=False,
         )
+        # fp32 multimem gatherer for the deferred verify gather
+        # (finish_deferred_gather -> _gather_softcap_fused). Sized for the
+        # verify batch incl. one bonus token per request (32x(8+1)=288), not
+        # the draft-only product (32x8=256): a too-small buffer silently
+        # drops every step to NCCL via the T <= max_token_num guard.
+        self._verify_logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
+            max_tokens=max(
+                triton_symm_mem_ag.recommended_max_tokens(
+                    include_prefill=False, floor=128
+                ),
+                triton_symm_mem_ag.recommended_verify_max_tokens(
+                    include_prefill=False, floor=128
+                ),
+            ),
+            # Triage 2026-11-17 (d5+d6): the fp32 multimem gather variant is
+            # the ONLY non-stock collective path live at the first
+            # concurrency-16 burst in both hang runs (fast-path engaged
+            # line; push-AR never engaged; bf16 logits gatherer above is
+            # stock-proven). The hang is kernel-level (unanimous launch,
+            # barrier never clears), which the rank-symmetry oracle books as
+            # RED8 and no decision-logic fix can reach. Until the fp32
+            # multicast kernel has a soak harness, the verify gather rides
+            # the stock all_gather_into_tensor line: same semantics,
+            # proven path. Decision logic from d6 (always-vote) stays in
+            # the module for when this is re-enabled.
+            enabled=False,
+            dtypes=(torch.float32,),
+        )
+        self._verify_gather_fast_path_logged = False
+        self._verify_gather_fallback_logged = False
+        # Throttle, not latch: a ONE-SHOT fallback log made a single-rank
+        # fallback (rank split -> peer deadlock) invisible in the d5 log
+        # (obs 2026-11-16). Re-warn at most once per second per process.
+        self._verify_gather_fallback_ts = 0.0
 
         chunking_group = None
         if (
@@ -1118,6 +1163,66 @@ class LogitsProcessor(nn.Module):
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
+    def _try_multimem_verify_gather(
+        self, logits: torch.Tensor, group
+    ) -> Optional[torch.Tensor]:
+        """Token-major ``[T, W*S]`` gather via the multimem kernel, else None.
+
+        Lossless: the kernel is a pure 128-bit byte copy
+        (``ld.relaxed.sys.global.v4.b32`` -> ``multimem.st...v4.f32``), no
+        arithmetic, so the result is bit-identical to the NCCL
+        ``all_gather_into_tensor`` the caller otherwise runs. Every missing
+        precondition, guard rejection, or error returns None and the caller
+        keeps the existing NCCL line. Never rendezvous/allocate under CUDA
+        graph capture: the deferred verify gather is eager (worker side), so
+        capture here means an unexpected caller — fall back to NCCL, which is
+        capture-safe.
+        """
+        if (
+            logits.dtype != torch.float32
+            or group.world_size <= 1
+            or not logits.is_cuda
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        try:
+            gathered = self._verify_logits_gatherer.try_all_gather(logits)
+        except Exception as e:
+            now = time.monotonic()
+            if (not self._verify_gather_fallback_logged
+                    or now - self._verify_gather_fallback_ts >= 1.0):
+                logger.warning(
+                    "deferred verify gather: multimem raised (%s); using NCCL "
+                    "all_gather_into_tensor",
+                    e,
+                )
+                self._verify_gather_fallback_logged = True
+                self._verify_gather_fallback_ts = now
+            return None
+        if gathered is None:
+            now = time.monotonic()
+            if (not self._verify_gather_fallback_logged
+                    or now - self._verify_gather_fallback_ts >= 1.0):
+                logger.info(
+                    "deferred verify gather: multimem guards rejected "
+                    "(shape=%s, dtype=%s); using NCCL all_gather_into_tensor",
+                    tuple(logits.shape),
+                    logits.dtype,
+                )
+                self._verify_gather_fallback_logged = True
+                self._verify_gather_fallback_ts = now
+            return None
+        if not self._verify_gather_fast_path_logged:
+            logger.info(
+                "deferred verify gather: multimem fast path engaged "
+                "(shape=%s, world=%d, max_tokens=%d)",
+                tuple(logits.shape),
+                group.world_size,
+                self._verify_logits_gatherer._max_tokens,
+            )
+            self._verify_gather_fast_path_logged = True
+        return gathered
+
     def _gather_softcap_fused(
         self,
         logits: torch.Tensor,
@@ -1126,12 +1231,6 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
-        gathered = torch.empty(
-            (group.world_size, num_tokens, shard_width),
-            dtype=logits.dtype,
-            device=logits.device,
-        )
-        group.all_gather_into_tensor(gathered.view(-1, shard_width), logits)
         width = min(self.vocab_size, group.world_size * shard_width)
         output = logits_metadata.next_token_logits_buffer if use_buffer else None
         if output is None or tuple(output.shape) != (num_tokens, width):
@@ -1139,6 +1238,25 @@ class LogitsProcessor(nn.Module):
                 (num_tokens, width), dtype=torch.float32, device=logits.device
             )
         assert output.dtype == torch.float32
+        gathered_token_major = self._try_multimem_verify_gather(logits, group)
+        if gathered_token_major is not None:
+            # Multimem fast path: view into the symmetric buffer, consumed in
+            # place by the softcap kernel (same stream, launched immediately;
+            # the view is valid until the next collective).
+            return gathered_softcap_logits(
+                gathered_token_major,
+                self.final_logit_softcapping,
+                output,
+                token_major=True,
+                world_size=group.world_size,
+            )
+        # NCCL fallback: unchanged rank-major all_gather_into_tensor path.
+        gathered = torch.empty(
+            (group.world_size, num_tokens, shard_width),
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1, shard_width), logits)
         return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
 
     def _compute_lm_head(

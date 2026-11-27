@@ -21,6 +21,17 @@ from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
 
+# Small-M path: skinny-M (M <= 32) 12-bit BF16 projection GEMV (derived from
+# the MIT/Apache sk2 reference). Re-exported for the model module; optional by
+# design: if the module is missing or SGLANG_DISABLE_MUSE_PROJ_GEMV=1 is set,
+# every call site keeps the stock cuBLASLt path untouched.
+try:
+    from sglang.srt.layers.muse_spark.muse_proj_gemv import try_muse_proj_gemv
+except Exception:  # pragma: no cover - gemv module optional
+    try_muse_proj_gemv = None
+
+
+
 
 class GainCenterType(enum.Enum):
     ONE = "one"
@@ -268,3 +279,5 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
         else:
             loaded_weight = loaded_weight.narrow(output_dim, start, shard_size)
         param_data.copy_(loaded_weight)
+
+

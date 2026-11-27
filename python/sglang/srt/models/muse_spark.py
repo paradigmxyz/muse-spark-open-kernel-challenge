@@ -78,9 +78,12 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNorm,
     MuseSpark1xRMSNormWithInputScale,
     QKVOGateParallelLinear,
+    try_muse_proj_gemv,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -107,6 +110,82 @@ logger = logging.getLogger(__name__)
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
+
+
+def _small_m_o_proj_gemv(attn, o_proj, forward_batch=None):
+    """small-M path o-proj hook: sk2 12-bit GEMV for the rank-local partial matmul,
+    followed by *exactly* the cross-rank reduction ``RowParallelLinear.forward``
+    performs after ``quant_method.apply``.
+
+    ``BUCKETS["o"] = (8192, 1024, bf16)`` is the tp-shard shape of the full
+    ``(8192, 8192)`` output projection (64 heads x 128 = 8192 inputs), so the
+    GEMV whitelist only matches when the weight really is a rank-local shard
+    (``attn_tp_size == 8`` on the 8-GPU TP target deployment; at tp=1 the full weight is
+    ``(8192, 8192)`` and the whitelist misses, keeping the stock path).
+    Returning the shard partial without reducing would silently corrupt the
+    logits, so the reduce block of linear.py is mirrored verbatim:
+    ``((reduce_results and tp_size > 1) or use_decode_attn_tp) and not
+    should_skip_mlp_all_reduce()`` -> dp-attention ``attn_tp_group.all_reduce``,
+    quantized all-reduce (non-decode + enable_quant_communications), tp-group
+    all-reduce (parallel_group == "tp"), or plain
+    ``tensor_model_parallel_all_reduce``.
+
+    Returns ``None`` whenever the stock path must own the call: kill switch
+    off, bias present, Megatron-SP g-bar (layer owns the reduce-scatter,
+    linear.py:616 — fires regardless of reduce_results), Cp-decode reduce
+    (``use_decode_attn_tp``), unreadable group state, GEMV whitelist miss, or
+    an unresolvable reduce (never return a partial result)."""
+    if try_muse_proj_gemv is None or getattr(o_proj, "bias", None) is not None:
+        return None
+    try:
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.runtime_context import get_forward
+
+        _, tp_size = get_group_rank_size(getattr(o_proj, "tp_group", None))
+        sp_active = get_forward().sp_active
+    except Exception:  # pragma: no cover - defensive
+        return None  # cannot prove the reduce semantics -> stock owns it
+    if tp_size > 1 and sp_active:
+        return None  # Megatron SP g-bar: the layer owns the reduce-scatter
+    if getattr(o_proj, "use_decode_attn_tp", False):
+        return None  # Cp-decode reduce: stock forward owns the whole call
+    out_parallel = try_muse_proj_gemv(attn, o_proj.weight, "o")
+    if out_parallel is None:
+        return None  # whitelist miss (tp=1 full weight, M > 32, ...) -> stock
+    if not (getattr(o_proj, "reduce_results", True) and tp_size > 1):
+        return out_parallel  # the layer itself would not reduce either
+    try:
+        from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+
+        if should_skip_mlp_all_reduce():
+            return out_parallel  # decoder published mlp_reduce_scatter
+        if getattr(o_proj, "use_dp_attention_reduce", False):
+            from sglang.srt.runtime_context import get_parallel
+
+            return get_parallel().attn_tp_group.all_reduce(out_parallel)
+        quantize_communications = False
+        if forward_batch is not None:
+            from sglang.srt.runtime_context import get_exec
+
+            quantize_communications = (
+                not forward_batch.forward_mode.is_decode_or_idle()
+                and get_exec().comm.enable_quant_communications
+            )
+        if quantize_communications:
+            from sglang.srt.distributed import (
+                tensor_model_parallel_quant_all_reduce,
+            )
+
+            return tensor_model_parallel_quant_all_reduce(out_parallel)
+        if getattr(o_proj, "parallel_group", None) == "tp":
+            from sglang.srt.runtime_context import get_parallel
+
+            return get_parallel().tp_group.all_reduce(out_parallel)
+        from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+        return tensor_model_parallel_all_reduce(out_parallel)
+    except Exception:  # pragma: no cover - defensive
+        return None  # reduce unresolvable -> stock path, never a partial
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
     """Public logits pipeline with the checkpoint-requested accumulator dtype."""
@@ -410,6 +489,38 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        attn = self.gated_attention(positions, qkv, forward_batch)
+        # gated_attention must hand back the rank-local PRE-o_proj tensor at the
+        # attn_tp shard width (num_heads/tp * head_dim); the stock single o_proj
+        # lives here in forward only (GEMV hook + fallback below). This guard
+        # catches any future re-introduction of a second projection inside the
+        # extracted body (which would feed full hidden width into the shard).
+        assert attn.shape[-1] == self.q_size, (
+            f"gated_attention returned width {attn.shape[-1]}, expected attn_tp "
+            f"shard {self.q_size}"
+        )
+        # Small-M kernel hook (o-proj linear call of the decode path): the
+        # verified bucket BUCKETS["o"] = (8192, 1024, bf16) is the tp-shard
+        # shape of the (8192, 8192) output projection at attn_tp_size == 8, so
+        # on the 8-GPU TP serving deployment the rank-local partial matmul runs on
+        # the sk2 12-bit GEMV and _small_m_o_proj_gemv then mirrors the exact
+        # cross-rank reduction of RowParallelLinear.forward (dp-attention /
+        # quantized / tp-group / plain all-reduce). SP g-bar, Cp-decode
+        # reduce, tp=1 (full (8192, 8192) weight, whitelist miss), bias and
+        # any unreadable group state keep the stock cuBLASLt path.
+        _gemv_out = _small_m_o_proj_gemv(attn, self.o_proj, forward_batch)
+        if _gemv_out is None:
+            _gemv_out, _ = self.o_proj(attn)
+        return _gemv_out
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -433,7 +544,6 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
         return output
 
 
@@ -735,7 +845,18 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            # Small-M kernel hook (post-expert unpooler linear call, M<=32;
+            # the whitelist in try_muse_proj_gemv keeps TP shards on stock).
+            _gemv_out = (
+                try_muse_proj_gemv(
+                    output, self.post_expert_proj.weight, "unpooler"
+                )
+                if try_muse_proj_gemv is not None
+                else None
+            )
+            output = _gemv_out if _gemv_out is not None else bf16_gemm_dispatch(
+                output, self.post_expert_proj.weight, None
+            )
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -783,7 +904,8 @@ class MuseSpark1xMoE(nn.Module):
             and self.gate.weight.dtype == torch.float32
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
         )
-        if not use_split2 and router_input is None:
+        router_from_hidden = not use_split2 and router_input is None
+        if router_from_hidden:
             router_input = (
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
@@ -816,8 +938,18 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                # Small-M kernel hook (pre-expert pooler linear call, M<=32).
+                _gemv_out = (
+                    try_muse_proj_gemv(
+                        hidden_states, self.pre_expert_proj.weight, "pooler"
+                    )
+                    if try_muse_proj_gemv is not None
+                    else None
+                )
+                expert_input = _gemv_out if _gemv_out is not None else (
+                    bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
                 )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
@@ -828,11 +960,22 @@ class MuseSpark1xMoE(nn.Module):
             if use_side_stream
             else contextlib.nullcontext()
         ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
+            router_logits = None
+            if router_from_hidden and try_muse_proj_gemv is not None:
+                # Small-M kernel hook (router linear call of the decode
+                # path): FP32 router weights as BF16 hi/lo pair on the sk2
+                # GEMV with FP32 accumulation -> FP32 logits (same math as
+                # forward_split2, fused; M <= 32 only). Runs on the side
+                # stream this block already holds.
+                router_logits = try_muse_proj_gemv(
+                    hidden_states, self.gate.weight, "router"
+                )
+            if router_logits is None:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
@@ -1372,9 +1515,49 @@ class MuseSparkTextForCausalLM(nn.Module):
             return
         parallel = get_parallel()
         if loaded_weight.shape[0] == self.config.num_local_experts:
-            local = loaded_weight.shape[0] // parallel.moe_ep_size
-            start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+            # -- with the static EPLB layout active, the parameter
+            # is sized by *physical* slots (num_local_physical) and this rank's
+            # rows are the logical experts of its physical shard, replicas
+            # included. The gather is a row lookup in the same memoised table
+            # every rank built at module construction, so all ranks load a
+            # bit-exact replica of the checkpoint expert. On any problem the
+            # unpatched contiguous narrow runs instead.
+            static_rows = None
+            try:
+                from sglang.srt.layers.muse_spark.muse_spark_static_eplb import (
+                    get_static_eplb_layout,
+                )
+
+                _layout = get_static_eplb_layout(
+                    self.config.num_local_experts,
+                    self.config.num_local_experts // parallel.moe_ep_size,
+                )
+                if (
+                    _layout is not None
+                    and param.dim() >= 1
+                    and param.shape[0] == _layout.num_local_physical
+                ):
+                    static_rows = _layout.physical_row(parallel.moe_ep_rank)
+            except Exception:
+                logger.exception(
+                    "static EPLB layout lookup failed while loading %s; "
+                    "falling back to the contiguous shard",
+                    name,
+                )
+                static_rows = None
+            if static_rows is not None:
+                loaded_weight = loaded_weight.index_select(
+                    0,
+                    torch.tensor(
+                        static_rows,
+                        dtype=torch.long,
+                        device=loaded_weight.device,
+                    ),
+                )
+            else:
+                local = loaded_weight.shape[0] // parallel.moe_ep_size
+                start = parallel.moe_ep_rank * local
+                loaded_weight = loaded_weight.narrow(0, start, local)
         if param.shape != loaded_weight.shape:
             raise RuntimeError(
                 f"Expert weight shape mismatch for {name}: "

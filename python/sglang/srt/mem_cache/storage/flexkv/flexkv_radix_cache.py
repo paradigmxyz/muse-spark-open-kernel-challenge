@@ -455,12 +455,17 @@ class FlexKVRadixCache(RadixCache):
         self.store_stream.synchronize()
         return super().evict(params)
 
-    def check_hicache_events(self) -> None:  # type: ignore[override]
+    def check_hicache_events(  # type: ignore[override]
+        self, poll: bool = True
+    ) -> None:
         """Periodic non-blocking sweep called by the scheduler tick.
 
         Drains both store completions (so source nodes get unlocked
         quickly) and the launched-load tail (so the FlexKV pipe
-        doesn't accumulate)."""
+        doesn't accumulate).
+
+        The poll-skip argument is ignored: this sweep is rank-local and
+        feeds eviction, so it keeps running every step."""
         self._drain_completed_stores()
         self.flexkv_connector.drain_launched_loads()
 

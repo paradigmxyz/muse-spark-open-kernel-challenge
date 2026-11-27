@@ -219,6 +219,47 @@ def mm_runtime_reservation_gb(
     return reserved_mb / 1024
 
 
+# Floor for SGLANG_KV_SLACK_MULTIPLIER: never size the KV pool against a
+# non-static reserve below 10 % of pre_model_load_memory (OOM budget:
+# known non-static consumers are ~1.2 GiB CUDA-ctx+NCCL + ~0.5 GiB patch
+# allocations per rank; 0.10 x 140.4 GiB target GPU = ~14 GiB leaves ~8x margin).
+KV_SLACK_MULTIPLIER_FLOOR = 0.10
+
+
+def resolve_kv_slack_fraction(mem_fraction_static: float) -> float:
+    """Fraction of pre_model_load_memory held back as non-static runtime
+    slack when sizing the KV pool.
+
+    Stock: (1 - mem_fraction_static). When SGLANG_KV_SLACK_MULTIPLIER is a
+    positive value, it replaces that fraction at BOTH slack sites (the
+    pre-capture budget in _profile_available_bytes and the post-capture
+    resize in kv_pool_runtime) so the two stay consistent -- applying it at
+    only one site would let the post-capture resize shrink the pool back.
+    Values below KV_SLACK_MULTIPLIER_FLOOR are clamped (never start the
+    server with < 0.10 slack); a non-positive value means stock behaviour.
+    Capacity-only lever: it changes how many tokens the pool holds, never
+    what any forward pass computes.
+    """
+    multiplier = envs.SGLANG_KV_SLACK_MULTIPLIER.get()
+    if multiplier is None or multiplier <= 0.0:
+        return 1.0 - mem_fraction_static
+    if multiplier < KV_SLACK_MULTIPLIER_FLOOR:
+        logger.warning(
+            "SGLANG_KV_SLACK_MULTIPLIER=%s is below the OOM-safety floor; "
+            "clamping to %s.",
+            multiplier,
+            KV_SLACK_MULTIPLIER_FLOOR,
+        )
+        multiplier = KV_SLACK_MULTIPLIER_FLOOR
+    logger.info(
+        "KV pool slack: using multiplier %.4f on pre_model_load_memory "
+        "instead of (1 - mem_fraction_static=%.4f).",
+        multiplier,
+        mem_fraction_static,
+    )
+    return multiplier
+
+
 # base ratio of mamba pool size to max_running_requests. Under
 # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK the decode-time skip frees one resident slot
 # per running request, so the base drops by 1 (overlap 5->4, lazy 4->3). no_buffer
@@ -3004,7 +3045,9 @@ class KVCacheConfigurator:
             cpu_group=get_parallel().world_group.cpu_group,
         )
 
-        slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        slack_gb = pre_model_load_memory * resolve_kv_slack_fraction(
+            get_schedule().mem_fraction_static
+        )
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3022,8 +3065,7 @@ class KVCacheConfigurator:
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
-        ):
-            # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
+        ):            # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
             slack_gb = max(
                 slack_gb,
                 pre_capture_activation_reserve_mb(

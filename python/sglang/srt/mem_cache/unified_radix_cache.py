@@ -3648,8 +3648,47 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         return failed
 
-    def check_hicache_events(self) -> None:
-        """Called per scheduler step to poll async HiCache events."""
+    def _hicache_skip_safe(self) -> bool:
+        """Whether the counter-gated poll skip is allowed for this cache.
+
+        Guards are configuration state (identical on every TP rank), never
+        queue state: the skip decision must be rank-deterministic or the
+        TP-wide ready-count all_reduce desyncs and deadlocks (kill
+        criterion). Anything beyond the plain TP hicache drain path —
+        external linker (extra collectives), storage backends (prefetch
+        retry timing, release queues feeding host memory), buffer_only
+        pipeline (back-pressure on host buffers), PP > 1 (async PP-sync
+        drains) — keeps the per-step poll.
+        """
+        if self.linker is not None:
+            return False
+        if self.enable_storage:
+            return False
+        if self.buffer_pipeline is not None:
+            return False
+        if self.pp_size > 1:
+            return False
+        return True
+
+    def check_hicache_events(self, poll: bool = True) -> None:
+        """Called per scheduler step to poll async HiCache events.
+
+        poll=False (scheduler-side hicache poll skip) skips the whole drain,
+        including the TP-wide ready-count all_reduce. The caller must gate
+        this on a rank-deterministic counter (forward_ct % K), never on
+        rank-local queue state, so every rank skips or polls together.
+        Skipping is correctness-neutral: every drained action is idempotent
+        reaping (ack pops, backup submit, local PP-drain) whose consumers
+        either query their own event directly (is_load_back_event_done ->
+        finish_event.query()) or run their own blocking drain
+        (writing_check(write_back=True) start_writes and synchronizes
+        without relying on this poll), so the worst case is a K-step delay
+        before queued work is reaped, never a lost or reordered update.
+        """
+        if not poll and not self._hicache_skip_safe():
+            poll = True
+        if not poll:
+            return
         if self.linker is not None:
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
