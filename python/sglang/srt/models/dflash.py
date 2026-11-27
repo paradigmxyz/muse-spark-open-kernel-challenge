@@ -243,6 +243,8 @@ class DFlashAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj" if prefix else "o_proj",
         )
+        # Small-M BF16 GEMMs on Hopper (muse_spark_skinny_gemm); draft-only, so their rounding moves acceptance at most.
+        self.qkv_proj.muse_skinny_gemm = self.o_proj.muse_skinny_gemm = True
 
         self.use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
         norm_cls = GemmaRMSNorm if self.use_gemma_norm else RMSNorm
@@ -483,6 +485,7 @@ class DFlashMLP(nn.Module):
             quant_config=quant_config,
             prefix="gate_up_proj" if not prefix else f"{prefix}.gate_up_proj",
         )
+        self.gate_up_proj.muse_skinny_gemm = True  # as DFlashAttention's projections
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
@@ -772,6 +775,8 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        # This rank's output rows of the replicated fc.weight; see post_load_weights.
+        self._fc_shard: Optional[torch.Tensor] = None
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +844,31 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._apply_fc(target_hidden))
+
+    def _apply_fc(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fc_shard is not None:
+            # 1/tp of the weight reads; draft-only, so GEMM rounding moves acceptance at most.
+            return tensor_model_parallel_all_gather(F.linear(x, self._fc_shard), dim=-1)
+        projected = self.fc(x)
+        return projected[0] if self.quantizable else projected
+
+    def post_load_weights(self) -> None:
+        """Slice this rank's output rows of the replicated fc for a column-split projection.
+
+        Only with custom all-reduce on (a single NVLink node), where the all-gather is cheap.
+        """
+        tp_size = int(get_parallel().tp_size)
+        if self.quantizable or tp_size == 1 or get_parallel().attn_dp_enabled:
+            return
+        if getattr(get_parallel().tp_group.ca_comm, "disabled", True):
+            return
+        weight = self.fc.weight
+        if weight.shape[0] % tp_size != 0:
+            return
+        rank = int(get_parallel().tp_rank)
+        # A contiguous row view: no extra memory, and in-place reloads stay visible.
+        self._fc_shard = weight.detach().chunk(tp_size, dim=0)[rank]
 
     @torch.no_grad()
     def forward(
@@ -997,6 +1023,7 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self.post_load_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1098,10 +1125,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._apply_fc(fused))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

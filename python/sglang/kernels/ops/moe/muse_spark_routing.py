@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.environ import envs
@@ -804,6 +804,44 @@ class FusedMuseSparkRouting(BaseFusedOp):
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids
+
+    def forward_split(
+        self, logits_hi: torch.Tensor, logits_lo: torch.Tensor, topk: int
+    ):
+        """Packed routing of ``logits_hi + logits_lo`` (both fp32 [T, E]).
+
+        The JIT kernel adds the halves in registers, bitwise the unfused ``hi += lo``.
+        """
+        if not (
+            get_fused_op_backend() in (None, KernelBackend.JIT)
+            and not self.is_torch_compile
+            and self.backend_eligible(
+                KernelBackend.JIT, None, logits_hi, topk, True, True
+            )
+            and self.sol_topk_out is None
+        ):
+            logits_hi += logits_lo
+            return self(None, logits_hi, topk, True, want_packed=True)
+        from sglang.kernels.ops.moe.muse_spark_routing_jit import (
+            fused_muse_spark_routing_jit,
+        )
+
+        packed = torch.empty(
+            logits_hi.shape[0], topk, dtype=torch.int32, device=logits_hi.device
+        )
+        return fused_muse_spark_routing_jit(
+            logits_hi,
+            self.expert_bias,
+            topk,
+            self.route_scale,
+            router_output_multiplier=self.router_output_multiplier,
+            router_score_normalization=self.router_score_normalization,
+            router_score_division_eps=self.router_score_division_eps,
+            local_expert_mapping=self.local_expert_mapping,
+            num_valid_tokens=self.num_valid_tokens,
+            packed_topk_ids=packed,
+            gating_lo=logits_lo,
+        )
 
     def forward_native(
         self,

@@ -26,6 +26,7 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import xpu_moe_ld_padding_elems
+from sglang.srt.layers.muse_spark.muse_spark_skinny_gemm import skinny_linear
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -611,6 +612,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if (
+            bias is None
+            and getattr(layer, "muse_skinny_gemm", False)
+            and (output := skinny_linear(x, layer.weight)) is not None
+        ):
+            return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

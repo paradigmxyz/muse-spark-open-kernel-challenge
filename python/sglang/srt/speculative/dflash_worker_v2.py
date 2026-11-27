@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -59,6 +60,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +616,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Built in alloc_memory_pool, once the req_to_token pool exists.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -680,6 +684,24 @@ class DFlashWorkerV2(BaseSpecWorker):
                     None if self.use_compact_draft_cache else req_to_token_pool
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        # Allocated with the KV pools (not at the first request), so the
+        # startup memory checks and the graph capture already see it. Not under PD
+        # disaggregation: a decode node never sees the prompt, so a row would keep
+        # an earlier request's tokens.
+        if (
+            envs.SGLANG_DFLASH_PROMPT_LOOKUP.get()
+            and is_cuda()
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            req_to_token = self.model_runner.req_to_token_pool.req_to_token
+            self._prompt_lookup = DFlashPromptLookup(
+                num_rows=int(req_to_token.shape[0]),
+                row_width=int(req_to_token.shape[1]),
+                block_size=int(self.block_size),
+                min_match=envs.SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH.get(),
+                vocab_size=int(self.model_runner.model_config.vocab_size),
+                device=self.device,
             )
 
     def init_attention_backends(self):
@@ -2411,6 +2433,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.write_prompts(batch.reqs)
+                self._prompt_lookup.write_extend(
+                    req_pool_indices=batch.req_pool_indices,
+                    extend_lens=ctx_lens,
+                    positions=positions,
+                    input_ids=batch.input_ids,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2810,6 +2840,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Sampled verify scores drafts against the selector's q, so lookup is greedy-only.
+        if (
+            self._prompt_lookup is not None
+            and self._selector_sample is None
+            and _is_all_greedy(batch.sampling_info)
+        ):
+            self._prompt_lookup.propose_(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2975,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                anchors=draft_tokens,
+                accept_tokens=out_tokens,
+                num_accept_tokens=commit_lens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

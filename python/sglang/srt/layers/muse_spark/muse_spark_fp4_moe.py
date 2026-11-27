@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.kernels.ops.layernorm.muse_spark_rms_norm_pdl import rms_norm_pdl
 from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
@@ -29,8 +30,10 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_w4a16_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -51,6 +54,7 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_GLUE_PDL = envs.SGLANG_MUSE_GLUE_PDL.get()
 
 
 def _resolve_moe_runner_backend():
@@ -537,7 +541,17 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            hidden_states = (
+                rms_norm_pdl(pre_expert_norm, hidden_states)
+                if _GLUE_PDL
+                else pre_expert_norm(hidden_states)
+            )
+        if getattr(self, "muse_w4a16", False):  # set by muse_spark_w4a16_moe.repack_layer
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return muse_spark_w4a16_moe.forward(
+                self, hidden_states, topk_ids, topk_scores, self._post_expert_norm_weight
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

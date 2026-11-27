@@ -4,7 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
+# Measured on H200 under CUDA graphs: the kernel (~4 us) beats the ~10-launch torch path (27-36 us) at every T.
+# ROCm keeps the previous threshold (not measured there).
+_MIN_TOKENS_FOR_FUSED = 1 if torch.version.hip is None else 32
 
 
 @triton.jit

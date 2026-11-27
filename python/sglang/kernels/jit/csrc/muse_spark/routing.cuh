@@ -73,6 +73,7 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  const float* __restrict__ gating_lo;  // nullptr => none; else logits = gating_output + gating_lo
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
@@ -82,6 +83,7 @@ struct RoutingParams {
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
+  int64_t stride_lm;
   int64_t stride_wm;
   int64_t stride_im;
   int64_t stride_pm;
@@ -133,6 +135,14 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
     if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (params.gating_lo != nullptr && base < params.num_experts) {
+      // One fp32 add, as the unfused `hi += lo` of the split BF16 router.
+      const float4 l = *reinterpret_cast<const float4*>(params.gating_lo + static_cast<int64_t>(token) * params.stride_lm + base);
+      g.x += l.x;
+      g.y += l.y;
+      g.z += l.z;
+      g.w += l.w;
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -285,7 +295,8 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_lo) {  // [T, E] fp32, added to gating_output
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
@@ -314,6 +325,7 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_lo = nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -323,6 +335,7 @@ void fused_muse_spark_routing(
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
+      .stride_lm = 0,
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
       .stride_pm = 0,
@@ -337,6 +350,13 @@ void fused_muse_spark_routing(
     RuntimeCheck(packed.stride(1) == 1, "packed_topk_ids must be row-contiguous");
     params.packed_topk_ids = static_cast<int32_t*>(packed.data_ptr());
     params.stride_pm = packed.stride(0);
+  }
+  if (gating_lo.has_value()) {
+    const auto& lo = gating_lo.value();
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(lo);
+    RuntimeCheck(lo.stride(1) == 1 && lo.stride(0) % 4 == 0, "gating_lo must be row-contiguous, 16B rows");
+    params.gating_lo = static_cast<const float*>(lo.data_ptr());
+    params.stride_lm = lo.stride(0);
   }
   if (local_expert_mapping.has_value()) {
     TensorMatcher({E}).with_dtype<int32_t>().with_device(device_).verify(local_expert_mapping.value());

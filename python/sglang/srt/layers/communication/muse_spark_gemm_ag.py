@@ -45,15 +45,30 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
 
 
+def shard_rows(weight: torch.Tensor, rank: int, world_size: int) -> torch.Tensor:
+    """Rank ``rank``'s contiguous ``[N / world, K]`` row block (a view)."""
+    n_local = weight.shape[0] // world_size
+    return weight[rank * n_local : (rank + 1) * n_local]
+
+
 def gemm_local(
-    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
+    comm: CustomAllReduceV2,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    skinny: bool = False,
 ) -> torch.Tensor:
-    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
+    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``.
+
+    ``skinny``: the caller's layer opted in to the small-M Muse Spark GEMM (a row
+    slice of its weight does not carry the layer's opt-in).
+    """
+    from sglang.srt.layers.muse_spark.muse_spark_skinny_gemm import skinny_linear
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
-    n_local = weight.shape[0] // comm.world_size
-    w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    w_slice = shard_rows(weight, comm.rank, comm.world_size)
+    out = skinny_linear(x, w_slice) if skinny else None
+    return bf16_gemm_dispatch(x, w_slice, None) if out is None else out
 
 
 def gemm_ag(
@@ -63,9 +78,10 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    skinny: bool = False,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
-    local = gemm_local(comm, x, weight)
+    local = gemm_local(comm, x, weight, skinny)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)

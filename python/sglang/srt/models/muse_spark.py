@@ -21,6 +21,10 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS as GEMM_AG_MAX_TOKENS,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    SPLIT_ARCHS,
     gemm_ag_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
@@ -45,7 +49,10 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
@@ -54,6 +61,7 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
     reserve_projection_workspace,
+    shard_rows,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -79,6 +87,8 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNormWithInputScale,
     QKVOGateParallelLinear,
 )
+from sglang.srt.layers.muse_spark.muse_spark_router_tf32 import router_linear
+from sglang.srt.layers.muse_spark.muse_spark_skinny_gemm import skinny_linear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -103,6 +113,14 @@ from sglang.srt.utils.common import get_device_capability, is_cuda
 _is_cpu = is_cpu()
 
 logger = logging.getLogger(__name__)
+_POOLER_SPLIT_LOGGED = set()
+
+
+def _log_pooler_split(path: str, num_tokens: int) -> None:
+    if path not in _POOLER_SPLIT_LOGGED:
+        _POOLER_SPLIT_LOGGED.add(path)
+        logger.debug("Muse Spark pooler column split: %s all-gather from %d tokens", path, num_tokens)
+
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
@@ -187,6 +205,16 @@ def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
 
 
+# Decode/verify sizes; above, each router GEMM already fills the GPU alone.
+_GLUE_SPLIT_ROUTER_MAX_TOKENS = 512
+
+
+@functools.cache
+def _router_lo_stream(device: torch.device) -> torch.cuda.Stream:
+    """Model-wide second side stream for the split router's lo GEMM."""
+    return torch.cuda.Stream(device)
+
+
 def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
@@ -244,11 +272,28 @@ class MuseSpark1xRouter(nn.Module):
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
 
+    def forward_split2_parts(
+        self, hidden_states: torch.Tensor, lo_stream: torch.cuda.Stream
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """forward_split2's two GEMMs, unsummed, the lo one on ``lo_stream``."""
+        self._build_split2()
+        x = hidden_states.to(torch.bfloat16)
+        lo_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(lo_stream):
+            lo = torch.mm(x, self._split2_lo, out_dtype=torch.float32)
+        hi = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
+        torch.cuda.current_stream().wait_stream(lo_stream)
+        if not torch.cuda.is_current_stream_capturing():
+            x.record_stream(lo_stream)
+            lo.record_stream(torch.cuda.current_stream())
+        return hi, lo
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
-        return F.linear(hidden_states, self.weight)
+        logits = router_linear(hidden_states, self.weight)  # stock's TF32 cuBLAS bits in one kernel, 2 <= T <= 8
+        return F.linear(hidden_states, self.weight) if logits is None else logits
 
 
 class MuseSpark1xAttention(nn.Module):
@@ -320,6 +365,8 @@ class MuseSpark1xAttention(nn.Module):
             parallel_group="attn_tp",
             use_dp_attention_reduce=True,
         )
+        # Small-M BF16 GEMMs on Hopper (muse_spark_skinny_gemm); other GPUs keep the stock GEMM.
+        self.qkv_proj.muse_skinny_gemm = self.o_proj.muse_skinny_gemm = True
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -410,6 +457,19 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        fused_verify = getattr(get_attn_backend(), "forward_muse_gated_verify", None)
+        if fused_verify is not None:
+            gated = fused_verify(
+                self.attn,
+                qkv,
+                positions,
+                None if self.rotary_emb is None else self.rotary_emb.cos_sin_cache,
+                self.norm_eps,
+                forward_batch,
+            )
+            if gated is not None:
+                output, _ = self.o_proj(gated)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -543,11 +603,16 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        # Column-split pooler/unpooler + all-gather (see _tp_proj).
+        self.split_arch = (
+            not _is_cpu
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() in SPLIT_ARCHS
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and self.split_arch
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -613,6 +678,7 @@ class MuseSpark1xMoE(nn.Module):
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
+        self.glue_pdl = envs.SGLANG_MUSE_GLUE_PDL.get()
 
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
@@ -727,16 +793,49 @@ class MuseSpark1xMoE(nn.Module):
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
                 return output
+            weight = self.post_expert_proj.weight
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if not getattr(get_forward(), "sp_active", False) and gemm_ag_supported(
-                comm, output, self.post_expert_proj.weight
+            if (
+                not getattr(get_forward(), "sp_active", False)
+                and gemm_ag_supported(comm, output, weight)
+                and self._defers_unpool_gather(comm, output.shape[0])
             ):
                 # Returns this rank's [M, H / world] slice; the FFN boundary gathers it.
-                if self._defers_unpool_gather(comm, output.shape[0]):
-                    return gemm_local(comm, output, self.post_expert_proj.weight)
-                return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+                return gemm_local(comm, output, weight, skinny=True)
+            gathered = self._tp_proj(output, weight)
+            if gathered is not None:
+                return gathered
+            output = bf16_gemm_dispatch(output, weight, None)
         return output
+
+    def _tp_proj(
+        self, x: torch.Tensor, weight: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """``x @ weight.T`` split by output columns over TP, then all-gathered.
+
+        ``x`` must be identical on every TP rank. Each output element is the same
+        K-long dot product as the replicated GEMM. None: run the replicated GEMM.
+        """
+        if self.tp_size == 1 or getattr(get_forward(), "sp_active", False):
+            return None
+        tp = get_parallel().tp_group
+        comm = tp.ca_comm
+        if gemm_ag_supported(comm, x, weight):
+            _log_pooler_split("multicast", x.shape[0])
+            return gemm_ag(comm, x, weight, skinny=True)
+        # Above the multicast workspace (prefill chunks), NCCL gathers the slices. Only on single-node
+        # TP 4 / 8 (custom all-reduce on): the setups this split was measured on.
+        if (
+            self.split_arch
+            and x.shape[0] > GEMM_AG_MAX_TOKENS
+            and self.tp_size in (4, 8)
+            and not getattr(comm, "disabled", True)
+        ):
+            weight = shard_rows(weight, tp.rank_in_group, tp.world_size)
+            local = bf16_gemm_dispatch(x.contiguous(), weight, None)
+            _log_pooler_split("nccl", x.shape[0])
+            return tensor_model_parallel_all_gather(local, dim=-1)
+        return None
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -801,41 +900,64 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
+
+        def route():
+            with (
+                torch.cuda.stream(side_stream)
+                if use_side_stream
+                else contextlib.nullcontext()
+            ):
+                if (
+                    use_split2
+                    and use_side_stream
+                    and self.glue_pdl
+                    and not sp_active
+                    and hidden_states.shape[0] <= _GLUE_SPLIT_ROUTER_MAX_TOKENS
+                ):
+                    # hi and lo GEMMs overlap; the routing kernel adds them (bitwise forward_split2).
+                    logits_hi, logits_lo = self.gate.forward_split2_parts(
+                        hidden_states, _router_lo_stream(hidden_states.device)
+                    )
+                    return None, *self._routing_op().forward_split(
+                        logits_hi, logits_lo, self.top_k
+                    )
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                return router_logits, *self._routing_op()(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
+
+        # Up to ROUTER_GEMM_MAX_TOKENS the router is one FP32 GEMM (stock: cutlass, 147 KB smem per CTA) that must
+        # reach the SMs before the pooler's CTAs, else it runs ~25 us behind them; the replicated pooler launches
+        # without PDL for this. Above it (split BF16 router), routing first measured 2-3 us slower per layer on H200.
+        route_first = hidden_states.shape[0] <= ROUTER_GEMM_MAX_TOKENS
+        if route_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = route()
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             expert_input = hidden_states
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
-            comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
-                self.tp_size in (4, 8)
-                and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
-            ):
-                expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
-            else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
-                )
+            expert_input = (
+                self._tp_proj(hidden_states, self.pre_expert_proj.weight)
+                if self.split_arch
+                else None
+            )
+            if expert_input is None:
+                weight = self.pre_expert_proj.weight
+                expert_input = skinny_linear(hidden_states, weight, pdl=False)
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(hidden_states, weight, None)
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
-        with (
-            torch.cuda.stream(side_stream)
-            if use_side_stream
-            else contextlib.nullcontext()
-        ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+        if not route_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = route()
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():

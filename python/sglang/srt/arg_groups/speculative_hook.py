@@ -435,6 +435,30 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 
     _resolve_dflash_draft_attention_backend(server_args)
 
+    # Mixed steps keep running requests decoding (1 token each) while a new turn
+    # prefills, instead of pausing them. Needs a breakable (or no) prefill graph;
+    # CUDA only, and off with features that reject mixed chunked prefill.
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    if (
+        not envs.SGLANG_DFLASH_DISABLE_MIXED_CHUNK.get()
+        and not cfg.enable_mixed_chunk
+        and get_platform().is_cuda
+        and (cfg.chunked_prefill_size or 0) > 0
+        and cfg.cuda_graph_config.prefill.backend
+        in (Backend.BREAKABLE, Backend.DISABLED)
+        and not cfg.enable_megamoe_for_layernorm_sp
+        and not cfg.enable_encoder_swa_bounded_replay
+        and not cfg.enable_prefill_cp
+        and not cfg.enable_hisparse
+        and cfg.disaggregation_mode == "null"
+    ):
+        declare_resolution(
+            server_args,
+            "_handle_dflash",
+            enable_mixed_chunk=True,
+        )
+
     if cfg.max_running_requests is None:
         declare_resolution(
             server_args,

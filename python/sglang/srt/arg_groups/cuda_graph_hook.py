@@ -516,9 +516,13 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
         )
     else:
         # Spec decoding case: less padding for smaller batch sizes
+        # DFLASH: every bs up to 32, an odd bs would pad by a whole verify block.
         capture_bs = (
-            list(range(1, 9, 1))
-            + list(range(10, 33, 2))
+            (
+                list(range(1, 33))
+                if cfg.speculative_algorithm.upper() == "DFLASH"
+                else list(range(1, 9, 1)) + list(range(10, 33, 2))
+            )
             + list(range(40, 65, 4))
             + list(range(72, 257, 8))
             + list(range(272, max_bs + 1, 16))
