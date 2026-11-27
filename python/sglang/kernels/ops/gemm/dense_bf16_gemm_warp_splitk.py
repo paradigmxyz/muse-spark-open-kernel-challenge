@@ -328,7 +328,7 @@ def validate_inputs(
 
     if a.stride() != (k, 1):
         raise ValueError(f"a must be packed row-major, got stride {a.stride()}")
-    if b.stride() != (1, k):
+    if b.stride(0) != 1 or b.stride(1) < k or b.stride(1) % 16:
         raise ValueError(f"b must be packed column-major, got stride {b.stride()}")
     if out.stride() != (n, 1):
         raise ValueError(f"out must be packed row-major, got stride {out.stride()}")
@@ -805,6 +805,7 @@ def _compile(
     tactic: WarpSplitKTactic,
     use_pdl: bool,
     has_bias: bool,
+    pitch: int,
 ):
     device = _torch.device("cuda", device_index)
     with _torch.cuda.device(device):
@@ -812,7 +813,7 @@ def _compile(
         tensors = tuple(
             _from_dlpack(tensor)
             for tensor in (
-                _torch.empty((n, k), device=device, dtype=dtype),
+                _torch.empty((n, pitch), device=device, dtype=dtype)[:, :k],
                 _torch.empty((m, k), device=device, dtype=dtype),
                 _torch.empty(
                     (n,), device=device, dtype=dtype if has_bias else out_dtype
@@ -831,7 +832,7 @@ def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=N
     assert device_index is not None
     with _torch.cuda.device(a.device):
         compiled = _compile(
-            device_index, a.dtype, out.dtype, m, n, k, tactic, pdl, bias is not None
+            device_index, a.dtype, out.dtype, m, n, k, tactic, pdl, bias is not None, b.stride(1)
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
         # Without bias the kernel never reads its bias argument; pass a row of

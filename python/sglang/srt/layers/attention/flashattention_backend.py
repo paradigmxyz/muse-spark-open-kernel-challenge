@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -32,6 +33,7 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark.muse_spark_kernel_paths import note_path
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -108,6 +110,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    tails: Optional[tuple] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -434,6 +437,23 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _fa3_tails(self, forward_batch: ForwardBatch, metadata: FlashAttentionMetadata, layer: RadixAttention):
+        """Per forward, cached (() = none): long extend requests then short ones (q_len x GQA group <= 64) run the short
+        ones in a second FA3 call. Same kernel and dtypes; only FA3's split plan may differ. Opt-in by env."""
+        if metadata.tails is None:
+            metadata.tails = ()
+            q_lens = forward_batch.extend_seq_lens_cpu
+            short = 64 * layer.tp_k_head_num // layer.tp_q_head_num
+            usable = envs.SGLANG_ENABLE_FA3_SHORT_TAILS.get() and self.fa_impl_ver == 3 and self.head_dim <= 96
+            usable = usable and metadata is not self.full_cg_prefill_metadata
+            if usable and q_lens and not forward_batch.forward_mode.is_target_verify():
+                nx = max((i + 1 for i, n in enumerate(q_lens) if n > short), default=0)
+                if 0 < nx < len(q_lens) and min(q_lens[:nx]) > short:
+                    rows, cu_q, cu_k = sum(q_lens[:nx]), metadata.cu_seqlens_q, metadata.cu_seqlens_k
+                    metadata.tails = (nx, rows, cu_q[nx:] - rows, cu_k[nx:] - cu_k[nx], max(q_lens[:nx]), max(q_lens[nx:]))
+                    note_path("FA3 extend", "tails in their own call", sum(q_lens))
+        return metadata.tails
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1786,8 +1806,32 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_heads, whole = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), _fa_out
+                plain = causal and not (is_swa_layer or use_local_attn or use_cascade_attn or return_lse or kwargs)
+                sliceable = whole is not None and sum(forward_batch.extend_seq_lens_cpu or ()) == q_heads.shape[0]
+                tails = self._fa3_tails(forward_batch, metadata, layer) if plain and sliceable else None
+                if tails:
+                    nx, rows, tail_cu_q, tail_cu_k, max_seqlen_q, tail_max_q = tails
+                    tail = flash_attn_with_kvcache(
+                        q=q_heads[rows:],
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table[nx:],
+                        cache_seqlens=cache_seqlens[nx:],
+                        cu_seqlens_q=tail_cu_q,
+                        cu_seqlens_k_new=tail_cu_k,
+                        max_seqlen_q=tail_max_q,
+                        softmax_scale=layer.scaling,
+                        causal=True,
+                        softcap=layer.logit_cap,
+                        num_splits=self.num_splits,
+                        out=whole[rows:],
+                        ver=self.fa_impl_ver,
+                    )
+                    q_heads, page_table, cache_seqlens, _fa_out = q_heads[:rows], page_table[:nx], cache_seqlens[:nx], whole[:rows]
+                    cu_seqlens_q, cu_seqlens_k = cu_seqlens_q[: nx + 1], cu_seqlens_k[: nx + 1]
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_heads,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1805,6 +1849,11 @@ class FlashAttentionBackend(AttentionBackend):
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+                if tails:
+                    for part, rows_out in ((tail, whole[rows:]), (result, _fa_out)):
+                        if part.data_ptr() != rows_out.data_ptr():
+                            rows_out.copy_(part.view(rows_out.shape))
+                    result = whole
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

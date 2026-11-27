@@ -2461,6 +2461,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
+        if envs.SGLANG_API_LOOP_BUSY_POLL.get():
+            self.asyncio_tasks.add(
+                loop.create_task(print_exception_wrapper(self.keep_loop_awake))
+            )
+
+    async def keep_loop_awake(self):
+        last = 0.0
+        while True:
+            now = time.monotonic()
+            if self.rid_to_state:
+                last = now
+            await asyncio.sleep(0 if now - last < 1.0 else 0.01)
 
     async def handle_loop(self):
         """The event loop that handles requests"""

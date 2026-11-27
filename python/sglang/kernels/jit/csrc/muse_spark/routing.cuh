@@ -81,6 +81,7 @@ struct RoutingParams {
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
   int num_tokens;
   int num_experts;
+  int pair;  // E when a row is [E | E] halves to add (the split router's hi and lo sums), else 0
   int64_t stride_gm;
   int64_t stride_wm;
   int64_t stride_im;
@@ -132,7 +133,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (params.pair) {
+        const float4 h = *reinterpret_cast<const float4*>(row + base + params.pair);
+        g = make_float4(g.x + h.x, g.y + h.y, g.z + h.z, g.w + h.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -291,11 +298,12 @@ void fused_muse_spark_routing(
 
   SymbolicSize T{"num_tokens"};
   SymbolicSize E{"num_experts"};
+  SymbolicSize G{"gating_width"};
   SymbolicSize K{"topk"};
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, G}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -303,6 +311,8 @@ void fused_muse_spark_routing(
   const int num_tokens = static_cast<int>(T.unwrap());
   const int num_experts = static_cast<int>(E.unwrap());
   const DLDevice device = device_.unwrap();
+  const int pair = static_cast<int>(G.unwrap()) - num_experts;
+  RuntimeCheck(pair == 0 || pair == num_experts, "gating_output must be [T, E] or [T, 2E]");
 
   RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
   RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
@@ -322,6 +332,7 @@ void fused_muse_spark_routing(
       .num_valid_tokens = nullptr,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
+      .pair = pair,
       .stride_gm = gating_output.stride(0),
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),

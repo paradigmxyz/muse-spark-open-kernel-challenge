@@ -291,6 +291,11 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            tails = batch.decoding_reqs if result.accept_lens is not None else None
+            if tails:
+                accept_lens = result.accept_lens.tolist()
+                first = len(batch.reqs) - len(tails)
+                stride = (len(next_token_ids) - first) // len(tails)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +365,15 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif tails and i >= first:
+                        start = first + (i - first) * stride
+                        run = next_token_ids[start : start + accept_lens[i - first]]
+                        req.output_ids.extend(run)
+                        req.kv.kv_committed_len += len(run)
+                        req.spec_verify_ct += 1
+                        req.spec_num_correct_drafts += len(run) - 1
+                        self._maybe_update_reasoning_tokens(req, run)
+                        req.update_finish_state(len(run))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -374,6 +388,7 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and not tails
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():

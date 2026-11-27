@@ -88,6 +88,8 @@ def _triton_bf16_moe_supported(device: torch.device) -> bool:
     return True
 
 
+_TRITON_LAUNCH_TOKENS = 8192
+
 class MuseSpark1xBf16Experts(nn.Module):
     """Local BF16 expert weights, run by TRT-LLM or by the PyTorch loop."""
 
@@ -513,6 +515,20 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        rows = hidden_states.shape[0]
+        if rows > _TRITON_LAUNCH_TOKENS:
+            step = -(-rows // -(-rows // _TRITON_LAUNCH_TOKENS))
+            return torch.cat(
+                [
+                    self._forward_triton(
+                        hidden_states[i : i + step],
+                        topk_scores[i : i + step],
+                        topk_ids[i : i + step],
+                        post_expert_norm,
+                    )
+                    for i in range(0, rows, step)
+                ]
+            )
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),

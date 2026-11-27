@@ -512,7 +512,8 @@ class VocabParallelEmbedding(torch.nn.Module):
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return output_parallel
 
-    def forward(self, input_):
+    def forward(self, input_, skip_all_reduce: bool = False):
+        """``skip_all_reduce``: this rank's partial embedding; the caller reduces."""
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(
@@ -522,7 +523,8 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.
         if (
-            output_parallel.numel() > 0
+            not skip_all_reduce
+            and output_parallel.numel() > 0
             and self.tp_size > 1
             and not get_attn_tp_context().input_scattered
         ):

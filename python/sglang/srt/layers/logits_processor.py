@@ -297,7 +297,7 @@ class LogitsProcessorOutput:
             return
         self.input_logprobs_copy_done.synchronize()
         self.input_logprobs_copy_done = None
-        # Only borrowed results contain spans within each sequence. Other
+        # Results of the chunked input-logprob path (pinned, borrowed or not) hold spans per sequence. Other
         # producers (including multi-item scoring) keep their existing layout.
         for sequences in (
             self.input_top_logprobs_val,
@@ -653,6 +653,7 @@ class LogitsProcessor(nn.Module):
             get_logits_fn=self._get_logits,
             logits_metadata=logits_metadata,
             skip_chunking_for_dp_attn=self.do_tensor_parallel_all_gather_dp_attn,
+            get_shard_fn=self._vocab_shard_logits if self._can_shard_input_logprobs(logits_metadata) else None,
         )
 
         logits_output = LogitsProcessorOutput(
@@ -663,6 +664,8 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+
+    verify_tail: Optional[Tuple[int, int]] = None
 
     def _get_pruned_states(
         self,
@@ -720,6 +723,11 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if self.verify_tail is not None:
+                # (sequences, rows): the trailing sequences are verify blocks, read on every row.
+                n, rows = self.verify_tail
+                block = torch.arange(1 - rows, 1, device=last_index.device)
+                last_index = torch.cat([last_index[:-n], last_index[-1] + block])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1092,6 +1100,31 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         )
+
+    def _can_shard_input_logprobs(self, logits_metadata: LogitsMetadata) -> bool:
+        return (
+            self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and bool(self.final_logit_softcapping)
+            and not logits_metadata.extend_token_ids_logprob
+        )
+
+    def _vocab_shard_logits(self, hidden_states, lm_head, logits_metadata):
+        """(softcapped fp32 logits of this rank's vocab columns, first column, width): bit for bit the fused gather's
+        columns. None (the caller runs _get_logits) where that gather does not apply."""
+        if hasattr(lm_head, "set_lm_head_pass"):
+            return None
+        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
+            logits = self._compute_lm_head(hidden_states, lm_head, None)
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale)
+        if not self._can_gather_softcap_fused(logits, hidden_states, lm_head, logits_metadata):
+            return None
+        num_tokens, width = logits.shape
+        col = get_parallel().tp_group.rank_in_group * width
+        out = torch.empty((num_tokens, max(0, min(width, self.vocab_size - col))), dtype=torch.float32, device=logits.device)
+        return gathered_softcap_logits(logits.view(1, num_tokens, width), self.final_logit_softcapping, out), col, width
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size

@@ -683,6 +683,7 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    context_projection = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -839,6 +840,14 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if (
+            self.context_projection is not None
+            and not self.quantizable
+            and self.fc.bias is None
+        ):
+            projected = self.context_projection(target_hidden, self.fc.weight)
+            if projected is not None:
+                return self.hidden_norm(projected)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

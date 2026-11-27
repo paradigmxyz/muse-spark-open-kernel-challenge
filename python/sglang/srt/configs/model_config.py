@@ -952,7 +952,7 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
-        return ModelConfig(
+        config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -981,6 +981,41 @@ class ModelConfig:
             speculative_algorithm=cfg.speculative_algorithm,
             **kwargs,
         )
+        if is_draft_model:
+            config.share_target_sliding_window(server_args)
+        return config
+
+    def share_target_sliding_window(self, server_args: ServerArgs) -> None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        cfg = resolving_view(server_args)
+        if (
+            cfg.speculative_algorithm != "DFLASH"
+            or cfg.enable_unified_memory
+            or self.is_hybrid_swa
+            or self.disable_hybrid_swa_memory
+        ):
+            return
+        layer_types = get_dflash_layer_types(self.hf_config)
+        window = getattr(self.hf_text_config, "sliding_window", None)
+        if not layer_types or set(layer_types) != {"sliding_attention"} or not window:
+            return
+        target = model_config_of(server_args)
+        target_window = getattr(target.hf_text_config, "sliding_window", None)
+        if (
+            target.is_hybrid_swa
+            and target.swa_attention_layer_ids
+            and target.full_attention_layer_ids
+            and target_window
+            and window <= target_window
+        ):
+            self.is_hybrid_swa = True
+            self.swa_attention_layer_ids = list(range(len(layer_types)))
+            self.full_attention_layer_ids = []
+            logger.info(
+                f"DFLASH draft K/V shares the target's sliding-window slots (window {window})."
+            )
 
     def _derive_multimodal_cuda_graph_support(self, enable_multimodal: bool) -> None:
         """Declare graph capabilities before deriving shapes and validating config.

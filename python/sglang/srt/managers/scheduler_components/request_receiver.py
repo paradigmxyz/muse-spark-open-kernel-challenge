@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -12,6 +13,7 @@ from typing import (
     Union,
 )
 
+import numpy as np
 import torch
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
@@ -54,6 +56,18 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+def _ids_for_wire(reqs: Optional[List], code: str) -> None:
+    """Token ids cross the TP broadcast as int32 ("i") when every id fits; int64 ("q") again after it."""
+    for req in reqs or ():
+        for sub in getattr(req, "batch", None) or (req,):
+            ids = getattr(sub, "input_ids", None)
+            if isinstance(ids, array) and ids and ids.typecode == "qi"[code == "q"]:
+                a = np.frombuffer(ids, dtype=np.int64 if code == "i" else np.int32)
+                if code == "q" or 0 <= a.min() and a.max() < 2**31:
+                    kind = np.int32 if code == "i" else np.int64
+                    sub.input_ids = array(code, a.astype(kind).tobytes())
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -203,12 +217,14 @@ class SchedulerRequestReceiver:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
+                _ids_for_wire(recv_reqs, "i")
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
                 )
+                _ids_for_wire(recv_reqs, "q")
         return recv_reqs
 
     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:

@@ -4154,6 +4154,13 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        tail_rows = getattr(self.model_worker, "mixed_tail_rows", 1)
+        req = self.chunked_req
+        ride = tail_rows == 1 or not (
+            req is not None
+            and req.extend_end is not None
+            and len(req.full_untruncated_fill_ids) - req.extend_end > (chunked_prefill_size or 0)
+        )
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4169,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * tail_rows if self.is_mixed_chunk and ride else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4381,7 +4388,19 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and (
+                tail_rows == 1
+                or ride
+                and new_batch.contains_last_prefill_chunk
+                and all(
+                    r.grammar is None and r.sampling_params.top_k <= 1
+                    for r in new_batch.reqs + running_batch.reqs
+                )
+            )
         ):
+            # Other per-request logit processing: stock's mixed step, one decode row per request (counted).
+            if tail_rows > 1 and not self.model_worker.can_mix_verify_tails(new_batch, running_batch):
+                tail_rows = 1
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
@@ -4392,7 +4411,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_rows)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

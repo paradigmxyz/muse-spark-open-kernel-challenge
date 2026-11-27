@@ -262,7 +262,8 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
-        if input_embeds is None:
+        # A row-split body embeds its own row block (_embed_row_shard): this embedding would have no reader.
+        if input_embeds is None and self.model.language_model._seq_split_tokens(forward_batch, input_ids.shape[0]) is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
             # outer tail must therefore materialize text embeddings too; if it

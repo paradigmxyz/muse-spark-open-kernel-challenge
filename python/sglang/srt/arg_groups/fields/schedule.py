@@ -179,6 +179,10 @@ class Schedule(msgspec.Struct):
             ),
         ),
     ] = None
+    muse_spark_row_attention_gb: A[
+        float,
+        "Muse Spark at TP > 1: GiB per GPU for whole copies of the sliding-window layers' attention projections, so that sequence-split prefill runs their attention on each rank's own rows. 0 (default) disables; negative: 4% of GPU memory.",
+    ] = 0.0
     disable_hybrid_swa_memory: A[
         bool, Arg(help="Disable the hybrid SWA memory pool.", resolvable=True)
     ] = False

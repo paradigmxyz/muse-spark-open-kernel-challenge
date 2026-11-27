@@ -497,6 +497,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # TcPiecewise resolves by running a compile pass that calls back into
         # capture_prepare / _run_forward, so these fields must exist first.
         self._prefill_static_buffers: Optional[Dict[str, torch.Tensor]] = None
+        self._model_variants: Dict[str, list[int]] = {}
         self.static_draft_hidden_states: Optional[torch.Tensor] = None
         self.layer_model = None
         self._capture_req_slots = 1
@@ -1079,7 +1080,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and self._select_prefix_capture_chunks(max_prefix_len) is None
         )
 
+    def _model_variant_of(self, forward_batch: ForwardBatch) -> Optional[str]:
+        variant_of = getattr(self.model_runner.model, "prefill_graph_variant", None)
+        return None if variant_of is None else variant_of(forward_batch)
+
+    def _replay_bucket(self, forward_batch: ForwardBatch, num_tokens: int) -> Optional[int]:
+        label = self._model_variant_of(forward_batch)
+        if label is None:
+            return self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        return next((s for s in self._model_variants.get(label, ()) if s >= num_tokens), None)
+
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
+        label = self._model_variant_of(forward_batch)
+        if label is not None:
+            return ShapeKey(size=num_tokens, variant_label=label)
         variant = None
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
@@ -1441,6 +1455,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
+        if (
+            self._model_variant_of(forward_batch) is not None
+            and self._replay_bucket(forward_batch, len(forward_batch.input_ids)) is None
+        ):
+            return False
+
         # Non-DP local check (sole decision for tp-only).
         batch_max_context_len = (
             self._batch_max_context_len(forward_batch)
@@ -1723,6 +1743,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         capture_range = (
             tqdm.tqdm(capture_shapes) if get_parallel().tp_rank == 0 else capture_shapes
         )
+        variant_above = None
         for num_tokens in capture_range:
             if get_parallel().tp_rank == 0:
                 avail_mem = get_available_gpu_memory(
@@ -1734,6 +1755,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
             self.capture_one_shape(num_tokens)
+            if num_tokens == capture_shapes[0]:
+                self.capture_one_shape(num_tokens, middle_chunks_only=True)
+            if variant_above is None or num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR <= variant_above:
+                variant_above = num_tokens
+                self.capture_one_shape(num_tokens, all_rows=True)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1741,12 +1767,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         prefix_num_chunks=captured_n,
                     )
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self, size: int, *, prefix_num_chunks: int = 0, middle_chunks_only: bool = False, all_rows: bool = False
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        model_variant = None
+        if middle_chunks_only or all_rows:
+            forward_batch.contains_last_prefill_chunk = not middle_chunks_only
+            forward_batch.is_prefill_only = all_rows
+            model_variant = self._model_variant_of(forward_batch)
+            if model_variant is None:
+                return
         # Recapture can follow decode replay, which may change model-owned storage.
         prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -1774,7 +1809,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else model_variant
             ),
         )
         if prefix_num_chunks:
@@ -1841,13 +1876,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             post_warmup_hook=post_warmup_hook,
         )
+        if model_variant is not None:
+            self._model_variants.setdefault(model_variant, []).insert(0, num_tokens)
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
     ) -> tuple[ForwardBatch, SharedReadEnds]:
         """Pad, fill static buffers, and prepare replay metadata and its read end."""
         num_tokens = len(forward_batch.input_ids)
-        static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        static_num_tokens = self._replay_bucket(forward_batch, num_tokens)
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(
             forward_batch
         ):
@@ -2051,6 +2088,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         # The n-gram hasher runs outside the graph and reads this at replay.
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
+        # The model's eager breaks ask the replay batch which rows are read (MuseSpark1xModel.output_rows).
+        static_forward_batch.contains_last_prefill_chunk = forward_batch.contains_last_prefill_chunk
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.
         static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
@@ -2155,6 +2194,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "prefill CUDA graph replay needs input_embeds for the static "
                 "slot, and the model exposes no get_input_embeddings()"
             )
+            own = getattr(self.model_runner.model, "own_input_embeds", None)
+            if own and own(input_ids, self.buffer_registry.get_slot("input_embeds").slice_for(1, static_num_tokens)):
+                return
             ie = embed()(input_ids)
         self.buffer_registry.get_slot("input_embeds").slice_for(1, static_num_tokens)[
             : ie.shape[0]
@@ -2355,8 +2397,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            if shape_key.variant_label is not None and self._capture_chunked_prefix:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.

@@ -21,7 +21,14 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Out-of-window SWA slots are freed (environ's default); the DFLASH worker writes draft K/V only for rows kept.
+    (envs.SGLANG_ENABLE_DFLASH_TREE_VERIFY, True),
+    (envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP, True),
+    (envs.SGLANG_ENABLE_DFLASH_MIXED_VERIFY, True),
+    (envs.SGLANG_ENABLE_FA3_SHORT_TAILS, True),
+    (envs.SGLANG_ENABLE_HOPPER_WARP_SPLITK, True),
+    (envs.SGLANG_DENSE_PREFILL_GRAPH_BUCKETS, True),
+    (envs.SGLANG_API_LOOP_BUSY_POLL, True),
 )
 
 
@@ -62,6 +69,13 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
+    # 32 NCCL channels for row-split prefill (same bf16 collectives, NCCL's chunking differs); a user's setting wins.
+    if cfg.tp_size > 1 and not {"NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & os.environ.keys():
+        os.environ["NCCL_MIN_NCHANNELS"] = os.environ["NCCL_MAX_NCHANNELS"] = "32"
+        applied.append("NCCL_MIN_NCHANNELS=NCCL_MAX_NCHANNELS=32")
+    row_gb = envs.SGLANG_MUSE_SPARK_ROW_ATTENTION_GB
+    if not row_gb.is_set():
+        row_gb.set(cfg.muse_spark_row_attention_gb)
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 

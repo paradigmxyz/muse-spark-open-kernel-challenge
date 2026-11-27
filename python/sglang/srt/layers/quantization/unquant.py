@@ -375,6 +375,89 @@ def initialize_bf16_gemm_config() -> None:
     _BF16_GEMM_BACKEND = backend
 
 
+_HOPPER_WARP_SPLITK_TACTICS = {
+    (8, 512, 8192): (16, 8, 256, 16, 2),
+    (16, 512, 8192): (16, 8, 256, 16, 2),
+    (24, 512, 8192): (16, 8, 256, 9, 2),
+    (32, 512, 8192): (16, 16, 256, 13, 2),
+    (8, 1024, 4096): (16, 8, 256, 9, 2),
+    (16, 1024, 4096): (16, 16, 256, 8, 2),
+    (24, 1024, 4096): (32, 16, 256, 9, 2),
+    (32, 1024, 4096): (32, 16, 256, 9, 2),
+    (8, 1280, 8192): (16, 8, 256, 16, 2),
+    (32, 1280, 8192): (16, 32, 256, 9, 2),
+    (8, 2304, 8192): (16, 8, 256, 8, 2),
+    (16, 2304, 8192): (16, 16, 256, 4, 2),
+    (24, 2304, 8192): (32, 32, 256, 4, 2),
+    (32, 2304, 8192): (32, 32, 256, 4, 2),
+    (8, 8192, 1024): (32, 8, 256, 4, 1),
+    (16, 8192, 1024): (32, 16, 256, 3, 2),
+    (24, 8192, 1024): (32, 32, 256, 2, 2),
+    (32, 8192, 1024): (32, 32, 256, 2, 2),
+}
+_hopper_warp_seen: set = set()
+
+
+def hopper_warp_tactic(m: int, n: int, k: int, tuned_only: bool = True) -> Optional[tuple]:
+    """The tuned warp split-K tactic of a few-row GEMM on Hopper, or None."""
+    if not (_is_cuda and get_platform().is_sm90):
+        return None
+    tactic = _HOPPER_WARP_SPLITK_TACTICS.get((m, n, k))
+    if tactic is None and not tuned_only and 0 < m <= 32 and n % 32 == 0 and k % 256 == 0 and 1024 <= k <= 16384:
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import default_tactic
+
+        d = default_tactic(m, n, k)
+        tactic = (d.output_tile, d.token_tile, d.k_tile, d.stages, d.b_loader_warps)
+    return tactic
+
+
+def hopper_warp_splitk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: Optional[torch.dtype] = None,
+    tuned_only: bool = True,
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` with cuBLAS's arithmetic (FP32 accumulation, one rounding) in another order, or None."""
+    tactic = hopper_warp_tactic(x.shape[0], *weight.shape, tuned_only) if x.ndim == 2 and x.is_cuda else None
+    if (
+        tactic is None
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or weight.stride(1) != 1
+        or weight.stride(0) < weight.shape[1]
+        or weight.stride(0) % 16
+        or x.data_ptr() % 32
+        or weight.data_ptr() % 32
+        or weight.requires_grad
+        or torch.compiler.is_compiling()
+        or is_batch_invariant_mode_enabled()
+    ):
+        return None
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        run_warp_splitk_dense,
+    )
+
+    key = (x.shape[0], *weight.shape)
+    if key not in _hopper_warp_seen:
+        _hopper_warp_seen.add(key)
+        logger.info("bf16 GEMM %s: warp split-K", key)
+    out = torch.empty((key[0], key[1]), dtype=out_dtype or x.dtype, device=x.device)
+    return run_warp_splitk_dense(x, weight.T, out, True, WarpSplitKTactic(*tactic))
+
+
+def _cublas_or_warp(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
+    # Opt-in: tuned few-row SM90 shapes take stock's warp split-K kernel.
+    if bias is None and envs.SGLANG_ENABLE_HOPPER_WARP_SPLITK.get():
+        output = hopper_warp_splitk(x, weight)
+        if output is not None:
+            return output
+    return F.linear(x, weight, bias)
+
+
 def _bf16_gemm_dispatch_fake(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
@@ -455,7 +538,7 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        return _cublas_or_warp(x, weight, bias)
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +694,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        return _cublas_or_warp(x, layer.weight, bias)
 
     def apply_with_addend(
         self,
