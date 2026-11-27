@@ -14,7 +14,7 @@ attention softmax scale, so no scale is applied here.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional, Union
 
 import torch
 import triton
@@ -126,6 +126,11 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+# _triton_config's last band: from 65,536 rows BLOCK_M is 32, where an FP8 store
+# changes the RMS reduction tree, so a fused store stays below it.
+FUSED_STORE_MAX_ROWS = 65536
+
+
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
@@ -135,9 +140,26 @@ def _triton_config(n_rows: int) -> tuple[int, int]:
         return 4, 4
     if n_rows < 8192:
         return 8, 4
-    if n_rows < 65536:
+    if n_rows < FUSED_STORE_MAX_ROWS:
         return 16, 4
     return 32, 4
+
+
+class FusedKVStore(NamedTuple):
+    """A layer's K and V pools and per-token cache rows, for a fused store.
+
+    ``sizing_heads`` sets BLOCK_M as a launch of that many heads per token would:
+    the backend's launch without a store. None sizes from this launch's own rows.
+    """
+
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
+    sizing_heads: Optional[int] = None
+
+
+# What a fused store is given: TRT-LLM's plain tuple or FA3's FusedKVStore.
+KVStore = Union[tuple[torch.Tensor, torch.Tensor, torch.Tensor], FusedKVStore]
 
 
 class FusedQKNorm(BaseFusedOp):
@@ -176,7 +198,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
@@ -204,7 +226,7 @@ class FusedQKNorm(BaseFusedOp):
 
         Rewrites ``normed[0]`` to FP8 for an FP8 pool, as the kernel does.
         """
-        k_cache, v_cache, cache_loc = kv_store
+        k_cache, v_cache, cache_loc = kv_store[:3]
         slots = cache_loc[: qkv.shape[0]].long()
         if torch.any((slots < 0) | (slots >= k_cache.shape[0])):
             raise ValueError("KV cache slot out of bounds")
@@ -232,7 +254,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -275,7 +297,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
@@ -305,7 +327,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
 
@@ -314,7 +336,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -333,13 +355,19 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # BLOCK_M sets the RMS reduction tree. Sized as the launch without a store, q
+        # and K keep its tree through BLOCK_M 16 at head_dim 64 (layout arithmetic).
+        sizing_heads = (
+            kv_store.sizing_heads if isinstance(kv_store, FusedKVStore) else None
+        )
+        sizing_rows = tokens * sizing_heads if sizing_heads else n_rows
+        block_m, num_warps = _triton_config(sizing_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
-            k_cache, v_cache, cache_loc = kv_store
+            k_cache, v_cache, cache_loc = kv_store[:3]
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
@@ -373,7 +401,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> bool:
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
@@ -401,7 +429,7 @@ class FusedQKNorm(BaseFusedOp):
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
-        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        kv_store: Optional[KVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
 
@@ -416,7 +444,7 @@ class FusedQKNorm(BaseFusedOp):
         if kv_store is None:
             k_cache = v_cache = cache_loc = None
         else:
-            k_cache, v_cache, cache_loc = kv_store
+            k_cache, v_cache, cache_loc = kv_store[:3]
         return run_pinned_helion(
             _qk_norm_helion_kernel,
             QK_NORM_CONFIGS,

@@ -70,6 +70,7 @@ if is_flashinfer_available():
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpecInput
@@ -602,6 +603,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ),
         )
 
+    def supports_fused_kv_store(self, pool: KVCache) -> bool:
+        return (
+            self.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+            and pool.dtype == self.data_type
+            and (pool.dtype == torch.bfloat16 or not self.is_xqa_impl)
+        )
+
     def _get_layer_cache_loc(
         self,
         layer: RadixAttention,
@@ -611,19 +619,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self._swa_kv_pool is not None:
             _, is_swa = self._swa_kv_pool.layers_mapping[layer.layer_id]
             if is_swa:
-                swa_loc = self.forward_metadata.swa_out_cache_loc
-                assert (
-                    swa_loc is not None
-                    and swa_loc.shape[0] >= forward_batch.out_cache_loc.shape[0]
-                ), (
-                    "SWA write locs missing or too short: init_forward_metadata "
-                    "must translate out_cache_loc once; a per-layer gather of "
-                    "the live mapping would race the scheduler after the WAR "
-                    "fence releases"
-                )
-                # Piecewise prefill narrows out_cache_loc per attention call;
-                # the snapshot keeps the padded batch length.
-                return swa_loc[: forward_batch.out_cache_loc.shape[0]]
+                return self._swa_out_cache_loc(forward_batch)
         return forward_batch.out_cache_loc
 
     def _bind_swa_page_table(

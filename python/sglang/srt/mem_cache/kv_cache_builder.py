@@ -44,10 +44,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_memory_pool import UnifiedMHATokenToKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.runtime_context import (
@@ -88,10 +88,13 @@ def prepare_hicache_staging(
             prepare(pool.swa_kv_pool, tuple(p.swa_kv_pool for p in packed_drafts))
         elif isinstance(pool, HybridLinearKVPool):
             prepare(pool.full_kv_pool, packed_drafts, sidecar=sidecar)
+        elif isinstance(pool, UnifiedMHATokenToKVPool):
+            # A unified pool's host side never reads the write-back staging.
+            return
         elif isinstance(pool, MHATokenToKVPool):
             # Ratio-based host pools can only shrink with post-capture KV sizing.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+            page_capacity = None
             if memory.hicache_size <= 0 and not sidecar:
                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
             staging = prepare_mha_write_back_staging(

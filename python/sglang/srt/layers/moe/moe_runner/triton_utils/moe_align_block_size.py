@@ -5,6 +5,7 @@ from typing import Tuple
 import torch
 import triton
 
+from sglang.kernels.ops.moe.moe_align import align_padded_capacity
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda, is_hip, is_musa, is_xpu
 
@@ -112,12 +113,9 @@ def moe_align_block_size(
             )
     # ===== END TO BE REFACTORED ====
 
-    if topk_ids.numel() < num_experts + 1:
-        max_num_tokens_padded = topk_ids.numel() * block_size
-    else:
-        max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
-    # The align kernel pads sorted_ids with int4 stores.
-    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
+    max_num_tokens_padded = align_padded_capacity(
+        topk_ids.numel(), num_experts, block_size
+    )
 
     sorted_ids = torch.empty(
         (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device

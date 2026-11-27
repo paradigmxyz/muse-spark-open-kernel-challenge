@@ -8,6 +8,7 @@ from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
+    CapabilityRequirement,
     KernelBackend,
     KernelSpec,
 )
@@ -16,6 +17,16 @@ if TYPE_CHECKING:
     import torch
 
 
+register_kernel(
+    KernelSpec(
+        op="quantization.marlin_bank_dequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.quantization.marlin_bank_dequant:marlin_bank_dequant",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 register_kernel(
     KernelSpec(
         op="quantization.sgl_per_token_quant_fp8",

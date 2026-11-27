@@ -22,7 +22,7 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.layers.utils.cp_utils import (
     cp_allgather_and_save_kv_cache,
 )
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVCache, KVWriteLoc
 from sglang.srt.runtime_context import get_parallel, get_schedule
 
 if TYPE_CHECKING:
@@ -230,6 +230,10 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         # Register this backend as the global current instance for the wrapper
         global _CURRENT_BACKEND
         _CURRENT_BACKEND = self
+
+    def supports_fused_kv_store(self, pool: KVCache) -> bool:
+        # The fused store is a CUDA Triton kernel.
+        return False
 
     def _set_current_state(
         self, layer: RadixAttention, prefix: str, max_seqlen_k: int, can_run_tbo: bool

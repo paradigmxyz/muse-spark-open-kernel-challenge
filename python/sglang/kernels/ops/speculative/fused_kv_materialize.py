@@ -288,6 +288,8 @@ class FusedKVMaterializeHelper:
         self._proj_workspace: Optional[torch.Tensor] = None
         self._k_workspace: Optional[torch.Tensor] = None
         self._v_workspace: Optional[torch.Tensor] = None
+        # A side stream start_on_stream left that finish_on_stream has not joined.
+        self._pending_stream: Optional[torch.cuda.Stream] = None
 
         kv_weights = []
         k_norm_weights = []
@@ -386,6 +388,59 @@ class FusedKVMaterializeHelper:
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
+    def start_on_stream(
+        self,
+        stream: torch.cuda.Stream,
+        *,
+        project: Callable[[torch.Tensor], torch.Tensor],
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Optional[list[tuple[int, torch.Tensor, torch.Tensor]]]:
+        """Run ``materialize``'s compute on ``stream``; return per-layer (layer_idx, K, V)
+        workspace views for ``finish_on_stream``, or None without a position hint."""
+        if self.max_position_hint is None:
+            return None
+        self._join_pending_stream()
+        # Grown on the current stream, so ``stream`` never allocates what the writes read.
+        self._ensure_workspace(target_hidden.shape[0], self.flat_kv_weight_t.dtype)
+        stream.wait_stream(torch.cuda.current_stream(target_hidden.device))
+        layers = []
+        with torch.cuda.stream(stream):
+            self.materialize(
+                ctx_hidden=project(target_hidden),
+                positions=positions,
+                write_layer_kv=lambda layer_idx, k, v: layers.append((layer_idx, k, v)),
+            )
+        for tensor in (
+            target_hidden,
+            positions,
+            self._proj_workspace,
+            self._k_workspace,
+            self._v_workspace,
+        ):
+            tensor.record_stream(stream)
+        self._pending_stream = stream
+        return layers
+
+    def finish_on_stream(
+        self,
+        stream: torch.cuda.Stream,
+        layers: list[tuple[int, torch.Tensor, torch.Tensor]],
+        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+    ) -> None:
+        """Write what ``start_on_stream`` computed, on the current stream, after it."""
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        self._pending_stream = None
+        for layer_idx, k, v in layers:
+            write_layer_kv(layer_idx, k, v)
+
+    def _join_pending_stream(self) -> None:
+        """Order the current stream after a side-stream compute whose finish never ran,
+        so nothing writes this helper's workspace while that compute may still read it."""
+        if self._pending_stream is not None:
+            torch.cuda.current_stream(self.device).wait_stream(self._pending_stream)
+            self._pending_stream = None
+
     def materialize(
         self,
         ctx_hidden: torch.Tensor,
@@ -393,6 +448,7 @@ class FusedKVMaterializeHelper:
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
+        self._join_pending_stream()
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return

@@ -1,7 +1,7 @@
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -51,6 +51,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
+    get_stream,
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -232,6 +233,24 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
 
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
+
+
+def _lookup_may_swap(batch: ScheduleBatch) -> bool:
+    """Prompt lookup swaps only where a greedy output cannot depend on where verify
+    blocks end: all greedy, no grammar, penalty, logit bias or custom processor."""
+    info = batch.sampling_info
+    if batch.has_grammar or not _is_all_greedy(info):
+        return False
+    if info is None:
+        return True
+    penalties = info.penalizer_orchestrator
+    return not (
+        (penalties is not None and penalties.is_required)
+        or info.acc_additive_penalties is not None
+        or info.acc_scaling_penalties is not None
+        or info.logit_bias is not None
+        or info.has_custom_logit_processor
+    )
 
 
 def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
@@ -596,8 +615,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        self._draft_kv_stream: Optional[torch.cuda.Stream] = None
+        # A PromptLookup, made with the memory pools (alloc_memory_pool), which know the
+        # request-pool rows.
+        self._prompt_lookup: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
+        if (
+            self._fused_kv_helper is not None
+            and is_cuda()
+            and envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_SIDE_STREAM.get()
+        ):
+            self._draft_kv_stream = get_stream("dflash_draft_kv")
+            if get_parallel().tp_rank == 0:
+                logger.info("DFLASH draft KV compute runs on a side stream.")
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
         self._use_triton_prepare_block = supports_gpu_triton
@@ -681,6 +712,71 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if (
+            req_to_token_pool is not None
+            and is_cuda()
+            and envs.SGLANG_OPT_DFLASH_PROMPT_LOOKUP.get()
+        ):
+            self._init_prompt_lookup(req_to_token_pool)
+
+    def _init_prompt_lookup(self, req_to_token_pool) -> None:
+        """Build the lookup's table, or leave lookup off if the table is too large."""
+        from sglang.srt.speculative import dflash_lookup
+
+        rows, max_len = (int(x) for x in req_to_token_pool.req_to_token.shape)
+        size = dflash_lookup.table_bytes(rows, max_len, int(self.block_size))
+        if size > dflash_lookup.MAX_TABLE_BYTES:
+            if get_parallel().tp_rank == 0:
+                logger.warning(
+                    "DFLASH prompt lookup off: a %d MiB table is over %d MiB.",
+                    size >> 20,
+                    dflash_lookup.MAX_TABLE_BYTES >> 20,
+                )
+            return
+        self._prompt_lookup = dflash_lookup.PromptLookup(
+            pool_rows=rows,
+            max_len=max_len,
+            width=int(self.block_size),
+            device=self.device,
+            generation=req_to_token_pool.req_generation,
+        )
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH prompt lookup on: %d rows x %d tokens of history.",
+                rows,
+                self._prompt_lookup.cols,
+            )
+
+    def _seed_prompt_lookup(self, batch: ScheduleBatch) -> None:
+        """Copy each extended request's fill ids into its history row."""
+        reqs = batch.reqs
+        if not reqs or batch.prefix_lens is None or batch.extend_lens is None:
+            return
+        prefix_lens = [int(x) for x in batch.prefix_lens]
+        self._prompt_lookup.seed(
+            rows=[req.kv.req_pool_idx for req in reqs],
+            fills=[req.full_untruncated_fill_ids for req in reqs],
+            prefix_lens=prefix_lens,
+            ends=[p + int(e) for p, e in zip(prefix_lens, batch.extend_lens)],
+        )
+
+    def _propose_prompt_lookup(
+        self,
+        batch: ScheduleBatch,
+        prefix_lens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Write each anchor; swap in proposals where _lookup_may_swap allows."""
+        owners = self._prompt_lookup.owners([req.kv.req_pool_idx for req in batch.reqs])
+        self._prompt_lookup.propose(
+            rows=batch.req_pool_indices,
+            owners=owners,
+            seq_lens=prefix_lens,
+            anchors=draft_tokens[:, 0],
+            draft_tokens=draft_tokens,
+            swap=_lookup_may_swap(batch),
+        )
+        return owners
 
     def init_attention_backends(self):
         with (
@@ -799,6 +895,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        self._prewarm_draft_kv_stream()
         if not is_cuda() or not is_dflash_sampling_verify_available():
             return self.model_runner.prewarm_sampling()
 
@@ -2037,6 +2134,108 @@ class DFlashWorkerV2(BaseSpecWorker):
                 attn.attn.v_scale,
             )
 
+    def _disable_draft_kv_stream(self, what: str, error: Exception) -> None:
+        logger.warning(
+            "DFLASH %s failed; the draft KV compute stays on the forward stream: %s",
+            what,
+            error,
+        )
+        self._draft_kv_stream = None
+
+    def _prewarm_draft_kv_stream(self) -> None:
+        """Make the side stream's cuBLAS workspace before KV sizing, as the forward
+        stream's is; a failure clears only the stream."""
+        if self._draft_kv_stream is None:
+            return
+        try:
+            with torch.cuda.stream(self._draft_kv_stream):
+                torch.cuda.current_blas_handle()
+            torch.cuda.current_stream().wait_stream(self._draft_kv_stream)
+        except Exception as e:
+            self._disable_draft_kv_stream("side-stream prewarm", e)
+
+    def _start_draft_kv_compute(
+        self,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> Optional[list]:
+        """Start the draft KV projection, norm and RoPE on the side stream, beside the
+        verify's acceptance chain; None when the materialize waits for the commit."""
+        helper = self._fused_kv_helper
+        if (
+            self._draft_kv_stream is None
+            or helper is None
+            or not self._use_fused_kv_materialize
+            # Publishes an anchor from the projected context with commit_lens.
+            or self.lilicorr is not None
+            or hidden_states is None
+            or hidden_states.shape[0] != num_tokens
+        ):
+            return None
+        if (
+            hidden_states.ndim != 2
+            or positions.device != hidden_states.device
+            or positions.dtype != torch.int64
+        ):
+            logger.warning_once(
+                "DFLASH draft KV side stream skipped: unexpected inputs "
+                f"{hidden_states.shape} {positions.device} {positions.dtype}"
+            )
+            return None
+        try:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                return helper.start_on_stream(
+                    self._draft_kv_stream,
+                    project=self.draft_model.project_target_hidden,
+                    target_hidden=hidden_states,
+                    positions=positions,
+                )
+        except Exception as e:
+            torch.cuda.current_stream(hidden_states.device).wait_stream(
+                self._draft_kv_stream
+            )
+            self._disable_draft_kv_stream("side-stream KV compute", e)
+            return None
+
+    def _finish_draft_kv_compute(
+        self,
+        layers: list,
+        *,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> bool:
+        """Write the committed prefix of what ``_start_draft_kv_compute`` left, through
+        the fused path's writer. False sends the materialize to the forward stream."""
+        num_tokens = int(layers[0][1].shape[0]) if layers else 0
+        # The serial path's checks (_append_target_hidden_to_draft_kv_by_loc).
+        if cache_loc_2d.ndim != 2 or int(cache_loc_2d.numel()) != num_tokens:
+            raise ValueError(
+                "DFLASH cache_loc_2d size mismatch: "
+                f"cache_loc_2d={tuple(cache_loc_2d.shape)}, target_hidden={num_tokens}."
+            )
+        if int(cache_loc_2d.shape[0]) != int(commit_lens.shape[0]):
+            raise ValueError(
+                "DFLASH cache_loc_2d batch size mismatch: "
+                f"cache_loc_2d={tuple(cache_loc_2d.shape)}, commit_lens={tuple(commit_lens.shape)}."
+            )
+        device = self.model_runner.device
+        cache_loc_2d = cache_loc_2d.to(device=device, dtype=torch.int64)
+        commit_lens = commit_lens.to(device=device, dtype=torch.int32)
+        write_layer_kv = self._draft_kv_writer(
+            cache_loc_2d.reshape(-1), cache_loc_2d, commit_lens
+        )
+        try:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                self._fused_kv_helper.finish_on_stream(
+                    self._draft_kv_stream, layers, write_layer_kv
+                )
+        except Exception as e:
+            self._disable_draft_kv_stream("side-stream KV write", e)
+            return False
+        return True
+
     def _append_target_hidden_fused(
         self,
         ctx_hidden: torch.Tensor,
@@ -2046,9 +2245,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: Optional[torch.Tensor] = None,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
-        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
+        self._fused_kv_helper.materialize(
+            ctx_hidden=ctx_hidden,
+            positions=ctx_positions,
+            write_layer_kv=self._draft_kv_writer(
+                ctx_cache_loc, ctx_cache_loc_2d, commit_lens
+            ),
+        )
+
+    def _draft_kv_writer(
+        self,
+        ctx_cache_loc: torch.Tensor,
+        ctx_cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+    ) -> Callable[[int, torch.Tensor, torch.Tensor], None]:
+        """The fused materialize's one writer, on the forward stream or after the side
+        stream: the committed prefix with commit_lens, else every location."""
+        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
 
         def _write_layer_kv(
             layer_idx: int,
@@ -2076,11 +2291,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
-        self._fused_kv_helper.materialize(
-            ctx_hidden=ctx_hidden,
-            positions=ctx_positions,
-            write_layer_kv=_write_layer_kv,
-        )
+        return _write_layer_kv
 
     def _update_target_mamba_state_after_verify(
         self,
@@ -2383,6 +2594,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
                     "but got None."
                 )
+
+            if self._prompt_lookup is not None:
+                self._seed_prompt_lookup(batch)
 
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
@@ -2811,6 +3025,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # Prompt lookup keeps every request's history; it replaces proposals only where
+        # _lookup_may_swap allows, and the greedy accept commits the target's own tokens.
+        lookup_owners = None
+        if self._prompt_lookup is not None and len(batch.reqs) == bs:
+            lookup_owners = self._propose_prompt_lookup(
+                batch, prefix_lens, draft_tokens
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2882,6 +3104,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        draft_kv = self._start_draft_kv_compute(
+            hidden_states=logits_output.hidden_states,
+            positions=positions,
+            num_tokens=bs * int(self.block_size),
+        )
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
@@ -2969,6 +3196,14 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if lookup_owners is not None:
+            self._prompt_lookup.append(
+                rows=batch.req_pool_indices,
+                owners=lookup_owners,
+                seq_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
         if on_publish is not None:
             on_publish(new_seq_lens)
 
@@ -2983,13 +3218,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
-        self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
-            cache_loc=cache_loc,
+        if draft_kv is None or not self._finish_draft_kv_compute(
+            draft_kv,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
-            positions=positions,
             commit_lens=commit_lens,
-        )
+        ):
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+                positions=positions,
+                commit_lens=commit_lens,
+            )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

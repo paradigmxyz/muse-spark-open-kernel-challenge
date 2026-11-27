@@ -22,6 +22,8 @@ class MuseSpark1xInt4Experts(FusedMoE):
     spreads a batch. See ``forward`` for the reduction that costs.
     """
 
+    use_marlin = False
+
     def __init__(
         self,
         *,

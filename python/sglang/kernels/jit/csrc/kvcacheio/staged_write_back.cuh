@@ -61,13 +61,53 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// End of the run from run_begin (host slot dst_first) over pages whose host slots follow one another: one span.
+// With chunk_slots > 0 a run also ends where the next page starts a registration range (phase slots before 0),
+// so no copy spans two registrations.
+inline int64_t page_run_end(
+    const int64_t* dst_indices_ptr,
+    int64_t run_begin,
+    int64_t dst_first,
+    int64_t num_pages,
+    int64_t page_size,
+    int64_t chunk_slots = 0,
+    int64_t phase = 0) {
+  int64_t run_end = run_begin + 1;
+  while (run_end < num_pages && dst_indices_ptr[run_end * page_size] == dst_first + (run_end - run_begin) * page_size) {
+    if (chunk_slots > 0 && (phase + dst_indices_ptr[run_end * page_size]) % chunk_slots == 0) break;
+    ++run_end;
+  }
+  return run_end;
+}
+
+// Whether runs may merge at byte offset `offset` in a host buffer registered in register_chunk_bytes ranges (0: one
+// registration), and the ranges in slots; a geometry not in whole slots and pages copies page by page.
+inline bool page_run_limit(
+    int64_t register_chunk_bytes,
+    int64_t offset,
+    int64_t slot_bytes,
+    int64_t page_size,
+    int64_t* chunk_slots,
+    int64_t* phase) {
+  *chunk_slots = 0;
+  *phase = 0;
+  if (register_chunk_bytes == 0) return true;
+  if (slot_bytes <= 0 || register_chunk_bytes % slot_bytes != 0 || offset < 0 || offset % slot_bytes != 0) return false;
+  *chunk_slots = register_chunk_bytes / slot_bytes;
+  *phase = offset / slot_bytes % *chunk_slots;
+  return *chunk_slots % page_size == 0 && *phase % page_size == 0;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool merge_runs = false,
+    int64_t register_base = 0,
+    int64_t register_chunk_bytes = 0) {
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
@@ -81,12 +121,26 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Runs merge only where the caller asks and the registration ranges divide into this tensor's slots and pages.
+    int64_t chunk_slots = 0;
+    int64_t phase = 0;
+    const auto offset = reinterpret_cast<int64_t>(dst_ptrs[tensor_id].data_ptr()) - register_base;
+    const bool merge =
+        merge_runs &&
+        page_run_limit(register_chunk_bytes, offset, dst_stride0 * elem_size, page_size, &chunk_slots, &phase);
+    int64_t run_begin = 0;
+    while (run_begin < num_pages) {
+      const int64_t dst_first = dst_indices_ptr[run_begin * page_size];
+      const int64_t run_end =
+          merge ? page_run_end(dst_indices_ptr, run_begin, dst_first, num_pages, page_size, chunk_slots, phase)
+                : run_begin + 1;
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                            static_cast<size_t>(run_begin * page_size * src_stride0 * elem_size);
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(dst_first * dst_stride0 * elem_size);
+      const size_t run_bytes = src_page_bytes * static_cast<size_t>(run_end - run_begin);
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run_bytes, cudaMemcpyDeviceToHost, stream));
+      run_begin = run_end;
     }
   }
 }
@@ -196,7 +250,9 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t register_base,
+      const int64_t register_chunk_bytes) {
     using namespace host;
 
     auto T = SymbolicSize{"num_tokens"};
@@ -285,7 +341,15 @@ struct HiCacheStagedWriteBackKernel {
               device.device_id,
               stream)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            stream,
+            true,
+            register_base,
+            register_chunk_bytes);
       }
     }
   }
@@ -300,7 +364,9 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size,
+      const int64_t register_base,
+      const int64_t register_chunk_bytes) {
     run_staged_impl<false>(
         k_cache_dst,
         v_cache_dst,
@@ -310,7 +376,9 @@ struct HiCacheStagedWriteBackKernel {
         page_indices_src,
         k_ptr_src,
         v_ptr_src,
-        page_size);
+        page_size,
+        register_base,
+        register_chunk_bytes);
   }
 
   static void run_all_mla_lf_pf_staged(
@@ -321,7 +389,7 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView ptr_src,
       const int64_t page_size) {
     run_staged_impl<true>(
-        cache_dst, cache_dst, dst_indices_cpu, staging, staging, page_indices_src, ptr_src, ptr_src, page_size);
+        cache_dst, cache_dst, dst_indices_cpu, staging, staging, page_indices_src, ptr_src, ptr_src, page_size, 0, 0);
   }
 };
 

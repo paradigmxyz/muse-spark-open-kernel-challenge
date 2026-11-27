@@ -35,6 +35,16 @@ def _jit_moe_align_module(
     )
 
 
+def align_padded_capacity(numel: int, num_experts: int, block_size: int) -> int:
+    """The sorted-ids length an align needs; Marlin sizes its reduce buffer from it."""
+    if numel < num_experts + 1:
+        capacity = numel * block_size
+    else:
+        capacity = numel + (num_experts + 1) * (block_size - 1)
+    # The align kernel pads sorted_ids with int4 stores.
+    return (capacity + 3) // 4 * 4
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,
