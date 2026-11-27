@@ -34,6 +34,34 @@ SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
 
+# Largest row count at which splitting a replicated projection across the TP
+# ranks and gathering the slices beats the replicated GEMM, per architecture
+# and output width. An inline gather grows with the output width, so a wide
+# output stops paying earlier than a narrow one. Anything not listed keeps
+# the small-projection bound. The SM90 rows follow the H200 crossover reported
+# in sgl-project/sglang#45015 and should be retuned from a serving profile.
+_SPLIT_PROJECTION_ROWS = {
+    (10, 3): {4096: MAX_TOKENS, 8192: MAX_TOKENS},
+    (9, 0): {4096: MAX_TOKENS, 8192: 64},
+}
+
+
+def split_projection_arch(device: Optional[torch.device] = None) -> bool:
+    """Whether this GPU has row bounds for split replicated projections."""
+    return tuple(torch.cuda.get_device_capability(device)) in _SPLIT_PROJECTION_ROWS
+
+
+def projection_max_tokens(
+    device: Optional[torch.device], world_size: int, n: int
+) -> int:
+    """Rows up to which an n-wide replicated projection is split on device."""
+    if world_size not in (4, 8):
+        return SMALL_PROJECTION_MAX_TOKENS
+    rows = _SPLIT_PROJECTION_ROWS.get(
+        tuple(torch.cuda.get_device_capability(device)), {}
+    )
+    return max(SMALL_PROJECTION_MAX_TOKENS, rows.get(n, 0))
+
 
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
@@ -48,8 +76,16 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: Optional[int] = None,
 ) -> bool:
+    """Whether ``x @ weight.T`` can be split across the TP ranks and gathered.
+
+    ``max_tokens`` replaces the per-width row bound for a caller whose input is
+    much wider than the Muse Spark projections the bounds were measured on.
+    """
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -65,16 +101,10 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    if max_tokens is None:
+        max_tokens = projection_max_tokens(x.device, comm.world_size, n)
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= max_tokens
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size

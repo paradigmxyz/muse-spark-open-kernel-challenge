@@ -827,8 +827,50 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    # project_target_hidden runs in two stages for this class, so a worker may
+    # start the first one early. Subclasses that override project_target_hidden
+    # turn this off.
+    context_projection_is_staged = True
+
+    def _context_fc_comm(self, features: torch.Tensor):
+        """The communicator to split the context projection over, or None.
+
+        ``fc`` is replicated: every TP rank reads the whole [hidden, features x
+        hidden] weight for the same rows. When the draft runs in the target's TP
+        group and the push plane already holds the result, each rank computes its
+        slice of the output columns and one multicast gather assembles them. The
+        input is several hidden sizes wide, so the split pays at any row count
+        the plane can hold.
+        """
+        fc = self.fc
+        if not isinstance(fc, nn.Linear) or fc.bias is not None:
+            return None
+        if not features.is_cuda or torch.compiler.is_compiling():
+            return None
+        parallel = get_parallel()
+        # Independent draft groups (attention DP, collapsed CP) see per-rank rows.
+        if parallel.tp_size <= 1 or parallel.attn_dp_enabled or parallel.attn_cp_size > 1:
+            return None
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            MAX_TOKENS,
+            gemm_ag_supported,
+            split_projection_arch,
+        )
+
+        comm = getattr(parallel.tp_group, "ca_comm", None)
+        if not split_projection_arch(features.device) or not gemm_ag_supported(
+            comm, features, fc.weight.detach(), max_tokens=MAX_TOKENS
+        ):
+            return None
+        return comm
+
+    def begin_context_projection(self, target_hidden: torch.Tensor):
+        """First stage of project_target_hidden: the GEMM, with no collective.
+
+        Returns a value for finish_context_projection. Nothing here talks to
+        other ranks, so the stage may run on a side stream while the caller's
+        stream does other work.
+        """
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +881,44 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        comm = self._context_fc_comm(target_hidden)
+        if comm is not None:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_local
+
+            # The GEMM backends export the weight through DLPack, which rejects
+            # tensors that require grad.
+            return comm, gemm_local(comm, target_hidden, self.fc.weight.detach())
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        return None, projected
+
+    def finish_context_projection(self, staged) -> torch.Tensor:
+        """Second stage: gather the rank slices if the GEMM was split, then norm.
+
+        The gather is a collective on the shared push plane, so it must run on
+        the stream that carries the other collectives.
+        """
+        comm, projected = staged
+        if comm is not None:
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (
+                all_gather,
+            )
+
+            out = torch.empty(
+                projected.shape[0],
+                self.fc.weight.shape[0],
+                dtype=projected.dtype,
+                device=projected.device,
+            )
+            projected = all_gather(comm, projected, out)
         return self.hidden_norm(projected)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size."""
+        return self.finish_context_projection(
+            self.begin_context_projection(target_hidden)
+        )
 
     @torch.no_grad()
     def forward(
@@ -1059,6 +1135,8 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    # project_target_hidden is overridden below with per-feature norms.
+    context_projection_is_staged = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

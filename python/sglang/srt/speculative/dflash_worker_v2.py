@@ -614,6 +614,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._overlap_ctx_projection = (
+            is_cuda() and envs.SGLANG_DFLASH_OVERLAP_CTX_PROJECTION.get()
+        )
+        self._ctx_projection_stream = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1827,6 +1831,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        pending_ctx=None,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -1834,7 +1839,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
         only the live prefix rows without constructing masked/packed index tensors.
         `cache_loc_2d` holds the same ids as `cache_loc`, row-major.
+        `pending_ctx` is a projection `_begin_ctx_projection` started for this call.
         """
+        ctx_source = ctx_ready = ctx_staged = None
+        if pending_ctx is not None:
+            # Join before anything else so the side stream never outlives the
+            # verify buffers, which the next target forward overwrites.
+            ctx_source, ctx_ready, ctx_stream, ctx_staged = pending_ctx
+            torch.cuda.current_stream(ctx_source.device).wait_stream(ctx_stream)
         if target_hidden is None:
             raise RuntimeError("DFLASH missing target hidden context features.")
         if target_hidden.numel() == 0:
@@ -1926,7 +1938,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            # The side result stands only for the exact tensor it was computed
+            # from; a trimmed or moved input is projected here instead.
+            if ctx_ready is not None and ctx_source is target_hidden:
+                # A staged result still needs its second stage, which may
+                # gather rank slices and so belongs on this stream.
+                ctx_hidden = (
+                    self.draft_model.finish_context_projection(ctx_ready)
+                    if ctx_staged
+                    else ctx_ready
+                )
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2897,6 +2920,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
+        # Start the draft context projection now: the verify logits are already
+        # queued, and accept and sampling below never read the hidden states.
+        verify_hidden = logits_output.hidden_states
+        pending_ctx = None
+        if verify_hidden is not None:
+            verify_hidden = verify_hidden.reshape(-1, verify_hidden.shape[-1])
+            # Rows past the verify block are alignment padding that the draft
+            # KV write drops; project exactly the rows it will consume.
+            verify_rows = bs * int(self.block_size)
+            if verify_hidden.shape[0] > verify_rows:
+                verify_hidden = verify_hidden[:verify_rows]
+            pending_ctx = self._begin_ctx_projection(verify_hidden)
+
         grammar_mask = None
         if batch.has_grammar:
             grammar_mask = build_grammar_vocab_mask(
@@ -2978,17 +3014,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
         self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=verify_hidden,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,
             commit_lens=commit_lens,
+            pending_ctx=pending_ctx,
         )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -3012,3 +3047,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )
+    def _begin_ctx_projection(self, target_hidden: Optional[torch.Tensor]):
+        """Start the draft context projection of ``target_hidden`` on a side stream.
+
+        The draft KV write needs the projection, but accept and sampling only read
+        the logits, so the two can run concurrently. A draft model with a staged
+        projection runs only its first stage here, which has no collective; the
+        consumer runs the second. Returns ``(source, result, stream, staged)`` for
+        ``_append_target_hidden_to_draft_kv_by_loc``, or None when the projection
+        has to run inline (disabled, CPU, empty, or under graph capture).
+        """
+        if (
+            not self._overlap_ctx_projection
+            or target_hidden is None
+            or target_hidden.ndim != 2
+            or target_hidden.numel() == 0
+            or not target_hidden.is_cuda
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        device = target_hidden.device
+        if self._ctx_projection_stream is None:
+            self._ctx_projection_stream = torch.cuda.Stream(device=device)
+        side = self._ctx_projection_stream
+        # The verify forward wrote target_hidden on the caller's stream.
+        side.wait_stream(torch.cuda.current_stream(device))
+        model = self.draft_model
+        staged = bool(getattr(model, "context_projection_is_staged", False))
+        with (
+            torch.cuda.stream(side),
+            torch.inference_mode(),
+            draft_tp_context(self.draft_parallel_layout),
+        ):
+            if staged:
+                result = model.begin_context_projection(target_hidden)
+            else:
+                result = model.project_target_hidden(target_hidden)
+        return target_hidden, result, side, staged
