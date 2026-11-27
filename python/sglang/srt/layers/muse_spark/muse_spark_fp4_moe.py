@@ -26,9 +26,17 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 import (
+    MarlinLaunch,
+    PackedNvfp4Experts,
+    nvfp4_moe_sm90,
+    nvfp4_moe_sm90_supports,
+    nvfp4_moe_sm90_work_buffer,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -62,6 +70,14 @@ def _resolve_moe_runner_backend():
     return MoeRunnerBackend.FLASHINFER_TRTLLM
 
 
+def _marlin_block_size_m(num_tokens: int, topk: int, num_local_experts: int) -> int:
+    """Rows per routing block of the Marlin MoE GEMMs."""
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if num_tokens * topk / num_local_experts / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
 class _DirectDispatcher:
     """Stand-in for a FusedMoE token dispatcher.
 
@@ -84,6 +100,9 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # The experts repacked for the Hopper kernel, bound by the quant method; None runs Marlin.
+    _sm90_experts: Optional[PackedNvfp4Experts] = None
 
     def __init__(
         self,
@@ -195,6 +214,76 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._sm90_marlin: dict[int, MarlinLaunch] = {}
+        self.register_buffer("_sm90_work", None, persistent=False)
+
+    def supports_sm90_kernel(self) -> bool:
+        """Whether the Hopper NVFP4 MoE kernel can run this layer in place of Marlin."""
+        return (
+            self.use_marlin
+            and envs.SGLANG_ENABLE_MUSE_SPARK_NVFP4_MOE_SM90.get()
+            and get_device_capability() == (9, 0)
+            and self.params_dtype == torch.bfloat16
+            and self.moe_runner_config.is_gated
+            and nvfp4_moe_sm90_supports(
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+                top_k=self.top_k,
+                num_local_experts=self.num_local_experts,
+            )
+        )
+
+    def bind_sm90_experts(self, experts: PackedNvfp4Experts) -> None:
+        """Take the repacked experts and allocate the kernel's counters."""
+        self._sm90_experts = experts
+        self._sm90_work = nvfp4_moe_sm90_work_buffer(experts.w13.device)
+        self._sm90_marlin = self._marlin_launches(experts.w13.device)
+
+    def _marlin_launches(self, device: torch.device) -> dict[int, MarlinLaunch]:
+        """Per block size, the launch of the Marlin path whose sums the Hopper kernel reproduces."""
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            moe_wna16_marlin_launch_config,
+        )
+
+        is_ep = self._expert_map is not None
+        size_n = self.intermediate_size_per_partition
+        launches = {}
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            # Marlin drops thread blocks only on small problems: ask for the fewest tokens of this block size.
+            num_tokens = 1
+            while (
+                _marlin_block_size_m(num_tokens, self.top_k, self.num_local_experts)
+                != block_size_m
+            ):
+                num_tokens += 1
+            thread_blocks = []
+            for top_k, size_m, gemm_n, gemm_k in (
+                (self.top_k, num_tokens, 2 * size_n, self.hidden_size),
+                (1, num_tokens * self.top_k, self.hidden_size, size_n),
+            ):
+                thread_k, thread_n, num_threads, blocks = (
+                    moe_wna16_marlin_launch_config(
+                        self.params_dtype,
+                        device,
+                        moe_block_size=block_size_m,
+                        top_k=top_k,
+                        is_ep=is_ep,
+                        b_q_type=scalar_types.float4_e2m1f,
+                        size_m=size_m,
+                        size_n=gemm_n,
+                        size_k=gemm_k,
+                        group_size=16,
+                        expert_ids_are_sorted=True,
+                        has_inactive_prefix_count=not is_ep,
+                    )
+                )
+                # The kernel's two chains per sum are those of Marlin's 64 x 128 tiles on 128 threads.
+                same_chains = (thread_k, thread_n, num_threads) == (64, 128, 128)
+                thread_blocks.append(blocks if same_chains else 0)
+            launches[block_size_m] = MarlinLaunch(block_size_m, *thread_blocks)
+        return launches
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -407,9 +496,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(num_tokens, topk, self.num_local_experts)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -517,6 +604,33 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _sm90_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """_marlin_expert_outputs from the Hopper kernel, with Marlin's sums."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+        block_size_m = _marlin_block_size_m(
+            hidden_states.shape[0], topk_ids.shape[1], self.num_local_experts
+        )
+        expert_outputs = nvfp4_moe_sm90(
+            hidden_states.contiguous(),
+            topk_ids,
+            self._sm90_experts,
+            local_expert_start=self.local_expert_offset,
+            num_local_experts=self.num_local_experts,
+            num_experts=self.global_num_experts,
+            work=self._sm90_work,
+            marlin=self._sm90_marlin[block_size_m],
+        )
+        if self._expert_map is None:
+            return expert_outputs, topk_ids
+        local_topk_ids = _map_topk_ids_to_local_experts(topk_ids, self._expert_map)
+        return expert_outputs, local_topk_ids.contiguous()
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +652,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self._sm90_experts is not None:
+            expert_outputs, local_topk_ids = self._sm90_expert_outputs(
+                hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:

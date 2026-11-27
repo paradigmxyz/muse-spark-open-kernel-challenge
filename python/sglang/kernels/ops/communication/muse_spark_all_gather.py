@@ -32,6 +32,12 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Eight Hopper GPUs gather the projections of a prefill batch (at most 16,384 tokens) too: there
+# each rank's seven saved eighths of the GEMM outweigh the gather. Below about 1,500 tokens cuBLAS
+# picks another kernel for one column block of the pooler than for the whole product, and the
+# gathered rows would differ from it in the last bit.
+HOPPER_PREFILL_MIN_TOKENS = 2048
+HOPPER_PREFILL_MAX_TOKENS = 16384
 _VEC = 8
 
 
@@ -66,20 +72,30 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        _tokens_supported(comm, m, n, x.device)
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        # The gathered rows lie dense in one phase half of the push workspace (world slots).
+        and m * n * 2 <= comm.max_push_size * comm.world_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
+    )
+
+
+def _tokens_supported(
+    comm: CustomAllReduceV2, m: int, n: int, device: torch.device
+) -> bool:
+    if 1 <= m <= SMALL_PROJECTION_MAX_TOKENS:
+        return True
+    if n not in (4096, 8192):
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return comm.world_size in (4, 8) and 1 <= m <= MAX_TOKENS
+    return (
+        capability[0] == 9
+        and comm.world_size == 8
+        and HOPPER_PREFILL_MIN_TOKENS <= m <= HOPPER_PREFILL_MAX_TOKENS
     )
 
 

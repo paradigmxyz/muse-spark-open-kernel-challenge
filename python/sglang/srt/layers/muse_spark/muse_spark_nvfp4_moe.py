@@ -124,7 +124,32 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_sm90(self, layer) -> None:
+        """Repack the native tensors for the Hopper NVFP4 MoE kernel and free them."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 import (
+            pack_nvfp4_experts_sm90,
+        )
+
+        # One global scale for gate and up: the gate's, as the Marlin path uses.
+        w13_global_scale = layer.gate_up_proj_weight_scale_2.data
+        if w13_global_scale.dim() == 2:
+            w13_global_scale = w13_global_scale[:, 0]
+        layer.bind_sm90_experts(
+            pack_nvfp4_experts_sm90(
+                w13=layer.gate_up_proj.data,
+                w13_scale=layer.gate_up_proj_weight_scale.data,
+                w13_global_scale=w13_global_scale.contiguous(),
+                w2=layer.down_proj.data,
+                w2_scale=layer.down_proj_weight_scale.data,
+                w2_global_scale=layer.down_proj_weight_scale_2.data,
+            )
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+
     def _process_weights_for_marlin(self, layer):
+        if layer.supports_sm90_kernel():
+            return self._process_weights_for_sm90(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
