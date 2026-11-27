@@ -2493,6 +2493,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # The decode requests verify a full draft block in this mixed step.
+    ride_verify: bool = False
+    # Rows of the forward that produce logits (default: each request's last).
+    logits_row_index: Optional[torch.Tensor] = None
 
     # For split prefill
     split_index: int = 0

@@ -264,7 +264,7 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if prefill_cuda_graph_config.bs is None:
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
-            prefill_cuda_graph_config.max_bs
+            prefill_cuda_graph_config.max_bs, cfg.cuda_graph_prefill_fine_steps
         )
 
     if cuda_graph_config != cfg.cuda_graph_config:

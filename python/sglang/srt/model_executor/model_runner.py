@@ -716,6 +716,7 @@ class ModelRunner:
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
+        self.maybe_init_moe_ep_balance()
 
         # Must run before backend/graph init so no draft graph records a
         # routed-experts capture-write kernel.
@@ -1447,6 +1448,14 @@ class ModelRunner:
         set_global_dwdp_manager(manager)
         manager.setup(self.model)
 
+    def maybe_init_moe_ep_balance(self):
+        self.moe_ep_rebalancer = None
+        if self.is_draft_worker or not get_parallel().enable_moe_ep_balance:
+            return
+        init = getattr(self.model, "init_moe_ep_balance", None)
+        if init is not None:
+            self.moe_ep_rebalancer = init()
+
     def init_lora_manager(self):
         self.lora_manager = LoRAManager(
             base_model=self.model,
@@ -1822,6 +1831,9 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        rebalancer = getattr(self, "moe_ep_rebalancer", None)
+        if rebalancer is not None:
+            rebalancer.step()
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:

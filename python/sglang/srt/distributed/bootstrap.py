@@ -169,7 +169,10 @@ def init_parallel_runtime(
     # included in later KV-cache sizing instead of appearing during capture.
     if (
         device == "cuda"
-        and parallel.enable_tp_lm_head_all_to_all
+        and (
+            parallel.enable_tp_lm_head_all_to_all
+            or (parallel.enable_layernorm_sp and parallel.layernorm_sp_replicate_o_proj)
+        )
         and parallel.tp_size > 1
     ):
         _prewarm_tp_lm_head_all_to_all()

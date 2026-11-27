@@ -93,6 +93,24 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+_WRITE_BACK_BATCH_COPY_MIN_PAGE_BYTES = 128 * 1024
+
+
+def writes_back_with_all_layer_kernel(
+    buffer_info: MHABufferInfo, *, layer_num: int, page_size: int
+) -> bool:
+    head_num, head_dim = buffer_info.head_num, buffer_info.head_dim
+    element_size = head_num * head_dim * buffer_info.dtype.itemsize
+    return (
+        (_is_cuda or _is_hip)
+        and buffer_info.scales is None
+        and head_dim == buffer_info.v_head_dim
+        and page_size * layer_num * element_size
+        < _WRITE_BACK_BATCH_COPY_MIN_PAGE_BYTES
+        and can_use_hicache_jit_kernel(page_size=page_size, element_size=element_size)
+    )
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
@@ -102,6 +120,10 @@ def prepare_mha_write_back_staging(
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
+        return None
+    if writes_back_with_all_layer_kernel(
+        buffer_info, layer_num=layer_num, page_size=page_size
+    ):
         return None
     head_num = buffer_info.head_num
     if not all(
@@ -133,6 +155,8 @@ def prepare_mha_write_back_staging(
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    write_back_all_layer_kernel = False
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -371,6 +395,11 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not self.device_rows_packed
             or not current_platform.capabilities.hicache_device_kernels
         ):
+            return
+        if self.can_use_jit and writes_back_with_all_layer_kernel(
+            buffer_info, layer_num=self.layer_num, page_size=self.page_size
+        ):
+            self.write_back_all_layer_kernel = True
             return
         page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
         staging = prepare_mha_write_back_staging(
@@ -627,7 +656,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
                     )
-                elif self.can_use_jit and not self.device_rows_packed:
+                elif self.can_use_jit and (
+                    not self.device_rows_packed or self.write_back_all_layer_kernel
+                ):
                     # The per-layer host views of page_first rows sit
                     # `layout_dim` apart, which the all-layer kernel can step.
                     jit_transfer_hicache_all_layer(

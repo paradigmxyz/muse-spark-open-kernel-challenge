@@ -81,12 +81,19 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for (int64_t page_offset = 0, run_pages = 0; page_offset < num_pages; page_offset += run_pages) {
+      const int64_t dst_token = dst_indices_ptr[page_offset * page_size];
+      for (run_pages = 1; page_offset + run_pages < num_pages; ++run_pages) {
+        if (dst_indices_ptr[(page_offset + run_pages) * page_size] != dst_token + run_pages * page_size) {
+          break;
+        }
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(dst_token * dst_stride0 * elem_size);
+      const size_t run_bytes = static_cast<size_t>(run_pages) * src_page_bytes;
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run_bytes, cudaMemcpyDeviceToHost, stream));
     }
   }
 }

@@ -248,7 +248,80 @@ class Parallel(msgspec.Struct):
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "NVLink/NVSwitch, or the Marlin MoE runner with EP equal to TP and no "
+        "A2A backend (experts then all-gather input, reduce-scatter output).",
+    ] = False
+    layernorm_sp_min_tokens: A[
+        int,
+        "With --enable-layernorm-sp, prefills of fewer tokens run without SP. "
+        "0: every prefill.",
+    ] = 0
+    enable_moe_ep_balance: A[
+        bool,
+        "Balance EP prefill (Muse Spark NVFP4 on H200, --enable-layernorm-sp, Marlin, "
+        "EP equal to TP): above 1024 tokens the most loaded ranks hand routed rows of "
+        "their largest experts to the least loaded, which copy those experts over NVLink. "
+        "Each routed pair is computed once. If any rank cannot read a peer's copies, "
+        "every rank logs why and serves without it.",
+    ] = False
+    layernorm_sp_fused_gather: A[
+        bool,
+        "With --enable-layernorm-sp on Hopper, all-gather each Muse Spark qkv input "
+        "by copy engine and run one GEMM per shard as it lands (from 2048 padded "
+        "tokens). If set-up fails, every rank logs why and serves without it.",
+    ] = False
+    layernorm_sp_replicate_o_proj: A[
+        bool,
+        "With --enable-layernorm-sp (Muse Spark), also keep each o_proj weight whole "
+        "on every rank: SP prefill all-to-alls each rank its token rows and runs "
+        "o_proj with the whole weight instead of a reduce-scatter. Costs KV cache "
+        "capacity; decode is unchanged.",
+    ] = False
+    layernorm_sp_direct_expert_pack: A[
+        bool,
+        "With --enable-layernorm-sp (Muse Spark NVFP4 on H200, Chord prefill experts), "
+        "read the rows each rank's experts need from the owners' shards instead of "
+        "all-gathering. If set-up fails, every rank logs why and serves without it.",
+    ] = False
+    moe_ep_rebalance_interval: A[
+        int,
+        "With --enable-moe-ep-balance, every this many forwards all ranks sum the "
+        "per-expert routing counts and make the same deterministic expert swaps "
+        "between the most and least loaded ranks, copying weights over NVLink. "
+        "Each routed pair is still computed once. 0 disables.",
+    ] = 0
+    moe_ep_rebalance_min_skew: A[
+        float,
+        "With --moe-ep-rebalance-interval, leave a layer's experts in place in a round "
+        "when its most loaded rank's hits are at most this many times the ranks' mean "
+        "(a smaller spread is sampling noise, not worth the copies). At most 1 moves "
+        "experts whenever a swap helps.",
+    ] = 1.05
+    moe_skip_graph_padding: A[
+        bool,
+        "Muse Spark NVFP4 decode experts skip CUDA graph padding rows, as stock TopK masks them.",
+    ] = False
+    custom_all_reduce_two_shot_push_bytes: A[
+        int,
+        "Captured custom all-reduces above the 1-shot push size and up to this many bytes use 2-shot push "
+        "where the tuned table leaves it off (0).",
+    ] = 0
+    layernorm_sp_direct_expert_combine: A[
+        bool,
+        "With --enable-layernorm-sp (Muse Spark NVFP4 on H200, Chord prefill experts), "
+        "each token's owner sums its expert partials in FP32 from the ranks that ran "
+        "them, instead of a reduce-scatter (custom all-reduce sizes keep it). If "
+        "set-up fails, every rank logs why and serves without it.",
+    ] = False
+    layernorm_sp_direct_route_gather: A[
+        bool,
+        "With --layernorm-sp-direct-expert-pack, publish the expert routes with the "
+        "rows and read them from peer memory instead of all-gathering them.",
+    ] = False
+    layernorm_sp_push_expert_combine: A[
+        bool,
+        "With --layernorm-sp-direct-expert-combine, write the expert partials into "
+        "the token owners' matrices, which sum them locally (same FP32 rank order).",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,

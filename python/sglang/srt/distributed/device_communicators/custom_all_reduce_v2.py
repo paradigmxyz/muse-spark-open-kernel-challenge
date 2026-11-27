@@ -144,6 +144,15 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            push2 = get_parallel().custom_all_reduce_two_shot_push_bytes
+        except ValueError:
+            push2 = 0
+        if push2 > 0 and not base_config.graph.two_shot_push_threshold:
+            graph = base_config.graph._replace(two_shot_push_threshold=push2)
+            base_config = base_config._replace(graph=graph)
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:

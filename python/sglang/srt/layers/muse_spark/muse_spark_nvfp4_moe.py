@@ -125,6 +125,24 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.kernels.ops.moe import muse_spark_wgs
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        post_norm = getattr(layer, "post_expert_norm", None)
+        if post_norm is not None and muse_spark_wgs.supported(
+            layer,
+            post_norm_weight_first=isinstance(
+                post_norm, MuseSpark1xRMSNormWithInputScale
+            ),
+            post_norm_eps=float(getattr(post_norm, "eps", 1e-8)),
+        ):
+            muse_spark_wgs.prepare(layer)
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                layer._parameters.pop(native).untyped_storage().resize_(0)
+            torch.cuda.empty_cache()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

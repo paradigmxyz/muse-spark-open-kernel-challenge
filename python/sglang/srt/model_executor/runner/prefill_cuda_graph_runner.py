@@ -744,6 +744,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
+        if forward_batch.logits_row_index is not None:
+            return forward_batch.logits_row_index.numel()
         if not forward_batch.return_logprob:
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
@@ -1492,6 +1494,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend_can_run = self._backend_can_run_prefill_cuda_graph
         if backend_can_run is not None and not backend_can_run(forward_batch):
             return False
+        # Chosen logits rows need the logits processor outside the graph.
+        if (
+            forward_batch.logits_row_index is not None
+            and not self._uses_eager_prefill_tail()
+        ):
+            return False
         # Multi-req replay is supported by body-capture backends via the
         # layer_model.forward monkey-patch in replay(): the captured graph runs
         # the transformer stack, then the outer model.forward runs
@@ -2022,6 +2030,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             mrope_positions=mrope_positions,
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
+            logits_row_index=forward_batch.logits_row_index,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,

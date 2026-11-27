@@ -88,6 +88,9 @@ class GenerationBatchResult:
     # Valid output tokens that are not accepted draft proposals. Existing
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
+    # Ride-along verify: the last ``ride_rows`` requests' verified blocks
+    # follow the prefill tokens in next_token_ids; accept_lens holds their runs.
+    ride_rows: int = 0
 
     # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
     # these once — eagerly via the scheduler's grammar barrier inside verify(), or

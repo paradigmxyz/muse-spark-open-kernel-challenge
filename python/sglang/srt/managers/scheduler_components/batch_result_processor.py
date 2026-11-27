@@ -291,6 +291,10 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if result.ride_rows:
+                next_token_ids = self._split_ride_tokens(
+                    next_token_ids, result, len(batch.reqs)
+                )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +364,9 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):
+                        # A ride-along verify run: commit it as a decode step does.
+                        self._commit_ride_run(req, next_token_id)
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -370,7 +377,8 @@ class SchedulerBatchResultProcessor:
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
-                        not req.finished()
+                        not isinstance(next_token_id, list)
+                        and not req.finished()
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -766,6 +774,30 @@ class SchedulerBatchResultProcessor:
                 )
             logprob_pt += num_input_logprobs
         return logprob_pt
+
+    def _split_ride_tokens(
+        self, next_token_ids: List[int], result: GenerationBatchResult, bs: int
+    ) -> List[Union[int, List[int]]]:
+        """Prefill tokens, then each rider's verified run (padded rows of
+        ``speculative_num_draft_tokens``, ``accept_lens`` long)."""
+        num_prefill = bs - result.ride_rows
+        stride = result.speculative_num_draft_tokens
+        accept_lens = result.accept_lens.tolist()
+        runs = next_token_ids[num_prefill:]
+        return next_token_ids[:num_prefill] + [
+            runs[i * stride : i * stride + length]
+            for i, length in enumerate(accept_lens)
+        ]
+
+    def _commit_ride_run(self, req: Req, tokens: List[int]) -> None:
+        req.kv.kv_committed_len += len(tokens)
+        req.spec_verify_ct += 1
+        num_correct_drafts = len(tokens) - 1
+        req.spec_num_correct_drafts += num_correct_drafts
+        req.update_spec_correct_drafts_histogram(num_correct_drafts)
+        req.output_ids.extend(tokens)
+        self._maybe_update_reasoning_tokens(req, tokens)
+        req.update_finish_state(len(tokens))
 
     def _resolve_spec_v2_tokens(
         self,

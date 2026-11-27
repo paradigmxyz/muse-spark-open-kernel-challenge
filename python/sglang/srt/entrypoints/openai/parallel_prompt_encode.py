@@ -18,6 +18,13 @@ Truncating a chunk after a letter cannot change any match; after ``\n`` the
 only lookahead that could flip (``\s+(?!\S)``) is shadowed by the earlier
 ``\s*[\r\n]+`` alternative. BPE never merges across pre-tokens.
 
+The o200k-style regex (``_O200K_SPLIT_REGEX``) gives the same two boundaries.
+Its letter alternatives split a run by case, but each is an optional
+non-letter, non-digit, non-newline prefix, letters and marks, and an optional
+``'s`` suffix, so the match holding a run's last letter ends there and none
+starts with ``\n``; the punctuation tail ``[\r\n/]*`` stops at a letter; the
+whitespace alternatives are GLM / Llama-3's.
+
 Any configuration where that argument does not hold falls back to the original
 encode: slow or wrapped tokenizers, specials added by the post-processor,
 post-processors that can rewrite sequence ids, lstrip / rstrip / single_word
@@ -30,6 +37,8 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` gives a rendered prompt the same cache by cutting
+it at the backend's own added-token matches.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -41,7 +50,9 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 
 from sglang.srt.environ import envs
@@ -53,8 +64,7 @@ logger = logging.getLogger(__name__)
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
-# Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -77,10 +87,16 @@ _ID_PRESERVING_POST_PROCESSORS = {
     "RobertaProcessing",
 }
 
-# Pre-token regex for which the intra-gap cut points below were verified.
 _INTRA_SPLIT_REGEX = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_O200K_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
@@ -91,6 +107,10 @@ _segment_encoders = weakref.WeakKeyDictionary()
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
+_ENCODE_THREADS = 8
+_encode_pool = None
+_encode_pool_pid = None
+_encode_pool_lock = threading.Lock()
 
 
 def _pre_tokenizer_safe(cfg):
@@ -136,7 +156,8 @@ def _intra_cut_safe(cfg):
     return (
         cfg.get("normalizer") is None
         and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("pattern")
+        in ({"Regex": _INTRA_SPLIT_REGEX}, {"Regex": _O200K_SPLIT_REGEX})
         and split.get("behavior") == "Isolated"
         and not split.get("invert")
         and bl.get("type") == "ByteLevel"
@@ -147,13 +168,28 @@ def _intra_cut_safe(cfg):
     )
 
 
+def _trie_regex(node):
+    alts = [re.escape(ch) + _trie_regex(child) for ch, child in node.items() if ch]
+    body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+    if "" not in node:
+        return body
+    return "(?:" + body + ")?" if alts else ""
+
+
 def _alternation(tokens):
     if not tokens:
         return None
-    # Longest first: Python's leftmost-first alternation then equals the
-    # backend's leftmost-longest added-token match.
-    alts = sorted(set(tokens), key=len, reverse=True)
-    return re.compile("|".join(re.escape(t) for t in alts))
+    trie = {}
+    for token in tokens:
+        node = trie
+        for ch in token:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+    try:
+        return re.compile(_trie_regex(trie))
+    except RecursionError:
+        alts = sorted(set(tokens), key=len, reverse=True)
+        return re.compile("|".join(re.escape(t) for t in alts))
 
 
 def _build_plan(tokenizer):
@@ -306,6 +342,37 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     return list(chain.from_iterable(e.ids for e in encodings))
 
 
+def _rayon_enabled():
+    value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is None or value.lower() not in ("", "off", "false", "f", "no", "n", "0")
+
+
+def _encode_chunks(backend, chunks):
+    global _encode_pool, _encode_pool_pid
+    workers = min(_ENCODE_THREADS, os.cpu_count() or 1, len(chunks))
+    if (
+        workers < 2
+        or _rayon_enabled()
+        or sum(map(len, chunks)) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return backend.encode_batch(chunks, add_special_tokens=False)
+    pid = os.getpid()
+    with _encode_pool_lock:
+        if _encode_pool is None or _encode_pool_pid != pid:
+            _encode_pool = ThreadPoolExecutor(
+                _ENCODE_THREADS, thread_name_prefix="prompt-encode"
+            )
+            _encode_pool_pid = pid
+        pool = _encode_pool
+
+    def encode(group):
+        return backend.encode_batch(group, add_special_tokens=False)
+
+    step = -(-len(chunks) // workers)
+    groups = [chunks[i : i + step] for i in range(0, len(chunks), step)]
+    return list(chain.from_iterable(pool.map(encode, groups)))
+
+
 def _cuts_at(token, added_tokens):
     """Whether encoding the whole prompt matches ``token`` wherever a renderer
     put it, whatever text surrounds it: no added token contains it, and none
@@ -393,11 +460,11 @@ class _SegmentEncoder:
             )
             chunks.extend(pieces)
             counts.append(len(pieces))
-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
+        encodings = _encode_chunks(self.backend, chunks)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i", chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count
 
@@ -427,6 +494,15 @@ def _segment_encoder_for(tokenizer):
     return encoder
 
 
+def prepare_prompt_encoder(tokenizer):
+    if tokenizer is None or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get():
+        return
+    try:
+        _segment_encoder_for(tokenizer)
+    except Exception:
+        logger.debug("parallel_prompt_encode: plan not built", exc_info=True)
+
+
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
     encode_kwargs)``."""
@@ -445,3 +521,21 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    plan = None
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        plan = _plan_for(tokenizer)
+    if plan is None or (plan[2] is None and plan[3] is None):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    segments, pos = [], 0
+    for start, end in _added_spans(text, plan[2], plan[3]):
+        segments += (text[pos:start], text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)

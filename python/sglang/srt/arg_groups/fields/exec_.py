@@ -680,6 +680,15 @@ class ExecGraph(msgspec.Struct):
         bool,
         "Enable garbage collection during CUDA graph capture. If disabled (default), GC is frozen during capture to speed up the process.",
     ] = False
+    cuda_graph_prefill_fine_steps: A[
+        bool,
+        "Capture prefill CUDA graphs at finer token steps (16 over 512-1024, 32 to 2048, 64 to 4096, 256 to 8192), "
+        "so mixed and prefill steps pad less. An explicit --cuda-graph-bs-prefill list takes precedence.",
+    ] = False
+    cuda_graph_dedup_hopper_clusters: A[
+        bool,
+        "Before SM100, dedup clustered kernels the driver cannot read the preferred cluster of.",
+    ] = False
     debug_cuda_graph: A[
         bool,
         "Enable debug/eager mode for CUDA graph using breakable CUDA graph. When enabled, graph breaks are inserted so every operation runs eagerly while still going through the CUDA graph capture / replay path. Useful for debugging CUDA graph capture / replay issues.",
