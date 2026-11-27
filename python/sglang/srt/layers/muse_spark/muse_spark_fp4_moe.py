@@ -51,6 +51,21 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Under expert parallelism a GPU only gets the routes to its own experts, so the mean
+# load per local expert is num_tokens * topk / global_num_experts. Routing is uneven
+# and the busiest GPU sets the pace, so blocks are sized for twice that mean.
+_MARLIN_EP_LOAD_HEADROOM = 2.0
+
+
+def _marlin_block_size_m(
+    num_tokens: int, topk: int, num_experts: int, load_factor: float = 1.0
+) -> int:
+    """The first Marlin block size that the expected routes per expert fill under 90%."""
+    routes_per_expert = num_tokens * topk / num_experts * load_factor
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if routes_per_expert / block_size_m < 0.9:
+            return block_size_m
+    return _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
 
 
 def _resolve_moe_runner_backend():
@@ -407,9 +422,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        if expert_map is not None:
+            block_size_m = _marlin_block_size_m(
+                num_tokens, topk, self.global_num_experts, _MARLIN_EP_LOAD_HEADROOM
+            )
+        else:
+            block_size_m = _marlin_block_size_m(num_tokens, topk, self.num_local_experts)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
