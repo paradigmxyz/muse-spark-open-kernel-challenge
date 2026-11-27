@@ -1872,6 +1872,11 @@ class ModelRunner:
                     split_forward_count,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if (
+            not self.is_draft_worker
+            and (balancer := getattr(self.model, "expert_balancer", None)) is not None
+        ):
+            balancer.on_forward_end(forward_batch)
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (

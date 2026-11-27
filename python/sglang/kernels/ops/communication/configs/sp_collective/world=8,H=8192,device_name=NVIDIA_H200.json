@@ -1,0 +1,35 @@
+{
+  "source": {"device": "NVIDIA H200", "nodes": 1, "gpus_per_node": 8, "nccl": "2.30.7, NVLS off",
+             "method": "CUDA graph, slowest rank's median of 5 x 100 calls, 2 sweeps"},
+  "selection": {"rule": "nearest global-token bucket at or below the workload", "fallback": "nccl",
+                "note": "Layernorm-SP token shards at H=8192 bf16: direct multimem all-gather and NVLS pull reduce-scatter against NCCL; custom where faster by more than both trial spreads."},
+  "configs": {
+    "all_gather": {
+      "8": {"strategy": "nccl"},
+      "256": {"strategy": "direct", "num_blocks": 64, "block_size": 1024},
+      "512": {"strategy": "direct", "num_blocks": 8, "block_size": 1024},
+      "768": {"strategy": "direct", "num_blocks": 32, "block_size": 512},
+      "1024": {"strategy": "direct", "num_blocks": 16, "block_size": 512},
+      "1536": {"strategy": "direct", "num_blocks": 32, "block_size": 1024},
+      "2304": {"strategy": "direct", "num_blocks": 16, "block_size": 1024},
+      "3072": {"strategy": "direct", "num_blocks": 32, "block_size": 1024},
+      "3840": {"strategy": "direct", "num_blocks": 16, "block_size": 1024},
+      "4608": {"strategy": "direct", "num_blocks": 32, "block_size": 1024},
+      "5632": {"strategy": "direct", "num_blocks": 64, "block_size": 1024},
+      "6144": {"strategy": "direct", "num_blocks": 32, "block_size": 1024},
+      "16384": {"strategy": "nccl"}
+    },
+    "reduce_scatter": {
+      "8": {"strategy": "nccl"},
+      "256": {"strategy": "pull", "num_blocks": 16, "block_size": 512},
+      "512": {"strategy": "pull", "num_blocks": 64, "block_size": 1024},
+      "1024": {"strategy": "pull", "num_blocks": 32, "block_size": 1024},
+      "1536": {"strategy": "pull", "num_blocks": 64, "block_size": 1024},
+      "2048": {"strategy": "pull", "num_blocks": 64, "block_size": 512},
+      "2304": {"strategy": "pull", "num_blocks": 64, "block_size": 1024},
+      "4608": {"strategy": "pull", "num_blocks": 64, "block_size": 512},
+      "5120": {"strategy": "pull", "num_blocks": 64, "block_size": 1024},
+      "8192": {"strategy": "nccl"}
+    }
+  }
+}

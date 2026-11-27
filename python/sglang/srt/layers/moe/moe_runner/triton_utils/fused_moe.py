@@ -503,7 +503,7 @@ def _prepare_fused_moe_run(
         )
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, config["BLOCK_SIZE_M"], E
+        topk_ids, config["BLOCK_SIZE_M"], E, config.pop("IGNORE_INVALID_EXPERT", False)
     )
 
     return (
