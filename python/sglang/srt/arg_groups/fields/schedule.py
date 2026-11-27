@@ -83,6 +83,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    prefill_defer_inflight_prefix_threshold: A[
+        Optional[int],
+        "Defer a waiting request when another request that is already being prefilled (earlier in the same batch, an in-flight chunked prefill, or the previous batch) covers at least this many tokens past the request's cache match. The deferred request then reuses that prefix from the cache instead of prefilling it again. Disabled if not specified.",
+    ] = None
     schedule_policy: A[
         str,
         Arg(
