@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.muse_spark.muse_spark_eplb import copy_slots, with_copy_slots
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -96,11 +97,28 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
+        backend = getattr(self, "_moe_runner_backend", None)
+        # Room behind the experts for hot-expert copies, taken before KV cache sizing.
+        extra = (
+            copy_slots(n, h, i) if backend is not None and backend.is_marlin() else 0
+        )
+        layer.hot_copy_slots = extra
+        for name, rows, k in (("gate_up_proj", 2 * i, h), ("down_proj", h, i)):
+            codes, scales = n * rows * k // 2, n * rows * k // group
+            storage = torch.empty(
+                ((codes + scales) // n * (n + extra),), dtype=torch.uint8
+            )
+            weight = storage[:codes].view(n, rows, k // 2)
+            scale = (
+                storage[codes : codes + scales]
+                .view(torch.float8_e4m3fn)
+                .view(n, rows, k // group)
+            )
+            for param_name, value in ((name, weight), (f"{name}_weight_scale", scale)):
+                layer.register_parameter(
+                    param_name, torch.nn.Parameter(value, requires_grad=False)
+                )
         for name, shape, dtype in (
-            ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
-            ("down_proj", (n, h, i // 2), torch.uint8),
-            ("gate_up_proj_weight_scale", (n, 2 * i, h // group), torch.float8_e4m3fn),
-            ("down_proj_weight_scale", (n, h, i // group), torch.float8_e4m3fn),
             ("gate_up_proj_weight_scale_2", (n, 2), torch.float32),
             ("down_proj_weight_scale_2", (n,), torch.float32),
             ("gate_up_proj_input_scale", (n, 2), torch.float32),
@@ -125,6 +143,18 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_moe_sm90 as sm90
+
+        if sm90.is_supported(layer):
+            extra = getattr(layer, "hot_copy_slots", 0)
+            for name, value in sm90.pack_nvfp4_experts(layer).items():
+                param = torch.nn.Parameter(
+                    with_copy_slots(value, extra), requires_grad=False
+                )
+                setattr(layer, f"sm90_{name}", param)
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                delattr(layer, native)
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

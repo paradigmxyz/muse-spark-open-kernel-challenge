@@ -538,6 +538,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if hasattr(self, "sm90_w13"):
+            from sglang.kernels.ops.moe import muse_spark_nvfp4_moe_sm90 as sm90
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            assert self._post_expert_norm_weight_first
+            return sm90.muse_spark_nvfp4_moe_sm90(
+                self, hidden_states, topk_ids, topk_scores
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

@@ -16,6 +16,7 @@ import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
+    SMALL_PROJECTION_MAX_TOKENS,
     all_gather,
 )
 
@@ -25,7 +26,9 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], n: int, tokens: int = MAX_TOKENS
+) -> None:
     """Reserve shared push storage during model construction, before capture.
 
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
@@ -42,18 +45,28 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(tokens * n * 2)
 
 
 def gemm_local(
-    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
+    comm: CustomAllReduceV2,
+    x: torch.Tensor,
+    weight: torch.Tensor,
 ) -> torch.Tensor:
-    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
+    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``.
+
+    An FP32 slice stays unrounded: the gather kernel rounds it to bf16 (same bits as a cast).
+    """
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    if x.shape[0] > SMALL_PROJECTION_MAX_TOKENS or weight.shape[0] < weight.shape[1]:
+        # A narrow slice may make cuBLAS split K; keep those partials in FP32 and round once.
+        local = torch.mm(x, w_slice.t(), out_dtype=torch.float32)
+        return local
+    return bf16_gemm_dispatch(x, w_slice, None)
 
 
 def gemm_ag(
@@ -69,3 +82,25 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_ag_norm(
+    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor, norm
+) -> Optional[torch.Tensor]:
+    """``norm(x @ weight.T)`` with the gather and the row RMS norm in one launch, or None."""
+    from sglang.kernels.ops.communication.muse_spark_all_gather_rms_norm import (
+        all_gather_rms_norm,
+        all_gather_rms_norm_supported,
+    )
+
+    if (
+        type(norm).__name__ != "MuseSpark1xRMSNorm"
+        or norm.hidden_size != weight.shape[0]
+    ):
+        return None
+    norm_weight = norm._get_effective_weight()
+    if not all_gather_rms_norm_supported(
+        comm, x.shape[0], weight.shape[0], norm_weight
+    ):
+        return None
+    return all_gather_rms_norm(comm, gemm_local(comm, x, weight), norm_weight, norm.eps)

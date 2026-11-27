@@ -19,6 +19,7 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.kernels.ops.moe import muse_spark_bf16_moe_sm90
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -126,6 +127,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        # Rows from which the SM90 grouped GEMM replaces the Triton fused MoE; 0 = never.
+        self._sm90_min_tokens = 0
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -192,6 +195,11 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                if muse_spark_bf16_moe_sm90.is_supported(
+                    self.gate_up_proj, self.down_proj, self.top_k
+                ):
+                    # Arbitrary: the wgmma grouped GEMM is unmeasured against Triton below 512 rows.
+                    self._sm90_min_tokens = 512
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,6 +518,47 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
+        n, rows = hidden_states.shape[0], getattr(self, "eager_chunk_rows", 0)
+        if rows and n > rows and not torch.cuda.is_current_stream_capturing():
+            from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
+
+            shapes = self.gate_up_proj.shape, self.down_proj.shape, self.top_k
+            dtype = fused_moe.get_config_dtype_str(hidden_states.dtype)
+
+            def config(m):
+                return fused_moe.try_get_optimal_moe_config(
+                    *shapes, dtype, m, return_down_config=True
+                )
+
+            # Rows are independent: chunks that all resolve the call's configs give one call's bits.
+            for chunks in range(-(-n // rows), 1, -1):
+                if config(n // chunks) == config(n) == config(-(-n // chunks)):
+                    out = torch.empty_like(hidden_states)
+                    for o, *args in zip(
+                        *(
+                            t.tensor_split(chunks)
+                            for t in (out, hidden_states, topk_scores, topk_ids)
+                        )
+                    ):
+                        o.copy_(self._forward_triton(*args, post_expert_norm))
+                    return out
+        if (
+            0 < self._sm90_min_tokens <= hidden_states.shape[0]
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+            return muse_spark_bf16_moe_sm90.muse_spark_bf16_moe_sm90(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self.gate_up_proj,
+                self.down_proj,
+                weight,
+                eps,
+                weight_first,
+                post_expert_norm is not None,
+                self.local_expert_offset,
+            )
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 

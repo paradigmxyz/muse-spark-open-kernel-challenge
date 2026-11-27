@@ -704,6 +704,8 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        # The drafter reads no aux hidden-state row of this prefill, so an SP target may skip gathering them.
+        "draft_reads_no_rows": False,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,

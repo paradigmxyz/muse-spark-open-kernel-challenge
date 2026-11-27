@@ -35,12 +35,27 @@ struct Params {
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
   uint32_t rank;
-  const bf16_t* local;  // [M, N / world]
-  const bf16_t* b;      // [M, N] or null
-  const bf16_t* c;      // [M, N] or null
-  bf16_t* out;          // [M, N]
+  const void* local;  // [M, N / world] bf16, or the slice GEMM's FP32 sums
+  const bf16_t* b;    // [M, N] or null
+  const bf16_t* c;    // [M, N] or null
+  bf16_t* out;        // [M, N]
   uint32_t num_rows;
+  bool local_f32;
 };
+
+// One 16 B slice vector; FP32 sums round to bf16 to nearest even, as a tensor cast does.
+SGL_DEVICE uint4 load_slice_vec(const void* local, uint32_t elem, bool local_f32) {
+  if (!local_f32) return *reinterpret_cast<const uint4*>(static_cast<const bf16_t*>(local) + elem);
+  const auto* src = reinterpret_cast<const float4*>(static_cast<const fp32_t*>(local) + elem);
+  const float4 lo = src[0], hi = src[1];
+  const bf16x2_t rounded[4] = {
+      device::cast<bf16x2_t>(fp32x2_t{lo.x, lo.y}),
+      device::cast<bf16x2_t>(fp32x2_t{lo.z, lo.w}),
+      device::cast<bf16x2_t>(fp32x2_t{hi.x, hi.y}),
+      device::cast<bf16x2_t>(fp32x2_t{hi.z, hi.w}),
+  };
+  return *reinterpret_cast<const uint4*>(rounded);
+}
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
 template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
@@ -70,7 +85,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   // Bound the grid to the existing AR counters; larger batches use a stride.
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
-    uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
+    uint4 raw = load_slice_vec(params.local, local_elem, params.local_f32);
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
 #pragma unroll
@@ -135,7 +150,13 @@ struct MuseSparkAllGather {
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
+    const bool local_f32 = is_type<fp32_t>(local.dtype());
+    if (local_f32) {
+      TensorMatcher({M, kNLocal}).with_dtype<fp32_t>().with_device(device).verify(local);
+    } else {
+      TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
+    }
+    CHECK_HOST(reinterpret_cast<intptr_t>(local.data_ptr()) % 16 == 0) << "the slice must be 16B aligned";
     if (b.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(b.value());
     if (c.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(c.value());
     TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
@@ -153,11 +174,12 @@ struct MuseSparkAllGather {
         .num_counters = push.num_blocks,
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
-        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .local = local.data_ptr(),
         .b = b.has_value() ? static_cast<const bf16_t*>(b.value().data_ptr()) : nullptr,
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .num_rows = num_tokens,
+        .local_f32 = local_f32,
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";

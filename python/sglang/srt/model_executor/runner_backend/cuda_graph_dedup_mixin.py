@@ -228,11 +228,15 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            # The driver cannot update this node in place: keep its executable.
+            cuda_rt.cudaGetLastError()
+            logger.warning("[CudaGraph][dedup] own executable: %s", detail)
+            signature = (signature, len(self.groups))
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),

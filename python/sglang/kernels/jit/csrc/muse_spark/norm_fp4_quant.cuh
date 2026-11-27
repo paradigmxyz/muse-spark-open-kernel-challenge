@@ -124,6 +124,8 @@ SGL_DEVICE float output_scale_static(uint32_t fp8, float block_max, float global
 
 }  // namespace device::norm_fp4_quant
 
+// Block per row: sum of squares, normalize + bf16 round (+ store), row amax, then per 16 values a scale
+// and eight e2m1 code pairs.
 template <
     int64_t kHidden,
     int kNumThreads,
@@ -131,7 +133,8 @@ template <
     bool kQuant,
     bool kNormedOut,
     bool kHasWeight,
-    bool kStaticScale>
+    bool kStaticScale,
+    int kForm = 0>  // 1: bf16 round before the weight; 2: weight before the norm
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_fp4_quant_kernel(const __grid_constant__ NormFp4QuantParams params) {
   using namespace device;
@@ -167,6 +170,14 @@ __global__ void __launch_bounds__(kNumThreads)
       vals[p][q] = cast<fp32x2_t>(lo[q]);
       vals[p][q + 4] = cast<fp32x2_t>(hi[q]);
     }
+    if constexpr (kForm == 2) {
+      lo.load(weight, blk * 2);
+      hi.load(weight, blk * 2 + 1);
+      for (int q = 0; q < kBlock / 2; ++q) {
+        auto wf = cast<fp32x2_t>(q < 4 ? lo[q] : hi[q - 4]);
+        vals[p][q] = cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{vals[p][q].x * wf.x, vals[p][q].y * wf.y}));
+      }
+    }
 #pragma unroll
     for (int q = 0; q < kBlock / 2; ++q) {
       sum_sq = fmaf(vals[p][q].x, vals[p][q].x, sum_sq);
@@ -193,6 +204,7 @@ __global__ void __launch_bounds__(kNumThreads)
       fp32x2_t v = vals[p][q];
       v.x *= rstd;
       v.y *= rstd;
+      if constexpr (kForm == 1) v = cast<fp32x2_t>(cast<bf16x2_t>(v));
       if constexpr (kHasWeight) {
         const auto wf = cast<fp32x2_t>(q < 4 ? w_lo[q] : w_hi[q - 4]);
         v.x *= wf.x;
@@ -272,7 +284,8 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kQuant, bool kNormedOut, bool kStaticScale>
+template <
+    int64_t kHidden, int kNumThreads, bool kUsePDL, bool kQuant, bool kNormedOut, bool kStaticScale, int kForm = 0>
 struct MuseSparkNormFp4Quant {
   static void
   run(const tvm::ffi::TensorView x,
@@ -339,7 +352,9 @@ struct MuseSparkNormFp4Quant {
     if (weight.has_value()) {
       LaunchKernel(grid, kNumThreads, device)
           .enable_pdl(kUsePDL)(
-              muse_spark_norm_fp4_quant_kernel<kHidden, kNumThreads, kUsePDL, kQuant, kNormedOut, true, kStaticScale>,
+              // Form 2 applies the weight in its first pass only.
+              muse_spark_norm_fp4_quant_kernel<
+                  kHidden, kNumThreads, kUsePDL, kQuant, kNormedOut, kForm != 2, kStaticScale, kForm>,
               params);
     } else {
       LaunchKernel(grid, kNumThreads, device)

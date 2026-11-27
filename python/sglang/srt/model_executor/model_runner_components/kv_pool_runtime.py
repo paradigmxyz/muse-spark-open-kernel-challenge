@@ -56,6 +56,48 @@ class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
     capped_max_running_requests: Optional[int]
 
 
+def plan_kv_reclaim(need: int, tokens: int, token_bytes: float, consumers) -> list[int]:
+    """Units each consumer frees, in order, until ``tokens`` reaches ``need``."""
+    plan = []
+    for _, units, unit_bytes, _ in consumers:
+        plan.append(
+            min(units, int(-(-max(need - tokens, 0) * token_bytes // unit_bytes)))
+        )
+        tokens += int(plan[-1] * unit_bytes / token_bytes)
+    return plan
+
+
+def reclaim_for_kv(model_runner: ModelRunner, tokens: int, budget_bytes: int) -> bool:
+    """Free optional weight copies while the KV pool is short; True if graphs were recaptured."""
+    consumers = getattr(model_runner.model, "kv_optional_consumers", list)()
+    if not consumers:
+        return False
+    need = (
+        (get_schedule().max_running_requests or 0)
+        * model_runner.model_config.context_len
+        * 2
+        // 3
+    )
+    # Past the pre-capture cap, freed memory cannot become KV.
+    reach = min(need, model_runner.max_total_num_tokens)
+    plan = plan_kv_reclaim(reach, tokens, budget_bytes / max(tokens, 1), consumers)
+    if tokens < need:
+        logger.warning(
+            "KV guard: %d tokens < %d; freeing %s of %s",
+            tokens,
+            need,
+            plan,
+            [c[:2] for c in consumers],
+        )
+    for (*_, release), n in zip(consumers, plan):
+        if n:
+            release(n)
+    if any(plan):
+        model_runner.init_prefill_cuda_graph()
+        torch.cuda.empty_cache()
+    return any(plan)
+
+
 def compute_post_capture_kv_resize(
     model_runner: ModelRunner,
     *,
@@ -148,6 +190,9 @@ def compute_post_capture_kv_resize(
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
+    if reclaim_for_kv(model_runner, config.max_total_num_tokens, budget_bytes):
+        # Measure again: the free memory moved.
+        return compute_post_capture_kv_resize(model_runner, draft_runners=draft_runners)
     pool.finalize_backing(config)
     for draft_pool in draft_pools:
         draft_pool.finalize_backing(config)

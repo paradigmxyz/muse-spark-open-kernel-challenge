@@ -1207,6 +1207,7 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        path_probs_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
@@ -1218,6 +1219,7 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                path_probs_out=path_probs_out,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -1253,6 +1255,14 @@ class CandidateSelector(nn.Module):
             2, path_indices[:, :-1, None, None].expand(-1, -1, 1, top_k)
         )[:, :, 0]
         q_rows = torch.cat((initial_probs.unsqueeze(1), realized_rows), dim=1)
+        if path_probs_out is not None:
+            previous = torch.cat(
+                (torch.zeros_like(path_indices[:, :1]), path_indices[:, :-1]), dim=1
+            )
+            walked = scores.float().gather(
+                2, previous[:, :, None, None].expand(-1, -1, 1, top_k)
+            )[:, :, 0]
+            path_probs_out.copy_(torch.softmax(walked, dim=-1))
         # Greedy rows walk the argmax, so their q is the point mass there, not
         # the temperature-1 softmax above. The triton walk stores the same.
         q_rows = torch.where(

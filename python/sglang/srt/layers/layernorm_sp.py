@@ -58,6 +58,18 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
+def is_muse_spark_on_sm90(hf_config) -> bool:
+    """Muse Spark served on an SM90 GPU: the case the Muse-tuned serving defaults were measured on."""
+    architectures = getattr(hf_config, "architectures", None) or []
+    return (
+        bool(architectures)
+        and is_muse_spark_architecture(architectures[0])
+        and torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+
+
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
