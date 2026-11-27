@@ -91,10 +91,10 @@ def moe_wna16_marlin_gemm(
     ``expert_ids_are_sorted`` certifies ascending block expert IDs within the
     padded token count, with any -1 blocks first. Unused tail entries are ignored.
     Leave it false after remapping that can produce scattered inactive blocks.
-    The sorted specialization is only used without expert parallelism.
+    EP uses sorted specialization only with certified prefix metadata.
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
-    for these tables and this block size. It is ignored outside sorted non-EP.
+    for these tables and this block size. Uncertified EP stays generic.
     """
     device = a.device
 
@@ -164,13 +164,14 @@ def moe_wna16_marlin_gemm(
     b_bias_t = _or_empty(b_bias_or_none, device, a.dtype)
     global_scale_t = _or_empty(global_scale_or_none, device, a.dtype)
 
+    sorted_path = expert_ids_are_sorted and (not is_ep or has_inactive_prefix_count)
     module = _jit_moe_wna16_marlin_module(
         a.dtype,
         is_ep,
         has_bias,
-        expert_ids_are_sorted and not is_ep,
+        sorted_path,
         zero_inactive_output,
-        has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        has_inactive_prefix_count and sorted_path,
     )
     module.moe_wna16_marlin_gemm(
         a,
