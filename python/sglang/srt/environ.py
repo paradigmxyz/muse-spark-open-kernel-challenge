@@ -1676,6 +1676,8 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Encode only the text after the prefix a long prompt shares with a recent one.
+    SGLANG_PROMPT_PREFIX_REUSE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2028,10 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Shortest prefill (tokens) that runs LayerNorm SP when its collectives are
+    # not fused with the GEMMs. Unset: the size past which the expert-width
+    # all-reduce no longer fits the custom all-reduce.
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(None)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

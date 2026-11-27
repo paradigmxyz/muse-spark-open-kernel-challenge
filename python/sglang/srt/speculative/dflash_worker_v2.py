@@ -522,6 +522,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
+        self._split_context_hidden_size = self._install_split_context_projection()
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
@@ -799,6 +800,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        if get_parallel().tp_rank == 0:
+            # Startup summary, next to the other end-of-startup DFLASH lines.
+            logger.info(
+                "DFLASH draft context projection: %s",
+                (
+                    "on each sequence-parallel rank's rows, before the gather"
+                    if self._split_context_hidden_size is not None
+                    else "after the gather, on every rank"
+                ),
+            )
         if not is_cuda() or not is_dflash_sampling_verify_available():
             return self.model_runner.prewarm_sampling()
 
@@ -1818,6 +1829,33 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _install_split_context_projection(self) -> Optional[int]:
+        """Hand the target the draft's context projection for its SP prefill.
+
+        Returns the projected width, or None when the target gathers the captured
+        layers unprojected. The projection maps each row on its own (it already
+        runs on any subset of rows: each prefill chunk, each verify's accepted
+        tokens), so a rank may apply it to its own rows before the gather.
+        """
+        if not get_spec().speculative_dflash_split_context_projection:
+            return None
+        target_model = self._target_worker.model_runner.model
+        fc = getattr(self.draft_model, "fc", None)
+        in_features = getattr(fc, "input_size", None) or getattr(fc, "in_features", None)
+        hidden_size = int(self.draft_model.config.hidden_size)
+        if (
+            not hasattr(target_model, "dflash_context_projector")
+            or in_features is None
+            or int(in_features) == hidden_size
+        ):
+            return None
+        target_model.dflash_context_projector = self._project_context_rows
+        return hidden_size
+
+    def _project_context_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+            return self.draft_model.project_target_hidden(target_hidden)
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1827,8 +1865,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        ``projected`` marks ``target_hidden`` as already projected to the draft
+        hidden size (the target's SP prefill projects each rank's rows).
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1926,7 +1968,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                target_hidden
+                if projected
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2405,11 +2451,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
+            target_hidden = logits_output.hidden_states
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=target_hidden,
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=(
+                    self._split_context_hidden_size is not None
+                    and int(target_hidden.shape[-1]) == self._split_context_hidden_size
+                ),
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.

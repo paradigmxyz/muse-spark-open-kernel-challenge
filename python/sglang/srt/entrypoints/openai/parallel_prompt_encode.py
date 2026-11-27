@@ -31,7 +31,16 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
-Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
+A multi-turn chat renders the whole conversation again on every turn, so the
+new prompt starts with the previous one up to its generation prompt.
+``parallel_prompt_encode`` keeps the ids of recent prompts with the positions of
+a few added-token ends, and encodes only the text after the last such position
+the new prompt still shares. The position must hold in the new text too: no
+added token may start before it and end after it there. Otherwise an earlier
+position is tried, or the whole prompt is encoded as before.
+
+Gated by SGLANG_PARALLEL_PROMPT_ENCODE, SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS
+and SGLANG_PROMPT_PREFIX_REUSE.
 """
 
 import json
@@ -41,6 +50,8 @@ import re
 import threading
 import time
 import weakref
+from array import array
+from bisect import bisect_right
 from collections import OrderedDict
 from itertools import chain
 
@@ -56,6 +67,17 @@ _MAX_CHUNKS = 64
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+
+# Per tokenizer; arbitrary, about fifty 80k-token prompts (one per live chat).
+_PREFIX_CACHE_MAX_TOKENS = 1 << 22
+_PREFIX_CACHE_MAX_ENTRY_TOKENS = _PREFIX_CACHE_MAX_TOKENS // 8
+# Trailing added-token ends kept as reuse points: the next turn diverges inside
+# the generation prompt, within the last few. Arbitrary.
+_PREFIX_TAIL_CUTS = 8
+# A partial match is searched only in the most recent cached prompts sharing
+# this many leading chars; any cached prompt the text extends is found anyway.
+_PREFIX_PROBE_CHARS = 4096
+_PREFIX_PARTIAL_SEARCHES = 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -87,6 +109,7 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_prefix_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -256,38 +279,9 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
-def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
-    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
-    pid = os.getpid()
-    if pid != _parallel_pid:
-        _parallel_pid = pid
-        _parallel_ok = None
-    encode_kwargs = encode_kwargs or {}
-    if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
-        or not isinstance(text, str)
-        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
-        or set(encode_kwargs) - {"add_special_tokens"}
-    ):
-        return tokenizer.encode(text, **encode_kwargs)
-    plan = _plan_for(tokenizer)
-    if plan is None:
-        return tokenizer.encode(text, **encode_kwargs)
-    backend, specials_added, pattern, npattern, intra = plan
-    if encode_kwargs.get("add_special_tokens", True) and specials_added:
-        return tokenizer.encode(text, **encode_kwargs)
-    if (
-        backend.truncation is not None
-        or backend.padding is not None
-        or backend.encode_special_tokens
-    ):
-        return tokenizer.encode(text, **encode_kwargs)
-    chunks = split_prompt(text, pattern, npattern, intra)
-    if len(chunks) < 2:
-        return tokenizer.encode(text, **encode_kwargs)
-
+def _encode_chunks(backend, chunks):
+    """``encode_batch`` with the one-time probe for a serial tokenizers pool."""
+    global _parallel_ok
     check = _parallel_ok is None
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
@@ -303,7 +297,216 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "this process (TOKENIZERS_PARALLELISM off or process forked after "
                 "tokenizers used its pool); using the original encode."
             )
+    return encodings
+
+
+def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
+    global _parallel_ok, _parallel_pid
+    pid = os.getpid()
+    if pid != _parallel_pid:
+        _parallel_pid = pid
+        _parallel_ok = None
+    encode_kwargs = encode_kwargs or {}
+    if (
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        or not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        or set(encode_kwargs) - {"add_special_tokens"}
+    ):
+        return tokenizer.encode(text, **encode_kwargs)
+    reuse = envs.SGLANG_PROMPT_PREFIX_REUSE.get()
+    if _parallel_ok is False and not reuse:
+        return tokenizer.encode(text, **encode_kwargs)
+    plan = _plan_for(tokenizer)
+    if plan is None:
+        return tokenizer.encode(text, **encode_kwargs)
+    backend, specials_added, pattern, npattern, intra = plan
+    if encode_kwargs.get("add_special_tokens", True) and specials_added:
+        return tokenizer.encode(text, **encode_kwargs)
+    if (
+        backend.truncation is not None
+        or backend.padding is not None
+        or backend.encode_special_tokens
+    ):
+        return tokenizer.encode(text, **encode_kwargs)
+    if reuse:
+        prefix_encoder = _prefix_encoder_for(tokenizer, plan)
+        if prefix_encoder is not None:
+            if prefix_encoder.vocab_size != backend.get_vocab_size(True):
+                # Tokens were added: the plan and every cached prefix are stale.
+                for cache in (_plans, _segment_encoders, _prefix_encoders):
+                    cache.pop(tokenizer, None)
+                return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+            try:
+                return prefix_encoder.encode(text)
+            except Exception:
+                # Reuse is an optimization: a request must not fail on it.
+                logger.exception(
+                    "parallel_prompt_encode: prefix reuse failed; "
+                    "disabled for this tokenizer."
+                )
+                _prefix_encoders[tokenizer] = None
+    if _parallel_ok is False:
+        return tokenizer.encode(text, **encode_kwargs)
+    chunks = split_prompt(text, pattern, npattern, intra)
+    if len(chunks) < 2:
+        return tokenizer.encode(text, **encode_kwargs)
+    encodings = _encode_chunks(backend, chunks)
     return list(chain.from_iterable(e.ids for e in encodings))
+
+
+def _common_prefix_len(a, b):
+    n = min(len(a), len(b))
+    if a.startswith(b[:n]):
+        return n
+    lo, hi = 0, n  # a[:lo] == b[:lo] and a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a.startswith(b[lo:mid], lo):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+class _PrefixEncoder:
+    """Encode a prompt reusing the ids of a cached prompt it starts with.
+
+    An entry is ``(text, chars, toks, ids)``: a prompt cut at its last recorded
+    reuse point, the reuse points as char positions, the token count at each,
+    and the ids up to the last. Every reuse point is the end of a first-pass
+    added-token match, so the text before it encodes on its own.
+    """
+
+    def __init__(self, plan):
+        self.backend, _, self.pattern, self.npattern, self.intra = plan
+        added = self.backend.get_added_tokens_decoder().values()
+        self.max_added_len = max((len(t.content) for t in added), default=0)
+        self.vocab_size = self.backend.get_vocab_size(True)
+        self.lock = threading.Lock()
+        self.cache = OrderedDict()
+        self.cached_tokens = 0
+        self.next_key = 0
+
+    def _holds(self, text, cut):
+        """Whether ``cut``, an added-token end in a cached prompt sharing
+        ``text[:cut]``, is one in ``text`` too: no added token crosses it."""
+        for pattern in (self.pattern, self.npattern):
+            if pattern is None:
+                continue
+            for start in range(max(0, cut - self.max_added_len + 1), cut):
+                match = pattern.match(text, start)
+                if match is not None and match.end() > cut:
+                    return False
+        return True
+
+    def _find(self, text):
+        """(key, index of the reuse point) of the longest reusable prefix."""
+        best_key, best_index, best_chars = None, 0, _MIN_CHUNK_CHARS - 1
+        partial = _PREFIX_PARTIAL_SEARCHES
+        for key in reversed(self.cache):
+            cached, chars, _, _ = self.cache[key]
+            if chars[-1] <= best_chars:
+                continue
+            if text.startswith(cached):
+                shared = len(cached)
+            elif partial and text.startswith(cached[:_PREFIX_PROBE_CHARS]):
+                partial -= 1
+                shared = _common_prefix_len(text, cached)
+            else:
+                continue
+            index = bisect_right(chars, shared) - 1
+            while index >= 0 and chars[index] > best_chars:
+                if self._holds(text, chars[index]):
+                    best_key, best_index, best_chars = key, index, chars[index]
+                    break
+                index -= 1
+        return best_key, best_index
+
+    def _encode_from(self, text, start):
+        """Ids of ``text[start:]`` and its reuse points: (ids, chars, toks),
+        chars relative to ``text`` and toks relative to the returned ids."""
+        tail = text[start:] if start else text
+        ends = [m.end() for m in self.pattern.finditer(tail)]
+        step = max(_MIN_CHUNK_CHARS, -(-len(tail) // _MAX_CHUNKS))
+        bounds, last = [], 0
+        for end in ends[:-_PREFIX_TAIL_CUTS]:
+            if end - last >= step:
+                bounds.append(end)
+                last = end
+        bounds.extend(ends[-_PREFIX_TAIL_CUTS:])
+        min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        chunks, counts, last = [], [], 0
+        for end in bounds + [len(tail)]:
+            piece = tail[last:end]
+            last = end
+            if _parallel_ok is not False and len(piece) >= min_chars:
+                pieces = split_prompt(piece, self.pattern, self.npattern, self.intra)
+            else:
+                pieces = [piece] if piece else []
+            chunks.extend(pieces)
+            counts.append(len(pieces))
+        encodings = _encode_chunks(self.backend, chunks) if chunks else []
+        ids, toks, pos = [], [], 0
+        for count in counts:
+            for encoding in encodings[pos : pos + count]:
+                ids.extend(encoding.ids)
+            pos += count
+            toks.append(len(ids))
+        return ids, [start + end for end in bounds], toks[: len(bounds)]
+
+    def encode(self, text):
+        with self.lock:
+            key, index = self._find(text)
+            if key is None:
+                start, base, head, chars, toks, whole = 0, 0, None, [], [], False
+            else:
+                _, cached_chars, cached_toks, cached_ids = self.cache[key]
+                self.cache.move_to_end(key)
+                start, base = cached_chars[index], cached_toks[index]
+                head = cached_ids[:base]
+                chars, toks = cached_chars[: index + 1], cached_toks[: index + 1]
+                whole = index == len(cached_chars) - 1
+        ids, new_chars, new_toks = self._encode_from(text, start)
+        if new_chars:
+            entry_ids = array("I", ids[: new_toks[-1]])
+            if head is not None:
+                entry_ids = head + entry_ids
+            entry = (
+                text[: new_chars[-1]],
+                chars + new_chars,
+                toks + [base + tok for tok in new_toks],
+                entry_ids,
+            )
+            if len(entry_ids) <= _PREFIX_CACHE_MAX_ENTRY_TOKENS:
+                self._store(entry, replaces=key if whole else None)
+        return ids if head is None else head.tolist() + ids
+
+    def _store(self, entry, replaces):
+        with self.lock:
+            # The next turn of a chat extends the cached prompt it reused whole.
+            old = self.cache.pop(replaces, None) if replaces is not None else None
+            if old is not None:
+                self.cached_tokens -= len(old[3])
+            self.cache[self.next_key] = entry
+            self.next_key += 1
+            self.cached_tokens += len(entry[3])
+            while self.cached_tokens > _PREFIX_CACHE_MAX_TOKENS:
+                self.cached_tokens -= len(self.cache.popitem(last=False)[1][3])
+
+
+def _prefix_encoder_for(tokenizer, plan):
+    """The tokenizer's prefix encoder, or None without first-pass added tokens."""
+    try:
+        return _prefix_encoders[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    encoder = None if plan[2] is None else _PrefixEncoder(plan)
+    _prefix_encoders[tokenizer] = encoder
+    return encoder
 
 
 def _cuts_at(token, added_tokens):

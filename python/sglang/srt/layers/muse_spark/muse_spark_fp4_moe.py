@@ -26,6 +26,10 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_nvfp4_experts_sm90 import (
+    nvfp4_experts_sm90,
+    nvfp4_experts_sm90_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -132,6 +136,22 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Weight preparation clears this when the checkpoint's block scales are
+        # outside what the Hopper kernel decodes; Marlin then runs the experts.
+        self.use_sm90_experts = self.use_marlin and nvfp4_experts_sm90_supported(
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            device_capability=capability,
+        )
+        for name in (
+            "sm90_gate_up",
+            "sm90_down",
+            "sm90_gate_up_scale",
+            "sm90_down_scale",
+        ):
+            self.register_buffer(name, None, persistent=False)
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -517,6 +537,40 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_sm90(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        apply_norm = pre_expert_norm is not None
+        expert_rows, slot_rows = nvfp4_experts_sm90(
+            hidden_states.contiguous(),
+            topk_ids.to(torch.int32).contiguous(),
+            gate_up=self.sm90_gate_up,
+            down=self.sm90_down,
+            gate_up_scale=self.sm90_gate_up_scale,
+            down_scale=self.sm90_down_scale,
+            local_expert_offset=self.local_expert_offset,
+            apply_norm=apply_norm,
+            norm_weight=self._pre_norm_weight(pre_expert_norm) if apply_norm else None,
+            norm_eps=pre_expert_norm.eps if apply_norm else 0.0,
+        )
+        return fused_post_expert_norm_weighted_sum(
+            expert_rows,
+            topk_scores.to(torch.float32),
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+            slot_rows=slot_rows,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -535,6 +589,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if self.use_sm90_experts:
+            return self._forward_sm90(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
