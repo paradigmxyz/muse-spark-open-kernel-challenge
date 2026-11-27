@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -46,11 +47,18 @@ if TYPE_CHECKING:
         FlashinferDispatchOutput,
     )
 
+logger = logging.getLogger(__name__)
+
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_MARLIN_EP_BLOCK_FILL = 0.5
+# Measured crossover on SM90: under expert parallelism the 16-row block overtakes the
+# 8-row one at a mean of one row per expert. An expert that overflows 8 rows pays a second
+# pass over its weights, which costs more than the narrower block saves while all fit.
+_MARLIN_EP_BLOCK8_FILL = 0.125
 
 
 def _resolve_moe_runner_backend():
@@ -175,6 +183,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Built by prepare_dense_prefill once the Marlin weights exist.
+        self._dense_experts = None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -249,6 +259,28 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
+
+    @torch.no_grad()
+    def prepare_dense_prefill(self) -> None:
+        """Set up the dense large-batch expert path after the Marlin repack.
+
+        Called at load so the shared BF16 scratch (one per device, 96 MiB for
+        4096-wide experts) is allocated and the kernels are compiled before any
+        CUDA graph is captured and before the KV cache is sized. The path serves
+        expert-parallel ranks; other configurations keep the Marlin kernel alone.
+        """
+        if not self.use_marlin or self._expert_map is None:
+            return
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_dense_experts import (
+            build_dense_experts,
+        )
+
+        try:
+            dense_experts = build_dense_experts(self)
+        except Exception as e:  # an optional fast path must not fail the load
+            logger.warning("Dense prefill experts disabled, using Marlin only: %s", e)
+            dense_experts = None
+        object.__setattr__(self, "_dense_experts", dense_experts)
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -377,13 +409,94 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def router_expert_map(self) -> Optional[torch.Tensor]:
+        """Global-to-local expert id table the router may apply as it writes its ids.
+
+        Only the Marlin path consumes local ids, and only under expert parallelism;
+        callers that route through it pass ``topk_ids_are_local=True`` to ``forward``.
+        """
+        return self._expert_map if self.use_marlin else None
+
+    def expert_slots(self) -> list:
+        """Global id of the expert stored in each local slot (expert parallelism)."""
+        table = self._expert_map.detach().cpu()
+        slots = [-1] * self.num_local_experts
+        for expert, slot in enumerate(table.tolist()):
+            if slot >= 0:
+                slots[slot] = expert
+        if min(slots) < 0:
+            raise RuntimeError("expert map does not fill every local slot")
+        return slots
+
+    @torch.no_grad()
+    def prepare_expert_swap(self, experts: list, checkpoint_stacks: dict) -> dict:
+        """Marlin-layout weights of ``experts`` (global ids), ready to drop into slots.
+
+        ``checkpoint_stacks`` maps the serialized parameter names to the full
+        all-expert tensors as the checkpoint holds them. The selected experts go
+        through the same ``process_weights_after_loading`` the local stack went
+        through at load, on a scratch module, so a swapped-in expert is bit-for-bit
+        what a load that owned it from the start would have produced. Nothing of
+        this layer changes here: failures leave it untouched.
+        """
+        if not self.use_marlin or self._expert_map is None:
+            raise RuntimeError("expert swaps need the Marlin backend under EP")
+        aliases = self.quant_method._MARLIN_PARAM_ALIASES
+        device = self.w13_weight.device
+        index = torch.tensor(list(experts), dtype=torch.long)
+        scratch = nn.Module()
+        for _, native in aliases:
+            stack = checkpoint_stacks[native]
+            if stack.shape[0] != self.global_num_experts:
+                raise RuntimeError(f"{native} does not hold every expert")
+            picked = stack.index_select(0, index.to(stack.device)).to(device)
+            picked = nn.Parameter(picked, requires_grad=False)
+            scratch.register_parameter(native, picked)
+        scratch.quant_config = self.quant_config
+        scratch.moe_runner_config = self.moe_runner_config
+        scratch.intermediate_size_per_partition = self.intermediate_size_per_partition
+        scratch.params_dtype = self.params_dtype
+        self.quant_method.process_weights_after_loading(scratch)
+        prepared = {}
+        for alias, _ in aliases:
+            value, current = getattr(scratch, alias).data, getattr(self, alias).data
+            if value.shape[1:] != current.shape[1:] or value.dtype != current.dtype:
+                raise RuntimeError(f"{alias} of a swapped expert has another layout")
+            prepared[alias] = value
+        return prepared
+
+    @torch.no_grad()
+    def commit_expert_swap(self, slots: list, moves: list, prepared: dict) -> None:
+        """Write prepared experts into their slots and point the expert map at them.
+
+        ``moves`` is ``(slot, expert)`` in the order ``prepared`` was built; ``slots``
+        is the full new slot list. Everything is written in place, so captured CUDA
+        graphs, the dense prefill path and the router's id table keep their addresses.
+        """
+        from sglang.srt.layers.muse_spark.muse_spark_expert_partition import (
+            expert_map_from_slots,
+        )
+
+        for position, (slot, _) in enumerate(moves):
+            for alias, value in prepared.items():
+                getattr(self, alias).data[slot].copy_(value[position])
+        table = expert_map_from_slots(slots, self.global_num_experts)
+        self._expert_map.copy_(table.to(self._expert_map.device))
+        if self._dense_experts is not None:
+            self._dense_experts.refresh_scales()
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
+        """Project local routes; finalization skips undefined inactive slots.
+
+        ``topk_ids_are_local`` certifies the router already applied
+        ``router_expert_map``: non-local routes are ``-1`` and the rest are local ids.
+        """
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -402,13 +515,20 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Rows per expert: every route lands on one of the global experts, and under expert
+        # parallelism this rank keeps only the routes of its local ones. Popular experts
+        # take several times the mean, so there a block is sized for twice the mean.
+        block_fill = 0.9 if expert_map is None else _MARLIN_EP_BLOCK_FILL
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            fill = block_fill
+            if expert_map is not None and block_size_m == 8:
+                fill = _MARLIN_EP_BLOCK8_FILL
+            if num_tokens * topk / self.global_num_experts / block_size_m < fill:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -524,6 +644,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,11 +659,30 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        dense_blocks = self._dense_block_count(hidden_states)
+        if dense_blocks:
+            # Long prefill: experts with many rows run as dense BF16 GEMMs and the
+            # Marlin kernel takes only the routes that leaves.
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                _map_topk_ids_to_local_experts,
+            )
+
+            local_ids = topk_ids.to(torch.int32)
+            if not topk_ids_are_local:
+                local_ids = _map_topk_ids_to_local_experts(local_ids, self._expert_map)
+            return self._dense_experts.forward(
+                hidden_states.contiguous(),
+                local_ids,
+                topk_scores,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                dense_blocks,
+            )
+        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids, topk_ids_are_local
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -559,6 +699,21 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    def _dense_block_count(self, hidden_states: torch.Tensor) -> int:
+        """Dense blocks for this forward; 0 keeps every route on the Marlin kernel."""
+        if (
+            self._dense_experts is None
+            or hidden_states.dtype != torch.bfloat16
+            or self._post_expert_norm_weight is None
+            or not self._post_expert_norm_weight_first
+        ):
+            return 0
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_dense_experts import (
+            dense_block_count,
+        )
+
+        return dense_block_count(hidden_states.shape[0], self.num_local_experts)
 
     def prepare_input(
         self,
@@ -644,6 +799,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,7 +808,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
+        if topk_ids_are_local:
+            raise ValueError("Only the Marlin experts take router-mapped local ids")
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 

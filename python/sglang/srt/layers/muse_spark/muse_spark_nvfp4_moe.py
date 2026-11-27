@@ -136,6 +136,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if hasattr(layer, "prepare_dense_prefill"):
+            layer.prepare_dense_prefill()
         return result
 
     def process_weights_after_loading(self, layer):

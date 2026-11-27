@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    projection_workspace_tokens,
 )
 
 if TYPE_CHECKING:
@@ -25,11 +25,16 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], n: int, chunk_tokens: int = 0
+) -> None:
     """Reserve shared push storage during model construction, before capture.
 
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
     The gather strides over its output using the existing counter capacity.
+    ``chunk_tokens`` is the largest batch a forward may carry (the prefill chunk);
+    the reservation covers it where the workspace budget allows, so prefill takes
+    the column-parallel path too. A larger batch falls back to the full GEMM.
     """
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -42,7 +47,8 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        tokens = projection_workspace_tokens(comm.world_size, n, chunk_tokens)
+        comm.reserve_push_capacity(tokens * n * 2)
 
 
 def gemm_local(

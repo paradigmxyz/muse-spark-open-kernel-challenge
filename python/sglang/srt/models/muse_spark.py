@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    projection_arch_enabled,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -30,9 +31,13 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
 )
+from sglang.kernels.ops.gemm.muse_spark_router_gemv import router_gemv_or_none
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
     router_gemv_cute_eligible,
+)
+from sglang.kernels.ops.gemm.muse_spark_router_split_gemm import (
+    router_split_gemm_or_none,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_gate import FusedRMSNormGate
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
@@ -72,6 +77,13 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
+from sglang.srt.layers.muse_spark.muse_spark_expert_partition import (
+    CALIBRATION_MIN_TOKENS,
+    CheckpointDirectory,
+    ExpertCalibration,
+    LayerPlacement,
+    is_file_mapped,
+)
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -95,7 +107,13 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_memory,
+    get_model,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -240,6 +258,10 @@ class MuseSpark1xRouter(nn.Module):
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
+        # SM90, small batches: the same hi + lo product in one weight-streaming pass.
+        logits = router_split_gemm_or_none(x, self.weight)
+        if logits is not None:
+            return logits
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
@@ -248,6 +270,10 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        # SM90, decode-sized fp32 input: one weight-streaming launch (None elsewhere).
+        logits = router_gemv_or_none(hidden_states, self.weight)
+        if logits is not None:
+            return logits
         return F.linear(hidden_states, self.weight)
 
 
@@ -547,11 +573,13 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and projection_arch_enabled()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
+                ca_comm,
+                max(self.expert_hidden_size, self.hidden_size),
+                chunk_tokens=max(get_schedule().chunked_prefill_size or 0, 0),
             )
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
@@ -609,6 +637,17 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        # Routes per expert of large forwards, for the placement calibration
+        # (expert-parallel Marlin experts only). Graphs captured while it is pending
+        # keep the counting op; the buffer therefore lives as long as the module.
+        counts = None
+        if (
+            isinstance(self.experts, MuseSpark1xFp4Experts)
+            and self.experts.router_expert_map() is not None
+        ):
+            counts = torch.zeros(self.num_experts, dtype=torch.int64)
+        self.register_buffer("_route_counts", counts, persistent=False)
+        self._count_routes = counts is not None
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -796,6 +835,25 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        capturer = get_global_experts_capturer()
+        # Under expert parallelism the Marlin experts take local expert ids. The router kernel
+        # maps them as it writes them, in place of a chain of small index kernels after it.
+        # The capturer and the SP dispatcher read global ids, so they keep the unmapped router.
+        local_expert_map = None
+        if (
+            capturer is None
+            and not sp_active
+            and isinstance(self.experts, MuseSpark1xFp4Experts)
+        ):
+            local_expert_map = self.experts.router_expert_map()
+        # Calibration counts global ids, so these forwards keep the unmapped router.
+        count_routes = (
+            self._count_routes
+            and not sp_active
+            and hidden_states.shape[0] >= CALIBRATION_MIN_TOKENS
+        )
+        if count_routes:
+            local_expert_map = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
@@ -811,7 +869,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and projection_arch_enabled(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -833,7 +891,9 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            routing_op = self._routing_op()
+            routing_op.set_local_expert_mapping(local_expert_map)
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -848,7 +908,10 @@ class MuseSpark1xMoE(nn.Module):
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if count_routes:
+            routed = topk_ids.reshape(-1).to(torch.int64)
+            self._route_counts.scatter_add_(0, routed, torch.ones_like(routed))
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -871,6 +934,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=local_expert_map is not None,
             )
         else:
             if self.pre_expert_norm is not None:
@@ -1372,6 +1436,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             return
         parallel = get_parallel()
         if loaded_weight.shape[0] == self.config.num_local_experts:
+            self._hold_expert_stack(name, loaded_weight)
             local = loaded_weight.shape[0] // parallel.moe_ep_size
             start = parallel.moe_ep_rank * local
             loaded_weight = loaded_weight.narrow(0, start, local)
@@ -1381,6 +1446,81 @@ class MuseSparkTextForCausalLM(nn.Module):
                 f"parameter={tuple(param.shape)}, checkpoint={tuple(loaded_weight.shape)}"
             )
         param.data.copy_(loaded_weight)
+
+    def _hold_expert_stack(self, name: str, loaded_weight: torch.Tensor) -> None:
+        """Keep the checkpoint's all-expert tensor for the placement calibration.
+
+        Only a reference, and only to a tensor that maps the checkpoint file (the
+        loader's default), so nothing is resident beyond the pages a later swap reads.
+        The tensor's name is kept either way: a swap can read single experts from the
+        checkpoint by name. A rank with neither votes against moving.
+        """
+        if ".experts." not in name:
+            return
+        layer, _, leaf = name.rpartition(".experts.")
+        names = self.__dict__.setdefault("_expert_stack_names", {})
+        names.setdefault(layer, {})[leaf] = name
+        if not is_file_mapped(loaded_weight):
+            return
+        held = self.__dict__.setdefault("_held_expert_stacks", {})
+        held.setdefault(layer, {})[leaf] = loaded_weight
+
+    def expert_placement_calibration(self) -> Optional[ExpertCalibration]:
+        """The model's expert placement calibration, or None if it has none.
+
+        Built on first use, after the experts were packed. It covers the MoE layers
+        that count routes (expert-parallel Marlin experts); a layer whose checkpoint
+        tensors were not kept still takes part and votes against moving.
+        """
+        calibration = self.__dict__.get("_expert_calibration", False)
+        if calibration is not False:
+            return calibration
+        held = self.__dict__.pop("_held_expert_stacks", {})
+        names = self.__dict__.pop("_expert_stack_names", {})
+        try:
+            checkpoint = CheckpointDirectory(get_model().model_path)
+        except Exception:  # no launch settings (tests): tensors held at load only
+            checkpoint = CheckpointDirectory(None)
+        layers, modules = [], []
+        for name, module in self.named_modules():
+            if isinstance(module, MuseSpark1xMoE) and module._route_counts is not None:
+                modules.append(module)
+                # Held tensors only if every one of the layer's was held.
+                kept, named = held.get(name), names.get(name, {})
+                complete = kept and len(kept) == len(named)
+                layers.append(
+                    LayerPlacement(
+                        module.experts,
+                        lambda module=module: module._route_counts,
+                        kept if complete else checkpoint.stacks(named),
+                        module.ep_rank,
+                        module.ep_size,
+                    )
+                )
+
+        def stop_counting():
+            for module in modules:
+                module._count_routes = False
+
+        calibration = None
+        if layers:
+            calibration = ExpertCalibration(
+                layers,
+                modules[0].top_k,
+                tensor_model_parallel_all_reduce,
+                on_done=stop_counting,
+                vote_width=modules[0].expert_hidden_size,
+                vote_dtype=modules[0].experts.params_dtype,
+            )
+            logger.info(
+                "Expert placement calibration pending: %d MoE layers, moved "
+                "experts readable for %d, counting forwards of %d+ tokens",
+                len(layers),
+                sum(1 for layer in layers if layer.checkpoint_stacks),
+                CALIBRATION_MIN_TOKENS,
+            )
+        self.__dict__["_expert_calibration"] = calibration
+        return calibration
 
     @staticmethod
     def _load_int4_expert_tensor(
@@ -1614,6 +1754,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
+        self.expert_placement_calibration()
 
     @torch.no_grad()
     def post_load_weights(self) -> None:

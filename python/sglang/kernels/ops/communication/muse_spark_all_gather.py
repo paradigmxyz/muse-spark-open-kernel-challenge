@@ -31,7 +31,19 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+# Rows the push workspace is always reserved for (the decode-shaped batches).
 MAX_TOKENS = 512
+# Per-rank budget for the reserved push workspace when it also covers a prefill chunk. The plane
+# holds 2 * world slots of ``tokens * n`` bf16, and the gather addresses a rank's slots with 32-bit
+# byte offsets, so the budget also keeps 2 * world * slot_bytes below 4 GiB.
+PROJECTION_WORKSPACE_MAX_BYTES = 1 << 30
+# Architectures where the column-parallel projection is enabled past SMALL_PROJECTION_MAX_TOKENS.
+# Each rank reads 1 / world of the replicated weight, which pays wherever the full GEMM is bound by
+# reading its weights: SM103 (B300) and SM90 (H100/H200).
+_PROJECTION_ARCHS = ((10, 3), (9, 0))
+# On SM90 the 8192-wide gather runs as its own kernel, and past this many rows it costs more than
+# the sliced GEMM saves. The 4096-wide projection keeps the full bound.
+_SM90_WIDE_MAX_TOKENS = 64
 _VEC = 8
 
 
@@ -45,6 +57,17 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def projection_arch_enabled(device: Optional[torch.device] = None) -> bool:
+    """Whether the large-token column-parallel projection is enabled on this GPU."""
+    return torch.cuda.get_device_capability(device) in _PROJECTION_ARCHS
+
+
+def projection_workspace_tokens(world_size: int, n: int, chunk_tokens: int = 0) -> int:
+    """Rows to reserve push storage for: the decode bound, or a prefill chunk where it fits the budget."""
+    fits = PROJECTION_WORKSPACE_MAX_BYTES // (2 * world_size * n * 2)
+    return max(MAX_TOKENS, min(chunk_tokens, fits))
 
 
 def gemm_ag_supported(
@@ -66,13 +89,18 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        m >= 1
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_arch_enabled(x.device)
+                and not (
+                    n > 4096
+                    and m > _SM90_WIDE_MAX_TOKENS
+                    and torch.cuda.get_device_capability(x.device)[0] == 9
+                )
             )
         )
         and weight.shape[1] == k
