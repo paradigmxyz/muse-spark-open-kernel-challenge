@@ -140,6 +140,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "--moe-runner-backend marlin, or with auto, which selects marlin "
                 "on SM80-SM90."
             )
+        # SM90 + Marlin backend: the experts run in one fused W4A16 kernel over a single repacked weight copy
+        # (sglang.kernels.ops.moe.muse_spark_fused_moe_w4a16); SGLANG_MUSE_SPARK_FUSED_MOE=0 keeps Marlin.
+        self.use_fused_w4a16 = False
+        if self.use_marlin and capability == (9, 0):
+            from sglang.kernels.ops.moe.muse_spark_fused_moe_w4a16 import (
+                fused_moe_w4a16_supported,
+            )
+
+            self.use_fused_w4a16 = fused_moe_w4a16_supported(
+                num_local_experts, hidden_size, intermediate_size, top_k
+            )
+        self._fused_w4a16 = None
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -517,6 +529,50 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_fused_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        out: Optional[torch.Tensor] = None,
+        skip: bool = False,
+    ) -> torch.Tensor:
+        """Routed experts + post-expert norm + weighted sum in one SM90 kernel (same rounding as the Marlin path)."""
+        from sglang.kernels.ops.moe.muse_spark_fused_moe_w4a16 import FusedMoeW4A16
+
+        if self._post_expert_norm is not post_expert_norm or self._fused_w4a16 is None:
+            self.set_post_expert_norm(post_expert_norm)
+            if not self._post_expert_norm_weight_first:
+                raise NotImplementedError(
+                    "The fused W4A16 MoE implements the weight-first post-expert norm only; "
+                    "set SGLANG_MUSE_SPARK_FUSED_MOE=0 for this checkpoint."
+                )
+            # with EP replicas: the [n + copies] buffers behind the parameters (_apply_ep_placement)
+            rep = getattr(self, "_ep_rep", None)
+            w = rep[0] if rep else [
+                getattr(self, k + "_proj" + s)
+                for s in ("", "_weight_scale", "_weight_scale_2")
+                for k in ("gate_up", "down")
+            ]
+            gs13 = w[4]
+            if gs13.dim() == 2:
+                # Marlin carries one global scale per expert: the gate column (see _forward_marlin).
+                gs13 = gs13[:, 0]
+            self._fused_w4a16 = FusedMoeW4A16(
+                w[0],
+                w[2],
+                w[1],
+                w[3],
+                gs13,
+                w[5],
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                self.local_expert_offset,
+                rep and rep[1],
+            )
+        return self._fused_w4a16(hidden_states, topk_ids, topk_scores, out=out, skip=skip)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +580,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        out: Optional[torch.Tensor] = None,
+        skip: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,6 +596,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_fused_w4a16:
+            return self._forward_fused_w4a16(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, out=out, skip=skip
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -644,7 +706,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
+        skip: bool = False,
     ) -> torch.Tensor:
+        """``out``: optional destination for the combined output. Only the fused
+        W4A16 path writes into it; callers compare the returned tensor with it."""
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,6 +718,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                out=out,
+                skip=skip,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

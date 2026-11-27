@@ -73,6 +73,43 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
+# Hopper Muse Spark prefill SP (enabled by the model, see muse_spark.py): the same
+# sequence-sharded regions, with plain NCCL all-gather / reduce-scatter around the
+# participant GEMMs. The fused CUTLASS matmul+collective kernels are SM100-only.
+_plain_nccl_sp = False
+
+
+def enable_plain_nccl_sp() -> None:
+    global _plain_nccl_sp
+    _plain_nccl_sp = True
+    get_flags().sp.enabled = True
+
+
+def plain_nccl_sp() -> bool:
+    return _plain_nccl_sp
+
+
+# Under plain-NCCL SP, bf16 participant GEMMs use the torch symmetric-memory fused
+# ops once the per-rank shard has at least this many rows (all-gather + GEMM,
+# GEMM + reduce-scatter): from there on they beat NCCL + GEMM at every size (8xH200).
+_PLAIN_SP_FUSED_MIN_ROWS = (480, 1024)
+# Plain-NCCL SP only pays off once a forward has enough tokens.
+_PLAIN_SP_MIN_TOKENS = 1024
+
+
+def sp_enough_tokens(num_tokens: int) -> bool:
+    """Whether a forward of ``num_tokens`` (as the model body sees it: the padded
+    CUDA graph bucket on replay) runs SP. Always true for the fused SM100 path."""
+    return not _plain_nccl_sp or num_tokens >= _PLAIN_SP_MIN_TOKENS
+
+
+def body_ran_sp(forward_mode, hidden_states: torch.Tensor, num_tokens: int) -> bool:
+    """Outside the model body: whether its output is sequence-sharded. With SP the
+    body returns ceil(bucket / tp) rows, fewer than the real token count (the
+    bucket is at most twice the token count); without SP it returns every token."""
+    return runs_sp(forward_mode) and (not _plain_nccl_sp or hidden_states.shape[0] < num_tokens)
+
+
 def runs_sp(forward_mode) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
@@ -156,7 +193,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not body_ran_sp(forward_mode, hidden_states, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,13 +221,17 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, shard_rows: int = 0, rs: bool = False) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    depends only on static layer properties and the (padded) shard shape, so it
+    is identical across TP ranks. Plain-NCCL SP (Hopper Muse Spark) uses the
+    Torch path only for shards of at least _PLAIN_SP_FUSED_MIN_ROWS[rs] rows.
     """
+    if _plain_nccl_sp and shard_rows < _PLAIN_SP_FUSED_MIN_ROWS[rs]:
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -214,7 +255,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, input_parallel.shape[0]):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +297,12 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if _plain_nccl_sp:
+        from sglang.srt.layers.muse_spark.muse_spark_sp_moe import sp_oproj
+
+        if (y := sp_oproj(linear, x)) is not None:
+            return y
+    if sp_fused_matmul_eligible(linear, padded // tp_size, True):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

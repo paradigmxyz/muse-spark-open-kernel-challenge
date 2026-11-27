@@ -123,6 +123,12 @@ def _fused_norm_rope_kernel_stacked(
     tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
 
 
+def pad_rows(x):
+    # Few GEMM M values (4 per octave): a new M can lazily load a cuBLAS kernel = device sync
+    p = -len(x) % (1 << max(3, len(x).bit_length() - 3))
+    return torch.nn.functional.pad(x, (0, 0, 0, p)) if p else x
+
+
 def _fused_norm_rope_stacked(
     kv: torch.Tensor,  # [total_ctx, n_layers, kv_size*2]
     k_norm_weight: torch.Tensor,  # [n_layers, head_dim]
@@ -423,20 +429,22 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+        x = pad_rows(ctx_hidden)
+        self._ensure_workspace(len(x), x.dtype)
         assert self._proj_workspace is not None
         assert self._k_workspace is not None
         assert self._v_workspace is not None
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
+        proj_out_2d = self._proj_workspace[: len(x)]
         if self._mm_out_supported:
             try:
-                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
+                torch.mm(x, self.flat_kv_weight_t, out=proj_out_2d)
             except Exception:
                 self._mm_out_supported = False
-                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+                proj_out_2d = torch.mm(x, self.flat_kv_weight_t)
         else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            proj_out_2d = torch.mm(x, self.flat_kv_weight_t)
+        proj_out_2d = proj_out_2d[:total_ctx]
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
         tmp_k = self._k_workspace[:, :total_ctx]

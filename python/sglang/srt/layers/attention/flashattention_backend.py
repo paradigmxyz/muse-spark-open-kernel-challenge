@@ -67,6 +67,29 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+from functools import lru_cache
+
+
+@lru_cache(64)
+def fa3_extend_plan(q_lens, prefix_lens, kv_heads, group, sms):
+    """FA3 units: 192 packed-GQA rows, run on `sms` CTAs in order; varlen splits follow the longest sequence. ->
+    (rows of whole passes to run unsplit, their last sequence, rest max_seqlen_q, num_splits, sm_margin)."""
+    p, q, b = min(prefix_lens), max(q_lens), [-(-n * group // 192) for n in q_lens]
+    u, head, j, need = kv_heads * sum(b), 0, 0, 0
+    t = u % sms
+    if u > sms and 0 < 2 * t <= sms and 3 * q <= p and 2 * p >= max(prefix_lens):
+        need, u = (u - t) // kv_heads, t
+    elif p < 8 * q or u < sms and len(b) < 2:
+        return 0, 0, 0, 0, 0
+    while need:
+        k = min(b[j], need)
+        head, need, j = head + min(q_lens[j], k * 192 // group), need - k, j + (k == b[j])
+    eff = [u * s / sms / -(-u * s // sms) for s in range(1, 129)]
+    s = next(i for i, e in enumerate(eff, 1) if e >= 0.95 * max(eff))
+    ok = s > 1 and (head or p >= 640 * s)
+    return (head, j, max((sum(q_lens[: j + 1]) - head, *q_lens[j + 1 :])), s, sms - int(1.25 * u * s)) if ok else (0,) * 5
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -1493,6 +1516,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        qk_prep=None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1500,6 +1524,9 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+        if qk_prep is not None:
+            # The model's QK norm: stores K / V in the cache and returns the query in the cache dtype.
+            q, save_kv_cache = qk_prep(q, k, v, forward_batch), False
 
         if k is not None:
             assert v is not None
@@ -1786,25 +1813,41 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                fa_q, head, margin = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), 0, 0
+                splits, cu_k = self.num_splits, cu_seqlens_k if not use_local_attn else None
+                if self.fa_impl_ver == 3 and causal and layer.head_dim <= 64 and forward_batch.extend_seq_lens_cpu and not (
+                    splits or is_swa_layer or use_local_attn or use_cascade_attn or return_lse or kwargs or torch.cuda.is_current_stream_capturing()
+                ) and (d := torch.cuda.get_device_properties(q.device)).major == 9:
+                    head, j, mq, splits, margin = fa3_extend_plan(
+                        *map(tuple, (forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu)),
+                        layer.tp_k_head_num, layer.tp_q_head_num // layer.tp_k_head_num, d.multi_processor_count
+                    )
+                if head:  # whole passes of FA3 units unsplit (stock rows); the split call below takes the rest
+                    cu = cu_seqlens_q[: j + 2].clamp(max=head)
+                    _fa_out = flash_attn_with_kvcache(fa_q, key_cache, value_cache, page_table=page_table[: j + 1], cache_seqlens=cache_seqlens[: j + 1] + cu[1:] - cu_seqlens_q[1 : j + 2], cu_seqlens_q=cu, max_seqlen_q=max_seqlen_q, softmax_scale=layer.scaling, causal=True, softcap=layer.logit_cap, num_splits=1, out=_fa_out, ver=3)
+                    page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, cu_k = page_table[j:], cache_seqlens[j:], (cu_seqlens_q[j:] - head).clamp(min=0), mq, None
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=fa_q[head:],
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                    cu_seqlens_k_new=cu_k,
                     max_seqlen_q=max_seqlen_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
+                    num_splits=splits,
+                    out=None if _fa_out is None else _fa_out[head:],
                     ver=self.fa_impl_ver,
+                    sm_margin=margin,
                     **kwargs,
                 )
+                if head:
+                    result = _fa_out
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

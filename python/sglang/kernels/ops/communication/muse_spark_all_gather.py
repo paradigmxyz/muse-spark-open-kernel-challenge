@@ -47,6 +47,24 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def gemm_ag_arch_supported(capability) -> bool:
+    """Column-parallel projections (pooler / unpooler) above 8 tokens: SM103, and SM90 (H200).
+
+    The replicated projections are HBM-bound at decode sizes; the slice reads 1 / world of the weight.
+    SGLANG_MUSE_SPARK_SM90_GEMM_AG=0 restores the replicated GEMMs on SM90.
+    """
+    if capability == (10, 3):
+        return True
+    return capability == (9, 0) and _sm90_gemm_ag_enabled()
+
+
+@cache_once
+def _sm90_gemm_ag_enabled() -> bool:
+    import os
+
+    return os.environ.get("SGLANG_MUSE_SPARK_SM90_GEMM_AG", "1") != "0"
+
+
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
@@ -72,7 +90,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and gemm_ag_arch_supported(torch.cuda.get_device_capability(x.device))
             )
         )
         and weight.shape[1] == k

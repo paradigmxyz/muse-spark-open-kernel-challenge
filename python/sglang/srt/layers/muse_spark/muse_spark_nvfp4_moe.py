@@ -11,6 +11,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils import get_int_env_var
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +82,57 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _apply_ep_placement(layer, names=None) -> None:
+    """Move whole experts between EP ranks per the static placement table (muse_spark_ep_placement)."""
+    from sglang.srt.layers.muse_spark.muse_spark_ep_placement import (
+        exchange_expert_tensors,
+        placement_for_layer,
+        replicas_for_layer,
+        replicate_experts_,
+    )
+
+    layer_idx = getattr(layer, "moe_layer_idx", None)
+    ep_size = getattr(layer, "moe_ep_size", 1)
+    if layer_idx is None or ep_size == 1 or not hasattr(layer, "permute_router_"):
+        return
+    n = layer.num_local_experts
+    new_id = placement_for_layer(layer_idx, ep_size, n * ep_size)
+    if new_id is None:
+        return
+    from sglang.srt.distributed import get_moe_ep_group
+
+    group = get_moe_ep_group()
+    assert group.world_size == ep_size and layer.local_expert_offset == group.rank_in_group * n
+    params = [
+        getattr(layer, name)
+        for name in names or (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+            "gate_up_proj_weight_scale_2",
+            "down_proj_weight_scale_2",
+            "gate_up_proj_input_scale",
+            "down_proj_input_scale",
+        )
+    ]
+    exchange_expert_tensors([p.data for p in params], new_id, group.rank_in_group, group)
+    layer.permute_router_(new_id)
+    c = get_int_env_var("SGLANG_MUSE_SPARK_EP_REPLICAS", 2)
+    if names or not c:
+        return
+    # EP replicas after each rank's n experts (the parameters stay [n] views; muse_spark_ep_placement)
+    ents = replicas_for_layer(layer_idx, new_id, c)
+    reps = []
+    for p in params[:6]:
+        b = p.data.new_empty((n + c, *p.shape[1:]))
+        b[:n] = p.data
+        p.data = b[:n]
+        reps.append(b)
+    replicate_experts_(reps, ents, group.rank_in_group, group)
+    layer._ep_rep = reps, torch.tensor(ents, dtype=torch.int32, device=b.device)
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -125,6 +177,27 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if getattr(layer, "use_fused_w4a16", False):
+            # The fused SM90 kernel reads the experts from one in-place repack of the checkpoint's tensors
+            # (same bytes, no second copy); the global scales and norms stay as loaded.
+            from sglang.kernels.ops.moe.muse_spark_fused_moe_w4a16 import (
+                compile_fused_moe_w4a16,
+                pack_nvfp4_experts_,
+            )
+
+            pack_nvfp4_experts_(
+                layer.gate_up_proj.data,
+                layer.gate_up_proj_weight_scale.data,
+                layer.down_proj.data,
+                layer.down_proj_weight_scale.data,
+            )
+            _apply_ep_placement(layer)
+            from sglang.srt.layers.muse_spark.muse_spark_sp_moe import share_experts
+
+            share_experts(layer)
+            # JIT build and workspace at load time, not in the first (possibly captured) forward
+            compile_fused_moe_w4a16(layer.gate_up_proj.device)
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

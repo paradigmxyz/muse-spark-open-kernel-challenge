@@ -126,6 +126,82 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+@triton.jit
+def _fold(s, BT: tl.constexpr, H: tl.constexpr, L: tl.constexpr):
+    # One butterfly step over L lanes: lane c + lane c ^ (L / 2).
+    a, b = tl.split(tl.permute(tl.reshape(s, [BT, H, 2, L // 2]), (0, 1, 3, 2)))
+    return a + b
+
+
+@triton.jit
+def _head_norm(QKV, off, cols, cos, sin, eps, BT: tl.constexpr, H: tl.constexpr, G: tl.constexpr, ROPE: tl.constexpr):
+    # The kernel above on [BT, H, 64] heads, rounding for rounding, then E4M3. Its tl.sum on a [rows, 64] tile gives
+    # each lane G columns (G = 8 / 4 / 2 at 16-32 / 8 / 4 rows per block), adds fma(x0, x0, x1 * x1) pairs as a tree
+    # within the lane, then the lanes by butterfly; the sum here is written out in that order.
+    x = tl.load(QKV + off).to(tl.float32)
+    ev, od = tl.split(tl.reshape(x, [BT, H, 32, 2]))
+    s = tl.fma(ev, ev, od * od)
+    if G == 8:
+        a, b = tl.split(tl.reshape(s, [BT, H, 8, 2, 2]))
+        a, b = tl.split(a + b)
+        s = a + b
+    if G == 4:
+        a, b = tl.split(tl.reshape(s, [BT, H, 16, 2]))
+        s = a + b
+    L: tl.constexpr = 64 // G
+    s = _fold(_fold(_fold(s, BT, H, L), BT, H, L // 2), BT, H, L // 4)
+    if G <= 4:
+        s = _fold(s, BT, H, L // 8)
+    if G == 2:
+        s = _fold(s, BT, H, L // 16)
+    x = x * tl.rsqrt(tl.reshape(s, [BT, H, 1]) / 64 + eps)
+    if ROPE:
+        x = x.to(tl.bfloat16).to(tl.float32)
+        a, b = tl.split(tl.reshape(x, [BT, H, 32, 2]))
+        xp = tl.reshape(tl.join(b, a), [BT, H, 64])
+        # The contraction the kernel above compiles to.
+        x = tl.where((cols % 2 == 0), tl.fma(x, cos, -(xp * sin)), tl.fma(x, cos, xp * sin))
+    return x.to(tl.bfloat16).to(tl.float32).to(tl.float8e4nv)
+
+
+@triton.jit
+def _prefill_q8_kernel(
+    QKV, POS, COS_SIN, Q8, K_CACHE, V_CACHE, CACHE_LOC, n, stride, eps,
+    HQ: tl.constexpr, HK: tl.constexpr, BT: tl.constexpr, G: tl.constexpr, ROPE: tl.constexpr,
+):
+    t = tl.program_id(0) * BT + tl.arange(0, BT)[:, None, None]
+    t = tl.minimum(t, n - 1).to(tl.int64)  # tail rows redo the last token (same values to the same places)
+    cols = tl.arange(0, 64)[None, None, :]
+    cos = cols
+    sin = cols
+    if ROPE:
+        cs = COS_SIN + tl.load(POS + t).to(tl.int64) * 64 + cols // 2
+        cos = tl.load(cs)
+        sin = tl.load(cs + 32)
+    hq = tl.arange(0, HQ)[None, :, None] * 64 + cols
+    tl.store(Q8 + t * (HQ * 64) + hq, _head_norm(QKV, t * stride + hq, cols, cos, sin, eps, BT, HQ, G, ROPE))
+    hk = tl.arange(0, HK)[None, :, None] * 64 + cols
+    dst = tl.load(CACHE_LOC + t).to(tl.int64) * (HK * 64) + hk
+    tl.store(K_CACHE + dst, _head_norm(QKV, t * stride + HQ * 64 + hk, cols, cos, sin, eps, BT, HK, G, ROPE))
+    v = tl.load(QKV + t * stride + (HQ + HK) * 64 + hk)
+    tl.store(V_CACHE + dst, v.to(tl.float32).to(tl.float8e4nv))
+
+
+def prefill_qk_norm_store_q8(q, positions, cos_sin_cache, k_cache, v_cache, cache_loc, eps, stock_tokens):
+    """Prefill with an FP8 cache: per-head norm (+ RoPE) of ``q`` and of the K columns that follow it in the
+    projection, the E4M3 K / V rows into the cache at ``cache_loc`` and the E4M3 query, in one kernel. Bitwise
+    equal to FusedQKNorm on ``stock_tokens`` rows, then the attention backend's E4M3 casts and cache store."""
+    n, hq, hk = q.shape[0], q.shape[1] // 64, k_cache.shape[1]
+    q8 = torch.empty(n, hq * 64, dtype=torch.float8_e4m3fn, device=q.device)
+    rope = positions is not None
+    block_m = _triton_config(stock_tokens * (hq + hk))[0]
+    _prefill_q8_kernel[(triton.cdiv(n, 4),)](
+        q, positions if rope else q, cos_sin_cache if rope else q, q8, k_cache, v_cache, cache_loc, n,
+        q.stride(0), eps, hq, hk, 4, min(block_m // 2, 8), rope, num_warps=4,
+    )
+    return q8
+
+
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 

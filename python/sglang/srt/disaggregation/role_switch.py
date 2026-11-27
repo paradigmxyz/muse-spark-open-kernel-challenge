@@ -279,6 +279,8 @@ def _release_prefix_cache_for_role_switch(scheduler: Scheduler) -> None:
     (the instance is already fully idle, checked before teardown) and, for
     hicache, best-effort clears the storage backend so it is released completely.
     """
+    if scheduler.draft_worker:  # e.g. a speculative drafter's corpus of earlier outputs
+        scheduler.draft_worker.clear_cache_pool()
     if scheduler.disable_radix_cache:
         return
     tree_cache = scheduler.tree_cache

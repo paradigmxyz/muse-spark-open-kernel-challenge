@@ -78,7 +78,8 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    # SM90 runs it one CTA per row (no clusters): ahead of the separate gather + norm from 128 rows (H200).
+    if not _supports_clusters() and num_tokens < 128:
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
