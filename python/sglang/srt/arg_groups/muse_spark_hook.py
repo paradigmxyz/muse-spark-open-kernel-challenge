@@ -21,7 +21,10 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # NOT pinned here: forcing SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    # to False keeps window KV for every cached prompt, which fills the SWA
+    # pool after a few long conversations; prefix matches need live SWA at the
+    # branch point, so this switch belongs to its global default (True).
 )
 
 

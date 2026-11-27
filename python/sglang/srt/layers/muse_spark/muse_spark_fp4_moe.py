@@ -407,8 +407,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP every rank routes all tokens and masks the experts it does
+        # not own, so a local expert receives num_tokens * topk /
+        # global_num_experts routes, not num_local_experts. Dividing by the
+        # local count picks a tile one EP degree too wide (48/64 instead of
+        # 8/16 at the verify shapes), which measured 1.3-1.8x slower on the
+        # MoE layer. Without EP the two counts are equal.
+        routes_per_expert = num_tokens * topk / (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -525,6 +536,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
     ) -> torch.Tensor:
+        if getattr(self, "_moe_wgs_port_active", False):
+            # The kernel applies the pre-expert RMSNorm while it gathers each
+            # expert's rows, so it takes the un-normalized MoE input.
+            return self._port_module.run_moe(
+                hidden_states, topk_ids, topk_scores, self._port_state
+            )
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "

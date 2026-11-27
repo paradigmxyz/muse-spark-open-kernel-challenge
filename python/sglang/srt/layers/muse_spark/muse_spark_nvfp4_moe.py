@@ -140,6 +140,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if getattr(layer, "_moe_wgs_port_active", False):
+            # The fused persistent kernel owns this layer's experts; neither
+            # the Marlin nor the TRT-LLM layout is built.
+            return
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

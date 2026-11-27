@@ -521,6 +521,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     model_block_size,
                 )
         self.draft_model.set_block_size(self.block_size)
+        logger.info(
+            "DFLASH block size: worker=%d checkpoint=%s draft_model=%s window=%s",
+            int(self.block_size),
+            getattr(draft_config, "block_size", None),
+            int(getattr(self.draft_model, "block_size", None) or -1),
+            getattr(self, "draft_window_size", None),
+        )
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
