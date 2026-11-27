@@ -67,6 +67,9 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+from sglang.srt.layers.muse_official_fa3_schedule import get_schedule as get_muse_schedule
+from sglang.srt.layers.muse_official_fa3_contiguous import maybe_contiguous
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -379,6 +382,7 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._muse_scheduler_metadata = None
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1786,6 +1790,10 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                key_cache, value_cache, page_table = maybe_contiguous(
+                    self, forward_batch, layer, q, key_cache, value_cache,
+                    page_table, cache_seqlens, max_seqlen_q, window_size, causal, kwargs,
+                )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1801,6 +1809,10 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
+                    scheduler_metadata=get_muse_schedule(
+                        self, metadata, layer, cache_seqlens, cu_seqlens_q,
+                        max_seqlen_q, page_table, window_size, self.num_splits, causal,
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2280,6 +2292,13 @@ class FlashAttentionBackend(AttentionBackend):
                     and not pa_swa_active
                 ):
                     sched_meta = metadata.scheduler_metadata
+                if sched_meta is None and not use_cascade_attn and not pa_swa_active:
+                    sched_meta = get_muse_schedule(
+                        self, metadata, layer, cache_seqlens, metadata.cu_seqlens_q,
+                        max_seqlen_q, page_table, window_size,
+                        self.decode_num_splits if not is_swa_layer else self.num_splits,
+                        causal,
+                    )
                 if self._decode_uses_static_max_seqlen_k:
                     kwargs["max_seqlen_k"] = metadata.max_seq_len_k
                 result = flash_attn_with_kvcache(

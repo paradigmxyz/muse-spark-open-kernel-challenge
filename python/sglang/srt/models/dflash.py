@@ -18,6 +18,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers import muse_official_dflash_topk
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -143,15 +144,44 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    if (
+        not with_partition
+        and not use_quant_head
+        and get_parallel().tp_size == 8
+        and int(lm_head.org_vocab_size) == 202048
+        and k == 16
+        and hidden.is_cuda
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        from sglang.srt.layers import muse_official_candidate_pairs as pairs
+
+        offset = int(lm_head.shard_indices.org_vocab_start_index)
+        if torch.cuda.is_current_stream_capturing():
+            local = pairs.pack(vals, ids, offset)
+            gathered = tensor_model_parallel_all_gather(local, dim=-1)
+            fused = muse_official_dflash_topk.try_packed(gathered, k)
+            if fused is not None:
+                top_vals, top_ids = fused
+                return top_ids, top_vals, None
+            top_vals, sel = torch.topk(pairs.scores(gathered), k, dim=-1)
+            return pairs.selected_ids(gathered, sel), top_vals, None
+        pairs.warm(vals, ids, offset)
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    fused = muse_official_dflash_topk.try_run(gathered_vals, gathered_ids, k)
+    if fused is None:
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    else:
+        top_vals, top_ids = fused
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    if fused is None:
+        top_ids = torch.gather(gathered_ids, -1, sel).long()
+    return top_ids, top_vals, lse
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -654,10 +684,21 @@ class DFlashDecoderLayer(nn.Module):
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        fused_norm = None
         if attention_kernel is not None:
-            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+            from sglang.srt.layers.muse_official_dflash_norm import try_finish_norm
 
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            fused_norm = try_finish_norm(
+                self.attention_conv, attn_out, attention_kernel,
+                residual, self.post_attention_layernorm,
+            )
+            if fused_norm is None:
+                attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+
+        if fused_norm is None:
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        else:
+            hidden_states, residual = fused_norm
 
         mlp_kernel = None
         if self.mlp_conv is not None:
@@ -839,6 +880,12 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if not self.quantizable:
+            from sglang.srt.layers.muse_official_dflash_fc import try_project
+
+            projected = try_project(self.fc, target_hidden)
+            if projected is not None:
+                return self.hidden_norm(projected)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
@@ -1282,6 +1329,22 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.lm_head: Optional[nn.Module] = None
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.ndim == 2
+            and logits.shape[1] == 16
+            and logits.is_contiguous()
+            and logits.numel() > 0
+            and self.draft_config.output_multiplier == .1767766952966369
+            and self.draft_config.final_logit_softcapping == 20
+        ):
+            from sglang.srt.layers.muse_official_dflash_unary import is_hopper, transform
+
+            if is_hopper(logits.device.index):
+                return transform(logits)
         logits = logits.float()
         if self.draft_config.output_multiplier != 1.0:
             logits.mul_(self.draft_config.output_multiplier)

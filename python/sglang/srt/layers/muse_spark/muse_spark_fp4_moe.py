@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.layers import muse_official_moe
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -394,6 +395,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
+        canonical = muse_official_moe.get_canonical_weights(self)
+        if canonical is None:
+            w13, scale13, w2, scale2 = (
+                self.w13_weight, self.w13_weight_scale,
+                self.w2_weight, self.w2_weight_scale,
+            )
+        else:
+            w13, scale13, w2, scale2 = canonical
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
@@ -453,9 +462,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
-            self.w13_weight,
+            w13,
             None,
-            self.w13_weight_scale,
+            scale13,
             self.w13_weight_scale_2,
             None,
             None,
@@ -489,9 +498,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
-            self.w2_weight,
+            w2,
             None,
-            self.w2_weight_scale,
+            scale2,
             self.w2_weight_scale_2,
             None,
             None,
@@ -537,7 +546,13 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            normed = muse_official_moe.try_pre_expert_norm(hidden_states, pre_expert_norm)
+            hidden_states = pre_expert_norm(hidden_states) if normed is None else normed
+        accelerated = muse_official_moe.try_run(
+            self, hidden_states, topk_scores, topk_ids, post_expert_norm
+        )
+        if accelerated is not None:
+            return accelerated
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

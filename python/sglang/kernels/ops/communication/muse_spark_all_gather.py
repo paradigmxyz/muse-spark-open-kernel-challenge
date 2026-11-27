@@ -63,21 +63,24 @@ def gemm_ag_supported(
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
+    from sglang.srt.layers.muse_official_unpool import supported as hopper_unpool_supported
+
     m, k = x.shape
     n = weight.shape[0]
+    hopper = hopper_unpool_supported(x, weight, comm.world_size)
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m
         and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
+            hopper
+            or (m <= MAX_TOKENS and (
+                m <= SMALL_PROJECTION_MAX_TOKENS
+                or (comm.world_size in (4, 8) and n in (4096, 8192)
+                    and torch.cuda.get_device_capability(x.device) == (10, 3))
+            ))
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * n * 2 <= comm.max_push_size * (comm.world_size if hopper else 1)
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

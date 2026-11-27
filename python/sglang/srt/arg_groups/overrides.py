@@ -1358,6 +1358,38 @@ def _page_size_default(view: Any) -> dict:
             "SGLANG_AITER_KV_CACHE_LAYOUT=vectorized_5d."
         )
         return {"page_size": 64}
+    if (
+        get_platform().is_hopper_with_cuda_12_3
+        and attention_backends_of(view) == ("fa3", "fa3")
+        and view.tp_size == 8 and view.ep_size == 8
+        and view.kv_cache_dtype in ("auto", "fp8_e4m3")
+        and view.speculative_algorithm in (None, "DFLASH")
+        and view.speculative_eagle_topk in (None, 0, 1)
+        and "MuseSparkForConditionalGeneration"
+        in (model_config_of(view).hf_config.architectures or [])
+    ):
+        import torch
+
+        # Keep launcher-side discovery lazy, like the upstream SM probe.
+        name = ""
+        if torch.cuda.is_initialized():
+            name = torch.cuda.get_device_name()
+        else:
+            try:
+                import pynvml
+
+                index = torch.cuda._get_nvml_device_index(0)
+                pynvml.nvmlInit()
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                    name = pynvml.nvmlDeviceGetName(handle)
+                finally:
+                    pynvml.nvmlShutdown()
+            except Exception:
+                pass
+        # Contiguous KV pages reduce table lookups without changing FA3 math.
+        if "H200" in str(name):
+            return {"page_size": 128}
     if not get_platform().is_musa:
         return {"page_size": 1}
     return {"page_size": 64}

@@ -56,6 +56,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
 from .configs.custom_all_reduce_v2 import (
     get_all_reduce_config,
     get_supported_world_sizes,
+    two_shot_push_slot_bytes,
 )
 from .custom_all_reduce_utils import (
     can_use_custom_all_reduce_with_nvlink,
@@ -409,7 +410,12 @@ class CustomAllReduceV2:
         if not is_weak_contiguous(inp):
             return False
         if self.override_algo is not None:
-            return inp_size <= self.max_size
+            if self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH:
+                return (inp_size <= self.max_size and two_shot_push_slot_bytes(
+                    inp_size, self.world_size) <= self.max_push_size)
+            capacity = self.max_push_size if self.override_algo.is_push() else (
+                self.max_size if self.max_pull_size and self._can_use_graph() else self.max_pull_size)
+            return inp_size <= capacity
         if not self._graph_mode_allowed:
             return self._eager_plan(inp_size, inp.dtype) is not None
         return self._pick_config(inp_size, self._can_use_graph()) is not None

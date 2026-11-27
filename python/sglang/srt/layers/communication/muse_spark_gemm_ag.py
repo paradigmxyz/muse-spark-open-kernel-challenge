@@ -42,7 +42,11 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        size = MAX_TOKENS * n * 2
+        if (comm.world_size == 8 and torch.cuda.get_device_capability(comm.device) == (9, 0)
+                and "H200" in torch.cuda.get_device_name(comm.device)):
+            size = max(size, 32 * 1024 * 1024)
+        comm.reserve_push_capacity(size)
 
 
 def gemm_local(
@@ -51,6 +55,10 @@ def gemm_local(
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
+    from sglang.srt.layers.muse_official_unpool import local_rows, supported
+
+    if supported(x, weight, comm.world_size):
+        return local_rows(x, weight, comm.rank)
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)

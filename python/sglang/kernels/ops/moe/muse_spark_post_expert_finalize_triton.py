@@ -84,7 +84,31 @@ def fused_post_expert_norm_weighted_sum(
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
+    # Hopper's BF16 edge experts benefit from this existing fused kernel even
+    # at small decode batches. Preserve Torch's other small-input fallbacks.
+    fuse_small_hopper = (
+        0 < tokens < _MIN_TOKENS_FOR_FUSED
+        and hidden == 4096
+        and topk == 8
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and topk_scores.dtype == torch.float32
+        and topk_scores.shape == (tokens, topk)
+        and slot_expert_ids is None
+        and apply_norm
+        and not round_product
+        and weight_first
+        and eps == 1e-8
+        and norm_weight is not None
+        and norm_weight.shape == (hidden,)
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.device == x.device
+        and norm_weight.is_contiguous()
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+    )
+    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product and not fuse_small_hopper:
         y = x
         if apply_norm:
             f = y.float()
