@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
@@ -111,6 +112,8 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
+# Prefill rows above which each rank projects only its share of the draft context.
+_SHARDED_PROJECTION_MIN_TOKENS = 512
 
 
 if TYPE_CHECKING:
@@ -1926,7 +1929,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(
+                target_hidden, row_sharded=cache_loc_2d is None
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2005,6 +2010,38 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_positions=positions,
                 ctx_cache_loc=cache_loc,
             )
+
+    def _project_target_hidden(
+        self, target_hidden: torch.Tensor, *, row_sharded: bool
+    ) -> torch.Tensor:
+        # The context projection is replicated and row-wise: on a long prefill
+        # every rank projecting all rows repeats a large GEMM 8 times, so each
+        # rank projects 1/tp of the rows and the result is all-gathered.
+        from sglang.srt.models.dflash import DFlashDraftModel
+
+        num_tokens = int(target_hidden.shape[0])
+        parallel = get_parallel()
+        tp_size = parallel.tp_size
+        if (
+            not row_sharded
+            or tp_size == 1
+            or num_tokens < _SHARDED_PROJECTION_MIN_TOKENS
+            or self.draft_parallel_layout.tp_group is not None
+            or parallel.attn_dp_enabled
+            or parallel.attn_cp_size > 1
+            or type(self.draft_model).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+        ):
+            return self.draft_model.project_target_hidden(target_hidden)
+        rows = -(-num_tokens // tp_size)
+        start = min(parallel.tp_rank * rows, num_tokens)
+        local = target_hidden[start : min(start + rows, num_tokens)]
+        if local.shape[0] < rows:
+            local = torch.nn.functional.pad(local, (0, 0, 0, rows - local.shape[0]))
+        projected = self.draft_model.project_target_hidden(local.contiguous())
+        return tensor_model_parallel_all_gather(projected.contiguous(), dim=0)[
+            :num_tokens
+        ]
 
     def _append_target_hidden_sequential(
         self,

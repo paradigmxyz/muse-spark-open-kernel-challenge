@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -474,6 +475,30 @@ def _normalize_layer_ids(
     for layer_id in normalized_layer_ids:
         assert 0 <= layer_id < num_layers, f"{layer_id=} {num_layers=}"
     return normalized_layer_ids
+
+
+def compute_placement_utilization_rate(
+    logical_count: torch.Tensor,  # (layers, num_logical_experts)
+    physical_to_logical_map: torch.Tensor,  # (layers, num_physical_experts)
+    ep_size: int,
+) -> float:
+    """Mean-to-max GPU load of a placement, averaged over layers with load.
+
+    A replicated logical expert's tokens are split evenly over its replicas,
+    as the dispatch does. Returns NaN when no layer has any load.
+    """
+    logical_count = logical_count.double()
+    phy2log = physical_to_logical_map.to(logical_count.device, torch.int64)
+    num_replicas = torch.zeros_like(logical_count).scatter_add_(
+        1, phy2log, torch.ones_like(phy2log, dtype=logical_count.dtype)
+    )
+    physical_load = logical_count.gather(1, phy2log) / num_replicas.gather(1, phy2log)
+    gpu_load = physical_load.view(phy2log.shape[0], ep_size, -1).sum(-1)
+    has_load = gpu_load.sum(-1) > 0
+    if not bool(has_load.any()):
+        return math.nan
+    utilization = gpu_load.mean(-1) / gpu_load.max(-1).values
+    return utilization[has_load].mean().item()
 
 
 def get_global_expert_location_metadata():

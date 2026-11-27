@@ -2435,7 +2435,8 @@ class RequestResponseMetadata(BaseModel):
 
 @dataclass
 class MessageProcessingResult:
-    prompt: str
+    # None: not rendered to text; decode prompt_ids if the text is needed.
+    prompt: Optional[str]
     prompt_ids: Union[str, List[int]]
     image_data: Optional[Any]
     audio_data: Optional[Any]

@@ -175,6 +175,22 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Row 0 answers the -1 drop sentinel, so the local-id remap is one add and one gather.
+        self.register_buffer(
+            "_expert_map_shifted",
+            None
+            if expert_map is None
+            else torch.cat([torch.full((1,), -1, dtype=torch.int32), expert_map]),
+            persistent=False,
+        )
+        # Physical slot of each logical expert, for the expert distribution
+        # recorder. Identity until EPLB moves experts between ranks.
+        self.register_buffer(
+            "_logical_to_physical",
+            torch.arange(num_experts, dtype=torch.int32),
+            persistent=False,
+        )
+        self._marlin_workspace: Optional[torch.Tensor] = None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -195,6 +211,61 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+
+    # Every per-expert tensor the Marlin forward reads, each with the local
+    # expert as its leading dimension.
+    _MARLIN_EXPERT_WEIGHTS = (
+        "w13_weight",
+        "w13_weight_scale",
+        "w13_weight_scale_2",
+        "w2_weight",
+        "w2_weight_scale",
+        "w2_weight_scale_2",
+    )
+
+    def get_moe_weights(self) -> list[torch.Tensor]:
+        """Per-expert weights that EPLB moves between ranks, in a fixed order."""
+        if not self.use_marlin:
+            raise NotImplementedError(
+                "Muse Spark EPLB is implemented for the Marlin expert layout only."
+            )
+        return [getattr(self, name).data for name in self._MARLIN_EXPERT_WEIGHTS]
+
+    @property
+    def logical_to_physical_map(self) -> torch.Tensor:
+        return self._logical_to_physical
+
+    @torch.no_grad()
+    def set_physical_to_logical_map(
+        self, physical_to_logical: torch.Tensor, ep_rank: int
+    ) -> None:
+        """Point the routing remap at a new expert placement.
+
+        ``physical_to_logical`` holds the logical expert of every physical slot
+        for this layer; rank ``r`` owns slots ``r * num_local_experts`` onward.
+        The buffers are rewritten in place, so captured CUDA graphs pick up
+        the new placement at their next replay.
+        """
+        num_experts = self.global_num_experts
+        physical_to_logical = physical_to_logical.to("cpu", torch.int64)
+        if physical_to_logical.shape != (num_experts,) or not torch.equal(
+            physical_to_logical.sort().values, torch.arange(num_experts)
+        ):
+            raise ValueError(
+                "Muse Spark experts need a placement that holds every logical "
+                "expert exactly once (no redundant experts)."
+            )
+        start = ep_rank * self.num_local_experts
+        local = physical_to_logical[start : start + self.num_local_experts]
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+        expert_map[local] = torch.arange(self.num_local_experts, dtype=torch.int32)
+        logical_to_physical = torch.empty(num_experts, dtype=torch.int32)
+        logical_to_physical[physical_to_logical] = torch.arange(
+            num_experts, dtype=torch.int32
+        )
+        self._expert_map.copy_(expert_map)
+        self._expert_map_shifted[1:].copy_(expert_map)
+        self._logical_to_physical.copy_(logical_to_physical)
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -389,9 +460,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -403,12 +471,17 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = self._expert_map_shifted.index_select(
+                0, (local_topk_ids + 1).view(-1)
+            ).view(local_topk_ids.shape)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Size blocks by the mean routes per expert. Under expert parallelism only
+        # num_local_experts / global_num_experts of the routes land on this rank,
+        # so dividing by the local count overstates each local expert's load.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -436,7 +509,14 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Marlin hands its lock workspace back zeroed (stock already shares one across both
+        # GEMMs), so one per layer replaces a fill per call. A tensor allocated while a CUDA
+        # graph is capturing belongs to that graph's pool and must not outlive it.
+        workspace = self._marlin_workspace
+        if workspace is None:
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+            if not torch.cuda.is_current_stream_capturing():
+                self._marlin_workspace = workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,

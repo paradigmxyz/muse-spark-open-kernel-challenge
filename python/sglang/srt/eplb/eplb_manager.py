@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, List
 
@@ -13,6 +14,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
+    compute_placement_utilization_rate,
     format_expert_location_layout,
     format_expert_location_layout_diff,
     get_global_expert_location_metadata,
@@ -51,6 +53,11 @@ class EPLBManager:
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        # Expert counts carried across iterations until the window is large
+        # enough (eplb_min_rebalancing_routes_per_expert), and the size of the
+        # window the current placement was fitted on.
+        self._pending_logical_count = None
+        self._fitted_routes_per_expert = 0.0
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
@@ -70,6 +77,11 @@ class EPLBManager:
         self._main_generator = self._entrypoint()
 
     def on_forward_pass_end(self):
+        # Moving weights while a CUDA graph is being captured would record the
+        # migration into the graph. Capture runs on every rank at the same
+        # point, so skipping keeps the ranks' counters in lockstep.
+        if _is_capturing_cuda_graph():
+            return
         next(self._main_generator)
 
     def reset_generator(self):
@@ -128,6 +140,15 @@ class EPLBManager:
             "average_utilization_rate_over_window"
         ]
 
+        logical_count, window_routes_per_expert = self._collect_window(logical_count)
+        if logical_count is None:
+            return
+
+        if average_utilization_rate_over_window is None:
+            average_utilization_rate_over_window = (
+                self._compute_window_utilization_rate(logical_count)
+            )
+
         # Check whether rebalancing is needed
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
@@ -176,6 +197,7 @@ class EPLBManager:
                 dist.barrier()
 
         self._log_rebalance_layout_after_update(update_layer_ids=all_update_layer_ids)
+        self._fitted_routes_per_expert = window_routes_per_expert
 
         msg = f"[EPLBManager] rebalance end"
         if enable_timing:
@@ -222,9 +244,65 @@ class EPLBManager:
     def _elastic_global_rank(self) -> int:
         return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
 
+    def _collect_window(self, logical_count):
+        """Accumulate expert counts until the window can support a placement.
+
+        Returns the window's counts and its mean routed tokens per expert, or
+        (None, size) while the window is below the minimum. A placement fitted
+        on a few prefills follows their prompts rather than the model's expert
+        popularity; requiring twice the fitted window before replacing it also
+        bounds how often placements can change.
+        """
+        min_routes = get_exec().moe.eplb_min_rebalancing_routes_per_expert
+        if min_routes <= 0:
+            return logical_count, 0.0
+        window = logical_count.sum(dim=0, keepdim=True, dtype=torch.int64)
+        if self._pending_logical_count is not None:
+            window += self._pending_logical_count
+        # Without an a2a backend every MoE rank routes every token, so the
+        # all-reduced counts hold each token once per rank.
+        ranks_per_token = (
+            get_parallel().tp_size if get_exec().moe.moe_a2a_backend == "none" else 1
+        )
+        routes_per_expert = (
+            window.sum(dim=-1).max().item() / window.shape[-1] / ranks_per_token
+        )
+        required = max(min_routes, 2 * self._fitted_routes_per_expert)
+        if routes_per_expert < required:
+            self._pending_logical_count = window
+            logger.info(
+                "[EPLBManager] Skipped ep rebalancing: window holds "
+                f"{routes_per_expert:.0f} routed tokens per expert, needs {required:.0f}"
+            )
+            return None, routes_per_expert
+        self._pending_logical_count = None
+        return window, routes_per_expert
+
+    def _compute_window_utilization_rate(self, logical_count):
+        """Mean-to-max GPU load of the current placement over the dumped window.
+
+        Without a balancedness history (expert_balancedness_report_mode off),
+        the threshold is checked against the window's own expert counts. NaN
+        marks a window that recorded no routed tokens.
+        """
+        if math.isclose(
+            get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
+        ):
+            return None
+        metadata = get_global_expert_location_metadata()
+        return compute_placement_utilization_rate(
+            logical_count.sum(dim=0).cpu(),
+            metadata.physical_to_logical_map_cpu,
+            ep_size=metadata.ep_size,
+        )
+
     def _check_rebalance_needed(self, average_utilization_rate_over_window):
         if average_utilization_rate_over_window is None:
             return True
+
+        if math.isnan(average_utilization_rate_over_window):
+            logger.info("[EPLBManager] Skipped ep rebalancing: no routed tokens")
+            return False
 
         if (
             average_utilization_rate_over_window
@@ -343,9 +421,23 @@ def update_expert_location_with_recovery(
                 weight_name_filter=weight_name_filter,
             )
 
+    # Models that route through their own logical-to-local expert tables
+    # (instead of remapping top-k ids to physical ids) refresh them here.
+    on_expert_location_updated = getattr(model, "on_expert_location_updated", None)
+    if on_expert_location_updated is not None:
+        on_expert_location_updated(update_layer_ids)
+
     # Re-init LPLB solvers after expert location update
     if ep_dispatch_algorithm == "lp":
         init_lplb_solvers_callable()
+
+
+def _is_capturing_cuda_graph() -> bool:
+    from sglang.srt.model_executor.runner_utils import capture_mode
+
+    return capture_mode.is_capture_mode or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    )
 
 
 def _chunk_list(items: List, chunk_size):

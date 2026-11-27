@@ -616,6 +616,10 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Smallest extend batch (tokens) that runs SP; 0 means every extend batch.
+    # Set at model construction by models whose SP variant only pays off once
+    # the row-parallel all-reduce is bandwidth bound.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):
