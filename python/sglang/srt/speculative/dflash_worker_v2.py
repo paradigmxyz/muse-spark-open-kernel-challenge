@@ -1,7 +1,8 @@
+import copy
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -19,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
@@ -59,6 +61,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -117,6 +120,32 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+# LogitsProcessorOutput fields that carry input (prompt) logprobs.
+_INPUT_LOGPROB_FIELDS = (
+    "input_token_logprobs",
+    "input_top_logprobs_val",
+    "input_top_logprobs_idx",
+    "input_token_ids_logprobs_val",
+    "input_token_ids_logprobs_idx",
+    "input_logprobs_copy_done",
+)
+
+
+class _DraftBlock(NamedTuple):
+    """One drafted block and its target-verify window (see `_draft_block_for_verify`)."""
+
+    bs: int
+    block_size: int
+    prefix_lens: torch.Tensor
+    positions: torch.Tensor
+    verify_out_cache_loc: torch.Tensor
+    verify_out_cache_loc_2d: torch.Tensor
+    kv_loc_plan: KVLocPlan
+    draft_tokens: torch.Tensor
+    grammar_tree: Optional[GrammarTree]
+
 
 _FusedKVMaterializeHelper = None
 
@@ -540,6 +569,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
+        if hasattr(target_model, "enable_dflash_sp_sharded_context"):
+            # Context projection is per token, so it can run on the SP shard.
+            target_model.enable_dflash_sp_sharded_context()
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
@@ -614,6 +646,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Sized from the request pool, so built in alloc_memory_pool.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
+
+    def _init_prompt_lookup(self, req_to_token_pool) -> Optional[DFlashPromptLookup]:
+        min_match = get_spec().speculative_dflash_prompt_lookup_min_match
+        if min_match <= 0:
+            return None
+        req_to_token = req_to_token_pool.req_to_token
+        return DFlashPromptLookup(
+            num_rows=req_to_token.shape[0],
+            context_len=req_to_token.shape[1],
+            block_size=int(self.block_size),
+            min_match=min_match,
+            device=self.device,
+        )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +728,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._prompt_lookup = self._init_prompt_lookup(
+            req_to_token_pool
+            if req_to_token_pool is not None
+            else self.model_runner.req_to_token_pool
+        )
 
     def init_attention_backends(self):
         with (
@@ -1818,6 +1870,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _project_sp_target_hidden_shard(
+        self, *, target_hidden_shard: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        with torch.inference_mode():
+            with draft_tp_context(self.draft_parallel_layout):
+                ctx_hidden_shard = self.draft_model.project_target_hidden(
+                    target_hidden_shard
+                )
+            # The shards live on the target's TP group, outside the draft scope.
+            return layernorm_sp.sp_exit_gather(ctx_hidden_shard, num_tokens=num_tokens)
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1827,6 +1890,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        sp_num_tokens: Optional[int] = None,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -1834,9 +1898,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
         only the live prefix rows without constructing masked/packed index tensors.
         `cache_loc_2d` holds the same ids as `cache_loc`, row-major.
+        A non-None `sp_num_tokens` marks `target_hidden` as this rank's
+        layernorm-SP token shard of the target taps.
         """
         if target_hidden is None:
             raise RuntimeError("DFLASH missing target hidden context features.")
+        target_hidden_is_projected = sp_num_tokens is not None
+        if target_hidden_is_projected:
+            # Every TP rank reaches this gather: the shard rows match on all ranks.
+            target_hidden = self._project_sp_target_hidden_shard(
+                target_hidden_shard=target_hidden, num_tokens=sp_num_tokens
+            )
         if target_hidden.numel() == 0:
             return
         if target_hidden.ndim != 2:
@@ -1926,7 +1998,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                target_hidden
+                if target_hidden_is_projected
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2333,149 +2409,10 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
-    def forward_batch_generation(
-        self,
-        batch: ScheduleBatch,
-        on_publish=None,
-        grammar_barrier=None,
-        pp_proxy_tensors=None,
-    ) -> GenerationBatchResult:
-        self._validate_phase1_sampling_support(batch)
-
-        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-            self._wait_for_fused_hicache_load(batch)
-            # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
-                return_kv_loc_plan=True,
-            )
-            kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
-
-            logits_output, next_token_ids = (
-                batch_output.logits_output,
-                batch_output.next_token_ids,
-            )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
-            new_seq_lens = batch.seq_lens
-            batch_output.new_seq_lens = new_seq_lens
-            if on_publish is not None:
-                on_publish(batch_output.new_seq_lens)
-
-            # An idle DP rank runs the empty target prefill above to stay in
-            # the DP collective, but must skip the draft KV materialization,
-            # which needs per-request extend info.
-            if batch.forward_mode.is_idle():
-                batch_output.next_draft_input = DFlashDraftInputV2.create_idle_input(
-                    device=self.device
-                )
-                return batch_output
-
-            if logits_output.hidden_states is None:
-                raise RuntimeError(
-                    "DFLASH requires target aux hidden capture for prefill, but got None. "
-                    "Make sure the target model has DFlash layers-to-capture configured."
-                )
-
-            if batch.extend_lens is None or batch.prefix_lens is None:
-                raise RuntimeError(
-                    "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
-                    "but got None."
-                )
-
-            # Materialize prompt tokens into the draft KV cache immediately. This is required
-            # for radix cache safety (the scheduler may update radix after prefill returns).
-            device = next_token_ids.device
-            # Enqueue metadata copies without waiting for the target prefill's
-            # outstanding GPU work; the same stream orders their consumers.
-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
-            draft_seq_lens = async_h2d(
-                batch.prefix_lens, dtype=torch.int32, device=device
-            )
-
-            if batch.out_cache_loc is None:
-                raise RuntimeError(
-                    "DFLASH prefill expected out_cache_loc, but got None."
-                )
-            positions, _ = compute_position(
-                self.model_runner.prefill_attention_backend_str,
-                draft_seq_lens,
-                ctx_lens,
-                int(sum(batch.extend_lens)),
-            )
-            # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
-
-            # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
-            logits_output.hidden_states = None
-
-            batch_output.next_draft_input = self._make_next_draft_input_prefill(
-                bonus_tokens=next_token_ids,
-                seq_lens=new_seq_lens,
-            )
-            return batch_output
-
-        # Decode / target-verify stage.
-        if batch.spec_info is None:
-            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
-
-        draft_input = batch.spec_info
-        if not isinstance(draft_input, DFlashDraftInputV2):
-            raise RuntimeError(
-                "DFLASH spec-v2 expected DFlashDraftInputV2 state on the running batch."
-            )
-
-        if batch.forward_mode.is_idle():
-            # Under dp attention an idle DP rank must still run the target
-            # verify forward (IDLE mode) so its cross-DP collectives stay in
-            # lockstep with the active DP group; the draft block's
-            # collectives are within-rank and skipped.
-            if get_parallel().attn_dp_enabled:
-                idle_verify_input = DFlashVerifyInput(
-                    draft_token=torch.empty((0,), dtype=torch.long, device=self.device),
-                    positions=torch.empty((0,), dtype=torch.int64, device=self.device),
-                    draft_token_num=int(self.block_size),
-                    custom_mask=None,
-                    capture_hidden_mode=CaptureHiddenMode.FULL,
-                )
-                idle_verify_forward_batch, _ = idle_verify_input.prepare_for_verify(
-                    batch, self._target_worker, defer_metadata_init=True
-                )
-                # Force eager: the active ranks run eager verify when any DP
-                # rank is idle (see the idle-guard below); a graph-replaying
-                # idle rank would disagree with them on DP-gather segment
-                # offsets (padded bucket vs raw counts).
-                idle_verify_forward_batch.can_run_decode_cuda_graph = False
-                self._target_worker.forward_batch_generation(
-                    batch=None,
-                    forward_batch=idle_verify_forward_batch,
-                    is_verify=True,
-                    skip_attn_backend_init=True if _is_npu else None,
-                )
-            empty_ids = torch.empty((0,), dtype=torch.int64, device=self.device)
-            empty_lens = torch.empty((0,), dtype=torch.int32, device=self.device)
-            next_draft_input = self._make_next_draft_input_decode(
-                bonus_tokens=torch.empty((0,), device=self.device, dtype=torch.int64),
-                new_seq_lens=torch.empty((0,), device=self.device, dtype=torch.int64),
-            )
-            if on_publish is not None:
-                on_publish(next_draft_input.new_seq_lens)
-            return GenerationBatchResult(
-                logits_output=None,
-                next_token_ids=empty_ids,
-                accept_lens=empty_lens,
-                next_draft_input=next_draft_input,
-                can_run_cuda_graph=False,
-                speculative_num_draft_tokens=int(self.block_size),
-                new_seq_lens=next_draft_input.new_seq_lens,
-            )
-
+    def _draft_block_for_verify(
+        self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2
+    ) -> "_DraftBlock":
+        """Draft one block for `batch` and lay out its target-verify window."""
         # `seq_lens` is carried over from the previous overlap iteration and may have been
         # produced on another stream.
         batch.seq_lens.record_stream(
@@ -2810,11 +2747,197 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.propose(
+                draft_tokens=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                substitute=self._selector_sample is None
+                and _is_all_greedy(batch.sampling_info),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
         )
+
+        return _DraftBlock(
+            bs=bs,
+            block_size=block_size,
+            prefix_lens=prefix_lens,
+            positions=positions,
+            verify_out_cache_loc=verify_out_cache_loc,
+            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+            kv_loc_plan=kv_loc_plan,
+            draft_tokens=draft_tokens,
+            grammar_tree=grammar_tree,
+        )
+
+    def forward_batch_generation(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
+        self._validate_phase1_sampling_support(batch)
+
+        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            self._wait_for_fused_hicache_load(batch)
+            # Target prefill: capture DFlash aux hidden states for prompt tokens.
+            batch_output = self.target_worker.forward_batch_generation(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                return_kv_loc_plan=True,
+            )
+            kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
+
+            logits_output, next_token_ids = (
+                batch_output.logits_output,
+                batch_output.next_token_ids,
+            )
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            new_seq_lens = batch.seq_lens
+            batch_output.new_seq_lens = new_seq_lens
+            if on_publish is not None:
+                on_publish(batch_output.new_seq_lens)
+
+            # An idle DP rank runs the empty target prefill above to stay in
+            # the DP collective, but must skip the draft KV materialization,
+            # which needs per-request extend info.
+            if batch.forward_mode.is_idle():
+                batch_output.next_draft_input = DFlashDraftInputV2.create_idle_input(
+                    device=self.device
+                )
+                return batch_output
+
+            if logits_output.hidden_states is None:
+                raise RuntimeError(
+                    "DFLASH requires target aux hidden capture for prefill, but got None. "
+                    "Make sure the target model has DFlash layers-to-capture configured."
+                )
+
+            if batch.extend_lens is None or batch.prefix_lens is None:
+                raise RuntimeError(
+                    "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
+                    "but got None."
+                )
+
+            # Materialize prompt tokens into the draft KV cache immediately. This is required
+            # for radix cache safety (the scheduler may update radix after prefill returns).
+            device = next_token_ids.device
+            # Enqueue metadata copies without waiting for the target prefill's
+            # outstanding GPU work; the same stream orders their consumers.
+            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
+            draft_seq_lens = async_h2d(
+                batch.prefix_lens, dtype=torch.int32, device=device
+            )
+
+            if batch.out_cache_loc is None:
+                raise RuntimeError(
+                    "DFLASH prefill expected out_cache_loc, but got None."
+                )
+            positions, _ = compute_position(
+                self.model_runner.prefill_attention_backend_str,
+                draft_seq_lens,
+                ctx_lens,
+                int(sum(batch.extend_lens)),
+            )
+            # The draft KV goes to the slots the target prefill just wrote.
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=logits_output.hidden_states,
+                cache_loc=self._draft_write_ids(kv_loc_plan),
+                positions=positions,
+                extend_lens=ctx_lens,
+                sp_num_tokens=logits_output.hidden_states_sp_num_tokens,
+            )
+
+            # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+            logits_output.hidden_states = None
+            logits_output.hidden_states_sp_num_tokens = None
+
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.load_requests(
+                    rows=[req.kv.req_pool_idx for req in batch.reqs],
+                    token_arrays=[req.get_fill_ids() for req in batch.reqs],
+                    bonus_tokens=next_token_ids,
+                    seq_lens=new_seq_lens,
+                )
+
+            batch_output.next_draft_input = self._make_next_draft_input_prefill(
+                bonus_tokens=next_token_ids,
+                seq_lens=new_seq_lens,
+            )
+            return batch_output
+
+        # Decode / target-verify stage.
+        if batch.spec_info is None:
+            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
+
+        draft_input = batch.spec_info
+        if not isinstance(draft_input, DFlashDraftInputV2):
+            raise RuntimeError(
+                "DFLASH spec-v2 expected DFlashDraftInputV2 state on the running batch."
+            )
+
+        if batch.forward_mode.is_idle():
+            # Under dp attention an idle DP rank must still run the target
+            # verify forward (IDLE mode) so its cross-DP collectives stay in
+            # lockstep with the active DP group; the draft block's
+            # collectives are within-rank and skipped.
+            if get_parallel().attn_dp_enabled:
+                idle_verify_input = DFlashVerifyInput(
+                    draft_token=torch.empty((0,), dtype=torch.long, device=self.device),
+                    positions=torch.empty((0,), dtype=torch.int64, device=self.device),
+                    draft_token_num=int(self.block_size),
+                    custom_mask=None,
+                    capture_hidden_mode=CaptureHiddenMode.FULL,
+                )
+                idle_verify_forward_batch, _ = idle_verify_input.prepare_for_verify(
+                    batch, self._target_worker, defer_metadata_init=True
+                )
+                # Force eager: the active ranks run eager verify when any DP
+                # rank is idle (see the idle-guard below); a graph-replaying
+                # idle rank would disagree with them on DP-gather segment
+                # offsets (padded bucket vs raw counts).
+                idle_verify_forward_batch.can_run_decode_cuda_graph = False
+                self._target_worker.forward_batch_generation(
+                    batch=None,
+                    forward_batch=idle_verify_forward_batch,
+                    is_verify=True,
+                    skip_attn_backend_init=True if _is_npu else None,
+                )
+            empty_ids = torch.empty((0,), dtype=torch.int64, device=self.device)
+            empty_lens = torch.empty((0,), dtype=torch.int32, device=self.device)
+            next_draft_input = self._make_next_draft_input_decode(
+                bonus_tokens=torch.empty((0,), device=self.device, dtype=torch.int64),
+                new_seq_lens=torch.empty((0,), device=self.device, dtype=torch.int64),
+            )
+            if on_publish is not None:
+                on_publish(next_draft_input.new_seq_lens)
+            return GenerationBatchResult(
+                logits_output=None,
+                next_token_ids=empty_ids,
+                accept_lens=empty_lens,
+                next_draft_input=next_draft_input,
+                can_run_cuda_graph=False,
+                speculative_num_draft_tokens=int(self.block_size),
+                new_seq_lens=next_draft_input.new_seq_lens,
+            )
+
+        draft_block = self._draft_block_for_verify(batch, draft_input)
+        (
+            bs,
+            block_size,
+            prefix_lens,
+            positions,
+            verify_out_cache_loc,
+            verify_out_cache_loc_2d,
+            kv_loc_plan,
+            draft_tokens,
+            grammar_tree,
+        ) = draft_block
 
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
@@ -2934,6 +3057,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -3012,3 +3142,334 @@ class DFlashWorkerV2(BaseSpecWorker):
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )
+
+    # --- Mixed verify step: prefill rows and the running batch's verify block
+    # share one target forward.
+
+    def supports_mixed_verify(self) -> bool:
+        """Static half of the mixed-verify eligibility (see `forward_mixed_verify`)."""
+        parallel = get_parallel()
+        return (
+            self.selector is None
+            and self.lilicorr is None
+            and not self._is_domino
+            and not self._need_mamba_verify_commit
+            and not parallel.attn_dp_enabled
+            and parallel.pp_size == 1
+            and not _is_npu
+            # Prefill-aware SWA records each extend row's length as its prompt.
+            and not getattr(self.target_worker.model_runner, "prefill_aware_swa", False)
+        )
+
+    def _build_mixed_verify_batch(
+        self,
+        prefill_batch: ScheduleBatch,
+        decode_batch: ScheduleBatch,
+        draft: "_DraftBlock",
+    ) -> ScheduleBatch:
+        """`prefill_batch` with each decoding request appended as an extend row
+        of its verify block on top of its committed prefix.
+
+        TARGET_VERIFY masks the block causally over the prefix, which is what an
+        extend row computes, and it writes the same reserved slots."""
+        block_size = draft.block_size
+        n_dec = draft.bs
+        committed_cpu = decode_batch.seq_lens_cpu.to(torch.int64)
+        device = prefill_batch.seq_lens.device
+
+        batch = copy.copy(prefill_batch)
+        batch.reqs = list(prefill_batch.reqs) + list(decode_batch.reqs)
+        batch.decoding_reqs = list(decode_batch.reqs)
+        batch.input_ids = torch.cat(
+            [
+                prefill_batch.input_ids,
+                draft.draft_tokens.reshape(-1).to(prefill_batch.input_ids.dtype),
+            ]
+        )
+        batch.req_pool_indices = torch.cat(
+            [
+                prefill_batch.req_pool_indices,
+                decode_batch.req_pool_indices.to(prefill_batch.req_pool_indices.dtype),
+            ]
+        )
+        if (
+            prefill_batch.req_pool_indices_cpu is not None
+            and decode_batch.req_pool_indices_cpu is not None
+        ):
+            batch.req_pool_indices_cpu = torch.cat(
+                [
+                    prefill_batch.req_pool_indices_cpu,
+                    decode_batch.req_pool_indices_cpu.to(
+                        prefill_batch.req_pool_indices_cpu.dtype
+                    ),
+                ]
+            )
+        else:
+            batch.req_pool_indices_cpu = None
+        verify_seq_lens = (
+            draft.prefix_lens.to(prefill_batch.seq_lens.dtype) + block_size
+        )
+        batch.seq_lens = torch.cat([prefill_batch.seq_lens, verify_seq_lens])
+        batch.seq_lens_cpu = torch.cat(
+            [
+                prefill_batch.seq_lens_cpu.to(torch.int64),
+                committed_cpu + block_size,
+            ]
+        )
+        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+        if prefill_batch.orig_seq_lens is not None:
+            batch.orig_seq_lens = torch.cat(
+                [
+                    prefill_batch.orig_seq_lens,
+                    verify_seq_lens.to(prefill_batch.orig_seq_lens.dtype),
+                ]
+            )
+        batch.out_cache_loc = torch.cat(
+            [
+                prefill_batch.out_cache_loc,
+                draft.verify_out_cache_loc.to(prefill_batch.out_cache_loc.dtype),
+            ]
+        )
+        batch.prefix_lens = list(prefill_batch.prefix_lens) + committed_cpu.tolist()
+        batch.extend_lens = list(prefill_batch.extend_lens) + [block_size] * n_dec
+        batch.extend_num_tokens = prefill_batch.extend_num_tokens + block_size * n_dec
+        if prefill_batch.extend_logprob_start_lens is not None:
+            # A start at the row's end: no input logprobs for the verify rows.
+            batch.extend_logprob_start_lens = (
+                list(prefill_batch.extend_logprob_start_lens) + [block_size] * n_dec
+            )
+        if prefill_batch.multimodal_inputs is not None:
+            batch.multimodal_inputs = (
+                list(prefill_batch.multimodal_inputs) + [None] * n_dec
+            )
+        # The verify rows ask for no input logprobs; their output logprobs come
+        # from compute_spec_logprobs on the verify logits, as in a decode step.
+        if prefill_batch.top_logprobs_nums is not None:
+            batch.top_logprobs_nums = (
+                list(prefill_batch.top_logprobs_nums) + [0] * n_dec
+            )
+        if prefill_batch.token_ids_logprobs is not None:
+            batch.token_ids_logprobs = (
+                list(prefill_batch.token_ids_logprobs) + [None] * n_dec
+            )
+        batch.spec_info = None
+        batch.prefill_input_ids_cpu = None
+        batch.mix_running_indices = None
+        batch.mix_running_indices_cpu = None
+        batch.fused_decode_batch = None
+        assert batch.input_ids.shape[0] == batch.extend_num_tokens
+        assert batch.out_cache_loc.shape[0] == batch.extend_num_tokens
+        assert batch.seq_lens.device == device
+        return batch
+
+    def forward_mixed_verify(
+        self,
+        prefill_batch: ScheduleBatch,
+        decode_batch: ScheduleBatch,
+        on_publish_prefill=None,
+        on_publish_decode=None,
+    ) -> Tuple[GenerationBatchResult, GenerationBatchResult]:
+        """Run a prefill batch and the running batch's verify step as one
+        target forward; returns (prefill result, decode result), the same
+        results the two separate `forward_batch_generation` calls return.
+
+        The running batch is drafted first, as in a decode step. Its verify
+        block then rides in the prefill forward as extend rows, so the MoE and
+        dense weights are read once for both and decoding requests advance
+        while new prompts are prefilled."""
+        draft_input = decode_batch.spec_info
+        if (
+            not isinstance(draft_input, DFlashDraftInputV2)
+            or decode_batch.seq_lens_cpu is None
+            or prefill_batch.input_ids is None
+            or prefill_batch.seq_lens_cpu is None
+        ):
+            # Host lengths are unknown on a GPU-only path: run both steps as
+            # usual, decode first, which is what the merged step stands for.
+            decode_result = self.forward_batch_generation(
+                decode_batch, on_publish=on_publish_decode
+            )
+            prefill_result = self.forward_batch_generation(
+                prefill_batch, on_publish=on_publish_prefill
+            )
+            return prefill_result, decode_result
+
+        self._validate_phase1_sampling_support(prefill_batch)
+        self._validate_phase1_sampling_support(decode_batch)
+        self._wait_for_fused_hicache_load(prefill_batch)
+
+        # --- 1) Draft the running batch's block, exactly as a decode step does.
+        draft = self._draft_block_for_verify(decode_batch, draft_input)
+        n_dec = draft.bs
+        block_size = draft.block_size
+        n_pre = len(prefill_batch.reqs)
+
+        # --- 2) One target forward over the prefill rows and the verify rows.
+        mixed_batch = self._build_mixed_verify_batch(prefill_batch, decode_batch, draft)
+        target_runner = self.target_worker.model_runner
+        forward_batch = ForwardBatch.init_new(
+            mixed_batch,
+            target_runner,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            return_hidden_states_before_norm=False,
+        )
+        forward_batch.mixed_verify_num_reqs = n_dec
+        self.target_worker.set_hicache_consumer(prefill_batch.hicache_consumer_index)
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=forward_batch,
+            is_verify=True,
+            return_kv_loc_plan=True,
+        )
+        kv_loc_plan = target_out.kv_loc_plan
+        logits_output = target_out.logits_output
+        logits = logits_output.next_token_logits
+        if logits is None or logits.shape[0] != n_pre + n_dec * block_size:
+            raise RuntimeError(
+                "DFLASH mixed verify expected "
+                f"{n_pre + n_dec * block_size} logits rows, got "
+                f"{None if logits is None else tuple(logits.shape)}."
+            )
+        prefill_logits = logits[:n_pre]
+        verify_logits = logits[n_pre:]
+
+        # --- 3) Prefill rows: sample the first token, as an extend step does.
+        prefill_forward_batch = copy.copy(forward_batch)
+        prefill_forward_batch.batch_size = n_pre
+        prefill_forward_batch.seq_lens = forward_batch.seq_lens[:n_pre]
+        prefill_forward_batch.req_pool_indices = forward_batch.req_pool_indices[:n_pre]
+        prefill_forward_batch.sampling_info = prefill_batch.sampling_info
+        prefill_forward_batch.top_logprobs_nums = prefill_batch.top_logprobs_nums
+        prefill_forward_batch.token_ids_logprobs = prefill_batch.token_ids_logprobs
+        prefill_logits_output = LogitsProcessorOutput(next_token_logits=prefill_logits)
+        # Input logprobs belong to the prefill requests (the verify rows ask
+        # for none); the logits processor computed them on their rows alone.
+        for name in _INPUT_LOGPROB_FIELDS:
+            setattr(prefill_logits_output, name, getattr(logits_output, name))
+        next_token_ids = target_runner.sample(
+            prefill_logits_output, prefill_forward_batch
+        )
+        # Nothing reads the logits after sampling and accept; release the
+        # [rows, vocab] buffer now rather than after both results are processed.
+        prefill_logits_output.next_token_logits = None
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+        if on_publish_prefill is not None:
+            on_publish_prefill(prefill_batch.seq_lens)
+
+        # --- 4) Draft KV for every row the forward wrote: the prompt tokens and
+        # the verify blocks. A rejected verify slot is rewritten by the next draft
+        # block before any draft attention reads it, as in the target KV.
+        device = next_token_ids.device
+        ctx_lens = async_h2d(mixed_batch.extend_lens, dtype=torch.int32, device=device)
+        draft_seq_lens = async_h2d(
+            mixed_batch.prefix_lens, dtype=torch.int32, device=device
+        )
+        positions, _ = compute_position(
+            self.model_runner.prefill_attention_backend_str,
+            draft_seq_lens,
+            ctx_lens,
+            int(mixed_batch.extend_num_tokens),
+        )
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=logits_output.hidden_states,
+            cache_loc=self._draft_write_ids(kv_loc_plan),
+            positions=positions,
+            extend_lens=ctx_lens,
+            sp_num_tokens=logits_output.hidden_states_sp_num_tokens,
+        )
+        logits_output.hidden_states = None
+        logits_output.hidden_states_sp_num_tokens = None
+
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.load_requests(
+                rows=[req.kv.req_pool_idx for req in prefill_batch.reqs],
+                token_arrays=[req.get_fill_ids() for req in prefill_batch.reqs],
+                bonus_tokens=next_token_ids,
+                seq_lens=prefill_batch.seq_lens,
+            )
+
+        prefill_result = GenerationBatchResult(
+            logits_output=prefill_logits_output,
+            next_token_ids=next_token_ids,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
+            new_seq_lens=prefill_batch.seq_lens,
+            next_draft_input=self._make_next_draft_input_prefill(
+                bonus_tokens=next_token_ids,
+                seq_lens=prefill_batch.seq_lens,
+            ),
+        )
+
+        # --- 5) Verify rows: accept, as a decode step does after its verify.
+        sampling_info = decode_batch.sampling_info
+        if sampling_info is not None:
+            apply_dflash_verify_logits_adjustments(
+                next_token_logits=verify_logits,
+                sampling_info=sampling_info,
+                draft_token_num=block_size,
+            )
+        (
+            accept_len,
+            commit_lens,
+            bonus,
+            out_tokens,
+            new_seq_lens,
+        ) = self._accept_block(
+            candidates=draft.draft_tokens,
+            next_token_logits=verify_logits,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            prefix_lens=draft.prefix_lens,
+            bs=n_dec,
+        )
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.commit(
+                req_pool_indices=decode_batch.req_pool_indices,
+                prefix_lens=draft.prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+            )
+        verify_logits_output = LogitsProcessorOutput(next_token_logits=verify_logits)
+        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+            sampling_info,
+            next_token_logits=verify_logits,
+            draft_input=draft_input,
+            draft_token_num=block_size,
+            bs=n_dec,
+        )
+        if sampling_mask_capture is not None:
+            verify_logits_output.sampling_mask_output = (
+                sampling_mask_capture.build_output(
+                    out_tokens=out_tokens,
+                    commit_lens=commit_lens,
+                )
+            )
+        if decode_batch.return_logprob:
+            compute_spec_logprobs(
+                decode_batch,
+                verify_logits_output,
+                out_tokens.reshape(-1),
+                chain_stride=block_size,
+            )
+        verify_logits_output.next_token_logits = None
+        logits_output.next_token_logits = None
+        if new_seq_lens is None:
+            new_seq_lens = draft.prefix_lens + commit_lens.to(draft.prefix_lens.dtype)
+        if on_publish_decode is not None:
+            on_publish_decode(new_seq_lens)
+
+        decode_result = GenerationBatchResult(
+            logits_output=verify_logits_output,
+            next_token_ids=out_tokens.reshape(-1),
+            accept_lens=commit_lens,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            next_draft_input=self._make_next_draft_input_decode(
+                bonus_tokens=bonus,
+                new_seq_lens=new_seq_lens,
+            ),
+            speculative_num_draft_tokens=block_size,
+            new_seq_lens=new_seq_lens,
+            # The forward's tensors outlive both batches' rebinds.
+            extra_keep_alive_refs=[forward_batch, mixed_batch],
+        )
+        return prefill_result, decode_result

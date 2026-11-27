@@ -2366,6 +2366,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    # Set by subclasses that repack and run their own humming W4A16 experts.
+    supports_humming_w4a16 = False
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2376,10 +2379,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
         if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
             capability = get_device_capability()
-            use_marlin_fallback = (8, 0) <= capability < (10, 0)
+            use_w4a16_fallback = (8, 0) <= capability < (10, 0)
         else:
-            use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+            use_w4a16_fallback = moe_runner_backend.is_marlin() or (
+                moe_runner_backend.is_humming() and self.supports_humming_w4a16
+            )
+        if not get_platform().is_blackwell and not use_w4a16_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "

@@ -1984,6 +1984,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             next_token_logits_buffer=self._next_token_logits_buffer(
                 self._prefill_logits_buffer_rows(forward_batch)
             ),
+            mixed_verify_num_reqs=forward_batch.mixed_verify_num_reqs,
             orig_seq_lens=forward_batch.orig_seq_lens,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             out_cache_loc=out_cache_loc,
@@ -2287,17 +2288,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
         logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
+        hidden_states = output.hidden_states
+        hidden_states_sp_num_tokens = output.hidden_states_sp_num_tokens
+        if hidden_states_sp_num_tokens is not None:
+            # A token shard: trim the row count its consumer keeps after gathering.
+            hidden_states_sp_num_tokens = min(
+                hidden_states_sp_num_tokens, self.raw_num_tokens
+            )
+        elif hidden_states is not None:
+            hidden_states = hidden_states[: self.raw_num_tokens]
         return LogitsProcessorOutput(
             next_token_logits=(
                 output.next_token_logits[:logits_rows]
                 if output.next_token_logits is not None
                 else None
             ),
-            hidden_states=(
-                output.hidden_states[: self.raw_num_tokens]
-                if output.hidden_states is not None
-                else None
-            ),
+            hidden_states=hidden_states,
+            hidden_states_sp_num_tokens=hidden_states_sp_num_tokens,
             last_hidden_states=(
                 output.last_hidden_states[: self.raw_num_tokens]
                 if output.last_hidden_states is not None

@@ -98,10 +98,14 @@ class HybridAttnBackend(AttentionBackend):
             forward_batch, num_qo_tokens=num_qo_tokens
         )
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(
+        self, layer, forward_batch, *, writer_dtypes=(torch.bfloat16,)
+    ):
         return self._select_backend(
             forward_batch.forward_mode
-        ).get_fused_kv_write_buffers(layer, forward_batch)
+        ).get_fused_kv_write_buffers(
+            layer, forward_batch, writer_dtypes=writer_dtypes
+        )
 
     @property
     def supports_full_cuda_graph_chunked_prefix(self) -> bool:

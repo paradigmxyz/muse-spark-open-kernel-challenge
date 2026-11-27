@@ -184,15 +184,63 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
+def torch_symm_mem_fused_available() -> bool:
+    return _HAS_TORCH_SYMM_MEM_FUSED
+
+
+def reserve_torch_symm_mem_workspace(
+    *,
+    min_rows_per_rank: int,
+    max_num_tokens: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+) -> None:
+    """Allocate the Torch fused ops' symmetric workspace for the largest SP
+    batch, before any CUDA graph capture. Collective over the TP group.
+
+    The ops share one workspace per group and grow it by reallocation, which
+    raises during capture and frees the buffer that captured graphs still
+    read. Batches with fewer than ``min_rows_per_rank`` rows per rank, or
+    beyond the reserved size, take the unfused path, so it never grows.
+    """
+    from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    rows_per_rank = ceil_align(max_num_tokens, tp_size) // tp_size
+    # g stages one [rows_per_rank, hidden] input shard; g-bar double-buffers
+    # one output shard. Participants read and write the hidden-wide residual.
+    workspace_bytes = 2 * rows_per_rank * hidden_size * dtype.itemsize
+    get_symm_mem_workspace(tp_group.device_group.group_name, min_size=workspace_bytes)
+    sp_flags = get_flags().sp
+    sp_flags.torch_symm_mem_workspace_bytes = workspace_bytes
+    sp_flags.torch_symm_mem_min_tokens = min_rows_per_rank * tp_size
+
+
+def _torch_symm_mem_fits(*, num_tokens: int, workspace_bytes: int) -> bool:
+    sp_flags = get_flags().sp
+    if sp_flags.torch_symm_mem_workspace_bytes is None:
+        return True
+    return (
+        num_tokens >= sp_flags.torch_symm_mem_min_tokens
+        and workspace_bytes <= sp_flags.torch_symm_mem_workspace_bytes
+    )
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark sets ``_sp_use_cutlass`` on every participant: True selects
+    CUTLASS (Blackwell), None the Torch symmetric-memory path (Hopper with
+    NVLink), False the unfused cuBLAS + NCCL path. Other models leave it unset
+    and keep the Torch path. Both fused paths require an unquantized,
+    bias-free bf16/fp16 linear. The decision depends only on static layer
+    properties and is identical across TP ranks.
     """
+    use_cutlass = getattr(linear, "_sp_use_cutlass", None)
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        use_cutlass is False
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or use_cutlass)
         or linear.bias is not None
     ):
         return False
@@ -229,14 +277,19 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
-        group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        tp_group = get_parallel().tp_group
+        shard = input_parallel.contiguous()
+        if _torch_symm_mem_fits(
+            num_tokens=shard.shape[0] * tp_group.world_size,
+            workspace_bytes=shard.numel() * shard.element_size(),
+        ):
+            _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                shard,
+                [linear.weight.t()],
+                gather_dim=0,
+                group_name=tp_group.device_group.group_name,
+            )
+            return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -271,14 +324,20 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
+        output_shard_bytes = (
+            padded // tp_size * linear.weight.shape[0] * x.element_size()
         )
+        if _torch_symm_mem_fits(
+            num_tokens=padded, workspace_bytes=2 * output_shard_bytes
+        ):
+            group_name = get_parallel().tp_group.device_group.group_name
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x,
+                linear.weight.t(),
+                "sum",
+                scatter_dim=0,
+                group_name=group_name,
+            )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)

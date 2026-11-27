@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import torch
+from torch import nn
 
+from sglang.srt.layers.muse_spark import humming_fp4_decode
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -81,8 +84,204 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _repack_fp4_moe_weights_for_humming(layer) -> None:
+    """Repack the NVFP4 experts for humming's NVFP4 x BF16 MoE GEMMs.
+
+    The repack is lossless: E2M1 codes and FP8 block scales keep their values,
+    and each expert keeps one FP32 global scale per projection.
+    """
+    from humming.config import GemmType
+    from humming.kernel.humming import HummingKernel
+    from humming.layer import HummingMethod
+    from humming.schema import HummingInputSchema
+    from humming.schema.modelopt import ModeloptNvfp4WeightSchema
+
+    num_experts = layer.num_local_experts
+    hidden_size = layer.hidden_size
+    intermediate_size = layer.intermediate_size_per_partition
+    # Like Marlin, collapse w1/w3 to the gate's global scale: the post-expert
+    # RMSNorm cancels the resulting per-expert gain. Two scales per expert would
+    # make humming fold them into the block scales at BF16, which is lossy.
+    gate_up_scale_2 = layer.gate_up_proj_weight_scale_2
+    if gate_up_scale_2.dim() == 2:
+        gate_up_scale_2 = gate_up_scale_2[:, 0]
+    sublayers = {
+        "w13": (
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            gate_up_scale_2,
+            [intermediate_size, intermediate_size],
+            hidden_size,
+        ),
+        "w2": (
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+            layer.down_proj_weight_scale_2,
+            [hidden_size],
+            intermediate_size,
+        ),
+    }
+    # The checkpoint layout is freed once the repack below returns.
+    for native in (
+        "gate_up_proj",
+        "gate_up_proj_weight_scale",
+        "gate_up_proj_weight_scale_2",
+        "down_proj",
+        "down_proj_weight_scale",
+        "down_proj_weight_scale_2",
+    ):
+        delattr(layer, native)
+
+    # Activations stay BF16; F16 accumulation would lower precision.
+    layer.humming_compute_configs = {
+        gemm_type: json.dumps({"use_f16_accum": False, "gemm_type": gemm_type.value})
+        for gemm_type in (GemmType.INDEXED, GemmType.GROUPED_CONTIGUOUS)
+    }
+    layer.humming_tuning_configs = {}
+    layer.humming_grouped_tuning_configs = {}
+    reencode_weights = humming_fp4_decode.is_supported()
+    if reencode_weights:
+        humming_fp4_decode.install_shadow_decode()
+    for name, (weight, scale, scale_2, shape_n_stacks, shape_k) in sublayers.items():
+        # Marlin applies the global scale in the activation dtype; round it the
+        # same way so both W4A16 backends dequantize to the same weights.
+        scale_2 = scale_2.to(layer.params_dtype).float()
+        weight_schema, tensors = ModeloptNvfp4WeightSchema().convert_humming(
+            tensors={"weight": weight, "weight_scale": scale, "weight_scale_2": scale_2},
+            shape_n_stacks=shape_n_stacks,
+            shape_k_stacks=[shape_k],
+            param_dtype=layer.params_dtype,
+            num_experts=num_experts,
+        )
+        for key, tensor in tensors.items():
+            layer.register_parameter(
+                f"{name}_{key}", nn.Parameter(tensor, requires_grad=False)
+            )
+        meta = HummingMethod.prepare_layer_meta(
+            layer=layer,
+            shape_n=sum(shape_n_stacks),
+            shape_k=shape_k,
+            weight_schema=weight_schema,
+            input_schema=HummingInputSchema(),
+            num_experts=num_experts,
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            torch_dtype=layer.params_dtype,
+            sublayer_name=name,
+        )
+        HummingMethod.transform_humming_layer(layer, sublayer_name=name)
+        if reencode_weights:
+            humming_fp4_decode.reencode_weight_(getattr(layer, f"{name}_weight"))
+        tuning_configs = _without_stream_k(
+            _tune_humming_indexed_configs(
+                HummingMethod.get_default_tuning_configs(
+                    layer=layer, gemm_type=GemmType.INDEXED, sublayer_name=name
+                )
+            )
+        )
+        layer.humming_tuning_configs[name] = json.dumps(tuning_configs)
+        grouped_tuning_configs = _without_stream_k(
+            _keep_routes_from(
+                HummingMethod.get_default_tuning_configs(
+                    layer=layer,
+                    gemm_type=GemmType.GROUPED_CONTIGUOUS,
+                    sublayer_name=name,
+                ),
+                HUMMING_GROUPED_MIN_ROUTES,
+            )
+        )
+        layer.humming_grouped_tuning_configs[name] = json.dumps(grouped_tuning_configs)
+        # Compile every kernel of the M-bucketed lists now, not during graph capture.
+        for gemm_type, tuning in (
+            (GemmType.INDEXED, layer.humming_tuning_configs[name]),
+            (GemmType.GROUPED_CONTIGUOUS, layer.humming_grouped_tuning_configs[name]),
+        ):
+            HummingKernel.prepare_kernels(
+                meta.to_str(), layer.humming_compute_configs[gemm_type], tuning
+            )
+        if name == "w13":
+            layer.humming_block_sizes_m = tuple(
+                (min_m, max_m, config["block_shape"][0])
+                for min_m, max_m, config in tuning_configs
+            )
+        else:
+            _check_humming_block_sizes_match(
+                layer.humming_block_sizes_m, tuning_configs
+            )
+    layer.register_buffer(
+        "locks",
+        torch.zeros(1024, dtype=torch.int32, device=layer.w13_weight.device),
+        persistent=False,
+    )
+    layer.warm_up_humming_grouped_path()
+
+
+# Measured on H200 with Muse's experts (32 local of 256, width 4096): streaming
+# the weights with TMA and warp specialization cut the indexed GEMMs by 7-11%
+# up to M tiles of 96 rows; above that, six pipeline stages beat four by ~5%.
+_SM90_INDEXED_TMA_WEIGHTS = {
+    "use_warp_spec": True,
+    "use_mbarrier": True,
+    "use_tma": True,
+    "use_tma_a": False,
+    "use_tma_c": False,
+}
+_SM90_INDEXED_TMA_MAX_BLOCK_M = 96
+
+
+def _tune_humming_indexed_configs(tuning_configs: list) -> list:
+    if torch.cuda.get_device_capability()[0] != 9:
+        return tuning_configs
+    tuned = []
+    for min_m, max_m, config in tuning_configs:
+        if config["block_shape"][0] <= _SM90_INDEXED_TMA_MAX_BLOCK_M:
+            config = {**config, **_SM90_INDEXED_TMA_WEIGHTS}
+        else:
+            config = {**config, "num_stages": 6}
+        tuned.append([min_m, max_m, config])
+    return tuned
+
+
+def _without_stream_k(tuning_configs: list) -> list:
+    # humming's stream-K adds the K-slice partials of a shared output tile in bf16
+    # (humming/epilogue/gmem_writer.cuh), coarser than Marlin's fp32 reduce; without
+    # it each output tile is reduced over all of K in one CTA's fp32 accumulators.
+    return [
+        [min_m, max_m, {**config, "use_stream_k": False}]
+        for min_m, max_m, config in tuning_configs
+    ]
+
+
+# From this many routes per rank, grouping rows by expert lets humming load the
+# activations with TMA too. Measured on H200 without stream-K (Muse, 32 local
+# experts): 1.55 vs 1.83 ms per layer at 4k routes, 1.09 vs 1.00 ms at 2k.
+HUMMING_GROUPED_MIN_ROUTES = 4096
+
+
+def _keep_routes_from(tuning_configs: list, min_routes: int) -> list:
+    # Only M buckets that can reach min_routes are ever launched; skip compiling the rest.
+    kept = [entry for entry in tuning_configs if entry[1] >= min_routes]
+    kept[0] = [0, kept[0][1], kept[0][2]]
+    return kept
+
+
+def _check_humming_block_sizes_match(w13_block_sizes_m, w2_tuning_configs) -> None:
+    # One alignment of the routes feeds both GEMMs, so their M tiles must agree.
+    w2_block_sizes_m = tuple(
+        (min_m, max_m, config["block_shape"][0])
+        for min_m, max_m, config in w2_tuning_configs
+    )
+    if w2_block_sizes_m != w13_block_sizes_m:
+        raise ValueError(
+            "humming picked different M tiles for the Muse expert GEMMs: "
+            f"w13 {w13_block_sizes_m}, w2 {w2_block_sizes_m}"
+        )
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
+
+    supports_humming_w4a16 = True
 
     def create_weights(
         self,
@@ -143,6 +342,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_humming():
+            return _repack_fp4_moe_weights_for_humming(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

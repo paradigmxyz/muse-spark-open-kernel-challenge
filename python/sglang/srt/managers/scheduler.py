@@ -289,6 +289,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
+    MixedVerifyBatchResult,
     allocate_distinct_stream,
     is_health_check_generate_req,
     validate_input_length,
@@ -302,7 +303,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
@@ -3992,6 +3993,7 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            self._maybe_attach_mixed_verify(new_batch, running_batch)
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -4447,7 +4449,10 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch, queued_result = self.result_queue[0]
+        queued_reqs = set(queued_batch.reqs)
+        if isinstance(queued_result, MixedVerifyBatchResult):
+            queued_reqs.update(queued_result.decode_batch.reqs)
         return [
             req
             for req in batch.reqs
@@ -4551,7 +4556,185 @@ class Scheduler(
         batch.prepare_for_decode()
         return batch
 
-    def record_batch_in_overlap(self, batch: ScheduleBatch):
+    def _mixed_verify_supported(self) -> bool:
+        """Server-level half of the DFLASH mixed-verify eligibility, decided once."""
+        cached = getattr(self, "_mixed_verify_supported_cache", None)
+        if cached is not None:
+            return cached
+        worker_supports = getattr(self.model_worker, "supports_mixed_verify", None)
+        supported = (
+            get_spec().speculative_dflash_mixed_verify_max_tokens > 0
+            and self.is_generation
+            and self.enable_overlap
+            and self.spec_algorithm.is_dflash()
+            and not self.require_mlp_sync
+            and get_parallel().pp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not self.enable_pdmux
+            and not self.enable_hisparse
+            and not self.enable_unified_memory
+            and not self.enable_unified_cache_external_linker
+            and not self.enable_lora
+            and self.dllm_config is None
+            and self._confidence_budget_prepare is None
+            and not getattr(self, "enable_continuous_input_polling", False)
+            and worker_supports is not None
+            and worker_supports()
+        )
+        self._mixed_verify_supported_cache = supported
+        return supported
+
+    def _maybe_attach_mixed_verify(
+        self, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> None:
+        """Let the running batch's next verify step ride in `new_batch`'s target
+        forward (DFLASH mixed verify) instead of waiting for the prefill.
+
+        Only a short, complete prefill qualifies: no chunked request and at most
+        `--speculative-dflash-mixed-verify-max-tokens` new tokens. Logprob
+        requests mix on both sides; features the merged forward does not carry
+        (hidden-state return, grammar, embeddings, multimodal, beams) do not.
+        The running batch is prepared exactly as a decode step prepares it,
+        except that it is never retracted here."""
+        if not self._mixed_verify_supported():
+            return
+        if running_batch.is_empty() or running_batch.is_prefill_only:
+            return
+        if (
+            new_batch.forward_mode != ForwardMode.EXTEND
+            or self.chunked_req is not None
+            or new_batch.extend_num_tokens is None
+            or new_batch.extend_num_tokens
+            > get_spec().speculative_dflash_mixed_verify_max_tokens
+        ):
+            return
+        if (
+            new_batch.is_prefill_only
+            or new_batch.return_hidden_states
+            or running_batch.return_hidden_states
+            or new_batch.has_grammar
+            or running_batch.has_grammar
+            or new_batch.input_embeds is not None
+            or new_batch.replace_embeds is not None
+            or new_batch.encoder_lens is not None
+            or new_batch.mamba_track_indices is not None
+            or any(r.multimodal_inputs is not None for r in new_batch.reqs)
+            or any(r.beam_group is not None for r in running_batch.reqs)
+        ):
+            return
+
+        # The merged forward must fit the prefill token budget the buffers and
+        # graphs were sized for, verify rows included.
+        token_budget = min(
+            (
+                budget
+                for budget in (self.max_prefill_tokens, self.chunked_prefill_size)
+                if budget is not None and budget > 0
+            ),
+            default=None,
+        )
+        verify_tokens = len(running_batch.reqs) * int(
+            get_spec().speculative_num_draft_tokens
+        )
+        if (
+            token_budget is not None
+            and new_batch.extend_num_tokens + verify_tokens > token_budget
+        ):
+            return
+
+        # What update_running_batch does before a decode step, minus retraction:
+        # a batch short of KV memory sits this step out and decodes on its own.
+        finishing_reqs = self._reqs_finishing_inflight(running_batch)
+        if finishing_reqs:
+            running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+            running_batch.batch_is_full = False
+        if running_batch.is_empty() or not running_batch.check_decode_mem():
+            return
+        self.new_token_ratio_tracker.decay_step()
+        running_batch.prepare_for_decode()
+        new_batch.fused_decode_batch = running_batch
+
+    def _run_mixed_verify_batch(self, batch: ScheduleBatch) -> MixedVerifyBatchResult:
+        """`run_batch` for a prefill batch carrying the running batch's verify
+        step: the overlap generation path, once per batch around one worker call."""
+        decode_batch = batch.fused_decode_batch
+        batch.fused_decode_batch = None
+        decode_batch.forward_iter = batch.forward_iter
+        decode_batch.launch_ts = batch.launch_ts
+        decode_batch.after_idle_gap = False
+
+        gpu_only_lens = _is_hip and not getattr(
+            self.future_map, "needs_cpu_seq_lens", True
+        )
+        if not gpu_only_lens:
+            self.future_map.resolve_seq_lens_cpu(decode_batch)
+
+        with self.forward_stream_ctx:
+            self.forward_stream.wait_stream(self.schedule_stream)
+            if gpu_only_lens:
+                self.future_map.resolve_seq_lens_cpu(decode_batch, stream_ordered=True)
+            resolve_forward_inputs(decode_batch, self.future_map)
+            resolve_forward_inputs(batch, self.future_map)
+
+            with self._forward_isolation(batch, overlap=True), self._forward_isolation(
+                decode_batch, overlap=True, same_record_slot=True
+            ):
+                prefill_indices = batch.req_pool_indices
+                decode_indices = decode_batch.req_pool_indices
+                prefill_result, decode_result = self.model_worker.forward_mixed_verify(
+                    batch,
+                    decode_batch,
+                    on_publish_prefill=partial(
+                        self.future_map.publish, prefill_indices
+                    ),
+                    on_publish_decode=partial(self.future_map.publish, decode_indices),
+                )
+                parts = (
+                    (decode_batch, decode_result, decode_indices),
+                    (batch, prefill_result, prefill_indices),
+                )
+                for part_batch, part_result, indices in parts:
+                    if part_result.extra_keep_alive_refs:
+                        self.batch_record_buf[self.batch_record_ct].extend(
+                            part_result.extra_keep_alive_refs
+                        )
+                    part_result.copy_done = self.device_module.Event()
+                    self._relay_forward_payload(part_batch, indices, part_result)
+                    if _is_hip:
+                        part_result.copy_to_cpu(
+                            return_logprob=part_batch.return_logprob,
+                            return_hidden_states=part_batch.return_hidden_states,
+                        )
+                    else:
+                        self._copy_result_to_cpu(part_result, part_batch)
+
+        for part_batch, part_result, indices in parts:
+            # Next-iter input_ids and draft state are relayed via future_map.
+            part_batch.input_ids = None
+            part_batch.spec_info = part_result.next_draft_input
+            part_batch.spec_info.future_dsa_topk_indices_available = (
+                part_batch.spec_info.dsa_topk_indices is not None
+            )
+            part_batch.spec_info.future_indices = indices
+            # As run_batch keeps them for output processing.
+            part_result.extend_input_len_per_req = (
+                list(part_batch.extend_lens)
+                if part_batch.return_logprob and part_batch.forward_mode.is_extend()
+                else None
+            )
+            part_result.extend_logprob_start_len_per_req = (
+                part_batch.extend_logprob_start_lens
+                if part_batch.return_logprob
+                else None
+            )
+
+        return MixedVerifyBatchResult(
+            prefill=prefill_result,
+            decode=decode_result,
+            decode_batch=decode_batch.copy(),
+        )
+
+    def record_batch_in_overlap(self, batch: ScheduleBatch, same_slot: bool = False):
         # FIXME(lsyin): hacky way to keep a reference to avoid GPU tensors being freed by torch GC
         # NOTE: More Reliable: record all tensors into the forward stream
         # NOTE: - for all future tensors, we shall always read from future map
@@ -4561,13 +4744,20 @@ class Scheduler(
         attr_snapshot = [
             getattr(batch, f.name, None) for f in dataclasses.fields(batch)
         ]
+        if same_slot:
+            # A second batch of the same forward (DFLASH mixed verify) shares
+            # its slot, so both stay pinned for the same two iterations.
+            self.batch_record_buf[self.batch_record_ct].extend([batch, attr_snapshot])
+            return
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
         self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
 
     @contextmanager
-    def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
+    def _forward_isolation(
+        self, batch: ScheduleBatch, *, overlap: bool, same_record_slot: bool = False
+    ):
         """Make SB transactional across one forward (overlap and non-overlap).
 
         1. Snapshot SB fields so V2's mid-forward mutations (forward_mode /
@@ -4599,7 +4789,7 @@ class Scheduler(
 
         # 3. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
-            self.record_batch_in_overlap(batch)
+            self.record_batch_in_overlap(batch, same_slot=same_record_slot)
 
         try:
             yield
@@ -4652,6 +4842,9 @@ class Scheduler(
             load_pending = batch.hicache_consumer_index >= 0
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+
+        if getattr(batch, "fused_decode_batch", None) is not None:
+            return self._run_mixed_verify_batch(batch)
 
         # Run forward
         if self.is_generation:
@@ -5072,6 +5265,20 @@ class Scheduler(
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
     def process_batch_result(
+        self,
+        batch: ScheduleBatch,
+        result: Union[
+            GenerationBatchResult, EmbeddingBatchResult, MixedVerifyBatchResult
+        ],
+    ):
+        if isinstance(result, MixedVerifyBatchResult):
+            # The running batch's verify step ran inside this prefill forward.
+            self._process_batch_result_one(result.decode_batch, result.decode)
+            self._process_batch_result_one(batch, result.prefill)
+            return
+        self._process_batch_result_one(batch, result)
+
+    def _process_batch_result_one(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],

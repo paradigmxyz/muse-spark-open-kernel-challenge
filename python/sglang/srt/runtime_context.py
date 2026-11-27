@@ -616,6 +616,11 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Bytes of the Torch fused-op workspace a model reserved before graph
+    # capture; None: the ops size it on demand and run at every batch size.
+    torch_symm_mem_workspace_bytes: Optional[int] = None
+    # Smaller SP batches (padded tokens) take the unfused participant path.
+    torch_symm_mem_min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

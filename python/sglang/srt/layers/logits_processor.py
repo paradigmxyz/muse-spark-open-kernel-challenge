@@ -228,6 +228,10 @@ class LogitsProcessorOutput:
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
 
+    # Set when `hidden_states` is only this rank's layernorm-SP token shard; the
+    # consumer all-gathers the shards and keeps this many leading rows.
+    hidden_states_sp_num_tokens: Optional[int] = None
+
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
     # (--enable-return-aux-hidden-states).
@@ -357,6 +361,10 @@ class LogitsMetadata:
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
 
+    # DFLASH mixed verify: the last this-many requests are verify blocks
+    # (ForwardBatch.mixed_verify_num_reqs).
+    mixed_verify_num_reqs: int = 0
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -410,6 +418,7 @@ class LogitsMetadata:
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
             is_prefill_only=forward_batch.is_prefill_only,
             attn_tp_sequence_sharded=forward_batch.attn_tp_sequence_sharded,
+            mixed_verify_num_reqs=getattr(forward_batch, "mixed_verify_num_reqs", 0),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
             dp_local_num_tokens=forward_batch.dp_local_num_tokens,
@@ -599,6 +608,15 @@ class LogitsProcessor(nn.Module):
         if logits_metadata.forward_mode.is_dllm_extend():
             return self._get_dllm_logits(hidden_states, lm_head, logits_metadata)
 
+        if logits_metadata.mixed_verify_num_reqs:
+            return self._forward_mixed_verify(
+                hidden_states,
+                hidden_states_before_norm,
+                aux_hidden_states,
+                lm_head,
+                logits_metadata,
+            )
+
         # Get the last hidden states and last logits for the next token prediction
         (
             pruned_states,
@@ -662,6 +680,105 @@ class LogitsProcessor(nn.Module):
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
         logprobs_result.write_input_to(logits_output)
+        return logits_output
+
+    def _forward_mixed_verify(
+        self,
+        hidden_states: torch.Tensor,
+        hidden_states_before_norm: Optional[torch.Tensor],
+        aux_hidden_states: Optional[AuxHiddenStates],
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> LogitsProcessorOutput:
+        """An EXTEND batch whose last `mixed_verify_num_reqs` requests are DFLASH
+        verify blocks. The prefill requests go through the ordinary extend path
+        (last-row logits, input logprobs when asked) on their own rows and
+        metadata; every verify row gets logits. `next_token_logits` holds the
+        prefill requests' rows, then the verify rows in order."""
+        assert not logits_metadata.capture_hidden_mode.is_last()
+        n_verify_reqs = logits_metadata.mixed_verify_num_reqs
+        seq_lens_cpu = logits_metadata.extend_seq_lens_cpu
+        n_prefill_reqs = len(seq_lens_cpu) - n_verify_reqs
+        prefill_tokens = sum(seq_lens_cpu[:n_prefill_reqs])
+        verify_tokens = sum(seq_lens_cpu[n_prefill_reqs:])
+
+        def head(values):
+            return None if values is None else values[:n_prefill_reqs]
+
+        pruned_lens = logits_metadata.extend_logprob_pruned_lens_cpu
+        prefill_metadata = dataclasses.replace(
+            logits_metadata,
+            mixed_verify_num_reqs=0,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            next_token_logits_buffer=None,
+            extend_seq_lens=head(logits_metadata.extend_seq_lens),
+            extend_seq_lens_cpu=head(seq_lens_cpu),
+            extend_logprob_start_lens_cpu=head(
+                logits_metadata.extend_logprob_start_lens_cpu
+            ),
+            extend_logprob_pruned_lens_cpu=(
+                head(pruned_lens) if isinstance(pruned_lens, list) else pruned_lens
+            ),
+            top_logprobs_nums=head(logits_metadata.top_logprobs_nums),
+            token_ids_logprobs=head(logits_metadata.token_ids_logprobs),
+        )
+        (
+            pruned_states,
+            _,
+            _,
+            sample_indices,
+            input_logprob_indices,
+            token_to_seq_idx,
+        ) = self._get_pruned_states(
+            hidden_states[:prefill_tokens],
+            (
+                None
+                if hidden_states_before_norm is None
+                else hidden_states_before_norm[:prefill_tokens]
+            ),
+            None,
+            prefill_metadata,
+        )
+        logprobs_result = None
+        if not prefill_metadata.extend_return_logprob:
+            prefill_logits = self._get_logits(pruned_states, lm_head, prefill_metadata)
+            if sample_indices is not None:
+                prefill_logits = prefill_logits[sample_indices]
+        else:
+            logprobs_result, prefill_logits = self.input_logprob_processor.forward(
+                pruned_states=pruned_states,
+                sample_indices=sample_indices,
+                input_logprob_indices=input_logprob_indices,
+                token_to_seq_idx=token_to_seq_idx,
+                lm_head=lm_head,
+                get_logits_fn=self._get_logits,
+                logits_metadata=prefill_metadata,
+                skip_chunking_for_dp_attn=self.do_tensor_parallel_all_gather_dp_attn,
+            )
+        verify_logits = self._get_logits(
+            hidden_states[prefill_tokens : prefill_tokens + verify_tokens],
+            lm_head,
+            prefill_metadata,
+        )
+        logits_output = LogitsProcessorOutput(
+            next_token_logits=torch.cat([prefill_logits, verify_logits]),
+            hidden_states=self._get_hidden_states_to_store(
+                hidden_states,
+                hidden_states_before_norm,
+                aux_hidden_states,
+                None,
+                None,
+                None,
+                None,
+                logits_metadata,
+            ),
+            last_hidden_states=self._get_last_hidden_states_to_store(
+                hidden_states, aux_hidden_states, logits_metadata
+            ),
+            mm_input_embeds=logits_metadata.mm_input_embeds,
+        )
+        if logprobs_result is not None:
+            logprobs_result.write_input_to(logits_output)
         return logits_output
 
     def _get_pruned_states(
