@@ -14,8 +14,10 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -31,6 +33,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_expert_balance import count_routes
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -45,6 +48,8 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -131,6 +136,25 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # nvfp4_w4a16_sm90: the SM90 kernel where device and shapes allow, else Marlin (the quant
+        # method clears this if the loaded weights cannot take the kernel's layout).
+        self.use_sm90_w4a16 = False
+        if self.moe_runner_backend.is_nvfp4_w4a16_sm90():
+            from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import is_supported
+
+            if (
+                is_supported()
+                and (self.params_dtype == torch.bfloat16)
+                and hidden_size % 256 == 0
+                and intermediate_size % 256 == 0
+                and top_k <= 32
+            ):
+                self.use_sm90_w4a16 = True
+            else:
+                logger.warning(
+                    "--moe-runner-backend nvfp4_w4a16_sm90 needs an SM90 device, "
+                    "BF16 activations and 256-aligned expert sizes; using Marlin."
+                )
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -175,6 +199,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # EP placement: the global slot (rank * local experts + local slot) of each expert, mirrored by
+        # ``_expert_map``; and the route counts MuseSparkExpertBalancer levels the ranks with.
+        self.expert_slots = np.arange(num_experts)
+        self.register_buffer("_route_counts", None, persistent=False)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -195,6 +223,33 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+
+    def enable_route_counts(self) -> None:
+        """Start counting the routes of large batches per (global) expert."""
+        self._route_counts = torch.zeros(
+            self.global_num_experts, dtype=torch.int64, device=self._expert_map.device
+        )
+
+    @torch.no_grad()
+    def write_expert_map(self, staging: Optional[torch.Tensor] = None) -> None:
+        """Refresh ``_expert_map`` (expert -> local slot, -1 if remote) from ``expert_slots``.
+
+        With a pinned ``staging`` row the copy is queued without waiting for
+        the stream; ``staging`` must stay untouched until it has run.
+        """
+        rank, local = np.divmod(self.expert_slots, self.num_local_experts)
+        local[rank != self.local_expert_offset // self.num_local_experts] = -1
+        if staging is None:
+            self._expert_map.copy_(torch.from_numpy(local.astype(np.int32)))
+        else:
+            staging.numpy()[:] = local
+            self._expert_map.copy_(staging, non_blocking=True)
+
+    def reset_expert_placement(self) -> None:
+        """Back to the checkpoint's contiguous placement, as freshly loaded weights have."""
+        self.expert_slots = np.arange(self.global_num_experts)
+        if self._expert_map is not None:
+            self.write_expert_map()
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -560,6 +615,76 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_sm90_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+        phases=None,
+    ) -> torch.Tensor:
+        """Routed experts, post-expert norm and top-k sum in the SM90 kernel.
+
+        Unlike Marlin this applies the separate FP32 gate and up global
+        scales, so it is also correct without a post-expert norm.
+        """
+        from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import nvfp4_w4a16_moe_sm90
+        from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+        from sglang.srt.model_executor.forward_context import get_forward_context, has_forward_context
+        from sglang.srt.runtime_context import get_forward
+
+        # The kernel applies a plain RMSNorm with a BF16 weight itself (the
+        # same FP32 maths and single BF16 rounding as the module); any other
+        # norm runs here first.
+        pre_norm_weight = None
+        if pre_expert_norm is not None:
+            weight = pre_expert_norm._get_effective_weight()
+            if (
+                type(pre_expert_norm) is MuseSpark1xRMSNorm
+                and weight is not None
+                and weight.dtype == torch.bfloat16
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                pre_norm_weight = self._pre_norm_weight(pre_expert_norm)
+            else:
+                hidden_states = pre_expert_norm(hidden_states)
+        if post_expert_norm is not None and self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        apply_norm = post_expert_norm is not None
+        if self._route_counts is not None:
+            count_routes(self._route_counts, topk_ids)
+        # SP prefill runs the gathered rows of a CUDA-graph bucket: the rows past
+        # the real token count are padding, so they route to no expert. (The
+        # phased path gathers the rows segment-major: padding is no suffix there.)
+        num_valid_tokens = None
+        if phases is None and getattr(get_forward(), "sp_active", False) and has_forward_context():
+            bound = get_forward_context().moe_num_token_non_padded
+            num_valid_tokens = bound() if bound is not None else None
+        return nvfp4_w4a16_moe_sm90(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.gate_up_proj,
+            self.gate_up_proj_weight_scale,
+            self.gate_up_proj_weight_scale_2,
+            self.down_proj,
+            self.down_proj_weight_scale,
+            self.down_proj_weight_scale_2,
+            num_global_experts=self.global_num_experts,
+            local_expert_start=self.local_expert_offset,
+            expert_map=self._expert_map,
+            norm_weight=self._post_expert_norm_weight if apply_norm else None,
+            norm_eps=self._post_expert_norm_eps,
+            apply_norm=apply_norm,
+            norm_weight_first=self._post_expert_norm_weight_first,
+            pre_norm_weight=pre_norm_weight,
+            pre_norm_eps=pre_expert_norm.eps if pre_norm_weight is not None else 1e-6,
+            phases=phases,
+            num_valid_tokens=num_valid_tokens,
+            out=self.__dict__.pop("staged_out", None),
+        )
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -644,7 +769,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        phases=None,
     ) -> torch.Tensor:
+        if self.use_sm90_w4a16:
+            return self._forward_sm90_w4a16(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+                phases=phases,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

@@ -2202,6 +2202,7 @@ class KVCacheConfigurator:
             full_attention_layer_ids=self.layer_info.full_attention_layer_ids,
             device=self.device,
             token_to_kv_pool_class=NPUMHATokenToKVPool,
+            swa_full_tokens_ratio=get_schedule().swa_full_tokens_ratio,
             **kwargs,
         )
         return token_to_kv_pool
@@ -2451,6 +2452,7 @@ class KVCacheConfigurator:
                 "kv_lora_rank": self.model_config.swa_kv_lora_rank,
                 "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
             },
+            swa_full_tokens_ratio=get_schedule().swa_full_tokens_ratio,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
@@ -2545,6 +2547,7 @@ class KVCacheConfigurator:
             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
             token_to_kv_pool_class=swa_pool_class,
             enable_memory_saver=get_exec().features.enable_memory_saver,
+            swa_full_tokens_ratio=get_schedule().swa_full_tokens_ratio,
             **kwargs,
         )
         return token_to_kv_pool

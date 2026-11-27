@@ -98,7 +98,10 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if (
+            not _is_marlin_runner(cfg.moe_runner_backend)
+            and envs.SGLANG_MOE_NVFP4_DISPATCH.get()
+        ):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -153,21 +156,33 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        # Marlin-family runners gather the shards around the experts instead
+        # of dispatching tokens, so they need no A2A backend.
+        gathered_experts = (
+            _is_marlin_runner(moe_runner_backend)
+            and not enable_megamoe_for_layernorm_sp
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif gathered_experts:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with a Marlin MoE runner "
+                    "requires --moe-a2a-backend none."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not gathered_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or a Marlin runner."
             )
     if attn_dp_enabled:
         raise ValueError(
@@ -189,6 +204,36 @@ def validate_layernorm_sp(
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
         )
+
+
+def _is_marlin_runner(moe_runner_backend: str) -> bool:
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+    return MoeRunnerBackend(moe_runner_backend).is_marlin()
+
+
+def muse_spark_layernorm_sp_by_default(
+    *, is_sm90: bool, moe_runner_backend: str, moe_a2a_backend: str, **config
+) -> bool:
+    """Whether Muse Spark runs LayerNorm SP prefill when the flag is unset: with
+    Marlin-family experts on SM90 wherever ``validate_layernorm_sp(**config)``
+    accepts it (replicated work on 1/tp of the rows, same traffic)."""
+    if not (
+        is_sm90
+        and _is_marlin_runner(moe_runner_backend)
+        and moe_a2a_backend == "none"
+        and not config.get("enable_megamoe_for_layernorm_sp", False)
+    ):
+        return False
+    try:
+        validate_layernorm_sp(
+            moe_runner_backend=moe_runner_backend,
+            moe_a2a_backend=moe_a2a_backend,
+            **config,
+        )
+    except ValueError:
+        return False
+    return True
 
 
 def validate_muse_megamoe_token_budget(

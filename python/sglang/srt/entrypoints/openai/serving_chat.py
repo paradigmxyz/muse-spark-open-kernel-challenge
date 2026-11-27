@@ -3,11 +3,13 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import pickle
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from enum import Enum
+from functools import lru_cache
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -54,7 +56,8 @@ from sglang.srt.entrypoints.openai import (
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
-    parallel_prompt_encode,
+    encode_rendered_prompt,
+    prepare_rendered_prompt_encoder,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -378,6 +381,13 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
+@lru_cache(maxsize=4096)
+def _check_tool_schema(pickled: bytes) -> None:
+    """``Draft202012Validator.check_schema`` once per distinct schema: it takes
+    about 1 ms per tool, and agents resend their tools on every turn."""
+    Draft202012Validator.check_schema(pickle.loads(pickled))
+
+
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -465,6 +475,8 @@ class OpenAIServingChat(OpenAIServingBase):
         except Exception:
             self._tokenizer_auto_adds_specials = True
         self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
+        if not self._prompt_text_round_trip_is_lossy:
+            prepare_rendered_prompt_encoder(self.tokenizer_manager.tokenizer)
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
@@ -1168,7 +1180,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
-                Draft202012Validator.check_schema(tool.function.parameters)
+                _check_tool_schema(pickle.dumps(tool.function.parameters))
             except SchemaError as e:
                 return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
             except RecursionError:
@@ -1244,14 +1256,17 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
+            if processed_messages.prompt is None:
+                # Left undecoded by _apply_jinja_template.
+                processed_messages.prompt = self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
             return "text", processed_messages.prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
-    ) -> bool:
+    def _text_only_prompt_ids_are_reusable(self, is_multimodal: bool) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
         is_moss_vl = (
@@ -1265,6 +1280,13 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        return (
+            self._text_only_prompt_ids_are_reusable(is_multimodal)
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
@@ -2194,13 +2216,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # A prompt without media is sent as ids (see
+            # _can_reuse_text_only_prompt_ids): skip its decode and cache.
+            needs_prompt_text = is_multimodal and not (
+                self._text_only_prompt_ids_are_reusable(is_multimodal)
+                and not (image_data or video_data or audio_data or modalities)
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=needs_prompt_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2217,7 +2245,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=needs_prompt_text,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2234,12 +2262,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_prompt_text:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
                     else self.tokenizer_manager.tokenizer.decode(prompt_ids)
                 )
+            elif is_multimodal:
+                # _engine_prompt decodes it for a caller that sends text.
+                prompt = None
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -2328,7 +2359,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
+                prompt_ids = encode_rendered_prompt(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
         decoded_prompt = (

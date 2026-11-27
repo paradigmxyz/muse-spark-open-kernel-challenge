@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -379,6 +380,22 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+
+        # Target-verify attention over an FP8 cache on SM90 may run on
+        # paged_verify_attention, but not with deterministic FA3 splits.
+        self._paged_verify_attn_enabled = (
+            envs.SGLANG_ENABLE_FA3_PAGED_VERIFY_ATTENTION.get()
+            and fa_impl_ver == 3
+            and not self.use_mla
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.num_splits == 0
+            and device_capability == (9, 0)
+        )
+        # Split-partial workspaces per (KV heads, head dim), sized for every
+        # running request and never reallocated: CUDA graphs keep the pointers.
+        self._paged_verify_attn_workspaces = {}
+        self._paged_verify_attn_max_batch = self.req_to_token_pool.size
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1438,9 +1455,62 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _paged_verify_attn_workspace_for(self, num_kv_heads, head_dim, batch_size):
+        """The split-partial workspace for this head shape, allocated on first
+        use outside graph capture; None (FA3 runs) if missing or too small."""
+        import sglang.kernels.ops.attention.paged_verify_attention as pva
+
+        key = (num_kv_heads, head_dim)
+        ws = self._paged_verify_attn_workspaces.get(key)
+        if ws is None and not torch.cuda.is_current_stream_capturing():
+            ws = pva.PagedVerifyAttentionWorkspace(
+                self.device, num_kv_heads, head_dim, self._paged_verify_attn_max_batch
+            )
+            self._paged_verify_attn_workspaces[key] = ws
+        return ws if ws is not None and batch_size <= ws.max_batch else None
+
+    def _use_paged_verify_attention(
+        self, forward_batch, layer, q, key_cache, value_cache, max_seqlen_q, causal
+    ) -> bool:
+        """Whether this extend call is a plain causal target-verify block that
+        paged_verify_attention computes as FA3 does; otherwise FA3 runs."""
+        if not (
+            self._paged_verify_attn_enabled
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            return False
+        # Imported only here: it pulls in Triton's Gluon.
+        import sglang.kernels.ops.attention.paged_verify_attention as pva
+
+        return (
+            self.topk <= 1
+            and causal
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and isinstance(max_seqlen_q, int)
+            and pva.paged_verify_attention_supported(
+                q.reshape(-1, layer.tp_q_head_num, layer.head_dim),
+                key_cache,
+                value_cache,
+                max_seqlen_q,
+            )
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        """``allow_fp8``: the caller can also write an unscaled FP8 E4M3 cache;
+        it then passes FP8 queries, rounded as FA3's own ``Tensor.to`` cast."""
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver == 3
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1784,6 +1854,38 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif (
+                not use_local_attn
+                and not use_cascade_attn
+                and not return_lse
+                and not kwargs
+                and fa_k_descale is None
+                and metadata.swa_spec_metadata is None
+                and self._use_paged_verify_attention(
+                    forward_batch, layer, q, key_cache, value_cache, max_seqlen_q, causal
+                )
+                and (
+                    ws := self._paged_verify_attn_workspace_for(
+                        layer.tp_k_head_num, layer.head_dim, cache_seqlens.shape[0]
+                    )
+                )
+                is not None
+            ):
+                import sglang.kernels.ops.attention.paged_verify_attention as pva
+
+                result = pva.paged_verify_attention(
+                    q.reshape(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    layer.scaling,
+                    window_size[0],
+                    ws,
+                    out=_fa_out,
                 )
             else:
                 result = flash_attn_with_kvcache(
@@ -2430,6 +2532,18 @@ class FlashAttentionBackend(AttentionBackend):
         to avoid memory allocations.
         """
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
+
+        if self._paged_verify_attn_enabled and self.speculative_num_draft_tokens:
+            # Verify graphs reuse one workspace; allocate it before capture.
+            self._paged_verify_attn_max_batch = max(
+                self._paged_verify_attn_max_batch, max_bs
+            )
+            pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
+            head_dim = getattr(pool, "head_dim", None)
+            if head_dim is not None:
+                self._paged_verify_attn_workspace_for(
+                    self.num_kv_heads, head_dim, max_bs
+                )
 
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {

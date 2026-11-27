@@ -407,10 +407,12 @@ class SchedulePolicy:
         waiting_queue: List[Req], temporary_deprioritized: Set[int]
     ) -> None:
         # Prioritize short uncached prefills while deferring duplicate prefixes.
+        # Order by virtual finish time (tokens prefilled before arrival plus own
+        # work) so a steady stream of short prompts cannot starve a long one.
         waiting_queue.sort(
             key=lambda r: (
                 r.rid in temporary_deprioritized,
-                SchedulePolicy._shortest_prefill_work(r),
+                r.arrival_processed_tokens + SchedulePolicy._shortest_prefill_work(r),
                 r.time_stats.wait_queue_entry_time,
             )
         )

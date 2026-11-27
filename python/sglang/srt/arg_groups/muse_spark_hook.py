@@ -66,6 +66,45 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
 
 
+def apply_muse_spark_serving_defaults(server_args: Any, arch: str) -> None:
+    """SWA pool and LayerNorm SP defaults, declared next to the model overrides."""
+    from sglang.srt.arg_groups.layernorm_sp_hook import (
+        muse_spark_layernorm_sp_by_default,
+    )
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+
+    cfg = resolving_view(server_args)
+    source = "apply_muse_spark_serving_defaults"
+    if (
+        cfg.swa_prefix_tails is None
+        and cfg.swa_full_tokens_ratio is None
+        and cfg.max_running_requests is not None
+    ):
+        # 46 of 62 layers read a 2048-token window: the default ratio leaves most
+        # KV bytes in SWA slots that stay free while the full pool runs out.
+        tails = 4 * max(1, cfg.max_running_requests // max(1, cfg.attn_dp_size))
+        declare_resolution(server_args, source, swa_prefix_tails=tails)
+        logger.info("Size the SWA KV pool from the request cap for Muse Spark")
+    if cfg.enable_layernorm_sp is None and muse_spark_layernorm_sp_by_default(
+        is_sm90=get_platform().is_sm90,
+        architecture=arch,
+        tp_size=cfg.tp_size,
+        ep_size=cfg.ep_size,
+        quantization=cfg.quantization,
+        moe_a2a_backend=cfg.moe_a2a_backend,
+        moe_runner_backend=cfg.moe_runner_backend,
+        attn_dp_enabled=attn_dp_enabled_of(cfg),
+        speculative_algorithm=cfg.speculative_algorithm,
+        pp_size=cfg.pp_size,
+        enable_megamoe_for_layernorm_sp=getattr(
+            cfg, "enable_megamoe_for_layernorm_sp", False
+        ),
+    ):
+        declare_resolution(server_args, source, enable_layernorm_sp=True)
+        logger.info("Enable LayerNorm SP prefill by default for Muse Spark")
+
+
 def muse_spark_chat_template_default(server_args: Any) -> str | None:
     """The checkpoint's Jinja chat template when --chat-template is not set.
 

@@ -150,6 +150,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "marlin",
     "humming",
     "experimental_sgl_marlin",
+    "nvfp4_w4a16_sm90",  # NVFP4 W4A16 wgmma experts on Hopper (Muse Spark); Marlin elsewhere
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",

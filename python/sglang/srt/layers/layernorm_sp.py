@@ -39,6 +39,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
@@ -67,21 +68,26 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    get_flags().sp.min_tokens = envs.SGLANG_FORCE_LAYERNORM_SP_MIN_TOKENS.get() or 0
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+    A ``num_tokens`` (as the captured body saw it) below ``flags.sp.min_tokens``
+    stays replicated.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
+    if num_tokens is not None and num_tokens < get_flags().sp.min_tokens:
+        return False
     return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
 
 
@@ -156,7 +162,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,7 +190,30 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+# Most symmetric memory ``reserve_sp_fused_workspace`` takes per GPU.
+SP_FUSED_WORKSPACE_MAX_BYTES = 128 * 1024 * 1024
+
+
+def reserve_sp_fused_workspace(*, max_rows: int, width: int, itemsize: int) -> int:
+    """Reserve the torch fused ops' symmetric-memory workspace (two ``[rows /
+    tp, width]`` buffers) for the largest SP sequence: it cannot grow during
+    CUDA graph capture. Returns the padded rows served (longer ones stay
+    unfused), or 0 above ``SP_FUSED_WORKSPACE_MAX_BYTES``. Collective."""
+    if not _HAS_TORCH_SYMM_MEM_FUSED or max_rows <= 0:
+        return 0
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    padded = ceil_align(max_rows, tp_size)
+    nbytes = 2 * (padded // tp_size) * width * itemsize
+    if nbytes > SP_FUSED_WORKSPACE_MAX_BYTES:
+        return 0
+    torch.distributed._symmetric_memory.get_symm_mem_workspace(
+        tp_group.device_group.group_name, min_size=nbytes
+    )
+    return padded
+
+
+def sp_fused_matmul_eligible(linear, num_rows: Optional[int] = None) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
@@ -193,9 +222,18 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or not getattr(linear, "_sp_fused_matmul", True)
         or linear.bias is not None
     ):
         return False
+    # Per-layer bounds on the padded full-sequence row count: pipelining only
+    # pays off for large sequences, and the reserved workspace caps the size.
+    if num_rows is not None:
+        if num_rows < getattr(linear, "_sp_fused_min_rows", 0):
+            return False
+        max_rows = getattr(linear, "_sp_fused_max_rows", None)
+        if max_rows is not None and num_rows > max_rows:
+            return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
@@ -214,7 +252,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    tp_size = get_parallel().tp_group.world_size
+    if sp_fused_matmul_eligible(linear, input_parallel.shape[0] * tp_size):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -229,6 +268,9 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
+        if getattr(linear, "_sp_pipeline", None) is not None:
+            shard, pipeline = input_parallel.contiguous(), linear._sp_pipeline
+            return pipeline.all_gather_matmul(shard, linear.weight)[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
@@ -256,7 +298,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
@@ -271,6 +313,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
+        if getattr(linear, "_sp_pipeline", None) is not None:
+            return linear._sp_pipeline.matmul_reduce_scatter(x, linear.weight)
         group_name = get_parallel().tp_group.device_group.group_name
         return torch.ops.symm_mem.fused_matmul_reduce_scatter(
             x,

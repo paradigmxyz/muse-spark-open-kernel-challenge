@@ -221,6 +221,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    CacheAwarePolicy,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
@@ -1424,6 +1425,28 @@ class Scheduler(
         )
         if is_extend:
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
+
+    def _should_decode_admitted_reqs(
+        self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
+    ) -> bool:
+        """Under shortest-prefill-first, whether to decode once before the next
+        chunk, so a request prefilled beside a chunked prompt is not held back
+        until that prompt's last chunk."""
+        if (
+            self.chunked_req is None
+            or last_batch is None
+            or not last_batch.forward_mode.is_extend()
+            or self.policy.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            or self.is_mixed_chunk
+            or self.require_mlp_sync
+            or get_parallel().pp_size > 1
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return False
+        return any(
+            req.decode_batch_idx == 0 and req.extend_batch_idx == 1
+            for req in running_batch.reqs
+        )
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -3970,6 +3993,8 @@ class Scheduler(
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill(running_batch):
+            new_batch = None
+        elif self._should_decode_admitted_reqs(running_batch, last_batch):
             new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)

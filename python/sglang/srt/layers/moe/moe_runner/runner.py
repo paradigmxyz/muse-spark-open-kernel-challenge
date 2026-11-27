@@ -15,6 +15,7 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmRunnerCore
 from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunnerInput
 from sglang.srt.layers.moe.moe_runner.triton_kernels import TritonKernelsRunnerCore
 from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
     MoeRunnerBackendLike,
     get_moe_a2a_backend,
     get_moe_runner_backend,
@@ -57,6 +58,9 @@ class MoeRunner:
         config: MoeRunnerConfig,
         lora_enabled: bool = False,
     ):
+        if runner_backend.is_nvfp4_w4a16_sm90():
+            # Only layers with their own SM90 NVFP4 path use it; here it is Marlin.
+            runner_backend = MoeRunnerBackend.MARLIN
         self.runner_backend = runner_backend
         self.config = config
         self.lora_enabled = lora_enabled

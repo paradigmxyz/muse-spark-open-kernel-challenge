@@ -18,6 +18,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import sliced_replicated_linear
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -829,6 +830,9 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if getattr(self, "projects_target_rows", False):
+            if target_hidden.shape[-1] == self.fc.out_features:
+                return target_hidden  # projected by an SP target prefill
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +843,34 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        parallel = get_parallel()
+        # Every TP rank holds the same target features (no DP attention or CP),
+        # so the replicated projection can be sliced across the ranks.
+        if (
+            not self.quantizable
+            and parallel.tp_size > 1
+            and not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+        ):
+            projected = sliced_replicated_linear(target_hidden, self.fc.weight)
+            if projected is not None:
+                return self.hidden_norm(projected)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    def bind_sp_target_projection(self, target_model) -> None:
+        """Let SP target prefills project their own rows (replicated GEMM)."""
+        if not self.quantizable and self.num_context_features > 1 and (
+            type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+        ):
+            from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+            self.projects_target_rows = True
+            target_model.dflash_sp_projection = lambda rows: self.hidden_norm(
+                bf16_gemm_dispatch(rows, self.fc.weight, None)
+            )
 
     @torch.no_grad()
     def forward(
