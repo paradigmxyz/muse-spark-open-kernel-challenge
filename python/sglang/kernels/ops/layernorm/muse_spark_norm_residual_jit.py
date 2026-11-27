@@ -111,11 +111,24 @@ def _cluster_launch_config(
 
 
 @cache_once
+def _early_trigger(device_index: int) -> bool:
+    """Trigger the PDL dependents at the start of the one-CTA kernel (else at its end): on sm90 with Muse Spark's
+    dense GEMMs on (srt/layers/muse_spark_dense_sm90.py), whose PDL launches stream weights while this kernel runs."""
+    from sglang.srt.environ import envs
+
+    return (
+        torch.cuda.get_device_capability(device_index) == (9, 0)
+        and envs.SGLANG_MUSE_SPARK_DENSE_GEMM.get()
+    )
+
+
+@cache_once
 def _jit_module(
     hidden_size: int,
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    early_trigger: bool = False,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -124,15 +137,17 @@ def _jit_module(
         prefetch_weights,
         cluster_size,
     )
+    marker = [*args, "early"] if early_trigger else list(args)
+    tail = ", true" if early_trigger else ""
     return load_jit(
         "muse_spark_norm_residual",
-        *args,
+        *marker,
         cuda_files=["muse_spark/norm_residual.cuh"],
         cuda_wrappers=[
-            ("run_std", f"MuseSparkNormResidual<{args}, false, false>::run"),
-            ("run_std_router", f"MuseSparkNormResidual<{args}, false, true>::run"),
-            ("run_scale", f"MuseSparkNormResidual<{args}, true, false>::run"),
-            ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true>::run"),
+            ("run_std", f"MuseSparkNormResidual<{args}, false, false{tail}>::run"),
+            ("run_std_router", f"MuseSparkNormResidual<{args}, false, true{tail}>::run"),
+            ("run_scale", f"MuseSparkNormResidual<{args}, true, false{tail}>::run"),
+            ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true{tail}>::run"),
         ],
     )
 
@@ -203,7 +218,13 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    module = _jit_module(
+        hidden_size,
+        num_threads,
+        prefetch_weights,
+        cluster_size,
+        cluster_size == 1 and _early_trigger(branch.device.index),
+    )
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")

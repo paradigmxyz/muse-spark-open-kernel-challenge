@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -40,6 +41,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.speculative.dflash_sharded_fc import ShardedColumnLinear
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -61,6 +63,20 @@ try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
     _flashinfer_top_k = None
+
+
+def _shard_fc(hidden_size: int) -> bool:
+    """Column-shard the unquantized fc under TP (SGLANG_DFLASH_SHARD_FC); stock replicates it on every rank."""
+    par = get_parallel()
+    tp_size = int(par.tp_size)
+    attn_tp = getattr(par, "attn_tp_group", None)  # draft_tp_context may switch to it: keep one group size
+    return (
+        envs.SGLANG_DFLASH_SHARD_FC.get()
+        and tp_size > 1
+        and (attn_tp is None or int(attn_tp.world_size) == tp_size)
+        and hidden_size % tp_size == 0
+        and torch.cuda.is_available()
+    )
 
 
 def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -768,6 +784,14 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif _shard_fc(hidden_size):
+            # Column shard + all-gather, bitwise == the replicated fc (dflash_sharded_fc.py).
+            self.fc = ShardedColumnLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                tp_rank=int(get_parallel().tp_rank),
+                tp_size=int(get_parallel().tp_size),
+            )
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -961,7 +985,9 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = tuple(
+                            getattr(self.fc, "full_weight_shape", param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:

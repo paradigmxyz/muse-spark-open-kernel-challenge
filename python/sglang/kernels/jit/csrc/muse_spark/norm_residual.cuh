@@ -79,7 +79,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kEarlyTrigger = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -119,6 +120,9 @@ __global__ void __launch_bounds__(kNumThreads)
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
+  // kEarlyTrigger (sm90 with Muse's dense GEMMs, norm_residual.py): the dependents (the next GEMM) may launch now:
+  // they read nothing of ours before their griddepcontrol.wait, and stream their weights while this kernel runs.
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   float sum_sq = 0.0f;
 #pragma unroll
@@ -268,7 +272,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -616,7 +620,8 @@ template <
     bool kPrefetchWeights,
     int kClusterSize,
     bool kPostNormIsInputScale,
-    bool kHasRouter>
+    bool kHasRouter,
+    bool kEarlyTrigger = false>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
 
@@ -704,7 +709,8 @@ struct MuseSparkNormResidual {
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
-                    kHasGate>,
+                    kHasGate,
+                    kEarlyTrigger>,
                 params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<

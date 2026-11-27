@@ -726,6 +726,10 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        # False: the JIT kernel launches without PDL. For a launch on a side stream, where the PDL edge buys nothing
+        # (the router's output is already complete) and its griddepcontrol.wait can end up waiting on the kernel
+        # running beside it on the main stream.
+        self.use_pdl: bool = True
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -800,6 +804,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            use_pdl=self.use_pdl,
         )
         if want_packed:
             return topk_weights, topk_ids, packed

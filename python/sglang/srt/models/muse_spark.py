@@ -47,7 +47,8 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, muse_spark_dense_sm90
+from sglang.srt.layers.attention import muse_spark_attention_sm90
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -80,7 +81,10 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     QKVOGateParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    bf16_gemm_dispatch,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -209,6 +213,14 @@ def _fused_norm_boundary(
     )
 
 
+# forward_split2 where the sm90 router kernel is not planned (4225..6912 and 8449..15104 tokens on 132 SMs): up to
+# this count one GEMM over the [2 * experts, hidden] pair and hi + lo, 1.03-1.82x stock's two GEMMs on its transposed
+# copies (H200, 337 counts), where two GEMMs on the halves' transposed views (cuBLAS TN kernels) are 0.82-1.00x.
+# Above it the views' GEMMs tie stock (0.99-1.00x) and the pair GEMM dips to 0.98x at 10609..12061. Both are
+# bit-identical to stock (each output's K sum is stock's).
+_SPLIT2_PAIR_MAX_TOKENS = 6912
+
+
 class MuseSpark1xRouter(nn.Module):
     """Router stored in HF linear layout: ``[experts, hidden]``."""
 
@@ -223,26 +235,71 @@ class MuseSpark1xRouter(nn.Module):
         )
         self._split2_hi = None
         self._split2_lo = None
+        self._split2_pair = None
         self._split2_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
         w = self.weight.data
-        key = (w.data_ptr(), w.shape, w._version)
+        # The sm90 router kernels read the pair row-major ([experts, hidden], the
+        # same bytes as the transposed copies); stock's GEMMs read it transposed.
+        row_major = muse_spark_dense_sm90.available()
+        key = (w.data_ptr(), w.shape, w._version, row_major)
         if self._split2_key == key:
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        if row_major:
+            # One [2 * experts, hidden] buffer, hi rows then lo rows: the sm90 kernels read the halves (contiguous
+            # views), and where none is planned forward_split2 runs one GEMM over the whole buffer.
+            self._split2_pair = torch.cat((hi, lo))
+            self._split2_hi = self._split2_pair[: hi.shape[0]]
+            self._split2_lo = self._split2_pair[hi.shape[0] :]
+        else:
+            self._split2_hi = hi.t().contiguous()
+            self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
+        hi_t, lo_t = self._split2_hi, self._split2_lo
+        if self._split2_key[-1]:  # row-major pair
+            acc = muse_spark_dense_sm90.router(x, hi_t, lo_t)
+            if acc is not None:
+                return acc
+            if x.shape[0] <= _SPLIT2_PAIR_MAX_TOKENS:
+                # hi and lo as one GEMM on the row-major buffer, then hi + lo.
+                n = hi_t.shape[0]
+                acc = torch.mm(x, self._split2_pair.t(), out_dtype=torch.float32)
+                return acc[:, :n] + acc[:, n:]
+            hi_t, lo_t = hi_t.t(), lo_t.t()
+        acc = torch.mm(x, hi_t, out_dtype=torch.float32)
+        acc += torch.mm(x, lo_t, out_dtype=torch.float32)
         return acc
+
+    def forward_split2_with(
+        self, hidden_states: torch.Tensor, pre_expert_weight: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """(hidden_states @ pre_expert_weight.T, forward_split2(hidden_states)) from one sm90 launch, or None."""
+        self._build_split2()
+        if not self._split2_key[-1] or hidden_states.dtype != torch.bfloat16:
+            return None
+        return muse_spark_dense_sm90.pre_expert_and_router(
+            hidden_states, pre_expert_weight, self._split2_hi, self._split2_lo
+        )
+
+    def forward_with(
+        self,
+        router_input: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pre_expert_weight: torch.Tensor,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """(hidden_states @ pre_expert_weight.T, forward(router_input)) from one sm90 launch (up to 8 tokens),
+        or None."""
+        return muse_spark_dense_sm90.pre_expert_and_router_fp32(
+            hidden_states, pre_expert_weight, router_input, self.weight
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -320,6 +377,8 @@ class MuseSpark1xAttention(nn.Module):
             parallel_group="attn_tp",
             use_dp_attention_reduce=True,
         )
+        if type(self.o_proj.quant_method) is UnquantizedLinearMethod:
+            self.o_proj.quant_method = muse_spark_dense_sm90.OProjLinearMethod()
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -366,6 +425,22 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # The sm90 kernels (layers/attention/muse_spark_attention_sm90.py) for DFlash
+        # verify steps; None keeps stock everywhere.
+        self._sm90_attention = (
+            muse_spark_attention_sm90.prepare(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.norm_eps,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
+            if is_cuda()
+            and self.use_qk_norm
+            and self.use_o_gate
+            and self.use_o_norm
+            else None
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -401,6 +476,74 @@ class MuseSpark1xAttention(nn.Module):
             cache_loc,
         )
 
+    def _sm90_gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """gated_attention through the sm90 kernels on a DFlash verify block (uniform
+        8 tokens per request), reading the cache rows, page table and lengths FA3
+        would read from its metadata; None runs stock (decode steps included: the
+        DFlash worker runs the target only on extend and verify batches)."""
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        backend = get_attn_backend()
+        mode = forward_batch.forward_mode
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend._select_backend(mode)
+        if type(backend) is not FlashAttentionBackend or backend.fa_impl_ver != 3:
+            return None
+        if not (
+            mode.is_target_verify()
+            and backend.topk <= 1
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        ):
+            return None
+        q_len = backend.speculative_num_draft_tokens
+        md = backend.forward_metadata
+        if (
+            md is None
+            or md.max_seq_len_q != q_len
+            or md.local_attn_metadata is not None
+            or md.pa_swa_page_table is not None
+            or backend.kv_index_translator.is_translating
+            or forward_batch.dcp_kv_mask is not None
+            or is_cp_active(forward_batch)
+            or self.attn.is_cross_attention
+            or self.attn.logit_cap
+        ):
+            return None
+        sliding = self.attn.sliding_window_size > -1
+        page_table, loc = md.page_table, forward_batch.out_cache_loc
+        if sliding and backend.use_sliding_window_kv_pool:
+            # The sliding layers' own sub-pool: its rows and its translated table.
+            page_table, loc = md.swa_page_table, md.swa_out_cache_loc
+        if page_table is None or loc is None:
+            return None
+        pool = backend.token_to_kv_pool
+        return muse_spark_attention_sm90.forward(
+            self._sm90_attention,
+            qkv,
+            positions,
+            loc,
+            page_table,
+            md.cache_seqlens_int32,
+            pool.get_key_buffer(self.layer_idx),
+            pool.get_value_buffer(self.layer_idx),
+            self.attn.k_scale,
+            self.attn.v_scale,
+            self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None,
+            q_len=q_len,
+            window=self.attn.sliding_window_size + 1 if sliding else 0,
+            page_size=backend.page_size,
+            qk_factor=self.scale_query_by,
+            sm_scale=self.head_dim**-0.5,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -410,6 +553,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._sm90_attention is not None:
+            output = self._sm90_gated_attention(positions, qkv, forward_batch)
+            if output is not None:
+                output, _ = self.o_proj(output)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -799,10 +947,24 @@ class MuseSpark1xMoE(nn.Module):
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
+        # sm90: pre_expert_proj and the router from one launch where planned, (expert_input, router_logits); issued
+        # before the side-stream fork so it follows the boundary norm directly (PDL).
+        paired = None
+        if self.pre_expert_proj is not None and not _is_cpu:
+            if use_split2:
+                paired = self.gate.forward_split2_with(
+                    hidden_states, self.pre_expert_proj.weight
+                )
+            elif router_input.dtype == torch.float32:
+                paired = self.gate.forward_with(
+                    router_input, hidden_states, self.pre_expert_proj.weight
+                )
         if use_side_stream:
             side_stream.wait_stream(main_stream)
         # nn.Linear bypasses the bf16 GEMM dispatcher.
-        if self.pre_expert_proj is None:
+        if paired is not None:
+            expert_input, router_logits = paired
+        elif self.pre_expert_proj is None:
             expert_input = hidden_states
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
@@ -816,24 +978,55 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = muse_spark_dense_sm90.linear(
+                    hidden_states, self.pre_expert_proj.weight
                 )
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
+            )
+        # Hopper's fused experts (muse_spark_fp4_moe_sm90): the pre-expert norm needs only the projection, so it
+        # runs here on the main stream while the router runs on the side stream, not after the join (where it
+        # would run serially between the router and the experts). One token keeps it after the join: there the
+        # router's GEMV ends before the projection, and the experts kernel's PDL start overlaps the norm.
+        if (
+            pre_expert_norm_early := use_side_stream
+            and hidden_states.shape[0] > 1
+            and self.nvfp4_checkpoint
+            and not sp_active
+            and self.pre_expert_norm is not None
+            and getattr(self.experts, "sm90_bank", None) is not None
+        ):
+            from sglang.srt.layers import muse_spark_fp4_moe_sm90
+
+            expert_input = muse_spark_fp4_moe_sm90.pre_expert_norm(
+                expert_input,
+                self.pre_expert_norm,
+                self.experts._pre_norm_weight(self.pre_expert_norm),
             )
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
             else contextlib.nullcontext()
         ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            if paired is None:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+            routing_op = self._routing_op()
+            # Without PDL when its producer (the paired pre_expert_proj + router launch) ran on the main stream
+            # before the fork: there PDL buys nothing, and in a CUDA graph the routing kernel's griddepcontrol.wait
+            # also waits on the pre-expert norm running beside it on main (2.9 -> 6.3 us, on the critical path into
+            # the experts). With the router GEMM on the side stream (paired is None), PDL overlaps the routing
+            # kernel's launch with that GEMM, so it stays.
+            routing_op.use_pdl = not use_side_stream or paired is None
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -867,7 +1060,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if pre_expert_norm_early else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
@@ -1071,6 +1264,15 @@ class MuseSpark1xModel(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        if not _is_cpu and torch.cuda.is_available():
+            # The sm90 kernels' JIT builds (cached on disk) start now, in the background, so nvcc runs while the
+            # weights load instead of in turn before them; post_load_weights and the experts' repack wait for them.
+            from sglang.srt.layers import muse_spark_fp4_moe_sm90
+
+            device = torch.device("cuda", torch.cuda.current_device())
+            muse_spark_attention_sm90.start_builds(device)
+            muse_spark_dense_sm90.start_builds()
+            muse_spark_fp4_moe_sm90.start_builds(device)
         self.config = config
         self.operator_dtype = config.dtype
         self.residual_dtype = torch.float32
@@ -1617,6 +1819,11 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     @torch.no_grad()
     def post_load_weights(self) -> None:
+        # Finish the sm90 builds now (cached on disk), not in a graph capture.
+        muse_spark_dense_sm90.available()
+        for layer in self.model.language_model.layers:
+            attn = layer.self_attn
+            attn._sm90_attention = muse_spark_attention_sm90.finish_builds(attn._sm90_attention)
         for layer in self.model.language_model.layers:
             for residual in (
                 layer.post_attention_residual_gate,

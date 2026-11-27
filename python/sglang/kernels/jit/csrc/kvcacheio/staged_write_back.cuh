@@ -2,6 +2,7 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#include <algorithm>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -81,12 +82,22 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging pages are contiguous, so a run of host pages with consecutive indices is one copy of the same
+    // bytes; at page_size 1 this turns one cudaMemcpyAsync per token into one per run.
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
+      const int64_t dst_index = dst_indices_ptr[page_offset * page_size];
+      int64_t run = 1;
+      while (page_offset + run < num_pages &&
+             dst_indices_ptr[(page_offset + run) * page_size] == dst_index + run * page_size) {
+        ++run;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(dst_index * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, static_cast<size_t>(run) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      page_offset += run;
     }
   }
 }
@@ -199,7 +210,8 @@ struct HiCacheStagedWriteBackKernel {
       const int64_t page_size) {
     using namespace host;
 
-    auto T = SymbolicSize{"num_tokens"};
+    auto T = SymbolicSize{"staging_tokens"};
+    auto DT = SymbolicSize{"num_tokens"};
     auto N = SymbolicSize{"num_layers"};
     auto D = SymbolicSize{"element_dim"};
     auto P = SymbolicSize{"num_pages"};
@@ -242,50 +254,61 @@ struct HiCacheStagedWriteBackKernel {
         .with_dtype<int32_t, int64_t>(indices_dtype)
         .with_device<kDLGPU>(device_)
         .verify(page_indices_src);
-    TensorMatcher({T})  //
+    TensorMatcher({DT})  //
         .with_dtype<int64_t>(dst_indices_dtype)
         .with_device<kDLCPU, kDLGPUHost>()
         .verify(dst_indices_cpu);
 
     RuntimeCheck(page_size > 0, "HiCache staged relayout: page_size must be positive");
-    RuntimeCheck(T.unwrap() == P.unwrap() * page_size, "HiCache staged relayout: staging token count mismatch");
+    RuntimeCheck(DT.unwrap() == P.unwrap() * page_size, "HiCache staged relayout: host index count mismatch");
+    RuntimeCheck(
+        T.unwrap() % page_size == 0 && T.unwrap() >= page_size,
+        "HiCache staged relayout: staging must hold whole pages");
     RuntimeCheck(
         kElementSize == D.unwrap() * dtype_bytes(cache_dtype.unwrap()),
         "HiCache staged relayout: element size mismatch");
     RuntimeCheck(kElementSize % 16 == 0, "HiCache staged relayout: element size must be 16-byte aligned");
 
-    const auto params = HicacheRelayoutParams{
-        .k_cache_dst = staging_k.data_ptr(),
-        .v_cache_dst = kIsMLA ? nullptr : staging_v.data_ptr(),
-        .indices_src = page_indices_src.data_ptr(),
-        .k_ptr_src = k_ptr_src.data_ptr(),
-        .v_ptr_src = kIsMLA ? nullptr : v_ptr_src.data_ptr(),
-        .num_pages = static_cast<uint32_t>(P.unwrap()),
-        .num_layers = static_cast<uint32_t>(N.unwrap()),
-        .page_size = static_cast<uint32_t>(page_size),
-    };
+    // The staging buffer holds `chunk_pages` pages: relayout one chunk into it, copy it out, next chunk. All on one
+    // stream, so a chunk's relayout never overwrites staging rows an earlier copy still reads.
+    const int64_t chunk_pages = T.unwrap() / page_size;
+    const int64_t num_pages = P.unwrap();
     const auto device = device_.unwrap();
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
-    launch_hicache_relayout_kernel<kElementSize, kIsMLA>(params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
-
+    const int64_t index_bytes = use_int32 ? 4 : 8;
     auto stream = LaunchKernel::resolve_device(device);
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
-    if constexpr (kIsMLA) {
-      if (!try_copy_page_first_pages_batch(
-              {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
-        copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
-      }
-    } else {
-      if (!try_copy_page_first_pages_batch(
-              {staging_k, staging_v},
-              {k_cache_dst, v_cache_dst},
-              dst_indices_ptr,
-              P.unwrap(),
-              page_size,
-              device.device_id,
-              stream)) {
-        copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+    for (int64_t page_begin = 0; page_begin < num_pages; page_begin += chunk_pages) {
+      const int64_t pages = std::min(chunk_pages, num_pages - page_begin);
+      const auto params = HicacheRelayoutParams{
+          .k_cache_dst = staging_k.data_ptr(),
+          .v_cache_dst = kIsMLA ? nullptr : staging_v.data_ptr(),
+          .indices_src = static_cast<const char*>(page_indices_src.data_ptr()) + page_begin * index_bytes,
+          .k_ptr_src = k_ptr_src.data_ptr(),
+          .v_ptr_src = kIsMLA ? nullptr : v_ptr_src.data_ptr(),
+          .num_pages = static_cast<uint32_t>(pages),
+          .num_layers = static_cast<uint32_t>(N.unwrap()),
+          .page_size = static_cast<uint32_t>(page_size),
+      };
+      launch_hicache_relayout_kernel<kElementSize, kIsMLA>(params, pages, N.unwrap(), page_size, use_int32, device);
+      const int64_t* chunk_dst = dst_indices_ptr + page_begin * page_size;
+      if constexpr (kIsMLA) {
+        if (!try_copy_page_first_pages_batch(
+                {staging_k}, {k_cache_dst}, chunk_dst, pages, page_size, device.device_id, stream)) {
+          copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, chunk_dst, pages, page_size, stream);
+        }
+      } else {
+        if (!try_copy_page_first_pages_batch(
+                {staging_k, staging_v},
+                {k_cache_dst, v_cache_dst},
+                chunk_dst,
+                pages,
+                page_size,
+                device.device_id,
+                stream)) {
+          copy_page_first_pages_fallback(
+              {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, chunk_dst, pages, page_size, stream);
+        }
       }
     }
   }

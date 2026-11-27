@@ -37,10 +37,18 @@ def _warps_per_block(num_tokens: int) -> int:
 
 @cache_once
 def _jit_module(
-    topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
+    topk: int,
+    experts_per_lane: int,
+    norm_mode: int,
+    warps_per_block: int,
+    use_pdl: bool = True,
 ) -> Module:
     args = make_cpp_args(
-        topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
+        topk,
+        experts_per_lane,
+        norm_mode,
+        warps_per_block,
+        use_pdl and is_arch_support_pdl(),
     )
     return load_jit(
         "muse_spark_routing",
@@ -70,7 +78,10 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    use_pdl: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """``use_pdl=False`` launches the kernel without programmatic dependent launch (no griddepcontrol); the
+    outputs are the same."""
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
     num_tokens, num_experts = gating_output.shape
@@ -98,6 +109,7 @@ def fused_muse_spark_routing_jit(
         _experts_per_lane(num_experts),
         norm_mode,
         _warps_per_block(num_tokens),
+        use_pdl,
     )
     module.fused_muse_spark_routing(
         gating_output,

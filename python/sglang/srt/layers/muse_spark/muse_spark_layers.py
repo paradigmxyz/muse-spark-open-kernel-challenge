@@ -12,11 +12,13 @@ from torch import nn
 
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.layers import muse_spark_dense_sm90
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
@@ -226,6 +228,15 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
             prefix=prefix,
             parallel_group=parallel_group,
         )
+
+    def forward(self, input_):
+        # The Hopper GEMM where it is faster than cuBLAS (muse_spark_dense_sm90); the
+        # weight is BF16 (quant_config=None) and gather_output is False.
+        if self.bias is None and not get_forward().sp_active:
+            output = muse_spark_dense_sm90.linear(input_, self.weight)
+            if output is not None:
+                return output, None
+        return super().forward(input_)
 
     def weight_loader(
         self,

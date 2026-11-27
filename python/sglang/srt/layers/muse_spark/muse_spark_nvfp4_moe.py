@@ -125,6 +125,25 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # On Hopper, Muse's routed-expert layer runs fused kernels whose banks
+        # replace the Marlin repack (muse_spark_fp4_moe_sm90); None elsewhere.
+        from sglang.srt.layers import muse_spark_fp4_moe_sm90
+
+        layer.sm90_bank = muse_spark_fp4_moe_sm90.build_bank(layer)
+        if layer.sm90_bank is not None:
+            # The checkpoint-layout expert parameters are dropped once packed, as the
+            # Marlin branch below drops them after its repack (keeping them would hold
+            # a second full copy of every layer's experts). So, as on stock's Marlin
+            # path, this layer cannot take an in-place weight reload
+            # (update_weights_from_disk / _from_tensor) or EPLB's expert moves, which
+            # need those parameters: both would have to rebuild sm90_bank.
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                del layer._parameters[native]
+            # The bank is one allocation that the freed checkpoint segments
+            # can't hold: return them now, or a second copy of every layer's
+            # experts stays reserved until the end of the load.
+            torch.cuda.empty_cache()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
