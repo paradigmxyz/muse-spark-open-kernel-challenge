@@ -57,6 +57,29 @@ if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
 
+
+def _context_gather_comm(target_hidden: torch.Tensor, fc: nn.Module):
+    """TP communicator for a column-parallel context projection, or None.
+
+    The concatenated target features are identical on every TP rank, so the
+    replicated ``fc`` can run as a column-parallel GEMM plus a multicast
+    all-gather wherever that path is enabled for Muse's replicated projections.
+    """
+    if not isinstance(fc, nn.Linear) or fc.bias is not None or not target_hidden.is_cuda:
+        return None
+    from sglang.kernels.ops.communication.muse_spark_all_gather import (
+        gemm_ag_supported,
+        projection_gather_arch,
+    )
+
+    parallel = get_parallel()
+    if parallel.tp_size < 2 or not projection_gather_arch(target_hidden.device):
+        return None
+    comm = parallel.tp_group.ca_comm
+    if comm is None or not gemm_ag_supported(comm, target_hidden, fc.weight):
+        return None
+    return comm
+
 try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
@@ -839,9 +862,19 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        comm = (
+            None if self.quantizable else _context_gather_comm(target_hidden, self.fc)
+        )
+        if comm is not None:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+            # Same products as the replicated GEMM, but each rank reads only its
+            # 1 / world row block of the weight, then the slices are gathered.
+            projected = gemm_ag(comm, target_hidden, self.fc.weight)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
