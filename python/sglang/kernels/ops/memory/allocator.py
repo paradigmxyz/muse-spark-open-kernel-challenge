@@ -112,22 +112,43 @@ def get_and_clear_swa_pages(
 # pays an extra ~100ms JIT for that kernel variant. do_not_specialize skips
 # that specialization so only one kernel is ever compiled; the perf cost is
 # negligible (this kernel runs in ~10us and only loads ~4KB through this ptr).
-@triton.jit(do_not_specialize=["free_page_ptr"])
+# The other pointers come from batch tensors with the same varying alignment, and
+# the prefix sums run in blocks rather than over a batch-size constexpr bucket.
+@triton.jit(
+    do_not_specialize=["free_page_ptr"],
+    do_not_specialize_on_alignment=[
+        "pre_lens_ptr",
+        "seq_lens_ptr",
+        "last_loc_ptr",
+        "out_indices",
+    ],
+)
 def alloc_extend_kernel(
     pre_lens_ptr,
     seq_lens_ptr,
     last_loc_ptr,
     free_page_ptr,
     out_indices,
-    bs_upper: tl.constexpr,
     page_size: tl.constexpr,
 ):
+    BLOCK_BS: tl.constexpr = 32
     pid = tl.program_id(0)
 
-    load_offset = tl.arange(0, bs_upper)
+    load_offset = tl.arange(0, BLOCK_BS)
     seq_lens = tl.load(seq_lens_ptr + load_offset, mask=load_offset <= pid)
     pre_lens = tl.load(pre_lens_ptr + load_offset, mask=load_offset <= pid)
     extend_lens = seq_lens - pre_lens
+    num_pages_after = (seq_lens + page_size - 1) // page_size
+    num_pages_before = (pre_lens + page_size - 1) // page_size
+    num_new_pages = num_pages_after - num_pages_before
+    for block_start in range(BLOCK_BS, pid + 1, BLOCK_BS):
+        load_offset = block_start + tl.arange(0, BLOCK_BS)
+        seq_lens = tl.load(seq_lens_ptr + load_offset, mask=load_offset <= pid)
+        pre_lens = tl.load(pre_lens_ptr + load_offset, mask=load_offset <= pid)
+        extend_lens += seq_lens - pre_lens
+        num_pages_after = (seq_lens + page_size - 1) // page_size
+        num_pages_before = (pre_lens + page_size - 1) // page_size
+        num_new_pages += num_pages_after - num_pages_before
 
     seq_len = tl.load(seq_lens_ptr + pid)
     pre_len = tl.load(pre_lens_ptr + pid)
@@ -135,10 +156,6 @@ def alloc_extend_kernel(
 
     sum_extend_lens = tl.sum(extend_lens)
     output_start_loc = sum_extend_lens - extend_len
-
-    num_pages_after = (seq_lens + page_size - 1) // page_size
-    num_pages_before = (pre_lens + page_size - 1) // page_size
-    num_new_pages = num_pages_after - num_pages_before
 
     num_page_start_loc_self = (seq_len + page_size - 1) // page_size - (
         pre_len + page_size - 1
@@ -198,28 +215,37 @@ def alloc_extend_kernel(
     )
 
 
-# Same free_page_ptr alignment rationale as alloc_extend_kernel above.
-@triton.jit(do_not_specialize=["free_page_ptr"])
+# Same alignment and blocked prefix-sum rationale as alloc_extend_kernel above.
+@triton.jit(
+    do_not_specialize=["free_page_ptr"],
+    do_not_specialize_on_alignment=["seq_lens_ptr", "last_loc_ptr", "out_indices"],
+)
 def alloc_decode_kernel(
     seq_lens_ptr,
     last_loc_ptr,
     free_page_ptr,
     out_indices,
-    bs_upper: tl.constexpr,
     page_size: tl.constexpr,
 ):
+    BLOCK_BS: tl.constexpr = 32
     pid = tl.program_id(0)
 
-    load_offset = tl.arange(0, bs_upper)
+    load_offset = tl.arange(0, BLOCK_BS)
     seq_lens = tl.load(seq_lens_ptr + load_offset, mask=load_offset <= pid)
     pre_lens = tl.where(load_offset <= pid, seq_lens - 1, seq_lens)
-
-    seq_len = tl.load(seq_lens_ptr + pid)
-    pre_len = seq_len - 1
-
     num_pages_after = (seq_lens + page_size - 1) // page_size
     num_pages_before = (pre_lens + page_size - 1) // page_size
     num_new_pages = num_pages_after - num_pages_before
+    for block_start in range(BLOCK_BS, pid + 1, BLOCK_BS):
+        load_offset = block_start + tl.arange(0, BLOCK_BS)
+        seq_lens = tl.load(seq_lens_ptr + load_offset, mask=load_offset <= pid)
+        pre_lens = tl.where(load_offset <= pid, seq_lens - 1, seq_lens)
+        num_pages_after = (seq_lens + page_size - 1) // page_size
+        num_pages_before = (pre_lens + page_size - 1) // page_size
+        num_new_pages += num_pages_after - num_pages_before
+
+    seq_len = tl.load(seq_lens_ptr + pid)
+    pre_len = seq_len - 1
 
     num_page_start_loc_self = (seq_len + page_size - 1) // page_size - (
         pre_len + page_size - 1

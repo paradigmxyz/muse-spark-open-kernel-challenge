@@ -732,6 +732,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     next_token_logits_buffer: torch.Tensor = None
     temperature: torch.Tensor = None
     top_p: torch.Tensor = None
+    # Extend only: flat token rows that also get logits, after the per-request
+    # last rows (DFLASH verify blocks in a mixed batch, dflash_mixed_verify.py).
+    mixed_verify_logits_rows: Optional[torch.Tensor] = None
 
     # For split prefill
     # intermediate values for split prefill
@@ -966,6 +969,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         spec_mrope_positions: Optional[torch.Tensor] = None,
         kv_loc_plan: Optional[KVLocPlan] = None,
         write_cols: Optional[Cols] = None,
+        mixed_verify_logits_rows: Optional[torch.Tensor] = None,
     ):
         # init_new must not mutate the input ScheduleBatch; per-forward
         # overrides go through explicit keyword arguments.
@@ -1115,6 +1119,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
+            mixed_verify_logits_rows=mixed_verify_logits_rows,
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,

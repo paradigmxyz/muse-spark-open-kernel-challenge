@@ -107,6 +107,11 @@ class GenerationBatchResult:
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
+    # A mixed batch whose decode tails ran as DFLASH verify blocks: per tail,
+    # [num_tails, block_size] padded accept tokens and their counts (bonus included).
+    mixed_verify_tokens: Optional[torch.Tensor] = None
+    mixed_verify_accept_lens: Optional[torch.Tensor] = None
+
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
 
@@ -208,6 +213,10 @@ class GenerationBatchResult:
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)
+
+        if self.mixed_verify_tokens is not None:
+            self.mixed_verify_tokens = _async_d2h(self.mixed_verify_tokens)
+            self.mixed_verify_accept_lens = _async_d2h(self.mixed_verify_accept_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so

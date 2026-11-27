@@ -138,10 +138,50 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_humming(self, layer):
+        from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+            MuseSparkHummingExperts,
+        )
+
+        if self.quant_config.group_size != 16:
+            raise ValueError(
+                "Humming NVFP4 MoE requires group_size=16, got "
+                f"{self.quant_config.group_size}."
+            )
+        experts = MuseSparkHummingExperts(
+            num_local_experts=layer.num_local_experts,
+            global_num_experts=layer.global_num_experts,
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            params_dtype=layer.params_dtype,
+            device=layer.gate_up_proj.device,
+        )
+        # One global scale per expert, so w13 keeps the gate column as the
+        # Marlin path does; the post-expert norm cancels the up/gate ratio.
+        experts.load_nvfp4(
+            "w13",
+            weight=layer.gate_up_proj.data,
+            weight_scale=layer.gate_up_proj_weight_scale.data,
+            weight_scale_2=layer.gate_up_proj_weight_scale_2[:, 0].contiguous(),
+        )
+        # Free each checkpoint layout once repacked: one resident copy.
+        del layer.gate_up_proj, layer.gate_up_proj_weight_scale
+        experts.load_nvfp4(
+            "w2",
+            weight=layer.down_proj.data,
+            weight_scale=layer.down_proj_weight_scale.data,
+            weight_scale_2=layer.down_proj_weight_scale_2.data,
+        )
+        del layer.down_proj, layer.down_proj_weight_scale
+        experts.compile_kernels()
+        layer.humming_experts = experts
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_humming:
+                return self._process_weights_for_humming(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

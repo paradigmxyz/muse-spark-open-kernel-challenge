@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -50,6 +51,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mixed_verify import tail_accept_tokens
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -91,6 +93,33 @@ def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     if stride is None or stride < 1:
         raise RuntimeError("speculative result is missing a positive output row stride")
     return stride
+
+
+class _KvCallQueue:
+    """A step's per-request KV calls (release, checkpoint), in row order.
+
+    A call the step's send does not depend on waits for ``run`` after the send,
+    so a finished request's last output does not wait for its prefix-cache
+    insert. A call the send depends on runs at once, after the queued calls, so
+    the calls keep their order either way.
+    """
+
+    __slots__ = ("_calls",)
+
+    def __init__(self) -> None:
+        self._calls: List[Callable[[], None]] = []
+
+    def add(self, call: Callable[[], None], *, before_send: bool) -> None:
+        if before_send:
+            self.run()
+            call()
+        else:
+            self._calls.append(call)
+
+    def run(self) -> None:
+        calls, self._calls = self._calls, []
+        for call in calls:
+            call()
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -262,6 +291,7 @@ class SchedulerBatchResultProcessor:
     ):
         skip_stream_req = None
         self.token_to_kv_pool_allocator.free_group_begin()
+        kv_calls = _KvCallQueue()
 
         if self.is_generation:
             if result.copy_done is not None:
@@ -291,6 +321,13 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            tail_tokens, tail_accept_lens = None, None
+            num_prefill_rows = len(batch.reqs)
+            if result.mixed_verify_tokens is not None:
+                # The decode tails ran as verify blocks and sit after every prefill row.
+                tail_tokens = result.mixed_verify_tokens.tolist()
+                tail_accept_lens = result.mixed_verify_accept_lens.tolist()
+                num_prefill_rows = len(batch.reqs) - len(tail_tokens)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +397,15 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif i >= num_prefill_rows:
+                        self._commit_mixed_verify_tail(
+                            req,
+                            accept_tokens=tail_accept_tokens(
+                                tokens=tail_tokens,
+                                accept_lens=tail_accept_lens,
+                                tail_index=i - num_prefill_rows,
+                            ),
+                        )
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +417,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and tail_tokens is None
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -380,20 +427,23 @@ class SchedulerBatchResultProcessor:
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        if get_memory().enable_hisparse:
-                            self.hisparse_coordinator.request_finished(req)
-                        if batch.decoding_reqs and req in batch.decoding_reqs:
-                            self._prepare_kv_cache_release(req)
-                        release_kv_cache(
-                            req,
-                            self.tree_cache,
-                            checkpoint=discard_finish_reason is None,
+                        kv_calls.add(
+                            partial(
+                                self._release_finished_req,
+                                req,
+                                prepare=bool(batch.decoding_reqs)
+                                and req in batch.decoding_reqs,
+                                checkpoint=discard_finish_reason is None,
+                            ),
+                            # The send fills a None finished_len; the release reads it.
+                            before_send=req.finished_len is None,
                         )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
-                        checkpoint_kv_cache(req, self.tree_cache)
-                        if get_memory().enable_hisparse:
-                            self.hisparse_coordinator.admit_request_into_staging(req)
+                        kv_calls.add(
+                            partial(self._checkpoint_unfinished_req, req),
+                            before_send=False,
+                        )
 
                     if discard_finish_reason is None:
                         self._maybe_collect_customized_info(i, req, logits_output)
@@ -445,6 +495,7 @@ class SchedulerBatchResultProcessor:
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
             if auxiliary_output is not None:
+                kv_calls.run()
                 self.consume_auxiliary_output(
                     batch,
                     auxiliary_output,
@@ -498,10 +549,11 @@ class SchedulerBatchResultProcessor:
                     req.inflight_middle_chunks -= 1
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
-        self.token_to_kv_pool_allocator.free_group_end()
         self.output_streamer.stream_output(
             batch.reqs, batch.return_logprob, skip_stream_req
         )
+        kv_calls.run()
+        self.token_to_kv_pool_allocator.free_group_end()
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
@@ -513,6 +565,19 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _commit_mixed_verify_tail(self, req: Req, *, accept_tokens: List[int]) -> None:
+        """Commit a verify-block tail's run the way _resolve_spec_v2_tokens and
+        process_batch_result_decode commit a verify step's."""
+        num_accept_tokens = len(accept_tokens)
+        req.kv.kv_committed_len += num_accept_tokens
+        req.spec_verify_ct += 1
+        num_correct_drafts = num_accept_tokens - 1
+        req.spec_num_correct_drafts += num_correct_drafts
+        req.update_spec_correct_drafts_histogram(num_correct_drafts)
+        req.output_ids.extend(accept_tokens)
+        self._maybe_update_reasoning_tokens(req, accept_tokens)
+        req.update_finish_state(num_accept_tokens)
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()
@@ -996,6 +1061,7 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
+        kv_calls = _KvCallQueue()
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1015,7 +1081,7 @@ class SchedulerBatchResultProcessor:
                     continue
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output
+                    req, batch, result, i, logits_output, kv_calls=kv_calls
                 )
                 continue
 
@@ -1049,10 +1115,14 @@ class SchedulerBatchResultProcessor:
             req.update_finish_state(new_accept_len)
 
             if sampling_mask_finish_reason is not None:
-                self._handle_sampling_mask_abort(req)
+                kv_calls.add(
+                    partial(self._handle_sampling_mask_abort, req), before_send=True
+                )
                 continue
 
-            self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
+            self._handle_finish_state_updated_req(
+                req, batch, result, i, logits_output, kv_calls=kv_calls
+            )
 
             if req.return_logprob:
                 self._apply_decode_logprobs(
@@ -1090,6 +1160,7 @@ class SchedulerBatchResultProcessor:
                 req.grammar.finished = req.finished()
 
         if auxiliary_output is not None:
+            kv_calls.run()
             self.consume_auxiliary_output(
                 batch,
                 auxiliary_output,
@@ -1097,6 +1168,7 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+        kv_calls.run()
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1361,6 +1433,20 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
+    def _release_finished_req(
+        self, req: Req, *, prepare: bool, checkpoint: bool
+    ) -> None:
+        if get_memory().enable_hisparse:
+            self.hisparse_coordinator.request_finished(req)
+        if prepare:
+            self._prepare_kv_cache_release(req)
+        release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _checkpoint_unfinished_req(self, req: Req) -> None:
+        checkpoint_kv_cache(req, self.tree_cache)
+        if get_memory().enable_hisparse:
+            self.hisparse_coordinator.admit_request_into_staging(req)
+
     def _handle_sampling_mask_abort(self, req: Req) -> None:
         """Release a request whose sampled token must not be committed."""
         if req.multimodal_inputs is not None and req.session is None:
@@ -1381,7 +1467,11 @@ class SchedulerBatchResultProcessor:
         result: GenerationBatchResult,
         i: int,
         logits_output: LogitsProcessorOutput,
+        *,
+        kv_calls: Optional[_KvCallQueue] = None,
     ):
+        """A finished request's release goes to ``kv_calls``, which the caller runs
+        after the step's send; without it, it runs here."""
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
@@ -1455,15 +1545,28 @@ class SchedulerBatchResultProcessor:
                 if not self.decode_offload_manager.offload_kv_cache(req):
                     self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                if get_memory().enable_hisparse:
-                    self.hisparse_coordinator.request_finished(req)
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                release = partial(
+                    self._release_finished_req,
+                    req,
+                    prepare=True,
+                    checkpoint=checkpoint,
+                )
+                if kv_calls is None:
+                    release()
+                else:
+                    kv_calls.add(
+                        release,
+                        # The send fills a None finished_len, which the release
+                        # reads; a beam group's send is the group's, so it keeps
+                        # its order.
+                        before_send=req.finished_len is None
+                        or req.beam_group is not None,
+                    )
 
             req.time_stats.set_completion_time()
 

@@ -745,6 +745,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
+            if forward_batch.mixed_verify_logits_rows is not None:
+                return forward_batch.batch_size + int(
+                    forward_batch.mixed_verify_logits_rows.shape[0]
+                )
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
@@ -2051,6 +2055,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         # The n-gram hasher runs outside the graph and reads this at replay.
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
+        # The eager logits tail reads this at replay.
+        static_forward_batch.mixed_verify_logits_rows = (
+            forward_batch.mixed_verify_logits_rows
+        )
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.
         static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
@@ -2314,6 +2322,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,
+            mixed_verify_logits=output.mixed_verify_logits,
+            # DFLASH skips its context projection for taps the model already projected.
+            hidden_states_projected=output.hidden_states_projected,
         )
 
     def _finalize_execute_output(
