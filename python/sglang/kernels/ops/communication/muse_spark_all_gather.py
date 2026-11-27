@@ -33,6 +33,14 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Above SMALL_PROJECTION_MAX_TOKENS the gather needs push storage that
+# reserve_projection_workspace only grows on these capabilities (H200, B300).
+_PROJECTION_GATHER_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def projection_gather_capable(device: Optional[torch.device] = None) -> bool:
+    """Whether this GPU slices and gathers projections beyond the small-decode size."""
+    return torch.cuda.get_device_capability(device) in _PROJECTION_GATHER_CAPABILITIES
 
 
 @cache_once
@@ -72,7 +80,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_gather_capable(x.device)
             )
         )
         and weight.shape[1] == k

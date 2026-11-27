@@ -51,6 +51,11 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Under expert parallelism a rank owns a slice of the experts and a few of them take most of
+# its routes, so the token count over the local expert count overstates routes per expert
+# and the count over all experts understates it. (largest token count, block size), measured
+# per verify batch size on the rank with the most routes.
+_MARLIN_EP_BLOCK_SIZE_M = ((8, 8), (176, 16), (256, 32))
 
 
 def _resolve_moe_runner_backend():
@@ -410,6 +415,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        if expert_map is not None:
+            for max_tokens, ep_block_size_m in _MARLIN_EP_BLOCK_SIZE_M:
+                if num_tokens <= max_tokens:
+                    block_size_m = ep_block_size_m
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -536,13 +546,21 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        fused = getattr(self, "use_fused_sm90", False)
+        in_norm = None
+        if fused:
+            in_norm = self._foldable_pre_expert_norm(pre_expert_norm, hidden_states)
+        if pre_expert_norm is not None and in_norm is None:
             hidden_states = pre_expert_norm(hidden_states)
+        if fused:
+            return self._forward_fused_sm90(
+                hidden_states, topk_scores, topk_ids, in_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -559,6 +577,77 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    def _fused_norm_weight(self) -> torch.Tensor:
+        """The weight-first norm weight in FP32: stock's BF16 value, widened exactly."""
+        source = self._post_expert_norm_weight
+        if not self._post_expert_norm_weight_first:
+            # The standard form applies the weight after the norm; the kernel then normalizes
+            # with a unit weight and the caller scales its output.
+            source = None
+        cached = getattr(self, "_fused_norm_weight_cache", (None, None))
+        if cached[1] is not None and cached[0] is source:
+            return cached[1]
+        if source is None:
+            weight = torch.ones(
+                self.hidden_size, dtype=torch.float32, device=self.fused_w13.device
+            )
+        else:
+            weight = source.float().contiguous()
+        # A tensor made during graph capture lives in the graph's pool; never keep it.
+        if not torch.cuda.is_current_stream_capturing():
+            self._fused_norm_weight_cache = (source, weight)
+        return weight
+
+    @staticmethod
+    def _foldable_pre_expert_norm(
+        norm: Optional[nn.Module], x: torch.Tensor
+    ) -> Optional[tuple]:
+        """(weight, eps) when the fused kernel can apply `norm` to x itself, else None.
+
+        Only the plain MuseSpark1xRMSNorm, F.rms_norm(x) * weight; a subclass such as the
+        input-scale form computes something else.
+        """
+        from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import fold_supports
+        from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+
+        if type(norm) is not MuseSpark1xRMSNorm:
+            return None
+        weight = norm._get_effective_weight()
+        if not fold_supports(weight, x):
+            return None
+        return weight, norm.eps
+
+    def _forward_fused_sm90(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        in_norm: Optional[tuple] = None,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import nvfp4_w4a16_moe_sm90
+
+        in_norm_weight, in_eps = in_norm if in_norm is not None else (None, 0.0)
+
+        out = nvfp4_w4a16_moe_sm90(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.fused_w13,
+            self.fused_w2,
+            self.fused_w13_global_scale,
+            self.fused_w2_global_scale,
+            self._fused_norm_weight(),
+            self.local_expert_offset,
+            self._post_expert_norm_eps,
+            in_norm_weight=in_norm_weight,
+            in_eps=in_eps,
+        )
+        if self._post_expert_norm_weight_first:
+            return out
+        # One extra BF16 rounding against the Marlin path; only the standard norm form, which
+        # the released checkpoint does not use, takes it.
+        return (out.float() * self._post_expert_norm_weight.float()).to(out.dtype)
 
     def prepare_input(
         self,

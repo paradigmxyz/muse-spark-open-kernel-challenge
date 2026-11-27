@@ -1567,6 +1567,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH: replace a row's draft with the continuation of its last N tokens
+    # when they occur earlier in the same request; 0 disables the lookup.
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
