@@ -136,6 +136,7 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+_sm90_streamk_gemm = None
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -305,6 +306,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _sm90_streamk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -372,7 +374,36 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    _sm90_streamk_gemm = None
+    if (
+        backend == Bf16GemmBackend.AUTO
+        and _is_cuda
+        and torch.cuda.get_device_capability() == (9, 0)
+        and envs.SGLANG_ENABLE_SM90_STREAMK_GEMM.get()
+        # Its partial sums meet through atomics, in an order that varies by run.
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.streamk_gemm_sm90 import gemm
+
+        _sm90_streamk_gemm = gemm
+
     _BF16_GEMM_BACKEND = backend
+
+
+def sm90_streamk_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    lo: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> Optional[torch.Tensor]:
+    """x @ weight.T (+ x @ lo.T) by the SM90 stream-K GEMM, or None if not covered."""
+    if _sm90_streamk_gemm is None or torch.compiler.is_compiling():
+        return None
+    return _sm90_streamk_gemm(x, weight, lo, out_dtype)
+
+
+def sm90_streamk_gemm_enabled() -> bool:
+    return _sm90_streamk_gemm is not None
 
 
 def _bf16_gemm_dispatch_fake(
@@ -455,6 +486,10 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
+        if bias is None:
+            output = sm90_streamk_gemm(x, weight)
+            if output is not None:
+                return output
         return F.linear(x, weight, bias)
 
     if addend is not None:
@@ -611,6 +646,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None and not layer.weight.requires_grad:
+            output = sm90_streamk_gemm(x, layer.weight)
+            if output is not None:
+                return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

@@ -124,7 +124,44 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_fused_moe_sm90(self, layer) -> bool:
+        """Repack for the fused SM90 kernels instead of Marlin; False if not covered."""
+        from sglang.kernels.ops.moe import muse_spark_fused_moe_sm90 as fused_moe
+
+        if not fused_moe.is_supported(
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.top_k,
+            layer.num_local_experts,
+            self.quant_config.group_size,
+        ):
+            return False
+        # Match Marlin's BF16 global scales, including the gate scale for both
+        # halves of w13.
+        w13_global_scale = layer.gate_up_proj_weight_scale_2
+        if w13_global_scale.dim() == 2:
+            w13_global_scale = w13_global_scale[:, 0]
+        # Release cached blocks before and after each repack.
+        # Otherwise the packed experts are carved out of the previous layer's freed
+        # blocks and pin the rest of them, so reserved memory grows layer by layer.
+        torch.cuda.empty_cache()
+        layer.fused_moe_sm90 = fused_moe.MuseSparkFusedMoESm90(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            w13_global_scale.to(torch.bfloat16),
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.to(torch.bfloat16),
+            layer.local_expert_offset,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        torch.cuda.empty_cache()
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if self._process_weights_for_fused_moe_sm90(layer):
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
