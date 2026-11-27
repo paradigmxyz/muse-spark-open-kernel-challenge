@@ -136,6 +136,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # The decode kernel permutes the bank first, so the prompt kernel's check
+        # sees the bank as served.
+        layer.prepare_expert_stream()
+        layer.prepare_prefill_experts()
         return result
 
     def process_weights_after_loading(self, layer):

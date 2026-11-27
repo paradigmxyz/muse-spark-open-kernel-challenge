@@ -8,6 +8,11 @@ of x against them, and the partial sums are reduced by a butterfly shuffle withi
 warp and then across warps in a fixed order through shared memory. There is no split-K
 workspace or second launch, and the summation order is fixed, so results are
 deterministic (they differ from cuBLAS only by FP32 summation order).
+
+On Hopper, multi-row calls with TF32 matmuls allowed run the TF32 variant instead
+of cuBLAS's TF32 GEMM: both operands are rounded to TF32 the way that GEMM rounds
+them on H200 (round to nearest, ties to even; checked bit for bit on one-product
+logits), and their exact products are accumulated in FP32.
 """
 
 from functools import cache
@@ -15,7 +20,7 @@ from typing import Optional
 
 import torch
 
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
 
 MAX_TOKENS = 8
 # GB300 sweep (cold weight, side stream): 512 threads; one expert per CTA at T = 1
@@ -61,23 +66,82 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
+@cache
+def _is_cuda_sm90(device_index: int) -> bool:
+    # ROCm reports gfx94x/gfx95x as capability (9, 4) / (9, 5).
+    return (
+        not is_hip_runtime() and torch.cuda.get_device_capability(device_index)[0] == 9
+    )
+
+
+def _tf32_allowed() -> bool:
+    return torch.get_float32_matmul_precision() != "highest"
+
+
+def router_gemv_cute_tf32_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Hopper multi-row calls that cuBLAS would run as a TF32 GEMM.
+
+    Callers then pass ``tf32=True``; single rows and "highest" precision stay on
+    ``F.linear``.
+    """
+    return (
+        x.is_cuda
+        and x.dtype == torch.float32
+        and w.dtype == torch.float32
+        and x.dim() == 2
+        and w.dim() == 2
+        and 2 <= x.shape[0] <= MAX_TOKENS
+        and _tf32_allowed()
+        and x.shape[1] == w.shape[1]
+        and x.device == w.device
+        and x.stride(1) == 1
+        and x.stride(0) % _VEC == 0
+        and x.data_ptr() % 16 == 0
+        and w.is_contiguous()
+        and w.data_ptr() % 16 == 0
+        and w.shape[1] % (_THREADS * _VEC) == 0
+        and w.shape[0] % 2 == 0
+        and _is_cuda_sm90(x.device.index)
+    )
+
+
 def router_gemv_cute(
-    x: torch.Tensor, w: torch.Tensor, use_pdl: Optional[bool] = None
+    x: torch.Tensor,
+    w: torch.Tensor,
+    use_pdl: Optional[bool] = None,
+    *,
+    tf32: bool = False,
 ) -> torch.Tensor:
-    """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor."""
+    """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor; ``tf32`` rounds both operands."""
     if use_pdl is None:
         use_pdl = is_arch_support_pdl()
     out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
-    _compile(x.shape[0], w.shape[1], bool(use_pdl))(x, w, out)
+    _compile(x.shape[0], w.shape[1], bool(use_pdl), tf32)(x, w, out)
     return out
 
 
+def precompile_router_gemv_tf32(hidden: int) -> None:
+    """Build the TF32 variants for every multi-row decode size up front.
+
+    Otherwise a prefill batch of 2-7 tokens compiles one mid-serving.
+    """
+    if not (
+        torch.cuda.is_available()
+        and _tf32_allowed()
+        and _is_cuda_sm90(torch.cuda.current_device())
+        and hidden % (_THREADS * _VEC) == 0
+    ):
+        return
+    for tokens in range(2, MAX_TOKENS + 1):
+        _compile(tokens, hidden, is_arch_support_pdl(), True)
+
+
 @cache
-def _compile(tokens, hidden, use_pdl):
+def _compile(tokens, hidden, use_pdl, tf32=False):
     import cutlass
     import cutlass.cute as cute
 
-    kernel = _kernel_type()(tokens, hidden, use_pdl)
+    kernel = _kernel_type()(tokens, hidden, use_pdl, tf32)
     x = cute.runtime.make_fake_tensor(
         cutlass.Float32,
         (tokens, hidden),
@@ -108,15 +172,40 @@ def _kernel_type():
     import cutlass
     import cutlass.cute as cute
     from cutlass import Float32
+    from cutlass._mlir import ir
+    from cutlass._mlir.dialects import llvm
+
+    def round_tf32(v):
+        # Round to nearest even on the 13 dropped bits: add 0xfff plus the kept LSB.
+        # Non-finite values skip the add; the mask then drops the low bits.
+        return Float32(
+            llvm.inline_asm(
+                ir.F32Type.get(),
+                [v.ir_value()],
+                "{ .reg .b32 b, e, h; .reg .pred p; mov.b32 b, $1; "
+                "and.b32 e, b, 0x7f800000; setp.ne.b32 p, e, 0x7f800000; "
+                "bfe.u32 h, b, 13, 1; add.u32 h, h, 0xfff; "
+                "@p add.u32 b, b, h; and.b32 $0, b, 0xffffe000; }",
+                "=f,f",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=0,
+            )
+        )
+
+    def rounded(frags):
+        """Per fragment, its TF32-rounded values (plain Python: runs at trace time)."""
+        return [[round_tf32(frag[j]) for j in range(_VEC)] for frag in frags]
 
     class RouterGemv:
-        def __init__(self, tokens, hidden, use_pdl):
+        def __init__(self, tokens, hidden, use_pdl, tf32=False):
             self.tokens = tokens
             self.experts = _experts_per_cta(tokens)
             self.warps = _THREADS // 32
             self.iters = hidden // (_THREADS * _VEC)
             self.outputs = tokens * self.experts
             self.use_pdl = use_pdl
+            self.tf32 = tf32
 
         @cute.jit
         def __call__(self, mX: cute.Tensor, mW: cute.Tensor, mOut: cute.Tensor, stream):
@@ -163,6 +252,9 @@ def _kernel_type():
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
                     ws.append(frag)
+            if cutlass.const_expr(self.tf32):
+                # Each weight value serves every token row: round it once.
+                ws = rounded(ws)
             acc = []  # index t * experts + e
             for t in cutlass.range_constexpr(self.tokens):
                 xs = []
@@ -173,6 +265,8 @@ def _kernel_type():
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
                     xs.append(frag)
+                if cutlass.const_expr(self.tf32):
+                    xs = rounded(xs)
                 for e in cutlass.range_constexpr(self.experts):
                     s = Float32(0.0)
                     for i in cutlass.range_constexpr(self.iters):

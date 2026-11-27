@@ -309,9 +309,14 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_post_process_pass(server_args, resolve_boundary_reduction)
 
-    # After the speculative hook so speculative_algorithm is final.
+    # After the speculative hook so speculative_algorithm is final. The Muse
+    # Spark Hopper default runs before validation, outside the overridable step.
     from sglang.srt.arg_groups.layernorm_sp_hook import handle_layernorm_sp
+    from sglang.srt.arg_groups.muse_spark_hook import (
+        apply_muse_spark_hopper_layernorm_sp_default,
+    )
 
+    apply_muse_spark_hopper_layernorm_sp_default(server_args)
     run_hook(handle_layernorm_sp, server_args)
 
     # Validate the FlashInfer A2A token budget now that draft-token counts are final.

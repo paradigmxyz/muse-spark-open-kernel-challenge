@@ -2454,6 +2454,17 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # Set when the prompt is the decode of prompt_ids, which is deferred: prompt
+    # stays "" until prompt_text(), so a request sending the ids never pays it.
+    decode_prompt: Optional[Callable[[], str]] = None
+
+    def prompt_text(self) -> str:
+        """The prompt; read it here, not from ``prompt``, which a deferred
+        decode fills on first use."""
+        if self.decode_prompt is not None:
+            self.prompt = self.decode_prompt()
+            self.decode_prompt = None
+        return self.prompt
 
 
 class ToolCallProcessingResult(NamedTuple):

@@ -17,6 +17,8 @@ import torch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
+    all_gather_rms_norm,
+    projection_split_max_bytes,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +44,9 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(
+            min(MAX_TOKENS * n * 2, projection_split_max_bytes(comm.device))
+        )
 
 
 def gemm_local(
@@ -69,3 +73,16 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_ag_rms_norm(
+    comm: CustomAllReduceV2,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``F.rms_norm(x @ weight.T, (N,), norm_weight, eps)``; ``weight`` is the FULL [N, K]."""
+    local = gemm_local(comm, x, weight)
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    return all_gather_rms_norm(comm, local, out, norm_weight, eps)

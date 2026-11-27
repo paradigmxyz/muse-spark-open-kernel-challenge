@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
 import time
@@ -17,6 +18,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Sequence,
 )
 
 from sglang.srt.runtime_context import get_model, get_serving
@@ -149,6 +151,11 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+
+
+def _deferred_decode(tokenizer, prompt_ids: Sequence[int]) -> Callable[[], str]:
+    # Decodes the ids as they are when the text is first asked for.
+    return functools.cache(lambda: tokenizer.decode(list(prompt_ids)))
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -468,8 +475,16 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
+        self._chat_template_cache: OrderedDict[
+            bytes, tuple[tuple[int, ...], Callable[[], str]]
+        ] = OrderedDict()
+        # The tokenizer manager rejects a longer prompt unless it truncates it.
+        self._max_accepted_prompt_tokens = (
+            None
+            if get_serving().allow_auto_truncate
+            else self.tokenizer_manager.context_len
+            - self.tokenizer_manager.num_reserved_tokens
+            - 1
         )
 
     def _probe_prompt_text_round_trip(self) -> bool:
@@ -1244,7 +1259,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
-            return "text", processed_messages.prompt
+            return "text", processed_messages.prompt_text()
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
@@ -2017,7 +2032,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
-        decoded_prompt = None
+        decode_prompt = None
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -2195,7 +2210,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 else {}
             )
             try:
-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                prompt_ids, decode_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
@@ -2212,7 +2227,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                    prompt_ids, decode_prompt = self._render_and_encode_chat_template(
                         openai_compatible_messages,
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
@@ -2232,13 +2247,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
                 # The cached decode corresponds to prompt_ids before the prefix.
-                decoded_prompt = None
+                decode_prompt = None
 
-            if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+            if is_multimodal and decode_prompt is None:
+                decode_prompt = _deferred_decode(
+                    tokenizer=self.tokenizer_manager.tokenizer, prompt_ids=prompt_ids
                 )
 
         stop = request.stop
@@ -2254,6 +2267,7 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+            decode_prompt=decode_prompt,
         )
 
     def _render_and_encode_chat_template(
@@ -2265,7 +2279,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> tuple[List[int], Optional[Callable[[], str]]]:
         cache_key = None
         if use_cache:
             try:
@@ -2291,8 +2305,8 @@ class OpenAIServingChat(OpenAIServingBase):
             cached = self._chat_template_cache.get(cache_key)
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
-                prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                prompt_ids, decode_prompt = cached
+                return list(prompt_ids), decode_prompt
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2317,7 +2331,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             if segments is not None:
                 prompt_ids = encode_prompt_segments(
-                    self.tokenizer_manager.tokenizer, segments, encode_kwargs
+                    self.tokenizer_manager.tokenizer,
+                    segments,
+                    encode_kwargs,
+                    max_kept_tokens=self._max_accepted_prompt_tokens,
                 )
             else:
                 rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -2329,20 +2346,24 @@ class OpenAIServingChat(OpenAIServingBase):
                     **template_kwargs,
                 )
                 prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    self.tokenizer_manager.tokenizer,
+                    rendered_prompt,
+                    encode_kwargs,
+                    max_kept_tokens=self._max_accepted_prompt_tokens,
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
 
+        decode_prompt = None
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            cached_ids = tuple(prompt_ids)
+            # Kept with the entry, so a hit that needs the text decodes at most once.
+            decode_prompt = _deferred_decode(
+                tokenizer=self.tokenizer_manager.tokenizer, prompt_ids=cached_ids
+            )
+            self._chat_template_cache[cache_key] = (cached_ids, decode_prompt)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
 
-        return prompt_ids, decoded_prompt
+        return prompt_ids, decode_prompt
 
     def _apply_conversation_template(
         self,

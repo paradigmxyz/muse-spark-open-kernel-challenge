@@ -199,6 +199,12 @@ def can_use_write_back_jit_kernel(
         return False
 
 
+# kLargeCopyThresholdBytes in kvcacheio/staged_write_back.cuh: the staged write-back
+# copies its staging to host with one batched copy only when each staged page holds at
+# least this many bytes; smaller pages take one cudaMemcpyAsync each.
+STAGED_WRITE_BACK_BATCH_MIN_PAGE_BYTES = 128 * 1024
+
+
 def _tiles_across_lanes(element_size: int, unroll: int) -> bool:
     """Mirror of pick_group_bytes() in kvcacheio/hicache.cuh."""
     if unroll <= 0 or unroll > COPY_GROUP_THREADS or COPY_GROUP_THREADS % unroll != 0:

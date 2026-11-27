@@ -14,7 +14,9 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import logging
+import weakref
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 from torch import nn
@@ -26,15 +28,19 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_expert_stream as stream_kernel
+from sglang.kernels.ops.moe import muse_spark_prefill_experts as prefill_kernel
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_disagg, get_exec
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +57,32 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+logger = logging.getLogger(__name__)
+
+# The startup check's bound on the relative L2 distance from the Marlin chain, per
+# routed expert. The kernel keeps GEMM outputs in FP32 where the chain rounds them to
+# BF16 (0.2-0.4% on H200); a wrong gate, up, block scale layout or global scale gives
+# 2% or more.
+_PREFILL_EXPERTS_MAX_REL_L2 = 0.006
+# Tokens per local expert in the per-expert check: the expert's last tile then takes
+# every width the kernel has (32, 64, 128, 160, 192, 256 rows; 96 and 224 round up to
+# 128 and 256).
+_PREFILL_EXPERTS_CHECK_ROWS = (32, 64, 96, 128, 160, 192, 224, 256)
+# Tokens of the mixed-routing check (several local experts per token, fine tiles on).
+_PREFILL_EXPERTS_MIXED_TOKENS = 2048
+
+# The decode expert kernel's startup check (_check_expert_stream), per qualifying
+# layer. The kernel keeps GEMM outputs in FP32 where the Marlin chain rounds them to
+# BF16 (0.2-0.5% relative L2 from the chain on H200, per routed expert); a wrong gate,
+# up, block scale or global scale gives 2% or more.
+_EXPERT_STREAM_MAX_REL_L2 = 0.01
+# Tokens per local expert in the per-expert check, cycled over the experts: skinny
+# jobs (1 and 3 tokens), jobs that fill or just overflow an 8-row tile, and jobs long
+# enough to be split at 64 tokens (8 experts: 200 tokens).
+_EXPERT_STREAM_CHECK_ROWS = (1, 8, 9, 33, 64, 65, 3, 17)
+# The smallest batch the kernel runs: smaller ones are unmeasured and keep Marlin.
+_EXPERT_STREAM_MIN_TOKENS = 8
 
 
 def _resolve_moe_runner_backend():
@@ -84,6 +116,22 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # Prompt expert kernel state for layers built without __init__ (tests use
+    # __new__): off until prepare_prefill_experts enables it.
+    _prefill_enabled = False
+    _prefill_min_tokens = 0
+    _prefill_ahead = False
+    _is_sm90 = False
+
+    # The decode expert kernel's state, off until prepare_expert_stream enables it; the
+    # defaults also serve experts built without __init__.
+    _stream_max_tokens = 0
+    _stream_bank = None
+    _marlin_scattered_words = False
+    _scattered_refs: tuple = ()
+    _deterministic_inference = False
+    _pdmux = False
 
     def __init__(
         self,
@@ -132,6 +180,34 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # The prompt and decode expert kernels are built for sm_90a only.
+        self._is_sm90 = capability == (9, 0)
+        self._prefill_min_tokens = envs.SGLANG_MUSE_SPARK_PREFILL_MOE_MIN_TOKENS.get()
+        self._prefill_enabled = False
+        # Largest batch (tokens) on the decode expert kernel, read once; 0 keeps Marlin.
+        self._stream_max_tokens = min(
+            envs.SGLANG_MUSE_SPARK_EXPERT_STREAM_MAX_TOKENS.get(),
+            stream_kernel.MAX_TOKENS,
+        )
+        self._stream_bank: Optional[stream_kernel.Bank] = None
+        # True while the bank's words are in scatter_marlin_words order, so Marlin runs
+        # its scattered-word build; the weak references name the permuted tensors.
+        self._marlin_scattered_words = False
+        self._scattered_refs: tuple = ()
+        # The kernel sums split work with float atomics (last bits vary run to run):
+        # deterministic inference keeps Marlin, as the other MoE kernels do.
+        self._deterministic_inference = bool(
+            get_exec().deterministic.enable_deterministic_inference
+        )
+        # PD multiplexing runs streams in green contexts with fewer SMs than the
+        # kernel's one CTA per SM of the device: those launches would fail, so it
+        # keeps Marlin.
+        self._pdmux = bool(get_disagg().enable_pdmux)
+        # Off with PD multiplexing, whose streams run in green contexts.
+        self._prefill_ahead = (
+            envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_MOE_REWRITE_AHEAD.get()
+            and not self._pdmux
+        )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -269,11 +345,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         """Run expert-owned SP rows and build the BF16 A2A combine payload."""
         if self.use_marlin:
             raise ValueError(
-                "Muse Spark sequence-parallel prefill dispatches the routed "
-                "experts through the TRT-LLM FP4 MoE runner, which needs a "
-                f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
-                "sequence-parallel prefill on SM80-SM90."
+                "Muse Spark sequence-parallel prefill through the FlashInfer A2A "
+                "dispatcher runs the routed experts on the TRT-LLM FP4 MoE runner, "
+                f"which needs a Blackwell (SM100+) device; this device reports "
+                f"SM{self._sm_major}x and resolved the Marlin W4A16 backend, whose "
+                "experts take the gathered sequence-parallel path instead "
+                "(--moe-a2a-backend none)."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
@@ -382,8 +459,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        return_gemm1: bool = False,
+        gemm2_input: Optional[torch.Tensor] = None,
+        block_size_m: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
+        """Project local routes; finalization skips undefined inactive slots.
+
+        The decode expert kernel's startup check probes one projection at a time:
+        ``return_gemm1`` returns GEMM1's route outputs ``[T, top_k, 2 * I]``,
+        ``gemm2_input`` (``[T * top_k, I]``) replaces GEMM2's input, and
+        ``block_size_m`` sets Marlin's m-block size instead of the batch-size rule.
+        """
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -407,9 +494,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        if block_size_m is None:
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -479,13 +567,18 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            scattered_words=self._marlin_scattered_words,
         )
+        if return_gemm1:
+            return cache1.view(num_tokens, topk, gemm1_n), local_topk_ids
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
+        if gemm2_input is not None:
+            cache2 = gemm2_input
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
@@ -515,7 +608,16 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            scattered_words=self._marlin_scattered_words,
         ).view(num_tokens, topk, size_k), local_topk_ids
+
+    def applies_plain_pre_norm(self) -> bool:
+        """Whether forward runs ``pre_expert_norm`` as a plain call on its input first.
+
+        Then a caller may pass the normalized input with ``pre_expert_norm=None``;
+        FlashInfer instead fuses the norm into its FP4 input quantization.
+        """
+        return self.use_marlin
 
     def _forward_marlin(
         self,
@@ -538,11 +640,28 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self._runs_prefill_experts(hidden_states):
+            return self._prefill_experts_output(
+                hidden_states, topk_scores, topk_ids, in_chain=True
+            )
+        if self._runs_expert_stream(hidden_states):
+            return self._expert_stream_output(hidden_states, topk_scores, topk_ids)
+        return self._marlin_output(
+            hidden_states, topk_scores, topk_ids, post_expert_norm
+        )
+
+    def _marlin_output(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -559,6 +678,547 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    def _prefill_experts_supported(self) -> bool:
+        """The kernel's static gate: SM90, Marlin, BF16 and the one shape it supports.
+
+        It reads only configuration that every rank shares, so all ranks agree on it.
+        """
+        return (
+            self._prefill_min_tokens > 0
+            and self.use_marlin
+            and self._is_sm90
+            and self.params_dtype == torch.bfloat16
+            and self.hidden_size == prefill_kernel.HIDDEN
+            and self.intermediate_size_per_partition == prefill_kernel.INTERMEDIATE
+            and self.num_local_experts == prefill_kernel.LOCAL_EXPERTS
+            and self.top_k == prefill_kernel.TOP_K
+        )
+
+    def prepare_prefill_experts(self) -> None:
+        """Enable the SM90 prompt expert kernel for this layer, after the Marlin repack.
+
+        Runs at load time, before the KV cache is sized. Past the static gate, the layer
+        needs block scales the kernel decodes exactly (positive normal E4M3) and must
+        pass a startup check against the Marlin chain on its own weights. Every rank of
+        the tensor parallel group then takes the same path for the layer: the kernel
+        only if all of them passed; otherwise the layer keeps Marlin and the reason is
+        logged.
+
+        Call it again after the layer's weights change (weight updates, expert moves).
+        """
+        device = self.w13_weight.device
+        self._prefill_enabled = False
+        if not self._prefill_experts_supported():
+            prefill_kernel.release(device, id(self))
+            return
+        reason, worst = None, 0.0
+        try:
+            if not prefill_kernel.bank_supported(
+                w13_scale=self.w13_weight_scale, w2_scale=self.w2_weight_scale
+            ):
+                reason = "a block scale is zero or subnormal"
+            else:
+                # The bank getter puts this layer in the GPU's chain of side rewrites.
+                bank = self._prefill_bank if self._prefill_ahead else None
+                prefill_kernel.allocate(device, id(self), bank=bank)
+                worst, reason = self._check_prefill_experts()
+        except Exception as exc:  # reported, and the layer keeps Marlin on every rank
+            logger.warning(
+                "Muse Spark prompt expert kernel check failed", exc_info=True
+            )
+            reason = f"the startup check raised {type(exc).__name__}"
+        if self._all_ranks_pass(reason is None):
+            self._prefill_enabled = True
+            logger.info(
+                "Muse Spark prompt expert kernel on from %d tokens (startup check: "
+                "worst %.4f relative L2 from Marlin).",
+                self._prefill_min_tokens,
+                worst,
+            )
+            return
+        prefill_kernel.release(device, id(self))
+        logger.warning(
+            "Muse Spark prompt expert kernel off; this layer keeps Marlin: %s.",
+            reason or "the check failed on another rank",
+        )
+
+    def _all_ranks_pass(self, passed: bool) -> bool:
+        """Whether all ranks of the tensor parallel group passed (a CPU all-reduce)."""
+        dist = torch.distributed
+        if not (dist.is_available() and dist.is_initialized()):
+            return passed
+        from sglang.srt.distributed import get_tp_group
+
+        group = get_tp_group()
+        if group.world_size == 1:
+            return passed
+        flag = torch.tensor([int(passed)], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        return bool(flag.item())
+
+    def _runs_prefill_experts(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._prefill_enabled
+            and hidden_states.shape[0] >= self._prefill_min_tokens
+            and hidden_states.dtype == torch.bfloat16
+            and self._post_expert_norm_weight is not None
+        )
+
+    def _prefill_experts_output(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        in_chain: bool = False,
+    ) -> torch.Tensor:
+        """``in_chain``: a forward's call, which takes part in the side rewrites (the
+        startup check rewrites in line)."""
+        return prefill_kernel.prefill_experts(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_scores=topk_scores,
+            w13_weight=self.w13_weight,
+            w13_scale=self.w13_weight_scale,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2_weight=self.w2_weight,
+            w2_scale=self.w2_weight_scale,
+            w2_global_scale=self.w2_weight_scale_2,
+            local_expert_offset=self.local_expert_offset,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+            scattered_words=self._marlin_scattered_words,
+            holder=id(self) if in_chain and self._prefill_ahead else None,
+        )
+
+    def _prefill_bank(self) -> prefill_kernel.Bank:
+        """This layer's Marlin bank as the prompt kernel's rewrite reads it, now."""
+        return (
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self._marlin_scattered_words,
+        )
+
+    @torch.no_grad()
+    def _check_prefill_experts(self) -> Tuple[float, Optional[str]]:
+        """Compare the kernel with the Marlin chain on this layer's weights.
+
+        Per expert (when there are enough experts on other ranks): every token routes to
+        exactly one local expert and to remote ones otherwise, so each expert's output
+        is checked on its own, and the experts' token counts give every tile width.
+        Mixed: several local experts per token, through the weighted combine.
+        Returns the worst relative L2 distance and, on a mismatch, where it was.
+        """
+        device = self.w13_weight.device
+        generator = torch.Generator(device=device).manual_seed(1234)
+        post_expert_norm = self.post_expert_norm
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        num_local, top_k = self.num_local_experts, self.top_k
+        start = self.local_expert_offset
+        remote = torch.tensor(
+            [
+                e
+                for e in range(self.global_num_experts)
+                if not start <= e < start + num_local
+            ],
+            dtype=torch.long,
+            device=device,
+        )
+        worst = 0.0
+
+        def compare(x, ids, scores, groups, label):
+            nonlocal worst
+            new = self._prefill_experts_output(x, scores, ids).float()
+            marlin = self._marlin_output(x, scores, ids, post_expert_norm).float()
+            for name, rows in groups:
+                reference = marlin[rows].norm()
+                distance = (new[rows] - marlin[rows]).norm()
+                rel = float(distance / reference) if reference > 0 else float(distance)
+                worst = max(worst, rel)
+                if not rel <= _PREFILL_EXPERTS_MAX_REL_L2:
+                    return f"{rel:.4f} relative L2 from Marlin on {label} {name}"
+            return None
+
+        if remote.numel() >= top_k - 1:
+            # Per expert: local expert e gets counts[e] tokens; a token's other routes
+            # are distinct remote experts.
+            rows = _PREFILL_EXPERTS_CHECK_ROWS
+            counts = torch.tensor(
+                [rows[e % len(rows)] for e in range(num_local)], device=device
+            )
+            owner = torch.arange(num_local, device=device).repeat_interleave(counts)
+            num_tokens = owner.numel()
+            token = torch.arange(num_tokens, device=device)[:, None]
+            slots = token + torch.arange(top_k - 1, device=device)
+            others = remote[slots % remote.numel()]
+            ids = torch.cat([(start + owner)[:, None], others], dim=1)
+            scores = torch.rand((num_tokens, top_k), generator=generator, device=device)
+            scores = (scores + 0.1) / (scores + 0.1).sum(dim=-1, keepdim=True)
+            x = torch.randn(
+                (num_tokens, self.hidden_size), generator=generator, device=device
+            ).to(torch.bfloat16)
+            groups = [(e, (owner == e).nonzero().flatten()) for e in range(num_local)]
+            mismatch = compare(x, ids, scores, groups, "local expert")
+            if mismatch is not None:
+                return worst, mismatch
+
+        # Mixed: random top-k with a graded preference for this rank's experts.
+        num_tokens = _PREFILL_EXPERTS_MIXED_TOKENS
+        routes = torch.rand(
+            (num_tokens, self.global_num_experts), generator=generator, device=device
+        )
+        local = slice(start, start + num_local)
+        routes[:, local] += torch.linspace(0.0, 0.5, num_local, device=device)
+        routes = routes.topk(top_k, dim=-1)
+        scores = routes.values / routes.values.sum(dim=-1, keepdim=True)
+        x = torch.randn(
+            (num_tokens, self.hidden_size), generator=generator, device=device
+        ).to(torch.bfloat16)
+        everything = [("all tokens", torch.arange(num_tokens, device=device))]
+        mismatch = compare(x, routes.indices, scores, everything, "mixed routing,")
+        return worst, mismatch
+
+    def _expert_stream_supported(self) -> bool:
+        """The decode expert kernel's static gate: SM90, Marlin, BF16, nondeterminism
+        allowed, no PD multiplexing, expert parallel and the shapes it is built for.
+
+        It reads only configuration that every rank shares, so all ranks agree on it.
+        """
+        return (
+            self._stream_max_tokens >= _EXPERT_STREAM_MIN_TOKENS
+            and not self._deterministic_inference
+            and not self._pdmux
+            and self.use_marlin
+            and self._is_sm90
+            and self.params_dtype == torch.bfloat16
+            and self.hidden_size == stream_kernel.HIDDEN
+            and self.intermediate_size_per_partition == stream_kernel.INTERMEDIATE
+            and 1 <= self.num_local_experts <= stream_kernel.MAX_LOCAL_EXPERTS
+            and self.global_num_experts <= stream_kernel.MAX_GLOBAL_EXPERTS
+            and self.global_num_experts - self.num_local_experts >= self.top_k
+            and self.top_k == stream_kernel.TOP_K
+            and self.w13_weight.dtype == torch.int32
+            and self.w13_weight_scale_2.numel() == self.num_local_experts
+            and self.w2_weight_scale_2.numel() == self.num_local_experts
+        )
+
+    def prepare_expert_stream(self) -> None:
+        """Enable the SM90 decode expert kernel for this layer, after the Marlin repack.
+
+        Runs at load time, before the KV cache is sized. The kernel reads the bank's
+        words in the bit order of ``scatter_marlin_words``, so the bank is permuted in
+        place and Marlin then runs its scattered-word build (the same BF16 weights from
+        a shorter decode). Past the static gate, the layer must pass a startup check
+        (``_check_expert_stream``). Every rank of the tensor parallel group then takes
+        the same path for the layer: the kernel only if all of them passed; otherwise
+        the bank goes back to Marlin's own word order, the layer keeps stock Marlin and
+        the reason is logged.
+
+        Call it again after the layer's weights change: the Marlin repack allocates a
+        fresh bank in Marlin's own word order, which is then permuted and checked
+        anew. A bank this layer already permuted is left as it is.
+        """
+        if self._marlin_scattered_words:
+            banks = (self.w13_weight, self.w2_weight)
+            if all(ref() is w for ref, w in zip(self._scattered_refs, banks)):
+                return
+            # The repack replaced the bank: its words are in Marlin's own order again.
+            self._marlin_scattered_words = False
+            self._scattered_refs = ()
+        self._stream_bank = None
+        device = self.w13_weight.device
+        norm = getattr(self, "post_expert_norm", None)
+        if norm is not None and self._post_expert_norm is not norm:
+            self.set_post_expert_norm(norm)
+        if not (
+            self._expert_stream_supported()
+            and self._post_expert_norm_weight is not None
+            # The kernel fuses the weight-first post-expert norm only.
+            and self._post_expert_norm_weight_first
+        ):
+            stream_kernel.release(device, id(self))
+            return
+        reason, worst, bank = None, 0.0, None
+        try:
+            stream_kernel.allocate(device, id(self))
+            # All CTAs must be resident at once (a cooperative launch): room for them?
+            reason = stream_kernel.launch_problem(device)
+            if reason is None:
+                # References: stock Marlin on the bank as the repack left it.
+                probes = [self._marlin_projection_probe(gemm) for gemm in (1, 2)]
+                cases = self._expert_stream_check_cases()
+                self._scatter_bank()
+                bank = stream_kernel.make_bank(
+                    w13_weight=self.w13_weight,
+                    w13_scale=self.w13_weight_scale,
+                    w13_global_scale=self.w13_weight_scale_2,
+                    w2_weight=self.w2_weight,
+                    w2_scale=self.w2_weight_scale,
+                    w2_global_scale=self.w2_weight_scale_2,
+                )
+                worst, reason = self._check_expert_stream(probes, cases, bank)
+        except Exception as exc:  # reported, and the layer keeps Marlin on every rank
+            logger.warning(
+                "Muse Spark decode expert kernel check failed", exc_info=True
+            )
+            reason = f"the startup check raised {type(exc).__name__}"
+        if self._all_ranks_pass(reason is None):
+            self._stream_bank = bank
+            logger.info(
+                "Muse Spark decode expert kernel on for %d to %d tokens (startup "
+                "check: worst %.4f relative L2 from Marlin).",
+                _EXPERT_STREAM_MIN_TOKENS,
+                self._stream_max_tokens,
+                worst,
+            )
+            stream_kernel.park(device)  # SGLang serves on another stream
+            return
+        self._unscatter_bank()
+        stream_kernel.release(device, id(self))
+        stream_kernel.park(device)
+        logger.warning(
+            "Muse Spark decode expert kernel off; this layer keeps Marlin: %s.",
+            reason or "the check failed on another rank",
+        )
+
+    def _scatter_bank(self) -> None:
+        """Permute both banks into the kernel's bit order, recording each one done."""
+        for words in (self.w13_weight, self.w2_weight):
+            stream_kernel.scatter_marlin_words(words)
+            self._scattered_refs += (weakref.ref(words),)
+        self._marlin_scattered_words = True
+
+    def _unscatter_bank(self) -> None:
+        """Put every bank ``_scatter_bank`` permuted back into Marlin's own order."""
+        for ref in self._scattered_refs:
+            words = ref()
+            if words is not None:
+                stream_kernel.scatter_marlin_words(words, inverse=True)
+        self._scattered_refs = ()
+        self._marlin_scattered_words = False
+
+    def _runs_expert_stream(self, hidden_states: torch.Tensor) -> bool:
+        # The kernel takes any batch up to its route table; below 8 tokens it is
+        # unmeasured, so those batches keep Marlin.
+        num_tokens = hidden_states.shape[0]
+        return (
+            self._stream_bank is not None
+            and self._post_expert_norm_weight_first
+            and hidden_states.dtype == torch.bfloat16
+            and _EXPERT_STREAM_MIN_TOKENS <= num_tokens <= self._stream_max_tokens
+        )
+
+    def _expert_stream_output(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        bank: Optional[stream_kernel.Bank] = None,
+    ) -> torch.Tensor:
+        return stream_kernel.expert_stream(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_scores=topk_scores,
+            bank=self._stream_bank if bank is None else bank,
+            norm_weight=self._post_expert_norm_weight,
+            local_expert_offset=self.local_expert_offset,
+            eps=self._post_expert_norm_eps,
+        )
+
+    def _one_local_route(
+        self, owner: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Routes for the check: token t's slot 0 goes to local expert ``owner[t]``
+        (none where it is -1), its other slots to distinct experts on other ranks;
+        equal route weights."""
+        device = owner.device
+        start, num_local = self.local_expert_offset, self.num_local_experts
+        top_k = self.top_k
+        remote = torch.tensor(
+            [
+                e
+                for e in range(self.global_num_experts)
+                if not start <= e < start + num_local
+            ],
+            dtype=torch.long,
+            device=device,
+        )
+        token = torch.arange(owner.numel(), device=device)[:, None]
+        ids = remote[(token + torch.arange(top_k, device=device)) % remote.numel()]
+        ids[:, 0] = torch.where(owner >= 0, start + owner, ids[:, 0])
+        scores = torch.full(ids.shape, 1.0 / top_k, device=device)
+        return ids, scores
+
+    @torch.no_grad()
+    def _marlin_projection_probe(self, gemm: int) -> torch.Tensor:
+        """One Marlin projection of this layer on one-hot activations, at each of
+        Marlin's m-block sizes.
+
+        Each local expert gets 16 rows, each a BF16 1.0 at one K position; the
+        positions take every residue of K mod 16, so every code slot of a Marlin word,
+        at k16 steps spread over K. Each output is then a single exact product, the
+        same however Marlin splits K between thread blocks and in whatever order it
+        adds the parts, so Marlin's scattered-word build must reproduce stock Marlin bit
+        for bit. The rows run once per m-block size (_MARLIN_BLOCK_SIZE_M_CANDIDATES),
+        so every Marlin kernel family that serves decode batches is probed. ``gemm`` 1
+        probes w13, 2 probes w2. Returns the local routes' outputs,
+        ``[block sizes, rows, N]``.
+        """
+        device = self.w13_weight.device
+        top_k = self.top_k
+        size_k = self.hidden_size if gemm == 1 else self.intermediate_size_per_partition
+        rows = self.num_local_experts * 16
+        row = torch.arange(rows, device=device)
+        onehot = torch.zeros((rows, size_k), dtype=torch.bfloat16, device=device)
+        onehot[row, row % 16 + 16 * ((row * 37) % (size_k // 16))] = 1.0
+        ids, scores = self._one_local_route(row // 16)
+        hidden, gemm2_input = onehot, None
+        if gemm == 2:
+            hidden = torch.zeros(
+                (rows, self.hidden_size), dtype=torch.bfloat16, device=device
+            )
+            gemm2_input = torch.zeros(
+                (rows, top_k, size_k), dtype=torch.bfloat16, device=device
+            )
+            gemm2_input[:, 0] = onehot
+            gemm2_input = gemm2_input.view(rows * top_k, size_k)
+        outputs = []
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            out, _ = self._marlin_expert_outputs(
+                hidden,
+                scores,
+                ids,
+                return_gemm1=gemm == 1,
+                gemm2_input=gemm2_input,
+                block_size_m=block_size_m,
+            )
+            outputs.append(out[:, 0])
+        return torch.stack(outputs)
+
+    @torch.no_grad()
+    def _expert_stream_check_cases(self) -> list:
+        """Inputs of the decode expert kernel's check, with stock Marlin's chain
+        outputs on the unpermuted bank.
+
+        Per expert: every token routes to exactly one local expert (its other routes
+        are on other ranks), so each expert's output is checked on its own; the
+        experts' token counts (_EXPERT_STREAM_CHECK_ROWS) give skinny, single-tile,
+        multi-tile and split jobs, in launches of at most MAX_TOKENS tokens. Mixed:
+        random top-k with a graded preference for this rank's experts, through the
+        weighted combine, at 8 and 13 tokens and at the largest batch served.
+        """
+        device = self.w13_weight.device
+        generator = torch.Generator(device=device).manual_seed(1234)
+        norm = self.post_expert_norm
+        num_local, top_k = self.num_local_experts, self.top_k
+        start = self.local_expert_offset
+        rows_per = _EXPERT_STREAM_CHECK_ROWS
+        counts = [rows_per[e % len(rows_per)] for e in range(num_local)]
+        launches, group = [], []
+        for e in range(num_local):
+            room = stream_kernel.MAX_TOKENS - sum(counts[g] for g in group)
+            if group and counts[e] > room:
+                launches.append(group)
+                group = []
+            group.append(e)
+        launches.append(group)
+        cases = []
+        for group in launches:
+            owner = torch.cat(
+                [torch.full((counts[e],), e, dtype=torch.long) for e in group]
+            ).to(device)
+            ids, scores = self._one_local_route(owner)
+            rows = [
+                (f"local expert {e}", (owner == e).nonzero().flatten()) for e in group
+            ]
+            cases.append(self._expert_stream_case(generator, ids, scores, norm, rows))
+        sizes = {_EXPERT_STREAM_MIN_TOKENS, 13, self._stream_max_tokens}
+        for num_tokens in sorted(n for n in sizes if n <= self._stream_max_tokens):
+            routes = torch.rand(
+                (num_tokens, self.global_num_experts),
+                generator=generator,
+                device=device,
+            )
+            local = slice(start, start + num_local)
+            routes[:, local] += torch.linspace(0.0, 0.5, num_local, device=device)
+            routes = routes.topk(top_k, dim=-1)
+            scores = routes.values / routes.values.sum(dim=-1, keepdim=True)
+            rows = [
+                (
+                    f"mixed routing at {num_tokens} tokens",
+                    torch.arange(num_tokens, device=device),
+                )
+            ]
+            cases.append(
+                self._expert_stream_case(generator, routes.indices, scores, norm, rows)
+            )
+        return cases
+
+    def _expert_stream_case(self, generator, ids, scores, norm, rows) -> tuple:
+        x = torch.randn(
+            (ids.shape[0], self.hidden_size), generator=generator, device=ids.device
+        ).to(torch.bfloat16)
+        return x, scores, ids, self._marlin_output(x, scores, ids, norm), rows
+
+    @torch.no_grad()
+    def _check_expert_stream(
+        self, probes: list, cases: list, bank: stream_kernel.Bank
+    ) -> Tuple[float, Optional[str]]:
+        """The decode expert kernel's startup check on this layer's permuted bank.
+
+        1. Marlin's scattered-word build gives stock Marlin's one-hot probes (taken
+           before the permutation) bit for bit: the permutation moved bits without
+           changing a weight. Random inputs cannot be compared bit for bit: how Marlin
+           splits K between thread blocks depends on its grid (the scattered build
+           needs fewer registers, so more blocks can fit per SM) and on the order of
+           an expert's tokens (which the alignment kernel sets with atomics), and the
+           split changes the last bits of the sums.
+        2. The kernel is within _EXPERT_STREAM_MAX_REL_L2 of stock Marlin's chain, per
+           routed expert and with mixed routing; on a GPU's first check, also when
+           replayed from a CUDA graph.
+        Returns the worst relative L2 distance of 2 and, on a mismatch, where it was.
+        """
+        for gemm, reference in zip((1, 2), probes):
+            probe = self._marlin_projection_probe(gemm)
+            differ = int((probe.view(torch.int16) != reference.view(torch.int16)).sum())
+            if differ:
+                return 0.0, (
+                    f"Marlin's scattered-word build differs from stock Marlin in "
+                    f"{differ} of {probe.numel()} one-hot GEMM{gemm} outputs"
+                )
+        worst = 0.0
+        for x, scores, ids, reference, rows in cases:
+            out = self._expert_stream_output(x, scores, ids, bank=bank).float()
+            reference = reference.float()
+            for name, index in rows:
+                norm = reference[index].norm()
+                distance = (out[index] - reference[index]).norm()
+                rel = float(distance / norm) if norm > 0 else float(distance)
+                worst = max(worst, rel)
+                if not rel <= _EXPERT_STREAM_MAX_REL_L2:
+                    return worst, f"{rel:.4f} relative L2 from Marlin on {name}"
+        # Decode graphs capture the kernel: on a GPU's first check, a captured launch (a
+        # cooperative node) must replay and match as well; a GPU that fails it keeps
+        # Marlin on every later layer too (the verdict is stored per GPU).
+        x, scores, ids, reference, rows = cases[-1]
+
+        def compare(replayed: torch.Tensor) -> Optional[str]:
+            ref = reference.float()
+            rel = float((replayed.float() - ref).norm() / ref.norm())
+            if rel <= _EXPERT_STREAM_MAX_REL_L2:
+                return None
+            return f"{rel:.4f} relative L2 from Marlin from a CUDA graph"
+
+        failure = stream_kernel.graph_check(
+            ids.device,
+            lambda: self._expert_stream_output(x, scores, ids, bank=bank),
+            compare,
+        )
+        return worst, failure
 
     def prepare_input(
         self,
