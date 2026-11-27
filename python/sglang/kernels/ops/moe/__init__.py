@@ -350,3 +350,23 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+# Muse Spark SM90 kernels (Hopper only); their runtime integration is in srt/layers/muse_spark.
+for _op, _target in (
+    ("muse_spark_sm90_experts", "muse_spark_sm90_moe:run"),
+    ("muse_spark_sm90_prefill_route", "muse_spark_sm90_moe_prefill:route"),
+    ("muse_spark_sm90_prefill_gather_plan", "muse_spark_sm90_moe_prefill:gather_plan"),
+    ("muse_spark_sm90_prefill_fused", "muse_spark_sm90_moe_prefill:fused"),
+    ("muse_spark_sm90_prefill_combine", "muse_spark_sm90_moe_prefill:combine"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.{_target}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _op, _target

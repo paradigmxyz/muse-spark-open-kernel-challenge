@@ -2026,6 +2026,37 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 (NVIDIA Hopper) kernels for Muse Spark; each falls back to SGLang's own path on other GPUs, on shapes it does
+    # not take, or when the JIT toolchain is missing (a compile error raises). Fused decode/verify attention (instead of
+    # FA3 + norms + KV store):
+    SGLANG_ENABLE_MUSE_SPARK_SM90_ATTN = EnvBool(True)
+    # Persistent NVFP4 W4A16 routed-expert kernel (instead of Marlin):
+    SGLANG_ENABLE_MUSE_SPARK_SM90_MOE = EnvBool(True)
+    # Persistent grouped expert kernel for prefill chunks of at least MIN_T tokens (instead of the SM90 decode MoE paths):
+    SGLANG_ENABLE_MUSE_SPARK_SM90_MOE_PREFILL = EnvBool(True)
+    # 385: above 384 tokens the decode MoE's token path needs a second launch.
+    SGLANG_OPT_MUSE_SPARK_SM90_MOE_PREFILL_MIN_T = EnvInt(385)
+    # Router GEMM up to 256 tokens (instead of the split2 / small-M router):
+    SGLANG_ENABLE_MUSE_SPARK_SM90_ROUTER = EnvBool(True)
+    # MoE and o_proj write their result straight into the custom all-reduce's buffer (SM90, multicast 2-shot only):
+    SGLANG_ENABLE_MUSE_SPARK_STAGED_ALL_REDUCE = EnvBool(True)
+    # Split the replicated pooler/unpooler projections across TP on SM90, as on B300:
+    SGLANG_ENABLE_MUSE_SPARK_SM90_SPLIT_PROJ = EnvBool(True)
+    # Prefill chunks above 512 tokens run sequence parallel (residual, norms, router, pooler and unpooler on 1/tp of
+    # the rows); the routed experts take an all-gather of their input and a reduce-scatter of their output:
+    SGLANG_OPT_MUSE_SPARK_FFN_SP = EnvBool(True)
+    # Under it, qkv_proj / o_proj overlap their collective with the GEMM (torch fused ops; NCCL if the probe fails).
+    # o_proj's is off: the plain path sums small prefills in FP32:
+    SGLANG_OPT_MUSE_SPARK_SP_FUSED_AG = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SP_FUSED_RS = EnvBool(False)
+    # DFlash prefill skips the drafter's fc and K/V write for prompt rows that no later draft window can reach: rows
+    # more than the SWA window plus a margin below the end of their chunk, which the radix tree frees before it
+    # shares them. The skipped rows get zero K/V. Off unless out-of-window SWA freeing is on:
+    SGLANG_OPT_MUSE_SPARK_DRAFT_KV_SKIP = EnvBool(True)
+    # Start-up expert placement across EP ranks (srt/layers/muse_spark/muse_spark_place.py):
+    SGLANG_MUSE_SPARK_EXPERT_PLACEMENT = EnvBool(True)
+    # The DFlash drafter's context projection fc runs column-parallel on SM90 under TP (DFlashDraftModel):
+    SGLANG_OPT_MUSE_SPARK_DRAFT_FC_SPLIT = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

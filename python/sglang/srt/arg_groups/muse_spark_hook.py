@@ -21,7 +21,6 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
 
@@ -55,6 +54,12 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    # The reference launcher keeps out-of-window SWA slots, sized by swa_full_tokens_ratio 0.8. A launch that sets
+    # --swa-full-tokens-ratio sizes the SWA pool itself and keeps SGLang's default of freeing them.
+    free_swa = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if not free_swa.is_set() and cfg.swa_full_tokens_ratio is None:
+        free_swa.set(False)
+        applied.append(f"{free_swa.name}=False")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"

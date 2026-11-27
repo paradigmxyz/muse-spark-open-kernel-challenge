@@ -1274,6 +1274,8 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+            for line in getattr(self.tp_worker.model_runner.model, "place_log", ()):
+                logger.info(line)
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:

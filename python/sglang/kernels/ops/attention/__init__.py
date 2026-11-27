@@ -558,3 +558,17 @@ register_kernel(
         ),
     )
 )
+
+# Muse Spark SM90 kernels (Hopper only); their runtime integration is in srt/layers/muse_spark.
+for _op, _target in (("muse_spark_sm90_attention", "muse_spark_sm90_attention:run"),):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.{_target}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _op, _target

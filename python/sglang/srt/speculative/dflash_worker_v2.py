@@ -1,3 +1,4 @@
+import functools
 import logging
 import math
 import os
@@ -31,7 +32,11 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    MHATokenToKVPool,
+    move_kv_cache_native,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -47,7 +52,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
@@ -217,6 +224,78 @@ def _commit_accept(candidates, accept_len, bonus_tokens):
     out_tokens[:, -1].fill_(0)
     out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
     return out_tokens, accept_len.to(torch.int32) + 1
+
+
+# Rows kept below each chunk's end beyond the exact bound, 1 + the window rounded
+# up to a page, which the out-of-window SWA free already guarantees. Not needed
+# for correctness (keys outside a draft query's window are masked per element and
+# skipped rows hold zeros): headroom for a one-row difference in a backend's window
+# or free-frontier convention, and for a backend that applies the window per key
+# tile (key tiles are shorter than 256 rows).
+_DRAFT_KV_SKIP_MARGIN = 256
+# The skip writes kept rows this many rows at a time.
+_DRAFT_KV_BLOCK_ROWS = 2048
+
+
+def draft_kv_skip_rows(
+    prefix_lens: List[int],
+    extend_lens: List[int],
+    branch_lens: List[Optional[int]],
+    keep_tail: int,
+    page_size: int,
+) -> List[Tuple[int, int, int]]:
+    """(request, start, end) row ranges of an extend batch whose draft fc and K/V are skipped.
+
+    A request's rows below page_floor(chunk end - keep_tail) lose their target SWA
+    before the chunk enters the radix tree, and a match never ends less than a
+    window above freed SWA, so no later draft window reaches them. A pending SWA
+    branch point inserts only up to itself and revives the window below it, so
+    the request keeps every row from keep_tail below the branch point on.
+    """
+    rows = []
+    row = 0
+    for i, (prefix, n, branch) in enumerate(zip(prefix_lens, extend_lens, branch_lens)):
+        end = prefix + n
+        if branch is not None and branch > prefix:
+            end = min(end, branch)
+        cut = (end - keep_tail) // page_size * page_size
+        if cut > prefix:
+            rows.append((i, row, row + cut - prefix))
+        row += n
+    return rows
+
+
+def copy_draft_kv_on_repoint(pool, keep_tail, req, own, tree, start, end) -> None:
+    """Copy a request's own draft K/V rows into the tree slots an insert re-points it onto.
+
+    An insert that finds [start, end) of the request already in the radix tree
+    frees the request's slots `own` there and re-points it onto the tree's slots
+    `tree`. When those nodes are SWA tombstones whose Full is locked by another
+    running request, SWA is revived on the old Full slots (RecoverSWAWithLockedFull),
+    and an earlier request may have skipped their draft rows: the request, and any
+    later match ending on the revived node, would read zero rows in a draft
+    window. This copy is what keeps skipped rows never read at such an insert. It
+    copies the rows from keep_tail below the insert's end and from the request's
+    own skipped rows' end on, which the request wrote itself: every draft window
+    that opens at or after the insert's end lies within them (the argument in
+    draft_kv_skip_rows). Each copied row is the request's own draft K/V for the
+    same token at the same position, so drafts read what the request computed.
+    It runs before the request's freed slots can be reallocated, in stream order
+    with the scheduler's req_to_token write that every later forward waits on.
+    """
+    lo = max(start, len(tree) - keep_tail, int(getattr(req, "draft_kv_skipped", 0)))
+    if lo < end:
+        with torch.inference_mode():
+            move_kv_cache_native(
+                pool.k_buffer, pool.v_buffer, tree[lo:end], own[lo:end]
+            )
+
+
+def _row_blocks(spans: List[Tuple[int, int]]):
+    """[start, end) row blocks of at most _DRAFT_KV_BLOCK_ROWS covering `spans`."""
+    for lo, hi in spans:
+        for a in range(lo, hi, _DRAFT_KV_BLOCK_ROWS):
+            yield a, min(a + _DRAFT_KV_BLOCK_ROWS, hi)
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
@@ -405,6 +484,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
+        self._draft_kv_skip_resolved = False
+        self._draft_kv_skip_keep_tail: Optional[int] = None
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
@@ -750,6 +831,138 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        # Resolved and logged once, after the draft graph capture.
+        self._draft_kv_skip_tail()
+
+    def _draft_kv_skip_tail(self) -> Optional[int]:
+        """Rows each prefill chunk keeps below its end when the drafter's fc and
+        K/V may be skipped for the rest, or None. Resolved once; logged once for a
+        Muse Spark target."""
+        if not self._draft_kv_skip_resolved:
+            self._draft_kv_skip_resolved = True
+            self._draft_kv_skip_keep_tail, why_not = self._resolve_draft_kv_skip()
+            if self._draft_kv_skip_keep_tail is not None:
+                logger.info(
+                    "DFLASH draft KV skip on this rank: on, prefill rows more than "
+                    "%d below their chunk's end skip the drafter's fc and K/V",
+                    self._draft_kv_skip_keep_tail,
+                )
+            elif why_not is not None:
+                logger.info("DFLASH draft KV skip on this rank: off (%s)", why_not)
+        return self._draft_kv_skip_keep_tail
+
+    def _resolve_draft_kv_skip(self) -> Tuple[Optional[int], Optional[str]]:
+        """(keep_tail, "") when on; (None, reason) when off for a Muse Spark
+        target; (None, None) for any other target, which logs nothing."""
+        hf_config = self.model_runner.model_config.hf_config
+        if not any(a.startswith("MuseSpark") for a in (hf_config.architectures or [])):
+            return None, None
+        if not envs.SGLANG_OPT_MUSE_SPARK_DRAFT_KV_SKIP.get():
+            return None, "switched off"
+        if not (is_cuda() and torch.cuda.get_device_capability() == (9, 0)):
+            return None, "not NVIDIA SM90"
+        # Every draft layer must see no further back than the target's window,
+        # which is what the radix tree keeps live behind a match.
+        target_window = self.model_runner.sliding_window_size
+        windows = {
+            layer.self_attn.sliding_window_size for layer in self.draft_model.layers
+        }
+        if target_window is None or min(windows) < 0 or max(windows) > target_window:
+            return None, "draft attention is not windowed within the target's window"
+        mem = get_memory()
+        translator = getattr(self.draft_model_runner, "kv_index_translator", None)
+        if (
+            self.use_compact_draft_cache
+            or self.lilicorr is not None
+            or translator is None
+            or translator.is_translating
+            or get_parallel().attn_dp_enabled
+            or get_parallel().pp_size > 1
+            or get_disagg().disaggregation_mode != "null"
+            or type(self.draft_model_runner.token_to_kv_pool) is not MHATokenToKVPool
+            # The repoint copy moves whole token-major rows; scales are not moved.
+            or self.draft_model_runner.token_to_kv_pool.kv_cache_layout != "nhd"
+            or self.draft_model_runner.token_to_kv_pool.is_quantized_kv_cache
+            or mem.radix_cache_backend
+            or mem.enable_lmcache
+            or mem.enable_flexkv
+        ):
+            return None, "draft cache layout or serving mode not covered"
+        if (
+            not mem.disable_radix_cache
+            and not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+        ):
+            return None, "out-of-window SWA freeing is off"
+        page = self.page_size
+        freed_below_end = 1 + -(-max(target_window, page) // page) * page
+        return freed_below_end + _DRAFT_KV_SKIP_MARGIN, ""
+
+    def _draft_kv_skip_split(
+        self, batch: ScheduleBatch
+    ) -> Optional[Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]]:
+        """([start, end) row spans kept, spans skipped) of this extend batch, in
+        batch order, or None to write all."""
+        keep_tail = self._draft_kv_skip_tail()
+        if keep_tail is None:
+            return None
+        # draft_kv_skipped only grows within one life: a chunk's prefix is never
+        # below its earlier chunks' skip ends. A retracted request keeps it but
+        # re-prefills from whatever prefix it matches then, writing every row
+        # from there on itself; a stale mark would make the repoint copy leave
+        # those rows out. So a chunk whose prefix is below the mark restarts it.
+        for req, prefix in zip(batch.reqs, batch.prefix_lens):
+            if prefix < getattr(req, "draft_kv_skipped", 0):
+                req.draft_kv_skipped = 0
+        if len(batch.reqs) != len(batch.extend_lens):
+            return None
+        skipped = draft_kv_skip_rows(
+            batch.prefix_lens,
+            batch.extend_lens,
+            [getattr(r, "swa_branching_seqlen", None) for r in batch.reqs],
+            keep_tail,
+            self.page_size,
+        )
+        if not skipped:
+            return None
+        batch.tree_cache.draft_kv_repoint = functools.partial(
+            copy_draft_kv_on_repoint,
+            self.draft_model_runner.token_to_kv_pool,
+            keep_tail,
+        )
+        kept, start = [], 0
+        for i, lo, hi in skipped:
+            # Its finished insert must free these rows' SWA too (UnifiedRadixCache);
+            # the value is the position its skipped rows end at, for that copy.
+            req = batch.reqs[i]
+            req.draft_kv_skipped = max(
+                getattr(req, "draft_kv_skipped", 0), batch.prefix_lens[i] + hi - lo
+            )
+            if lo > start:
+                kept.append((start, lo))
+            start = hi
+        end = int(sum(batch.extend_lens))
+        if end > start:
+            kept.append((start, end))
+        return kept, [(lo, hi) for _, lo, hi in skipped]
+
+    def _zero_draft_kv(self, cache_loc: torch.Tensor) -> None:
+        """Zero K/V at skipped rows, so any read of them stays finite."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        loc = KVWriteLoc(cache_loc.to(torch.int64), physical=True)
+        with (
+            torch.inference_mode(),
+            draft_tp_context(self.draft_parallel_layout),
+        ):
+            for layer in self.draft_model.layers:
+                attn = layer.self_attn
+                zeros = torch.zeros(
+                    (cache_loc.numel(), attn.num_kv_heads, attn.head_dim),
+                    dtype=self.draft_model_runner.dtype,
+                    device=cache_loc.device,
+                )
+                pool.set_kv_buffer(
+                    attn.attn, loc, zeros, zeros, attn.attn.k_scale, attn.attn.v_scale
+                )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2344,13 +2557,31 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            # Decided before the target prefill (it reads only batch metadata),
+            # so that a sequence-parallel tap gather moves only the kept rows,
+            # the only rows of the taps read below. Logprobs read the taps' rows
+            # in the logits processor, so they gather every row; so do chunks
+            # keeping more than half their rows.
+            split = None
+            if not batch.forward_mode.is_idle() and batch.extend_lens is not None:
+                split = self._draft_kv_skip_split(batch)
+            target = self.target_worker.model_runner.model
+            if (
+                split is not None
+                and not batch.return_logprob
+                and 2 * sum(b - a for a, b in split[0]) <= sum(batch.extend_lens)
+            ):
+                target.dflash_tap_rows = split[0]
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
-                return_kv_loc_plan=True,
-            )
+            try:
+                batch_output = self.target_worker.forward_batch_generation(
+                    batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                    capture_hidden_mode=CaptureHiddenMode.FULL,
+                    return_kv_loc_plan=True,
+                )
+            finally:
+                target.dflash_tap_rows = None
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
 
             logits_output, next_token_ids = (
@@ -2405,15 +2636,37 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            target_hidden = logits_output.hidden_states
+            cache_loc = self._draft_write_ids(kv_loc_plan)
+            if split is None:
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=target_hidden,
+                    cache_loc=cache_loc,
+                    positions=positions,
+                    extend_lens=ctx_lens,
+                )
+            else:
+                kept, skipped = split
+                for lo, hi in skipped:
+                    self._zero_draft_kv(cache_loc[lo:hi])
+                # The kept rows take the full write's path (fc, norm, K/V at their
+                # own positions into their own slots) in blocks of row slices. Each
+                # step works on one row at a time, so every kept row's K/V is the
+                # same function of the same input as in the full write; only the
+                # GEMMs' row counts differ, which can change FP32 summation order
+                # and nothing else. Slices are views, so no kept row is copied, and
+                # no block needs scratch or fused-K/V workspace beyond a full
+                # write's. extend_lens is read only by LiLiCorr, which the skip
+                # excludes.
+                for a, b in _row_blocks(kept):
+                    self._append_target_hidden_to_draft_kv_by_loc(
+                        target_hidden=target_hidden[a:b],
+                        cache_loc=cache_loc[a:b],
+                        positions=positions[a:b],
+                    )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
-            logits_output.hidden_states = None
+            logits_output.hidden_states = target_hidden = None
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,

@@ -414,6 +414,11 @@ def capture_cuda_graphs(
     # runners point at it) and the eager fallback when a cg runner can't run a
     # batch.
     eager_runner = EagerRunner(model_runner, run_warmup=not defer_distributed_setup)
+    if hasattr(model_runner.model, "place_experts") and not defer_distributed_setup:
+        # Muse Spark expert placement: eager forwards, before any capture
+        model_runner.eager_runner = eager_runner
+        model_runner.prefill_cuda_graph_runner = model_runner.decode_cuda_graph_runner = None
+        model_runner.model.place_experts(model_runner)
 
     if not defer_distributed_setup:
         refresh_deep_gemm_layout_memory_budget(model_runner)
