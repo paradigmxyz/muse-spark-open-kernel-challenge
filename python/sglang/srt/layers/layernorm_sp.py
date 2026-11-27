@@ -40,6 +40,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
@@ -62,6 +63,12 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
+    # Scheduler calls this before initialize_moe_config. The mutable MoE getter
+    # still returns AUTO then; use the already resolved launch configuration.
+    get_flags().sp.marlin_enabled = bool(
+        architectures and is_muse_spark_architecture(architectures[0])
+        and get_exec().moe.moe_runner_backend == "marlin"
+    )
     get_flags().sp.enabled = bool(
         get_parallel().enable_layernorm_sp
         and architectures
@@ -73,6 +80,20 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
+def muse_marlin_sp_enabled() -> bool:
+    return layernorm_sp_enabled() and get_flags().sp.marlin_enabled
+
+
+def current_sp_plan():
+    return _sp_state.plan
+
+
+def publish_sp_plan(plan) -> None:
+    _sp_state.plan = plan
+    set_sp_num_tokens(plan.layout_M)
+    get_forward().set("sp_active", plan.sp_active)
+
+
 def runs_sp(forward_mode) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
@@ -82,7 +103,10 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    # Marlin closes its region inside the captured model body. Its tail must
+    # not infer ownership from a phase or a stale Python capture-time flag.
+    return (layernorm_sp_enabled() and not muse_marlin_sp_enabled()
+            and forward_mode == ForwardMode.EXTEND)
 
 
 class _SPForwardState:
@@ -94,6 +118,7 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    plan = None
 
 
 _sp_state = _SPForwardState()
@@ -191,6 +216,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_use_nccl", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -214,6 +241,10 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    if getattr(linear, "_sp_use_nccl", False):
+        plan = current_sp_plan()
+        gathered = plan.workspace.gather("attention_input", input_parallel, plan)
+        return linear.quant_method.apply(linear, gathered[:plan.layout_M], bias)
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (

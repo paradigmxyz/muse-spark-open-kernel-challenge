@@ -401,10 +401,32 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+        sm90_experts = getattr(self, "_sm90_experts", None)
+        if sm90_experts is not None:
+            from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import (
+                nvfp4_w4a16_sm90_moe,
+            )
+            mapped = torch.empty_like(topk_ids) if expert_map is not None else None
+            values = nvfp4_w4a16_sm90_moe(
+                hidden_states, topk_ids, sm90_experts,
+                # The finalizer branches on local_topk_ids before loading a slot.
+                zero_nonlocal=False,
+                expert_map=expert_map,
+                local_ids_out=mapped,
+            )
+            local_topk_ids = topk_ids if mapped is None else mapped
+            return values.view(num_tokens, topk, size_k), local_topk_ids
+        local_topk_ids = topk_ids
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+            local_topk_ids = _map_topk_ids_to_local_experts(topk_ids, expert_map).contiguous()
+        if (expert_map is not None and 64 <= num_tokens <= 2048
+                and hidden_states.dtype == torch.bfloat16):
+            from sglang.kernels.ops.moe.marlin_route_groups import (
+                grouped_marlin_expert_outputs,
+            )
+            return grouped_marlin_expert_outputs(
+                self, hidden_states, topk_scores, local_topk_ids)
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -516,6 +538,21 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
+
+    def local_expert_forward(
+        self, gathered_input, global_expert_ids, routing_weights, workspace=None
+    ):
+        """Local contribution only; the SP adapter owns transport and pre-norm.
+
+        Keep the stock Marlin scale, W13/SiLU/W2 and per-expert norm order.
+        Mapping global IDs to local experts happens in _marlin_expert_outputs.
+        """
+        if not self.use_marlin:
+            raise RuntimeError("The AG/RS adapter requires the Marlin backend")
+        return self._forward_marlin(
+            gathered_input, routing_weights, global_expert_ids,
+            self.post_expert_norm, pre_expert_norm=None,
+        )
 
     def _forward_marlin(
         self,

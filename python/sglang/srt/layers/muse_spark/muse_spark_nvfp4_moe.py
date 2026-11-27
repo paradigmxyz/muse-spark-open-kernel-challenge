@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from functools import lru_cache
 from typing import cast
 
 import torch
@@ -11,6 +13,20 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+
+@lru_cache(maxsize=None)
+def _sm90_module_ready(device_index):
+    from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import _module
+
+    try:
+        _module(0)
+    except (RuntimeError, OSError) as exc:
+        logging.getLogger(__name__).warning(
+            "Hopper NVFP4 build rejected; retaining Marlin: %s", exc
+        )
+        return False
+    return True
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +141,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if self._try_process_weights_for_sm90(layer):
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +155,52 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    def _try_process_weights_for_sm90(self, layer):
+        """Compile and audit before replacing weights; unsupported builds keep Marlin."""
+        weight = layer.gate_up_proj
+        if (weight.device.type != "cuda"
+                or torch.cuda.get_device_capability(weight.device) != (9, 0)
+                or layer.params_dtype != torch.bfloat16
+                or self.quant_config.group_size != 16
+                or not layer.moe_runner_config.is_gated
+                or weight.shape[2] * 2 % 256
+                or weight.shape[1] % 256):
+            return False
+        from sglang.kernels.ops.quantization.muse_nvfp4_sm90_repack import (
+            pack_muse_nvfp4_sm90,
+        )
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import Nvfp4Sm90Experts
+
+        # This runs during weight loading, never during graph capture. A compiler
+        # or disassembler failure leaves the original checkpoint tensors intact.
+        if not _sm90_module_ready(weight.device.index):
+            return False
+        # The loader releases the previous layer's native tensors when its
+        # staging context exits. Return those blocks before a smaller packed
+        # weight can pin part of a much larger allocation for the model's life.
+        with torch.cuda.device(weight.device):
+            torch.cuda.empty_cache()
+        experts = pack_muse_nvfp4_sm90(
+            layer.gate_up_proj, layer.gate_up_proj_weight_scale,
+            layer.gate_up_proj_weight_scale_2, layer.down_proj,
+            layer.down_proj_weight_scale, layer.down_proj_weight_scale_2,
+        )
+        for name, value in (
+            ("w13_weight", experts.w13), ("w2_weight", experts.w2),
+            ("w13_weight_scale_2", experts.gs13), ("w2_weight_scale_2", experts.gs2),
+        ):
+            copy_or_rebind_param(layer, name, value)
+        layer._sm90_experts = Nvfp4Sm90Experts(
+            w13=layer.w13_weight, w2=layer.w2_weight,
+            gs13=layer.w13_weight_scale_2, gs2=layer.w2_weight_scale_2,
+            hidden=experts.hidden, intermediate=experts.intermediate,
+        )
+        # Packed weights include their block scales. There is only one resident
+        # weight copy, and the existing finalizer still normalizes every expert.
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            delattr(layer, native)
+        return True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

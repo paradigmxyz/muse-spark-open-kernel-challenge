@@ -98,6 +98,16 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            if cfg.attn_cp_size != 1:
+                raise ValueError("Muse Marlin SP does not support context parallelism")
+            if cfg.cuda_graph_config.prefill.backend not in (
+                Backend.BREAKABLE, Backend.DISABLED,
+            ):
+                raise ValueError("Muse Marlin SP supports breakable or eager prefill")
+            return
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -153,18 +163,22 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        marlin_sp = moe_runner_backend == "marlin"
+        if marlin_sp and (tp_size != 8 or ep_size != 8
+                          or moe_a2a_backend != "none" or enable_megamoe_for_layernorm_sp):
+            raise ValueError("Muse Marlin SP requires TP8/EP8, A2A none, and no MegaMoE")
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif not marlin_sp and moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not marlin_sp and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
