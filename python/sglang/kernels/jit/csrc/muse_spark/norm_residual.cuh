@@ -547,9 +547,6 @@ __global__ void __launch_bounds__(kNumThreads)
       scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
     }
   }
-  // ---- PDL: Trigger next kernel here to increase overlap
-  PDLTriggerSecondary<kUsePDL>();
-
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();
   dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
@@ -607,6 +604,7 @@ __global__ void __launch_bounds__(kNumThreads)
       if constexpr (kHasRouter) router_values[part].store(router, float_index);
     }
   }
+  PDLTriggerSecondary<kUsePDL>();
 }
 
 template <

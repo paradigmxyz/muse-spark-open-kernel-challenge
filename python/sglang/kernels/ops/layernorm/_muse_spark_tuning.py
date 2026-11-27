@@ -62,7 +62,15 @@ def _load(hardware_key: str | None) -> dict[str, list[tuple[Callable, dict]]]:
     try:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
-        return {}
+        if hardware_key == "NVIDIA_H200":
+            data = {
+                "rms_norm_gate": [
+                    {"when": {"n_rows_le": 256}, "block_m": 8, "num_warps": 8},
+                    {"when": {"n_rows_ge": 4096}, "block_m": 16, "num_warps": 4},
+                ]
+            }
+        else:
+            return {}
     compiled: dict[str, list[tuple[Callable, dict]]] = {}
     for op_name, rules in data.items():
         if op_name == _METADATA_KEY:

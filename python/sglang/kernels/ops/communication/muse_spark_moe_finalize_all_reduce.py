@@ -156,6 +156,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_perm: bool = False,
     ) -> None:
         """Pure PyTorch fallback for fused finalize + RMSNorm.
 
@@ -170,6 +171,15 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         topk = self.topk
         hidden_dim = self.hidden_dim
         num_tokens = output.shape[0]
+        if identity_perm:
+            flat_ids = expanded_idx_to_permuted_idx.view(-1)
+            expanded_idx_to_permuted_idx = torch.where(
+                flat_ids >= 0,
+                torch.arange(
+                    flat_ids.numel(), device=flat_ids.device, dtype=torch.int32
+                ),
+                -1,
+            )
         idx_2d = expanded_idx_to_permuted_idx.view(num_tokens, topk)
         weights_2d = expert_weights.view(num_tokens, topk).to(torch.float32)
 
@@ -218,6 +228,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_perm: bool = False,
     ) -> None:
         """CuTeDSL kernel: vectorized unpermute + RMSNorm + weighted accumulate.
 
@@ -244,6 +255,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
                 expanded_idx_to_permuted_idx,
                 rms_norm_weight,
                 output,
+                identity_perm=identity_perm,
             )
             torch.distributed.all_reduce(output, group=ar_workspace.group)
             return
@@ -328,6 +340,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            identity_perm=identity_perm,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())
@@ -356,11 +369,13 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_perm: bool = False,
     ) -> bool:
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
-            helion_supported(output)
+            not identity_perm
+            and helion_supported(output)
             and output.shape[0] > 0
             and self.topk == 8
             and self.hidden_dim == 4096
@@ -385,6 +400,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_perm: bool = False,
     ) -> None:
         """Run Helion finalize, then a separate AR when delegated by the model."""
 

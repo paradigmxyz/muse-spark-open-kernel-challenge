@@ -4,6 +4,47 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+
+@cache_once
+def _jit_dflash2_selector_module():
+    return load_jit(
+        "dflash2_selector",
+        cuda_files=["speculative/tree.cuh"],
+        cuda_wrappers=[
+            ("dflash2_score_edges_bf16", "dflash2_score_edges_bf16"),
+            ("dflash2_walk", "dflash2_walk"),
+        ],
+    )
+
+
+def dflash2_score_edges_cuda(
+    *,
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    batch, slots, top_k = candidate_ids.shape
+    out_scores = torch.empty(
+        (batch, slots, top_k, top_k),
+        dtype=torch.float32,
+        device=candidate_ids.device,
+    )
+    _jit_dflash2_selector_module().dflash2_score_edges_bf16(
+        predecessor_table.contiguous(),
+        successor_table.contiguous(),
+        candidate_ids.contiguous(),
+        unary_logits.contiguous(),
+        hidden.contiguous(),
+        anchor_token_ids.contiguous(),
+        out_scores,
+    )
+    return out_scores
+
 
 @triton.jit
 def _dflash_accept_bonus_contig_kernel(
@@ -307,6 +348,23 @@ def selector_walk_triton(
     q_rows = torch.empty(
         (batch, slots, top_k), dtype=torch.float32, device=scores.device
     )
+    if (
+        scores.is_cuda
+        and top_k == 16
+        and scores.dtype == torch.float32
+        and uniforms.dtype == torch.float32
+        and temperatures.dtype == torch.float32
+    ):
+        _jit_dflash2_selector_module().dflash2_walk(
+            scores.contiguous(),
+            candidate_ids.contiguous(),
+            uniforms.contiguous(),
+            temperatures.contiguous(),
+            greedy_mask.to(torch.uint8).contiguous(),
+            tokens,
+            q_rows,
+        )
+        return tokens, q_rows
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -399,3 +457,101 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+@triton.jit
+def _grouped_conv_tiled_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    out_ptr,
+    stride_xm,
+    stride_dm,
+    stride_dt,
+    stride_bt,
+    stride_om,
+    num_tokens,
+    hidden_size,
+    block_size,
+    TAPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if pid_m >= num_tokens:
+        return
+    cols = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    g = cols // GROUP_SIZE
+    mask = cols < hidden_size
+    if block_size & (block_size - 1) == 0:
+        pos = pid_m & (block_size - 1)
+    else:
+        pos = pid_m % block_size
+
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for tap in tl.static_range(TAPS):
+        if tap == 0:
+            x_val = tl.load(
+                x_ptr + pid_m * stride_xm + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+        else:
+            valid = pos >= tap
+            src_m = tl.maximum(pid_m - tap, 0)
+            x_val = tl.load(
+                x_ptr + src_m * stride_xm + cols, mask=mask & valid, other=0.0
+            ).to(tl.float32)
+        base_val = tl.load(
+            base_ptr + tap * stride_bt + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        d_val = tl.load(
+            delta_ptr + pid_m * stride_dm + tap * stride_dt + g, mask=mask, other=0.0
+        ).to(tl.float32)
+        acc += (base_val + d_val) * x_val
+    tl.store(
+        out_ptr + pid_m * stride_om + cols, acc.to(x_ptr.dtype.element_ty), mask=mask
+    )
+
+
+def grouped_conv_triton(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    num_groups: int,
+    group_size: int,
+    taps: int,
+) -> torch.Tensor:
+    """Zero-copy Triton grouped depthwise K-tap convolution across a DFlash block."""
+    x = hidden_states.contiguous()
+    if delta.stride(-1) != 1:
+        delta = delta.contiguous()
+    base_c = base.contiguous()
+    num_tokens, hidden_size = x.shape
+    out = torch.empty_like(x)
+    if num_tokens == 0:
+        return out
+    if num_tokens < 64:
+        block_h, num_warps = 512, 8
+    elif num_tokens < 128 or hidden_size > 8192:
+        block_h, num_warps = 1024, 8
+    else:
+        block_h, num_warps = triton.next_power_of_2(hidden_size), 8
+    grid = (num_tokens, triton.cdiv(hidden_size, block_h))
+    _grouped_conv_tiled_kernel[grid](
+        x,
+        delta,
+        base_c,
+        out,
+        x.stride(0),
+        delta.stride(0),
+        delta.stride(1),
+        base_c.stride(0),
+        out.stride(0),
+        num_tokens,
+        hidden_size,
+        int(block_size),
+        TAPS=int(taps),
+        GROUP_SIZE=int(group_size),
+        BLOCK_H=block_h,
+        num_warps=num_warps,
+    )
+    return out

@@ -1,7 +1,7 @@
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -613,6 +613,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_id_bufs: List[torch.Tensor] = []
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        # H2 sync elimination: TARGET_VERIFY always runs at a fixed padded size
+        # (bs * block_size), so the padded-token scalar is per-shape constant.
+        # Cache one device scalar per size instead of launching a torch.full
+        # fill kernel and paying a caching-allocator round trip every step.
+        self._num_token_non_padded_cache: Dict[int, torch.Tensor] = {}
         self._target_logits_processor = self._defer_target_verify_gather()
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
@@ -1184,7 +1189,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         lengths = lengths.to(torch.int64)
         if lengths.numel() == 0:
             return torch.empty((0,), dtype=torch.int64, device=self.device)
-        max_len = int(lengths.max().item())
+        max_len = (
+            int(self.block_size)
+            if hasattr(self, "block_size") and int(self.block_size) > 0
+            else int(lengths.max().item())
+        )
         if max_len <= 0:
             return torch.empty((0,), dtype=torch.int64, device=self.device)
 
@@ -2163,6 +2172,30 @@ class DFlashWorkerV2(BaseSpecWorker):
         ]
         self._accept_bonus_buffer_cap = new_cap
 
+    def _padded_token_scalar(
+        self, bs: int, block_size: int, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        """Cached device scalar for TARGET_VERIFY's fixed padded token count.
+
+        TARGET_VERIFY runs at exactly ``bs * block_size`` padded tokens, so the
+        ``num_token_non_padded`` guard value is constant per (bs, block_size).
+        Materialize one int32 scalar per size and reuse it, instead of launching
+        a ``torch.full`` fill kernel and paying a caching-allocator round trip on
+        the main stream every verify step (allocator-miss tail events otherwise
+        cost 0.3-0.9% of a step and cudaMalloc can device-sync under pressure).
+        The enable check stays per-step so a mid-run config flip keeps working.
+        """
+        if not enable_num_token_non_padded():
+            return None
+        key = bs * block_size
+        cached = self._num_token_non_padded_cache.get(key)
+        if cached is None:
+            cached = torch.full(
+                (), key, dtype=torch.int32, device=device
+            )
+            self._num_token_non_padded_cache[key] = cached
+        return cached
+
     def _next_accept_bonus_buffers(
         self, bs: int
     ) -> tuple[
@@ -2615,7 +2648,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 block_size=block_size,
             )
             draft_seq_lens = draft_prefix_lens
-            draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
+            draft_seq_lens_sum = int(seq_lens_cpu.sum())
         else:
             # Non-windowed path uses the shared overallocated mapping directly.
             # Backend planning only needs a safe upper bound for the committed
@@ -2650,11 +2683,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
-            num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
-                if enable_num_token_non_padded()
-                else None
-            ),
+            num_token_non_padded=self._padded_token_scalar(bs, block_size, device),
             global_num_token_non_padded_cpu=bs * block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )

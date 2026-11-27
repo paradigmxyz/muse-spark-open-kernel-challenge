@@ -81,7 +81,6 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
     ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
   }
-  PDLTriggerSecondary<kUsePDL>();
 
   // Every producer finishes its local pushes before polling output vectors.
   for (uint32_t elem = tid * kVec; elem < params.num_rows * N; elem += stride) {
@@ -109,8 +108,9 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     out_vec.store(params.out + elem);
     AlignedVector<uint32_t, 4> zero;
     zero.fill(0);
-    zero.store(src);
+    ptx::st_relaxed_16B(zero, src, 0);
   }
+  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   if (tx == 0) params.counter[bx].set(phase ^ 1);
 }

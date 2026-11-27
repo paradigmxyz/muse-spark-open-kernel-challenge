@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-MAX_TOKENS = 8
+MAX_TOKENS = 16
 # Swept 16/32/64 on B300 at T=8, K=8192, N=256: 11.3 / 6.8 / 10.0 us.
 _SPLIT_K = 32
 _N_TILE = 64
@@ -39,7 +39,7 @@ def _jit_module(max_tokens: int, hidden_size: int) -> Module:
 
 
 def _max_tokens_bucket(num_tokens: int) -> int:
-    for cap in (MAX_TOKENS,):
+    for cap in (8, 16):
         if num_tokens <= cap:
             return cap
     raise ValueError(num_tokens)

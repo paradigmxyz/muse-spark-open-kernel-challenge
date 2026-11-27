@@ -516,6 +516,34 @@ exec_config_t determine_exec_config(
         thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
       return exec_config_t{2, thread_config_t{128, 64, 128}};
     }
+    // H200 EP8 NVFP4 gate/up (N>=8192, M>=32, block_m=8): wider K=128 tile at
+    // 2 CTAs/SM beats K=64 at 4 CTAs/SM by halving split-K barrier/reduce traffic.
+    if constexpr (kHasInactivePrefixCount) {
+      if (q_type == host::kFE2M1f && group_size == 16 &&
+          ((prob_m >= 32 && prob_n >= 8192) || (prob_m >= 1024 && prob_n == 4096)) &&
+          thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
+        return exec_config_t{2, thread_config_t{128, 128, 256}};
+      }
+      if (q_type == host::kFE2M1f && group_size == 16 && prob_m <= 64 && prob_n == 4096 &&
+          thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
+        return exec_config_t{2, thread_config_t{64, 128, 128}};
+      }
+      if (q_type == host::kFE2M1f && group_size == 16 && !m_block_size_8 && !has_act_order && !has_zp &&
+          (prob_n % 256 == 0) && (prob_k % 64 == 0)) {
+        const int64_t expanded_m = static_cast<int64_t>(prob_m) * top_k;
+        // H200 EP8 NVFP4 prefill (M>=8192 -> expanded_m>=65536, bsm=64):
+        // {64, 256, 256} @ 2 CTAs/SM beats auto by -145.4 / -68.3 us/layer (-6.2%).
+        if (thread_m_blocks == 4 && expanded_m >= 65536) {
+          return exec_config_t{2, thread_config_t{64, 256, 256}};
+        }
+        // H200 EP8 NVFP4 mid-prefill (M in [2048, 8192), bsm=64; M~753, bsm=32):
+        // {64, 256, 256} @ 1 CTA/SM beats auto by -19..-35 us/layer (-1.7..-2.0%).
+        if ((thread_m_blocks == 4 && expanded_m >= 16384) ||
+            (thread_m_blocks == 2 && expanded_m >= 4096)) {
+          return exec_config_t{1, thread_config_t{64, 256, 256}};
+        }
+      }
+    }
   }
 #endif
   exec_config_t exec_cfg = exec_config_t{1, thread_config_t{-1, -1, -1}};

@@ -83,7 +83,7 @@ SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row
   } while (pending);
   device::AlignedVector<uint32_t, 4> zero;
   zero.fill(0);
-  zero.store(src);
+  device::ptx::st_relaxed_16B(zero, src, 0);
   return raw;
 }
 
@@ -103,8 +103,8 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
       } while (pending);
       device::AlignedVector<uint32_t, 4> zero;
       zero.fill(0);
-      zero.store(src0);
-      zero.store(src1);
+      device::ptx::st_relaxed_16B(zero, src0, 0);
+      device::ptx::st_relaxed_16B(zero, src1, 0);
     } else {
       cache[0] = take_gathered<kNLocal>(gathered, num_rows, row, col);
     }
@@ -168,7 +168,6 @@ __global__ void __launch_bounds__(kNumThreads)
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
   muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
-  PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
   fp32x2_t values[kPacks][kPairs];
@@ -298,6 +297,8 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
+  // Trigger PDL dependents only after all output and residual stores are issued.
+  PDLTriggerSecondary<kUsePDL>();
   // Every slot this block consumed was reset above; publish the next phase.
   __syncthreads();
   if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
@@ -344,7 +345,6 @@ __global__ void __launch_bounds__(kNumThreads)
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
   muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
-  PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
   for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
@@ -496,6 +496,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
+  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
 }

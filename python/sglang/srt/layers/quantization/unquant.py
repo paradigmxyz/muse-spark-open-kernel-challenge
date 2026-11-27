@@ -250,28 +250,112 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (16, 2048, 4096): (16, 16, 256, 12, 2),
     (24, 2048, 4096): (32, 16, 256, 9, 2),
     (32, 2048, 4096): (32, 16, 256, 9, 2),
-    # TP8 qkvg, o_proj and unpooler slice.
-    (1, 2304, 8192): (16, 8, 256, 16, 2),
-    (2, 2304, 8192): (16, 8, 256, 16, 2),
-    (4, 2304, 8192): (16, 8, 256, 16, 2),
-    (8, 2304, 8192): (16, 8, 256, 16, 2),
-    (12, 2304, 8192): (16, 16, 256, 13, 2),
-    (16, 2304, 8192): (16, 16, 256, 13, 2),
-    (1, 8192, 1024): (32, 8, 128, 8, 2),
-    (2, 8192, 1024): (32, 8, 128, 8, 2),
-    (4, 8192, 1024): (32, 8, 128, 8, 2),
-    (8, 8192, 1024): (32, 8, 128, 8, 2),
+    # TP8 qkvg, o_proj, pre_expert, post_expert, and dflash2 slices (H200 CUDA-graph tuned).
+    (1, 2304, 8192): (16, 8, 256, 8, 2),
+    (2, 2304, 8192): (16, 8, 256, 4, 2),
+    (3, 2304, 8192): (32, 8, 256, 3, 2),
+    (4, 2304, 8192): (32, 8, 256, 3, 2),
+    (6, 2304, 8192): (32, 8, 256, 3, 2),
+    (7, 2304, 8192): (16, 8, 256, 8, 2),
+    (8, 2304, 8192): (32, 8, 256, 4, 2),
+    (12, 2304, 8192): (16, 16, 256, 4, 2),
+    (1, 8192, 1024): (32, 8, 256, 2, 2),
+    (2, 8192, 1024): (32, 8, 256, 4, 2),
+    (3, 8192, 1024): (32, 8, 256, 4, 2),
+    (4, 8192, 1024): (32, 8, 256, 4, 2),
+    (6, 8192, 1024): (16, 8, 256, 3, 2),
+    (7, 8192, 1024): (16, 8, 256, 3, 2),
+    (8, 8192, 1024): (32, 8, 256, 4, 2),
     (12, 8192, 1024): (32, 16, 256, 4, 2),
     (16, 8192, 1024): (32, 16, 256, 4, 2),
+    (1, 4096, 8192): (16, 8, 256, 8, 2),
+    (2, 4096, 8192): (32, 8, 256, 6, 2),
+    (3, 4096, 8192): (32, 8, 256, 8, 2),
+    (4, 4096, 8192): (16, 8, 256, 8, 2),
+    (6, 4096, 8192): (32, 8, 256, 6, 2),
+    (7, 4096, 8192): (16, 8, 256, 8, 2),
+    (8, 4096, 8192): (32, 8, 256, 6, 2),
+    (12, 4096, 8192): (32, 16, 256, 6, 2),
+    (16, 4096, 8192): (32, 16, 256, 8, 2),
+    (24, 4096, 8192): (32, 16, 256, 3, 2),
+    (32, 4096, 8192): (32, 32, 256, 6, 2),
     (1, 1024, 4096): (16, 8, 256, 16, 2),
-    (2, 1024, 4096): (16, 8, 256, 16, 2),
-    (24, 1024, 4096): (16, 16, 256, 10, 2),
-    (32, 1024, 4096): (16, 16, 256, 10, 2),
+    (2, 1024, 4096): (16, 8, 256, 8, 2),
+    (3, 1024, 4096): (16, 8, 256, 8, 2),
+    (4, 1024, 4096): (16, 8, 256, 12, 2),
+    (6, 1024, 4096): (32, 8, 256, 6, 2),
+    (7, 1024, 4096): (16, 8, 256, 8, 2),
+    (8, 1024, 4096): (16, 8, 256, 8, 2),
+    (12, 1024, 4096): (16, 16, 256, 6, 2),
+    (16, 1024, 4096): (16, 16, 256, 8, 2),
+    (24, 1024, 4096): (32, 16, 256, 8, 2),
+    (32, 1024, 4096): (16, 16, 256, 8, 2),
+    (1, 512, 8192): (16, 8, 256, 8, 2),
+    (2, 512, 8192): (16, 8, 256, 16, 2),
+    (4, 512, 8192): (32, 8, 256, 8, 2),
+    (8, 512, 8192): (16, 8, 256, 8, 2),
+    (12, 512, 8192): (16, 16, 256, 12, 2),
+    (16, 512, 8192): (16, 16, 256, 8, 2),
+    (24, 512, 8192): (16, 16, 256, 8, 2),
+    (32, 512, 8192): (16, 16, 256, 6, 2),
+    (1, 8192, 4096): (32, 8, 256, 8, 2),
+    (4, 8192, 4096): (32, 8, 256, 4, 2),
+    (8, 8192, 4096): (32, 8, 256, 2, 2),
+    (12, 8192, 4096): (32, 16, 256, 4, 2),
+    (16, 8192, 4096): (32, 16, 256, 3, 2),
+    (32, 8192, 4096): (32, 32, 256, 6, 2),
+    (1, 1280, 8192): (32, 8, 256, 6, 2),
+    (2, 1280, 8192): (16, 8, 256, 16, 2),
+    (4, 1280, 8192): (16, 8, 256, 6, 2),
+    (8, 1280, 8192): (16, 8, 256, 8, 2),
+    (1, 7168, 8192): (32, 8, 256, 2, 2),
+    (2, 7168, 8192): (16, 8, 256, 4, 2),
+    (3, 7168, 8192): (32, 8, 256, 6, 2),
+    (4, 7168, 8192): (32, 8, 256, 4, 2),
+    (6, 7168, 8192): (32, 8, 256, 6, 2),
+    (7, 7168, 8192): (32, 8, 256, 8, 2),
+    (8, 7168, 8192): (16, 8, 256, 8, 2),
+    (12, 7168, 8192): (32, 16, 256, 6, 2),
+    (16, 7168, 8192): (32, 16, 256, 6, 2),
+    (28, 7168, 8192): (32, 32, 256, 2, 2),
+    (1, 8192, 3584): (16, 8, 256, 4, 2),
+    (2, 8192, 3584): (16, 8, 256, 8, 2),
+    (3, 8192, 3584): (32, 8, 256, 8, 2),
+    (4, 8192, 3584): (32, 8, 256, 4, 2),
+    (6, 8192, 3584): (16, 8, 256, 4, 2),
+    (7, 8192, 3584): (32, 8, 256, 4, 2),
+    (8, 8192, 3584): (32, 8, 256, 4, 2),
+    (12, 8192, 3584): (32, 16, 256, 4, 2),
+    (16, 8192, 3584): (32, 16, 256, 6, 2),
+    (28, 8192, 3584): (32, 32, 256, 6, 2),
+    (1, 256, 8192): (16, 8, 256, 16, 2),
+    (4, 256, 8192): (16, 8, 256, 10, 2),
+    (8, 256, 8192): (16, 8, 256, 10, 2),
+    (16, 256, 8192): (16, 16, 256, 8, 2),
+    (32, 256, 8192): (16, 16, 256, 8, 2),
 }
+
+# Shapes where cuBLAS beats WarpSplitK on SM90 (H200 CUDA-graph benchmarked).
+_SM90_WARP_SPLITK_SKIP = frozenset({(16, 2304, 8192), (16, 1280, 8192)})
+# Disabled during extend/prefill CUDA graph capture on SM90 to preserve graph
+# deduplication and avoid +1.28 GB/GPU prefill graph bloat (-84K KV tokens).
+_SM90_WARP_SPLITK_ALLOWED = True
+
+
+def set_sm90_warp_splitk_allowed(allowed: bool) -> None:
+    global _SM90_WARP_SPLITK_ALLOWED
+    _SM90_WARP_SPLITK_ALLOWED = allowed
 
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
+    if _run_splitk_dense is None:
+        if not _SM90_WARP_SPLITK_ALLOWED or key in _SM90_WARP_SPLITK_SKIP:
+            return False
+        return (
+            _run_warp_splitk_dense is not None
+            and key in _BF16_WARP_SPLITK_TUNED_TACTICS
+        )
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
 
 
@@ -282,6 +366,8 @@ def precompile_splitk_tactics() -> bool:
         return False
     device = torch.cuda.current_device()
     for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS}:
+        if not use_bf16_splitk_gemm(m, n, k):
+            continue
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
@@ -307,12 +393,15 @@ def initialize_bf16_gemm_config() -> None:
     global _enable_bf16_splitk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
-    if backend_str == "auto" and get_platform().is_sm100:
-        backend_str = (
-            "torch"
-            if get_exec().deterministic.enable_deterministic_inference
-            else "cutedsl"
-        )
+    if backend_str == "auto":
+        if get_platform().is_sm100:
+            backend_str = (
+                "torch"
+                if get_exec().deterministic.enable_deterministic_inference
+                else "cutedsl"
+            )
+        elif get_platform().is_sm90:
+            backend_str = "gemv"
 
     backend = Bf16GemmBackend(backend_str)
 
@@ -371,6 +460,19 @@ def initialize_bf16_gemm_config() -> None:
         _warp_splitk_tactic = WarpSplitKTactic
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
+    elif (
+        get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+        and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+    ):
+        from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+            WarpSplitKTactic,
+            run_warp_splitk_dense,
+        )
+
+        _warp_splitk_tactic = WarpSplitKTactic
+        _run_warp_splitk_dense = run_warp_splitk_dense
+        _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
 
@@ -425,8 +527,14 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
+    if (
+        _enable_bf16_splitk_gemm
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and use_bf16_splitk_gemm(m, weight.shape[0], weight.shape[1])
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
     elif (

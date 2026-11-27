@@ -514,6 +514,59 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
+        num_tokens = hidden_states.shape[0]
+        if (
+            num_tokens >= 3072
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and not torch.cuda.is_current_stream_capturing()
+            and hasattr(torch, "_grouped_mm")
+            and self.expert_hidden_size % 16 == 0
+            and self.intermediate_size % 16 == 0
+        ):
+            from sglang.kernels.ops.activation.activation import silu_and_mul
+
+            flat_ids = topk_ids.reshape(-1)
+            mask = (flat_ids >= offset) & (flat_ids < offset + self.num_local_experts)
+            active_slots = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+            if active_slots.numel() == 0:
+                return hidden_states.new_zeros((num_tokens, self.expert_hidden_size))
+            act_eid = (flat_ids.index_select(0, active_slots) - offset).to(torch.int64)
+            order = torch.argsort(act_eid)
+            sorted_slots = active_slots.index_select(0, order)
+            sorted_eid = act_eid.index_select(0, order)
+            counts = torch.bincount(sorted_eid, minlength=self.num_local_experts)
+            offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+            tok_idx = torch.div(sorted_slots, self.top_k, rounding_mode="floor")
+            x_act = hidden_states.contiguous().index_select(0, tok_idx)
+            gu = torch._grouped_mm(x_act, self.gate_up_proj.transpose(1, 2), offs=offs)
+            g = torch.empty(
+                (gu.shape[0], self.intermediate_size),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+            silu_and_mul(gu, g)
+            down = torch._grouped_mm(g, self.down_proj.transpose(1, 2), offs=offs)
+            slot_out = hidden_states.new_zeros(
+                (num_tokens * self.top_k, self.expert_hidden_size)
+            )
+            slot_out.index_copy_(0, sorted_slots, down)
+            slot_eids = torch.where(
+                mask.view(num_tokens, self.top_k),
+                topk_ids.to(torch.int32) - offset,
+                -1,
+            ).contiguous()
+            weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+            return fused_post_expert_norm_weighted_sum(
+                slot_out.view(num_tokens, self.top_k, self.expert_hidden_size),
+                topk_scores,
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=slot_eids,
+            ).to(hidden_states.dtype)
+
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
             topk_ids - offset,
