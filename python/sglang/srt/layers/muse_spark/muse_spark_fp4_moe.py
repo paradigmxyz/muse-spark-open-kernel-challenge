@@ -422,15 +422,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # The remap produces local IDs or the -1 sentinel.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
