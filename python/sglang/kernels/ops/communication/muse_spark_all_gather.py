@@ -1,4 +1,4 @@
-"""Multicast all-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
+"""Multicast all-gather of bf16 slices through the CustomAllReduceV2 push workspace.
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
 slice: one kernel multicast-stores the slice into every peer's push workspace
@@ -72,7 +72,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in ((9, 0), (10, 3))
             )
         )
         and weight.shape[1] == k
