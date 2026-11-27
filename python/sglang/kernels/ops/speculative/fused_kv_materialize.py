@@ -396,6 +396,12 @@ class FusedKVMaterializeHelper:
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return
+        cache_k, cache_v = self.project(ctx_hidden, positions)
+        for layer_idx in range(self.n_layers):
+            write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def project(self, ctx_hidden, positions):
+        total_ctx = ctx_hidden.shape[0]
 
         if positions.ndim != 1:
             positions = positions.reshape(-1)
@@ -453,5 +459,4 @@ class FusedKVMaterializeHelper:
             k_out=tmp_k,
             v_out=tmp_v,
         )
-        for layer_idx in range(self.n_layers):
-            write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+        return cache_k, cache_v

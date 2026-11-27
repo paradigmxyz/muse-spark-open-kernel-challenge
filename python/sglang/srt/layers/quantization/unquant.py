@@ -373,6 +373,28 @@ def initialize_bf16_gemm_config() -> None:
         _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
+    global _hopper_graph_linear
+    _hopper_graph_linear = None
+    if (
+        backend.is_auto() and _is_cuda and torch.cuda.get_device_capability()[0] == 9
+        and not get_exec().deterministic.enable_deterministic_inference and envs.SGLANG_OPT_MUSE_SPARK.get()
+    ):
+        from sglang.kernels.ops.gemm.hopper_skinny_gemm import graph_linear
+
+        _hopper_graph_linear = graph_linear
+
+
+_hopper_graph_linear = None
+
+
+def hopper_skinny_linear(
+    x, weight, weight2=None, out_dtype=None, out=None,
+):
+    return _hopper_graph_linear and _hopper_graph_linear(x, weight, weight2, out_dtype, out)
+
+
+def hopper_skinny_linear_enabled():
+    return _hopper_graph_linear is not None
 
 
 def _bf16_gemm_dispatch_fake(
@@ -449,6 +471,8 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif bias is None and addend is None and (output := hopper_skinny_linear(x, weight)) is not None:
+        return output
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -611,6 +635,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None and (output := hopper_skinny_linear(x, layer.weight)) is not None:
+            return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
@@ -685,6 +711,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
+        if bias is None and hopper_skinny_linear(x, layer.weight, out=output) is not None:
+            return output
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)

@@ -19,6 +19,9 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+import functools
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -108,6 +111,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    prefill_plans: Optional[dict] = None
+    verify_lens: Optional[torch.Tensor] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -379,6 +384,172 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self.mixed_extend_part = None
+        self._mixed_verify_stream = self._extend_swa_loc = self._prefill_op = None
+        self._fused_kv_store = self.fa_impl_ver == 3 and envs.SGLANG_OPT_MUSE_SPARK.get()
+        if (
+            self._fused_kv_store and device_capability == (9, 0) and not deterministic and not self.is_draft_runner and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+        ):
+            from sglang.kernels.ops.attention import muse_spark_prefill_attn
+
+            muse_spark_prefill_attn.module()
+            self._prefill_op = muse_spark_prefill_attn
+
+    def _static_extend_swa_loc(self, forward_batch, loc):
+        if not self._fused_kv_store or loc is None or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return loc
+        if self._extend_swa_loc is None:
+            cfg = get_exec().graph.cuda_graph_config
+            self._extend_swa_loc = loc.new_zeros(max(cfg.prefill.bs or [0]) if cfg is not None else 0)
+        static, n = self._extend_swa_loc, loc.shape[0]
+        if n > static.shape[0]:
+            return loc
+        static[n:].zero_()
+        return static[:n].copy_(loc)
+
+    def fused_kv_store_loc(self, layer, forward_batch):
+        pool, mode = self.token_to_kv_pool, forward_batch.forward_mode
+        swa = type(pool) is SWAKVPool
+        if not (
+            all(type(p) is MHATokenToKVPool for p in ((pool.full_kv_pool, pool.swa_kv_pool) if swa else (pool,)))
+            and self._fused_kv_store and not self.use_mla and not self.kv_cache_is_mxfp8 and pool.dtype == self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto" and layer.head_dim <= 256
+            and not self.fa_skip_kv_cache and self._kv_shard_pool is None and not self.kv_index_translator.is_translating and not layer.is_cross_attention
+            and layer.k_scale is None and layer.v_scale is None and forward_batch.dcp_kv_mask is None
+            and (mode.is_decode() or mode.is_target_verify() or mode == ForwardMode.EXTEND) and not is_cp_active(forward_batch)
+        ):
+            return None
+        out_cache_loc = forward_batch.out_cache_loc
+        if not (swa and pool.layers_mapping[layer.layer_id][1]):
+            return out_cache_loc
+        swa_loc = self.forward_metadata.swa_out_cache_loc
+        if swa_loc is None or swa_loc.shape[0] < out_cache_loc.shape[0]:
+            return None
+        static = self._extend_swa_loc
+        if mode == ForwardMode.EXTEND and (static is None or swa_loc.data_ptr() != static.data_ptr()):
+            return None
+        return swa_loc[: out_cache_loc.shape[0]]
+
+    @functools.cached_property
+    def _num_sms(self) -> int:
+        return torch.cuda.get_device_properties().multi_processor_count
+
+    def _prefill_attention(self, q, key_cache, value_cache, layer, forward_batch, metadata, *, page_table, cache_seqlens, cu_seqlens_q, window, out,
+                           norm_gate=None, last=False):
+        op, ext, pre = self._prefill_op, forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu
+        gate, eps, _, shard = norm_gate or (None, 0.0, None, None)
+        if not (
+            op is not None and window is not None and forward_batch.forward_mode == ForwardMode.EXTEND and layer.head_dim == layer.v_head_dim == 64
+            and layer.tp_q_head_num == op.GROUP * layer.tp_k_head_num and not (layer.is_cross_attention or layer.logit_cap)
+            and not self.kv_index_translator.is_translating and metadata is not self.full_cg_prefill_metadata and ext is not None and pre is not None
+            and 0 < len(ext) == len(pre) == page_table.shape[0] and sum(ext) > 0 and not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        q = q.contiguous().view(-1, layer.tp_q_head_num, 64)
+        if not op.inputs_supported(q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, out, gate):
+            return None
+        key = (window, tuple(ext), tuple(pre), shard is not None)
+        plans = metadata.prefill_plans = metadata.prefill_plans or {}
+        if key not in plans:
+            plans[key] = op.plan(ext, pre, window_left=window, num_kv_heads=layer.tp_k_head_num, num_sms=self._num_sms, device=q.device,
+                                 owners=None if shard is None else (shard.rank, shard.world, shard.own_rows))
+        units, splits = plans[key]
+        if last and shard is None and out is not None and units.shape[0] * layer.tp_k_head_num * splits > self._num_sms:
+            first = [n - 1 - (n - 1) % op.UNIT_Q for n in ext]
+            sub = op.plan([n - f for n, f in zip(ext, first)], [p + f for p, f in zip(pre, first)], window_left=window,
+                          num_kv_heads=layer.tp_k_head_num, num_sms=self._num_sms, device=q.device)[0]
+            idx, cu, cu_q = _tail_rows(ext, first, q.device)
+            o = op.prefill_attention(
+                q.view(torch.uint8).index_select(0, idx).view(q.dtype), key_cache, value_cache, page_table, cache_seqlens, cu_q, sub, splits,
+                num_tokens=cu[-1], softmax_scale=layer.scaling, window_left=window, out=q.new_empty((cu[-1],) + q.shape[1:], dtype=torch.bfloat16),
+                gate=None if gate is None else gate.index_select(0, idx), eps=eps,
+            )
+            return out.zero_().index_copy_(0, idx, o)
+        return op.prefill_attention(
+            q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, units, splits, num_tokens=sum(ext), softmax_scale=layer.scaling,
+            window_left=window, out=q.new_empty(q.shape, dtype=torch.bfloat16) if out is None else out,
+            gate=gate, eps=eps, slots=None if shard is None else shard.oproj_slots(),
+        )
+
+    def _last_rows_attention(self, q, key_cache, value_cache, layer, forward_batch, metadata, *, page_table, cache_seqlens, out, window_size):
+        ext, rows_read = forward_batch.extend_seq_lens_cpu, getattr(layer, "extend_rows_read", None)
+        if (
+            rows_read is None or self.mixed_extend_part or window_size is None or not ext or len(ext) != page_table.shape[0] or self.num_splits > 1
+            or metadata is self.full_cg_prefill_metadata or torch.cuda.is_current_stream_capturing() or not rows_read(forward_batch)
+        ):
+            return None
+        nq, nk, b = layer.tp_q_head_num, layer.tp_k_head_num, len(ext)
+        if self.num_splits == 0 and b * nk * -(-max(ext) * nq // (nk * FA3_TILE_ROWS)) < self._num_sms:
+            return None
+        per = FA3_TILE_ROWS * nk // nq
+        idx, cu, cu_q = _tail_rows(ext, [max(0, (n - 1) // per * per - (per if (n - 1) % per < 16 else 0)) for n in ext], q.device)
+        q = q.contiguous().view(-1, nq, layer.head_dim)
+        o = flash_attn_with_kvcache(
+            q=q.view(torch.uint8).index_select(0, idx).view(q.dtype), k_cache=key_cache, v_cache=value_cache, page_table=page_table,
+            cache_seqlens=cache_seqlens, cu_seqlens_q=cu_q, max_seqlen_q=max(y - x for x, y in zip(cu, cu[1:])), softmax_scale=layer.scaling, causal=True,
+            window_size=window_size, softcap=layer.logit_cap, num_splits=1, ver=self.fa_impl_ver,
+        )
+        if out is None:
+            out = q.new_empty((q.shape[0], nq, layer.v_head_dim), dtype=torch.bfloat16)
+        return out.zero_().index_copy_(0, idx, o)
+
+    def _mixed_extend_attention(self, q, key_cache, value_cache, layer, forward_batch, metadata, *, page_table, out, window_size, norm_gate=None):
+        part = self.mixed_extend_part
+        if part is None or window_size is None or q.dtype != torch.float8_e4m3fn or metadata.verify_lens is None:
+            return None
+        gate, eps, norm, slots = norm_gate or (None, 0.0, None, None)
+        if slots is not None:
+            norm_gate = gate = None
+        nq, head, t, window = layer.tp_q_head_num, part.batch_size, part.extend_num_tokens, window_size[0]
+        q = q.contiguous().view(-1, nq, layer.head_dim)
+        if out is None:
+            out = q.new_empty((q.shape[0], nq, layer.v_head_dim), dtype=torch.bfloat16)
+        rows = slice(t, t + self.speculative_num_draft_tokens * (forward_batch.batch_size - head))
+        # Size policy: MIXED_BIG_ROWS+ verify rows also run beside the extend on sliding layers and allow the last-layer trim; fewer stay serial.
+        big = rows.stop - t >= MIXED_BIG_ROWS
+        side = self._mixed_verify_stream if window < 0 or big else None
+        main, rows_read = torch.cuda.current_stream(), getattr(layer, "extend_rows_read", None)
+        if side is not None:
+            side.wait_stream(main)
+        pt, lens, cu = page_table[:head], metadata.cache_seqlens_int32[:head], metadata.cu_seqlens_q[: head + 1]
+        if self._prefill_attention(
+            q[:t], key_cache, value_cache, layer, part, metadata, page_table=pt, cache_seqlens=lens, cu_seqlens_q=cu, window=window, out=out[:t],
+            norm_gate=norm_gate, last=big and rows_read is not None and rows_read(forward_batch),
+        ) is None:
+            flash_attn_with_kvcache(
+                q=q[:t], k_cache=key_cache, v_cache=value_cache, page_table=pt, cache_seqlens=lens, cu_seqlens_q=cu, max_seqlen_q=max(part.extend_seq_lens_cpu),
+                softmax_scale=layer.scaling, causal=True, window_size=window_size, num_splits=self.num_splits, out=out[:t], ver=self.fa_impl_ver,
+            )
+            if gate is not None:
+                out[:t] = norm(out[:t].view(t, -1), gate[:t]).view(t, nq, -1)
+        with torch.cuda.stream(side):
+            self._verify_rows(
+                q[rows], key_cache, value_cache, page_table[head:], metadata.verify_lens, window, layer.scaling, out[rows].view(-1, nq * layer.v_head_dim),
+                None if gate is None else gate[rows], eps,
+            )
+        if side is not None:
+            main.wait_stream(side)
+        return out
+
+    def _verify_rows(self, q, key_cache, value_cache, page_table, lens, window, scale=1.0, out=None, gate=None, eps=0.0):
+        from sglang.kernels.ops.attention import muse_spark_full_gqa_attn as full_gqa_attn
+
+        k = self.speculative_num_draft_tokens
+        return full_gqa_attn.full_gqa_attention_norm_gate(
+            q, key_cache, value_cache, page_table, lens, gate, num_q_heads=q.shape[1], num_kv_heads=key_cache.shape[-2], q_len=k,
+            page_size=self.page_size, softmax_scale=scale, eps=eps, window_left=window, out=out, num_sms=self._num_sms, tree=full_gqa_attn.TREE, exact=True,
+        )
+
+    def warm_mixed_verify(self, num_q_heads, num_kv_heads, head_dim, max_blocks):
+        k, dev = self.speculative_num_draft_tokens, self.device
+        kv = torch.zeros((64, num_kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+        pages, lens = kv.new_zeros((max_blocks, 64), dtype=torch.int32), kv.new_full((max_blocks,), 32, dtype=torch.int32)
+        for b in range(1, max_blocks + 1):
+            for w in (-1, self.sliding_window_size):
+                for gate in (None, kv.new_zeros((b * k, num_q_heads * head_dim), dtype=torch.bfloat16)):
+                    self._verify_rows(kv.new_zeros((b * k, num_q_heads, head_dim)), kv, kv, pages[:b], lens[:b], w, gate=gate)
+        self._mixed_verify_stream = torch.cuda.Stream(device=dev)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1182,7 +1353,7 @@ class FlashAttentionBackend(AttentionBackend):
             include_draft_extend_v2=True
         ):
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
-            metadata.max_seq_len_k = eager_max_k
+            metadata.max_seq_len_k = eager_max_k + (-eager_max_k % 16 if self.mixed_extend_part else 0)
             metadata.cu_seqlens_k = torch.nn.functional.pad(
                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
             )
@@ -1190,6 +1361,10 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.page_table = self.req_to_token_pool.req_to_token[
                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
             ]
+            if part := self.mixed_extend_part:
+                if (pad := metadata.max_seq_len_k - metadata.page_table.shape[1]) > 0:
+                    metadata.page_table = torch.nn.functional.pad(metadata.page_table, (0, pad))
+                metadata.verify_lens = metadata.cache_seqlens_int32[part.batch_size :].clone()
 
             if forward_batch.forward_mode.is_draft_extend_v2():
                 # Fixed-q window (num_draft_tokens, widened by num_front_tokens
@@ -1296,7 +1471,7 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.page_table
                 ).to(torch.int32)
             )
-            metadata.swa_out_cache_loc = swa_out_cache_loc
+            metadata.swa_out_cache_loc = self._static_extend_swa_loc(forward_batch, swa_out_cache_loc)
 
         # Logical-page KV sharding: capture the batch's gather plan and swap the
         # page table to scratch rows. During a sharded extend, attention reads
@@ -1493,6 +1668,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        norm_gate=None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1655,6 +1831,7 @@ class FlashAttentionBackend(AttentionBackend):
             if getattr(forward_batch, "_attn_output", None) is not None
             else None
         )
+        prefill = mixed = None
 
         # Get the appropriate page table based on whether we're using local attention
         if use_local_attn:
@@ -1785,7 +1962,21 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
-            else:
+            elif (
+                result := self._last_rows_attention(
+                    q, key_cache, value_cache, layer, forward_batch, metadata, page_table=page_table, cache_seqlens=cache_seqlens, out=_fa_out,
+                    window_size=(win := None if not causal or use_cascade_attn or use_local_attn or return_lse or kwargs else window_size),
+                )
+            ) is None and (
+                result := (mixed := self._mixed_extend_attention(
+                    q, key_cache, value_cache, layer, forward_batch, metadata, page_table=page_table, out=_fa_out, window_size=win, norm_gate=norm_gate,
+                ))
+            ) is None and (
+                result := (prefill := self._prefill_attention(
+                    q, key_cache, value_cache, layer, forward_batch, metadata, page_table=page_table, cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q,
+                    window=None if win is None else win[0], out=_fa_out, norm_gate=norm_gate,
+                ))
+            ) is None:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -2062,6 +2253,10 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if norm_gate is not None and norm_gate[3] is not None:
+            norm_gate[3].oproj_fill(norm_gate[2], o if prefill is None else None, norm_gate[0], o.shape[0])
+        elif norm_gate is not None and prefill is None and mixed is None:
+            o = norm_gate[2](o, norm_gate[0][: o.shape[0]])
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")
@@ -3623,3 +3818,17 @@ def draft_decode_set_expand_metadata(
 @torch._dynamo.disable()
 def merge_state_v2_wrapper(o, s_a, o_exp, s_b):
     return merge_state_v2(o, s_a, o_exp, s_b)
+
+
+FA3_TILE_ROWS = 192
+MIXED_BIG_ROWS = 64
+
+
+def _tail_rows(ext, first, device):
+    idx, cu, start = [], [0], 0
+    for n, f in zip(ext, first):
+        idx += range(start + f, start + n)
+        cu.append(cu[-1] + n - f)
+        start += n
+    return (torch.tensor(idx, dtype=torch.int64, pin_memory=True).to(device, non_blocking=True), cu,
+            torch.tensor(cu, dtype=torch.int32, pin_memory=True).to(device, non_blocking=True))

@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
+import msgspec
 import torch
 
+from sglang.kernels.ops.moe.nvfp4_small_moe import LOCAL_EXPERTS, TOP_K, module_builds, pack_tile_codes, pack_tile_scales
+from sglang.kernels.ops.communication.muse_spark_boundary_comm_fused import warmup_muse_moe_finalize
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -142,6 +147,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.tile_layout_supported and (bank := repack_experts_to_tile(layer)) is not None:
+                layer.tile_bank = bank
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
@@ -186,6 +194,83 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             )
 
             bind_megamoe_shared_weights(layer, "nvfp4xnvfp4")
+
+
+_MIN_SCALE_BYTE = 0x08
+_MAX_SCALE_BYTE = 0x7E
+REPLICA_SLOTS = 2
+REPLICA_BYTES = [0]
+BANK_CHUNK_LAYERS = 8
+_bank_chunk = [None, 0, 0]
+
+_prepared: set[torch.device] = set()
+
+
+class TileExpertBank(msgspec.Struct, frozen=True):
+    w13: torch.Tensor
+    w13_scale: torch.Tensor
+    w13_global_scale: torch.Tensor
+    w2: torch.Tensor
+    w2_scale: torch.Tensor
+    w2_global_scale: torch.Tensor
+
+
+def supports_tile_layout(hidden_size, intermediate_size, num_local_experts, top_k):
+    return (
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0) and hidden_size == 4096
+        and intermediate_size == 4096 and num_local_experts == LOCAL_EXPERTS and top_k == TOP_K
+    )
+
+
+def prepare_tile_layout(device):
+    _bank_chunk[2] += 1
+    if device in _prepared:
+        return
+    _prepared.add(device)
+    builds = [*module_builds(), lambda: warmup_muse_moe_finalize(4096, TOP_K, weight_first=True)]
+    with ThreadPoolExecutor(max_workers=len(builds)) as pool:
+        for future in [pool.submit(build) for build in builds]:
+            future.result()
+
+
+def _scales_fit(*scales):
+    return all(_MIN_SCALE_BYTE <= int(b.min()) and int(b.max()) <= _MAX_SCALE_BYTE for b in (s.view(torch.uint8) for s in scales))
+
+
+@torch.no_grad()
+def repack_experts_to_tile(layer):
+    w13, s13 = layer.gate_up_proj, layer.gate_up_proj_weight_scale
+    w2, s2 = layer.down_proj, layer.down_proj_weight_scale
+    if not _scales_fit(s13, s2):
+        return None
+    for codes, scales, gated in ((w13, s13, True), (w2, s2, False)):
+        codes.data.copy_(pack_tile_codes(codes.data, gated=gated))
+        scales.data.copy_(pack_tile_scales(scales.data, gated=gated))
+    if layer.tile_bank is not None:
+        return layer.tile_bank
+    full = {}
+    if getattr(layer, "replica_rows_usable", False):
+        torch.cuda.empty_cache()
+        rows, c = len(w13) + REPLICA_SLOTS * envs.SGLANG_ENABLE_MUSE_SPARK_EXPERT_REBALANCE.get(), _bank_chunk
+        need = rows * sum(t[0].nbytes for t in (w13, s13, w2, s2))
+        if c[0] is None or c[1] + need > len(c[0]):
+            c[:2] = w13.data.new_empty(max(1, min(BANK_CHUNK_LAYERS, c[2])) * need), 0
+        c[2] -= 1
+        for t in layer.parameters(recurse=False):
+            if t.dim() and len(t) == len(w13):
+                if t.dim() == 3:
+                    c[1] += rows * t[0].nbytes
+                    full[t] = c[0][c[1] - rows * t[0].nbytes : c[1]].view(t.dtype).view(rows, *t.shape[1:])
+                else:
+                    full[t] = t.data.new_empty((rows, *t.shape[1:]))
+                full[t][: len(t)] = t.data
+        if c[1] == len(c[0]):
+            c[0] = None
+        for t, f in full.items():
+            t.data = f[: len(t)]
+            REPLICA_BYTES[0] += f[len(t) :].nbytes
+        torch.cuda.empty_cache()
+    return TileExpertBank(*(full.get(t, t.data) for t in (w13, s13, layer.gate_up_proj_weight_scale_2, w2, s2, layer.down_proj_weight_scale_2)))
 
 
 __all__ = [

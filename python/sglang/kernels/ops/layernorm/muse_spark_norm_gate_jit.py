@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_module(dtype: torch.dtype, head_dim: int) -> Module:
-    args = make_cpp_args(dtype, head_dim, is_arch_support_pdl())
+def _jit_module(dtype, head_dim, scatter) -> Module:
+    args = make_cpp_args(dtype, head_dim, is_arch_support_pdl(), scatter)
     return load_jit(
         "muse_spark_norm_gate",
         *args,
@@ -58,7 +58,8 @@ def rms_norm_gate(
     has_norm: bool = True,
     out: torch.Tensor | None = None,
     config: int = -1,
-) -> torch.Tensor:
+    scatter=None,
+):
     """``rms_norm(x) * weight * sigmoid(gate)``, per head, with all parts optional.
 
     :param x: ``[num_tokens, num_heads * head_dim]``, contiguous.
@@ -75,15 +76,15 @@ def rms_norm_gate(
     assert x.shape[-1] % head_dim == 0
     num_heads = x.shape[-1] // head_dim
 
-    if out is None:
+    if out is None and scatter is None:
         out = torch.empty_like(x)
     x_rows = x.reshape(-1, head_dim)
-    out_rows = out.reshape(-1, head_dim)
+    out_rows = x_rows if out is None else out.reshape(-1, head_dim)
 
     if gate is not None:
         gate = _grouped_gate_view(x, gate, head_dim)
 
-    module = _jit_module(x.dtype, head_dim)
+    module = _jit_module(x.dtype, head_dim, scatter is not None)
     module.rms_norm_gate(
         x_rows,
         gate,
@@ -93,5 +94,6 @@ def rms_norm_gate(
         float(eps),
         bool(has_norm),
         int(config),
+        *(scatter or (0, 1, 0, 0)),
     )
     return out

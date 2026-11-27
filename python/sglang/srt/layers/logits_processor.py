@@ -493,6 +493,7 @@ class LogitsProcessor(nn.Module):
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
+        self.select_rows = None
         if (
             self.final_logit_softcapping is not None
             and self.final_logit_softcapping < 0
@@ -719,7 +720,7 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1 if self.select_rows is None else self.select_rows
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1014,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or self.select_rows is not None)
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1569,6 +1570,11 @@ class LogitsProcessor(nn.Module):
             input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
+
+    def deferred_logprobs(self, logits, rows, token_ids, top_k):
+        from sglang.srt.layers.logsumexp import shard_logprobs
+
+        return shard_logprobs(logits, rows, token_ids, self.final_logit_softcapping, self.vocab_size, get_parallel().tp_group, top_k)
 
 
 def _reassemble_tp_lm_head_all_to_all_output(

@@ -126,12 +126,22 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        def eager_run():
+            out = forward_fn()
+            if post_warmup_hook is not None:
+                post_warmup_hook()
+            return out
+
+        self._precarve.fit(eager_run, self._tp_group.cpu_group)
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
         if self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
+            if not self._debug_eager:
+                warmup_out = self._alloc_full_buffer(warmup_out, 0)
+                torch.cuda.empty_cache()
             if capacity_rows is None:
                 capacity_rows = size
             self._shared_output_buffer = self._alloc_full_buffer(

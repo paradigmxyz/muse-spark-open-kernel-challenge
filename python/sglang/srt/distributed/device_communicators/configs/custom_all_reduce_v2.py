@@ -273,7 +273,7 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
         )
 
-    return {
+    configs = {
         2: config(
             2,
             graph=(16.00 * MB, 128.0 * MB, 128.0 * MB),
@@ -310,6 +310,12 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
         ),
     }
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_OPT_MUSE_SPARK.get():
+        cfg = configs[8]
+        configs[8] = cfg._replace(graph=cfg.graph._replace(two_shot_push_threshold=2 * MB), eager=cfg.eager._replace(two_shot_push_threshold=2 * MB))
+    return configs
 
 
 @cache

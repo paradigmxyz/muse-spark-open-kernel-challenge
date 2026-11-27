@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sglang.srt.runtime_context import (
+    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -114,3 +115,8 @@ def get_req_to_token_extra_context_len() -> int:
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)
     return extra
+
+
+def rope_cache_positions(max_position):
+    context_length = get_model().context_length
+    return min(max_position, context_length + get_req_to_token_extra_context_len()) if context_length else max_position

@@ -22,6 +22,17 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Muse-only defaults below.
+    (envs.SGLANG_ENABLE_MIXED_VERIFY, True),
+    (envs.SGLANG_ENABLE_MIXED_VERIFY_LOGPROBS, True),
+    (envs.SGLANG_ENABLE_DFLASH_NGRAM, True),
+    (envs.SGLANG_ENABLE_DFLASH_WINDOW_KV, True),
+    (envs.SGLANG_ENABLE_DFLASH_EXTEND_WAR_READ_DONE, True),
+    (envs.SGLANG_ENABLE_DFLASH_SHARDED_VERIFY_LOGPROBS, True),
+    (envs.SGLANG_ENABLE_DFLASH_TREE_VERIFY, True),
+    (envs.SGLANG_LOGPROB_CHUNK_SIZE, 1024),
+    (envs.SGLANG_OPT_MUSE_SPARK, True),
+    (envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS, 8),
 )
 
 
@@ -109,3 +120,48 @@ def _checkpoint_file(model_config: Any, filename: str) -> str | None:
         )
     except (OSError, ValueError, ImportError):
         return None
+
+
+def start_muse_spark_jit_prebuild(gpu_id):
+    import functools
+    import threading
+
+    import torch
+
+    from sglang.kernels.jit.utils import parallel_compile
+    from sglang.kernels.ops.activation.activation import activation_module
+    from sglang.kernels.ops.attention import muse_spark_prefill_attn as attn
+    from sglang.kernels.ops.communication import all_reduce
+    from sglang.kernels.ops.communication import muse_spark_all_gather as gather
+    from sglang.kernels.ops.communication import muse_spark_boundary_comm_fused as comm
+    from sglang.kernels.ops.kvcache import hicache, kvcache
+    from sglang.kernels.ops.layernorm import muse_spark_norm_gate_jit as gate
+    from sglang.kernels.ops.layernorm import muse_spark_norm_residual_jit as norm
+    from sglang.kernels.ops.moe import muse_spark_routing_jit as routing
+    from sglang.kernels.ops.moe import nvfp4_small_moe as moe
+    from sglang.kernels.ops.speculative.sampling import _jit_sampling_module
+
+    p, bf16 = functools.partial, torch.bfloat16
+    builds = [
+        moe._big_module, moe._module, attn.module, p(norm._jit_module, 8192, 512, False, 1),
+        p(norm._jit_module, 8192, 256, True, 1), p(routing._jit_module, 8, 8, 0, 4), p(routing._jit_module, 8, 8, 0, 1),
+        p(gate._jit_module, bf16, 64, True), p(gate._jit_module, bf16, 64, False), p(all_reduce.get_all_reduce_module, bf16, 8),
+        p(activation_module, bf16), p(gather._jit_module, 8192, 8), p(comm._gather_module, 8192, 8, False),
+        p(comm._gather_module, 4096, 8, True), p(comm._gather_module, 2048, 8, False),
+        p(comm._finalize_module, 4096, 8, True, 1), p(comm._finalize_module, 4096, 8, True, 8),
+        p(kvcache._jit_kvcache_module, 256, 256, 32), p(_jit_sampling_module, 4, True),
+    ]
+    for size in (128, 256):
+        builds += [
+            p(hicache._jit_hicache_staged_module, element_size=size, unroll=4, block_quota=2),
+            p(hicache._jit_hicache_module, element_size=size, unroll=4, block_quota=2),
+        ]
+
+    def run():
+        torch.cuda.set_device(gpu_id)
+        try:
+            parallel_compile(builds)
+        except Exception as e:
+            logger.warning("Muse Spark JIT prebuild: %r", e)
+
+    threading.Thread(target=run, name="muse-jit-prebuild", daemon=True).start()

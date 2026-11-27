@@ -1842,6 +1842,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             post_warmup_hook=post_warmup_hook,
         )
 
+    def cuda_graph_output_capacity_rows(self, output):
+        rows = getattr(self.model_runner.model, "prefill_graph_output_rows", None)
+        return None if rows is None else max(map(rows, self.capture_num_tokens))
+
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
     ) -> tuple[ForwardBatch, SharedReadEnds]:

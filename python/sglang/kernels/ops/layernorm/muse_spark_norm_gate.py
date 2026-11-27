@@ -224,7 +224,8 @@ class FusedRMSNormGate(BaseFusedOp):
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
-    ) -> torch.Tensor:
+        scatter=None,
+    ):
         """Run JIT CUDA without model-specific dispatch."""
         if x.numel() == 0:
             return self.forward_native(x, g)
@@ -241,7 +242,16 @@ class FusedRMSNormGate(BaseFusedOp):
             head_dim=self._head_dim,
             eps=self._eps,
             has_norm=self._use_o_norm,
+            scatter=scatter,
         )
+
+    def forward_scatter(self, x, g, scatter):
+        from sglang.kernels.fused_op import get_fused_op_backend
+
+        if not x.numel() or get_fused_op_backend() is not None or not self.backend_eligible(KernelBackend.JIT, x, g):
+            return False
+        self._forward_jit(x, g, scatter)
+        return True
 
     def _helion_eligible(
         self,

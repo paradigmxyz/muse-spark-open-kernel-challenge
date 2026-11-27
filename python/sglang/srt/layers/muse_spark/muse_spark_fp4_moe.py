@@ -29,6 +29,9 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.communication.muse_spark_boundary_comm_fused import finalize_routed_experts
+from sglang.kernels.ops.moe.nvfp4_small_moe import BIG_MIN_TOKENS, plan_big_routing, plan_tile_routing
+from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import TileExpertBank, prepare_tile_layout, supports_tile_layout
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -84,6 +87,17 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    tile_bank: Optional[TileExpertBank] = None
+    replicas = None
+
+    def plan_routing(self, topk_ids, use_replicas=True, stage=None):
+        if self.tile_bank is None:
+            return None
+        replicas = self.replicas if use_replicas else None
+        if topk_ids.shape[0] >= BIG_MIN_TOKENS:
+            return plan_big_routing(topk_ids, local_start=self.local_expert_offset, replicas=replicas, stage=stage)
+        return plan_tile_routing(topk_ids, local_start=self.local_expert_offset, replicas=replicas)
 
     def __init__(
         self,
@@ -195,6 +209,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self.tile_layout_supported = self.use_marlin and supports_tile_layout(hidden_size, intermediate_size, num_local_experts, top_k)
+        if self.tile_layout_supported:
+            prepare_tile_layout(torch.device("cuda", torch.cuda.current_device()))
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -524,6 +541,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        routing_plan=None,
+        out=None,
+        ar_workspace=None,
+        stage=None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,20 +559,29 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if routing_plan is None:
+            routing_plan = self.plan_routing(topk_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
-        )
+        ) if routing_plan is None else (routing_plan.run(hidden_states=hidden_states, bank=self.tile_bank, **({} if stage is None else {"stage": stage})),
+                                        routing_plan.local_ids)
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
+            comm = getattr(ar_workspace, "comm", None)
+            output = finalize_routed_experts(
                 expert_outputs,
                 topk_scores,
                 norm_weight=self._post_expert_norm_weight,
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=out,
+                comm=comm,
             )
+            if ar_workspace is not None and comm is None:
+                torch.distributed.all_reduce(output, group=ar_workspace.group)
+            return output
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
@@ -644,6 +674,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        routing_plan=None,
+        out=None,
+        stage=None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +685,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                routing_plan=routing_plan,
+                out=out,
+                ar_workspace=ar_workspace,
+                stage=stage,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

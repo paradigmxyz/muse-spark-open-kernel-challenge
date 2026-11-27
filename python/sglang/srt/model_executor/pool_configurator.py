@@ -1054,6 +1054,60 @@ def _operator_swa_full_tokens_ratio() -> Optional[float]:
     return schedule.swa_full_tokens_ratio
 
 
+class SWAPrefixTailCapPoolConfigurator(HybridSWAPoolConfigurator):
+    def __init__(self, kvc):
+        super().__init__(kvc)
+        page, window = kvc.page_size, kvc.sliding_window_size
+        reqs = get_schedule().max_running_requests // kvc.attn_dp_size
+        tails = get_schedule().swa_prefix_tails
+        tails = 4 * reqs if tails is None else tails
+        cap = compute_swa_request_cap(page_size=page, window=window, attn_dp_size=kvc.attn_dp_size)
+        if (flood := getattr(kvc.model, "dp_flood", None)) is not None:
+            cap += (flood.MIN_BLOCKS - 1) * get_schedule().chunked_prefill_size
+        self._swa_cap = ceil_align(cap + tails * (window + page), page)
+        self._full_target = ceil_align(reqs * kvc.model_config.context_len, page)
+
+    @staticmethod
+    def is_applicable(kvc):
+        return (
+            not kvc.is_draft_worker and envs.SGLANG_OPT_MUSE_SPARK.get() and _operator_swa_full_tokens_ratio() is None
+            and not (get_memory().disable_radix_cache or get_memory().enable_unified_memory)
+            and get_schedule().max_running_requests is not None and (get_schedule().chunked_prefill_size or 0) > 0
+            and kvc.sliding_window_size is not None and len(kvc.layer_info.full_attention_layer_ids) > 0
+        )
+
+    def _full_side_cell_bytes(self):
+        return self._full_cell_bytes() + self._swa_per_token * self._draft_swa_full_layers_num + self._draft_cell_size
+
+    def calculate_pool_sizes(self, available_bytes, page_size):
+        ratio_config = super().calculate_pool_sizes(available_bytes, page_size)
+        swa_floor = ceil_align(max(self._swa_cap, ratio_config.swa_max_total_num_tokens // 4), page_size)
+        if ratio_config.swa_max_total_num_tokens <= swa_floor or ratio_config.full_max_total_num_tokens >= self._full_target:
+            return ratio_config
+        full_cell, swa_cell = self._full_side_cell_bytes(), self._swa_cell_bytes()
+        full_max = int((available_bytes - swa_floor * swa_cell) // full_cell)
+        full_tokens = min(self._full_target, full_max) // page_size * page_size
+        swa_tokens = int((available_bytes - full_tokens * full_cell) // swa_cell) // page_size * page_size
+        logger.info(f"Hybrid SWA pools sized from need: full_layer_tokens={full_tokens}, swa_layer_tokens={swa_tokens} (floor {swa_floor})")
+        return self._make_pool_config(full_tokens, swa_tokens)
+
+    def calculate_pool_sizes_from_max_tokens(self, max_total_num_tokens, page_size):
+        full_tokens = max_total_num_tokens // page_size * page_size
+        swa_tokens = min(ceil_align(self._swa_cap, page_size), int(full_tokens * self._swa_full_tokens_ratio))
+        return self._make_pool_config(full_tokens, swa_tokens // page_size * page_size)
+
+    def set_hicache_host_capacity(self, pool):
+        from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import REPLICA_BYTES
+
+        page, full_b, swa_b = self._page_size, self._full_cell_bytes(), self._swa_cell_bytes()
+        size_swa = pool.size_swa + REPLICA_BYTES[0] // swa_b
+        full = int((pool.size * self._full_side_cell_bytes() + size_swa * swa_b) // self._cell_size) // page * page
+        swa = int(full * self._swa_full_tokens_ratio) // page * page
+        if size_swa < swa and get_memory().hicache_size > 0:
+            pool.full_kv_pool.host_capacity_bytes = full * full_b
+            pool.swa_kv_pool.host_capacity_bytes = swa * swa_b
+
+
 @dataclass
 class _DSV4PoolSizes:
     full_max_total_num_tokens: int
@@ -1720,6 +1774,8 @@ def create_memory_pool_configurator(
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
             return SWARequestCapPoolConfigurator(kvc)
+        if SWAPrefixTailCapPoolConfigurator.is_applicable(kvc):
+            return SWAPrefixTailCapPoolConfigurator(kvc)
         return HybridSWAPoolConfigurator(kvc)
     # Future: MambaPoolConfigurator
     return DefaultPoolConfigurator(kvc)
