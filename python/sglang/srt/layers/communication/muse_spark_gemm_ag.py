@@ -17,7 +17,10 @@ import torch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
+    gather_max_tokens,
+    gemm_ag_supported,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -38,11 +41,29 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
     if (
         isinstance(comm, CustomAllReduceV2)
         and not comm.disabled
-        and comm.has_multicast
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+
+
+# fmt: off
+def reserve_gather_workspace(comm: Optional[CustomAllReduceV2], *, max_tokens: int, out_features: int) -> None:
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2  # isort: skip
+    if isinstance(comm, CustomAllReduceV2) and not comm.disabled: comm.reserve_push_capacity(max_tokens * out_features * 2)
+def column_parallel_linear(comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    if not gemm_ag_supported(comm, x, weight, max_tokens=gather_max_tokens(weight.shape[1])): return None
+    nl = weight.shape[0] // comm.world_size
+    ws, local = weight[comm.rank * nl : (comm.rank + 1) * nl], None
+    if (x.is_cuda and x.dtype == ws.dtype == torch.bfloat16 and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+            and envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_BF16_SPLITK.get() and torch.cuda.get_device_capability(x.device) == (9, 0)):
+        from sglang.kernels.ops.gemm.hopper_bf16_splitk import (
+            hopper_bf16_splitk_gemm,
+            use_hopper_bf16_splitk,
+        )
+        if use_hopper_bf16_splitk(x.shape[0], nl, x.shape[1]): local = hopper_bf16_splitk_gemm(x.contiguous(), ws.contiguous())
+    return all_gather(comm, torch.nn.functional.linear(x, ws) if local is None else local, torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device))
+# fmt: on
 
 
 def gemm_local(

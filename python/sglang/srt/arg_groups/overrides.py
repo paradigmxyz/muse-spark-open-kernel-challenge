@@ -1849,7 +1849,11 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         if (
             prefill_cfg.backend == Backend.DISABLED
             or cfg.chunked_prefill_size <= 0
-            or max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
+            # Explicit --mem-fraction-static already reserves eager headroom.
+            or (
+                max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
+                and cfg.mem_fraction_static is None
+            )
         ):
             return False
 

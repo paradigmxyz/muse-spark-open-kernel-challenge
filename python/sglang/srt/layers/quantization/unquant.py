@@ -128,6 +128,7 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_bf16_splitk = _use_hopper_bf16_splitk = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -348,6 +349,22 @@ def initialize_bf16_gemm_config() -> None:
         _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
 
     _enable_bf16_splitk_gemm = False
+    if (
+        backend.is_auto()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and not get_exec().deterministic.enable_deterministic_inference
+        and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+        and envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_BF16_SPLITK.get()
+    ):
+        global _hopper_bf16_splitk, _use_hopper_bf16_splitk
+        from sglang.kernels.ops.gemm import hopper_bf16_splitk as sk
+
+        sk.init_hopper_bf16_splitk()
+        _hopper_bf16_splitk, _use_hopper_bf16_splitk = (
+            sk.hopper_bf16_splitk_gemm,
+            sk.use_hopper_bf16_splitk,
+        )
     if should_enable_bf16_splitk_gemm(backend):
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
             default_tactic,
@@ -441,6 +458,20 @@ def _bf16_gemm_dispatch_impl(
         and weight.data_ptr() % 16 == 0
     ):
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _use_hopper_bf16_splitk is not None
+        and bias is None
+        and addend is None
+        and x.is_cuda
+        and x.shape[-1] == weight.shape[1]
+        and x.dtype == weight.dtype == torch.bfloat16
+        and _use_hopper_bf16_splitk(m, weight.shape[0], weight.shape[1])
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return _hopper_bf16_splitk(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
@@ -595,7 +626,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _use_hopper_bf16_splitk is not None
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
@@ -685,6 +720,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
+        w = layer.weight
+        if (_use_hopper_bf16_splitk is not None and bias is None and x.is_cuda and not w.requires_grad and (x.dtype, w.dtype, output.dtype) == (torch.bfloat16,) * 3
+                and x.is_contiguous() and w.is_contiguous() and output.is_contiguous() and _use_hopper_bf16_splitk(x.shape[0], w.shape[0], w.shape[1])):  # fmt: skip
+            return _hopper_bf16_splitk(x, w, out=output)
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)

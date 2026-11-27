@@ -1775,6 +1775,36 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
+        ex = get_exec()
+        if (
+            getattr(self, "_zero_copy_ar", False)
+            and (output_tensor, bias_) == (None, None)
+            and hasattr(self.quant_method, "apply_into")
+            and ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            and not (skip_all_reduce or should_skip_mlp_all_reduce())
+            and (input_parallel.ndim, input_parallel.dtype) == (2, torch.bfloat16)
+            and envs.SGLANG_ENABLE_MUSE_SPARK_ZERO_COPY_MOE_ALL_REDUCE.get()
+            and not ex.deterministic.enable_deterministic_inference
+            and not (
+                forward_batch is not None
+                and not forward_batch.forward_mode.is_decode_or_idle()
+                and ex.comm.enable_quant_communications
+            )
+        ):
+            grp = (
+                get_parallel().attn_tp_group
+                if self.use_dp_attention_reduce
+                else get_parallel().tp_group
+            )
+            mc = getattr(grp.ca_comm, "multicast_input_buffer", None)
+            buf = (
+                mc((input_parallel.shape[0], self.output_size), torch.bfloat16)
+                if mc
+                else None
+            )
+            if buf is not None and not grp._can_use_flashinfer_allreduce(buf):
+                if grp._resolve_outplace_all_reduce_method(buf) == "ca":
+                    output_tensor = buf
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:

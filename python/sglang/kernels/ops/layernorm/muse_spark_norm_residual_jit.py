@@ -38,6 +38,11 @@ _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
 
 
+@cache_once
+def _prefetch_max_rows(d: torch.device) -> float:
+    return torch.cuda.get_device_properties(d).multi_processor_count if d.type == "cuda" and torch.cuda.get_device_capability(d)[0] == 9 else float("inf")  # fmt: skip
+
+
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     small = num_tokens < _SMALL_M
     for threads in _SMALL_M_THREAD_CHOICES if small else _THREAD_CHOICES[1:]:
@@ -154,6 +159,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    branch_slots: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -182,6 +188,11 @@ def fused_norm_residual(
     if m == 0:
         return output, new_stream_out, router_out
 
+    num_slots, slot_stride = 1, 0
+    if branch_slots is not None:
+        assert (branch_slots[0].data_ptr(), branch_slots.shape[1:], branch_slots.stride(1)) == (branch.data_ptr(), branch.shape, hidden_size)  # fmt: skip
+        num_slots, slot_stride, cluster_size = branch_slots.shape[0], branch_slots.stride(0), 1  # fmt: skip
+
     auto_cluster = cluster_size is None
     if auto_cluster:
         supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
@@ -194,6 +205,7 @@ def fused_norm_residual(
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
     if cluster_size == 1:
+        prefetch_weights &= m <= _prefetch_max_rows(branch.device)
         num_threads, prefetch_weights = launch_config or (
             num_threads,
             prefetch_weights,
@@ -222,5 +234,7 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        num_slots,
+        slot_stride,
     )
     return output, new_stream_out, router_out

@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    gather_exchange: bool = False
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

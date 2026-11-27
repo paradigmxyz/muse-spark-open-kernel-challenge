@@ -142,7 +142,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_locs"])
 def copy_all_layer_kv_cache_tiled(
     data_ptrs,
     strides,
@@ -169,6 +169,7 @@ def copy_all_layer_kv_cache_tiled(
 
     src = tl.load(src_loc_ptr + loc_idx, mask=mask_loc, other=0)
     tgt = tl.load(tgt_loc_ptr + loc_idx, mask=mask_loc, other=0)
+    mask_loc &= src != tgt
 
     src_ptr = base_ptr + src[:, None] * stride + byte_off[None, :]
     tgt_ptr = base_ptr + tgt[:, None] * stride + byte_off[None, :]

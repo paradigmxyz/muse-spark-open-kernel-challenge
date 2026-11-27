@@ -67,6 +67,7 @@ inline void copy_page_first_pages_fallback(
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
+    bool merge_contiguous_pages,
     cudaStream_t stream) {
   using namespace host;
 
@@ -81,12 +82,16 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    for (int64_t off = 0, run = 1; off < num_pages; off += run, run = 1) {
+      const int64_t dst_idx = dst_indices_ptr[off * page_size];
+      while (merge_contiguous_pages && off + run < num_pages &&
+             dst_indices_ptr[(off + run) * page_size] == dst_idx + run * page_size)
+        ++run;
+      const char* src_ptr =
+          static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(off * src_page_bytes);
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(dst_idx * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes * run, cudaMemcpyDeviceToHost, stream));
     }
   }
 }
@@ -183,7 +188,7 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
-template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize, bool kMergeContiguousPages>
 struct HiCacheStagedWriteBackKernel {
  private:
   template <bool kIsMLA>
@@ -273,7 +278,8 @@ struct HiCacheStagedWriteBackKernel {
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
               {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
-        copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+        copy_page_first_pages_fallback(
+            {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, kMergeContiguousPages, stream);
       }
     } else {
       if (!try_copy_page_first_pages_batch(
@@ -285,7 +291,13 @@ struct HiCacheStagedWriteBackKernel {
               device.device_id,
               stream)) {
         copy_page_first_pages_fallback(
-            {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+            {staging_k, staging_v},
+            {k_cache_dst, v_cache_dst},
+            dst_indices_ptr,
+            P.unwrap(),
+            page_size,
+            kMergeContiguousPages,
+            stream);
       }
     }
   }
@@ -388,7 +400,7 @@ struct HiCachePageUnifiedWriteBackKernel {
     const auto stream = LaunchKernel::resolve_device(dev);
     // The flattened tensors have one row per page (a single latent cache for MLA).
     if (!try_copy_page_first_pages_batch({staging}, {dst}, dst_ids, P.unwrap(), 1, dev.device_id, stream)) {
-      copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, stream);
+      copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, false, stream);
     }
   }
 };

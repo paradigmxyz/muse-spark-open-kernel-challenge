@@ -45,6 +45,8 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+  int num_branch_slots;
+  int64_t branch_slot_stride;
 };
 
 namespace device::norm_residual {
@@ -63,6 +65,25 @@ inline constexpr int kFPairs = kFVec / 2;
 // Triton's `.to(tl.bfloat16).to(tl.float32)` round-trip; load-bearing for parity.
 SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
+}
+
+template <typename Vec>
+SGL_DEVICE Vec sum_branch_slots(Vec v0, const bf16_t* b, int idx, const NormResidualParams& p) {
+  fp32x2_t acc[kPairs];
+  for (int q = 0; q < kPairs; ++q)
+    acc[q] = cast<fp32x2_t>(v0[q]);
+#pragma unroll 8
+  for (int s = 1; s < p.num_branch_slots; ++s) {
+    Vec v;
+    v.load(b + s * p.branch_slot_stride, idx);
+    for (int q = 0; q < kPairs; ++q) {
+      const auto f = cast<fp32x2_t>(v[q]);
+      acc[q] = {acc[q].x + f.x, acc[q].y + f.y};
+    }
+  }
+  for (int q = 0; q < kPairs; ++q)
+    v0[q] = cast<bf16x2_t>(acc[q]);
+  return v0;
 }
 
 }  // namespace device::norm_residual
@@ -126,6 +147,7 @@ __global__ void __launch_bounds__(kNumThreads)
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
+    if (params.num_branch_slots > 1) branch_v = sum_branch_slots(branch_v, branch, idx, params);
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -632,7 +654,9 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      int64_t num_branch_slots,
+      int64_t branch_slot_stride) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -687,10 +711,13 @@ struct MuseSparkNormResidual {
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
+        .num_branch_slots = static_cast<int>(num_branch_slots),
+        .branch_slot_stride = branch_slot_stride,
     };
     const auto device = device_.unwrap();
 
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
+    if constexpr (kClusterSize > 1) RuntimeCheck(num_branch_slots <= 1, "Cluster path reads one branch slot");
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
       if constexpr (kClusterSize == 1) {

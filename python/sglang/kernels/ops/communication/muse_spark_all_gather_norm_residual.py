@@ -27,8 +27,8 @@ _VEC = 8
 
 
 @cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _device_major() -> int:
+    return torch.cuda.get_device_capability()[0]
 
 
 @cache_once
@@ -71,20 +71,22 @@ def all_gather_norm_residual_supported(
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
         or comm.world_size < 2
         or num_tokens <= 0
         or hidden_size % (comm.world_size * _VEC)
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if _device_major() < 9:
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
         )
-    except RuntimeError:
+    except (RuntimeError, ValueError):
+        return False
+    # The Lamport spin needs the whole grid resident, which SM90 clusters do not ensure.
+    if cluster_size > 1 and _device_major() < 10:
         return False
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks

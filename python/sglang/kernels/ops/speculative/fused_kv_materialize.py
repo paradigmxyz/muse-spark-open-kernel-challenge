@@ -372,19 +372,19 @@ class FusedKVMaterializeHelper:
         if self._workspace_capacity > 0:
             new_capacity = max(new_capacity, self._workspace_capacity * 2)
 
-        self._proj_workspace = torch.empty(
-            (new_capacity, self.n_layers * self.layer_out_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._k_workspace = torch.empty(
-            (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._v_workspace = torch.empty_like(self._k_workspace)
-        self._workspace_capacity = new_capacity
-        self._workspace_dtype = dtype
+        # fmt: off
+        with torch.inference_mode(False):
+            self._proj_workspace = torch.empty((new_capacity, self.n_layers * self.layer_out_dim), dtype=dtype, device=self.device)
+            self._k_workspace = torch.empty((self.n_layers, new_capacity, self.num_kv_heads, self.head_dim), dtype=dtype, device=self.device)
+            self._v_workspace = torch.empty_like(self._k_workspace)
+        self._workspace_capacity, self._workspace_dtype = new_capacity, dtype
+        # fmt: on
+
+    # fmt: off
+    def workspace_buffers(self) -> tuple[torch.Tensor, ...]:
+        bs = (self._proj_workspace, self._k_workspace, self._v_workspace, self.rotary_emb.cos_sin_cache)
+        return tuple(b for b in bs if b is not None)
+    # fmt: on
 
     def materialize(
         self,

@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
     resolving_view,
 )
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -477,18 +478,31 @@ def finalize_cuda_graph_prefill_max_context(server_args: Any) -> None:
     )
 
 
+# fmt: off
+def apply_muse_spark_prefill_micro_batch_cuda_graph_max_bs(sa: Any):
+    cfg = resolving_view(sa)
+    if (cfg.cuda_graph_max_bs_prefill is None and envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_MICRO_BATCH.get()
+            and parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE and model_config_of(sa).hf_config.architectures[0] == "MuseSparkForConditionalGeneration"):
+        declare_resolution(sa, "_apply_muse_spark_prefill_micro_batch_cuda_graph_max_bs", cuda_graph_max_bs_prefill=max(envs.SGLANG_MUSE_SPARK_PREFILL_MICRO_BATCH_MIN_TOKENS.get() - 1, 1))
+# fmt: on
+
+
 def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
     """
     Generate the list of batch sizes for prefill CUDA graph capture
     based on max_bs. For prefill, bs carries the
     captured token count (one shape knob per phase).
     """
+    mid_sizes = (
+        list(range(576, 2048 + 1, 64)) + list(range(2176, 4096 + 1, 128))
+        if envs.SGLANG_ENABLE_FINE_PREFILL_CUDA_GRAPH_BUCKETS.get()
+        else list(range(576, 1024 + 1, 64)) + list(range(1280, 4096 + 1, 256))
+    )
     capture_sizes = (
         list(range(4, 33, 4))
         + list(range(48, 257, 16))
         + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
-        + list(range(1280, 4096 + 1, 256))
+        + mid_sizes
         + list(range(4608, max_bs + 1, 512))
     )
 

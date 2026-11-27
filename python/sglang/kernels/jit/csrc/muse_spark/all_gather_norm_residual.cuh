@@ -24,6 +24,7 @@ struct Params {
   uint32_t num_rows;
   const bf16_t* local;  // [M, H / world]
   NormResidualParams norm;
+  uint8_t* ws_peers[device::distributed::kMaxWorldSize];
 };
 
 inline constexpr uint32_t kVec = 8;  // bf16 per 16B
@@ -48,7 +49,7 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
   return phase;
 }
 
-template <uint32_t kNLocal, int kNumThreads>
+template <uint32_t kNLocal, uint32_t kWorld, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
   const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
@@ -62,7 +63,11 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
       if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
     }
     const uint32_t byte_off = half_off + (params.rank * num_local + elem) * sizeof(bf16_t);
-    device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    if (params.ws_mc)
+      device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    else
+      for (uint32_t p = 0; p < kWorld; ++p)
+        device::ptx::st_relaxed_16B(raw, params.ws_peers[p] + byte_off, 0);
   }
 }
 
@@ -167,7 +172,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kNLocal, kWorld, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -343,7 +348,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kNLocal, kWorld, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -565,7 +570,6 @@ struct MuseSparkAllGatherNormResidual {
     const auto num_rows = static_cast<uint32_t>(M.unwrap());
     RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
-    RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
         int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
     uint32_t grid = num_rows * kClusterSize;
@@ -577,7 +581,7 @@ struct MuseSparkAllGatherNormResidual {
           "M * cluster_size exceeds the push plane's block counters");
     }
 
-    const auto params = muse_ag_norm::Params{
+    auto params = muse_ag_norm::Params{
         .ws_local = push.workspaces[push.rank],
         .ws_mc = push.mc_workspace,
         .counter = push.counter,
@@ -605,6 +609,8 @@ struct MuseSparkAllGatherNormResidual {
                 .pre_norm_bf16 = false,
             },
     };
+    for (uint32_t i = 0; i < kWorld; ++i)
+      params.ws_peers[i] = push.workspaces[i];
     const auto device = device_.unwrap();
     if constexpr (kClusterSize == 1) {
       LaunchKernel(grid, kNumThreads, device)
