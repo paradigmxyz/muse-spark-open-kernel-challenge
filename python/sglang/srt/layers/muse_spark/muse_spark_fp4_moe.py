@@ -377,6 +377,37 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_lock_workspace(self, device: torch.device) -> torch.Tensor:
+        """Split-k lock workspace for ``moe_wna16_marlin_gemm``.
+
+        The kernel consumes the workspace as locks and requires it zeroed on
+        every call, so the per-call zeroing is kept; what is removed is the
+        per-call allocation. The load-time repack already created
+        ``self.workspace`` (marlin_utils_fp4.prepare_moe_nvfp4_layer_for_marlin);
+        reuse it when its shape/dtype/device match this device, otherwise fall
+        back to the original fresh allocation.
+        """
+        ws = getattr(self, "workspace", None)
+        if ws is not None:
+            sms = getattr(self, "_workspace_sms", 0)
+            if not sms:
+                sms = torch.cuda.get_device_properties(device).multi_processor_count
+                self._workspace_sms = sms
+            if not (
+                ws.dtype == torch.int
+                and ws.device == device
+                and ws.dim() == 1
+                and ws.numel() >= 4 * sms
+            ):
+                ws = None
+        if ws is None:
+            from sglang.srt.layers.quantization.marlin_utils import (
+                marlin_make_workspace,
+            )
+
+            return marlin_make_workspace(device, max_blocks_per_sm=4)
+        return ws.zero_()
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -436,7 +467,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_lock_workspace(hidden_states.device)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -544,7 +575,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
+            stock_out = fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
                 norm_weight=self._post_expert_norm_weight,
@@ -552,13 +583,36 @@ class MuseSpark1xFp4Experts(nn.Module):
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
             )
-        return finalize_identity_with_post_expert_norm(
+        # S8 (env-gated, default off): fused finalize + push all-reduce. Inert
+        # unless enabled, verified, and the kernels are present; the A/B marker
+        # path always returns a stock-computed tensor on rejection.
+        stock_out = finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+        from sglang.srt.layers import muse_spark_marlin_ar_fusion as _ar_fusion
+
+        fused = _ar_fusion.try_fused_finalize(
+            expert_outputs,
+            topk_scores,
+            local_topk_ids,
+            self._post_expert_norm_weight,
+            self._post_expert_norm_eps,
+            self._post_expert_norm_weight_first,
+        )
+        if fused is None:
+            return stock_out
+        if not _ar_fusion.is_ab_marker(fused):
+            self._ar_fused_this_call = True
+            return fused
+        resolved = _ar_fusion.resolve_ab(fused, stock_out)
+        if resolved is not stock_out:
+            self._ar_fused_this_call = True
+            return resolved
+        return stock_out
 
     def prepare_input(
         self,

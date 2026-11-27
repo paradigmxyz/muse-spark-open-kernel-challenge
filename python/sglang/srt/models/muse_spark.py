@@ -410,6 +410,38 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        # Fast path (muse_spark_fast_attn): fused Triton kernels behind an
+        # envelope guard with a one-time eager A/B self-check against the
+        # stock path; any mismatch or glue error falls back to stock.
+        from sglang.srt.layers import muse_spark_fast_attn as _fast_attn
+
+        fast = _fast_attn.try_fast_gated_attention(
+            self, positions, qkv, forward_batch
+        )
+        if fast is not None and not _fast_attn.is_ab_marker(fast):
+            return fast
+        stock_out = self._gated_attention_stock(positions, qkv, forward_batch)
+        if fast is not None:
+            return _fast_attn.resolve_ab(fast, stock_out)
+        return stock_out
+
+    def _gated_attention_stock(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -433,7 +465,6 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
         return output
 
 
@@ -716,11 +747,18 @@ class MuseSpark1xMoE(nn.Module):
         self, output: torch.Tensor, *, already_reduced: bool = False
     ) -> torch.Tensor:
         # Expert TP already reduced across ranks, before its post-expert norm.
+        # S8: the experts module may have completed the AR inside its fused
+        # finalize (env-gated, default off); consume and clear the one-call flag.
+        experts = getattr(self, "experts", None)
+        ar_fused = bool(getattr(experts, "_ar_fused_this_call", False))
+        if experts is not None:
+            experts._ar_fused_this_call = False
         if (
             self.tp_size > 1
             and self.moe_tp_size == 1
             and not getattr(get_forward(), "sp_active", False)
             and not already_reduced
+            and not ar_fused
         ):
             output = tensor_model_parallel_all_reduce(output)
         if self.post_expert_proj is not None:
