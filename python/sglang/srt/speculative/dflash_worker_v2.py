@@ -15,7 +15,8 @@ from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
-    accept_sampling,
+    AcceptSampling,
+    gather_two_level_bonus_triton,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
@@ -828,17 +829,60 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Size the process-lifetime chain buffers before anything borrows. The
         # cache is keyed on device index, so pass the resolved device, not "cuda".
-        _get_or_create_chain_verify_buffers(
+        (
+            _,
+            _,
+            _,
+            predicts,
+            accept_index,
+            accept_token_num,
+        ) = _get_or_create_chain_verify_buffers(
             bs=bs, draft_token_num=block_size, device=target_logits.device
         )
         # One unborrowed pass, so any workspace a kernel caches for the process
-        # lifetime lands outside graph storage and off the measured peak.
+        # lifetime lands outside graph storage and before serving requests.
         with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
             self._measure_sampling_peak(
                 candidates=candidates,
                 target_logits=target_logits,
                 sampling_info=sampling_info,
             )
+            # Initialize gather inputs before compiling its specializations.
+            # This pass does not borrow the CUDA graph pool.
+            accept_token_num.zero_()
+            accept_index.zero_()
+            predicts.zero_()
+            gather_two_level_bonus_triton(
+                accept_index=accept_index,
+                predicts=predicts,
+                correct_len=accept_token_num,
+            )
+            # Triton specializes integer arguments into constant-one,
+            # divisible-by-16, and generic classes. Cover each class that can
+            # occur within this batch capacity before serving requests.
+            gather_two_level_bonus_triton(
+                accept_index=accept_index[:1],
+                predicts=predicts[:block_size],
+                correct_len=accept_token_num[:1],
+            )
+            if bs >= 3:
+                # Smaller capacities already cover every reachable scalar class.
+                # Slice the owned buffers without resizing the process cache.
+                gather_two_level_bonus_triton(
+                    accept_index=accept_index[:3],
+                    predicts=predicts[: 3 * block_size],
+                    correct_len=accept_token_num[:3],
+                )
+            if bs >= 16 and bs % 16 != 0:
+                # The batch size caps the row count, so a multiple of 16
+                # is reachable only from bs = 16 up; when bs itself is
+                # not aligned, a 16-row view warms the divisibility
+                # class the full-batch call misses.
+                gather_two_level_bonus_triton(
+                    accept_index=accept_index[:16],
+                    predicts=predicts[: 16 * block_size],
+                    correct_len=accept_token_num[:16],
+                )
 
         borrowing = graph_pool_borrow_enabled()
         try:
@@ -1542,7 +1586,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            accept_len, bonus, _ = accept_sampling(
+            # On CUDA this dispatches to accept_sampling_triton: both
+            # branches share _accept_sampling_core and differ only in
+            # the bonus gather, so the result is the same.
+            accept_len, bonus, _ = AcceptSampling.execute(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
@@ -1827,6 +1874,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        project_extend: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -1926,7 +1974,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            project = self.draft_model.project_target_hidden
+            if project_extend:
+                project = getattr(
+                    self.draft_model, "project_target_hidden_extend", project
+                )
+            ctx_hidden = project(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2410,6 +2463,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc=self._draft_write_ids(kv_loc_plan),
                 positions=positions,
                 extend_lens=ctx_lens,
+                project_extend=True,
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.

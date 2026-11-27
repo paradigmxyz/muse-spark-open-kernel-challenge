@@ -278,8 +278,17 @@ class SWAKVPool(BaseSWAKVPool):
                 layer_id_override=layer_id_pool,
             )
         else:
+            # Plain MHA can read its layer's store opt-in while using the
+            # override for addressing. Quantized pools use different metadata.
+            attention_layer = None
+            if (
+                getattr(layer, "use_fused_fp8_kv_store", False)
+                and type(pool) is MHATokenToKVPool
+                and not pool.is_quantized_kv_cache
+            ):
+                attention_layer = layer
             pool.set_kv_buffer(
-                None,
+                attention_layer,
                 loc,
                 cache_k,
                 cache_v,

@@ -76,6 +76,7 @@ class RadixAttention(nn.Module):
         use_irope: bool = False,
         prefix: str = "",
         use_prefill_attention_wrapper: bool = True,
+        use_fused_fp8_kv_store: bool = False,
     ):
         super().__init__()
         self.tp_q_head_num = num_heads
@@ -91,6 +92,7 @@ class RadixAttention(nn.Module):
         self.is_cross_attention = is_cross_attention
         self.use_irope = use_irope
         self.use_prefill_attention_wrapper = use_prefill_attention_wrapper
+        self.use_fused_fp8_kv_store = use_fused_fp8_kv_store
         self.k_scale = None
         self.v_scale = None
         self.k_scale_float = None

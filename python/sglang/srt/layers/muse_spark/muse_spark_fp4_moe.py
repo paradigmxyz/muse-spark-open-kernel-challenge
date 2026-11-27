@@ -14,6 +14,8 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -31,6 +33,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_marlin_prefill_moe as prefill_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -45,6 +48,16 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_grouped_prewarm_failed() -> None:
+    """Report the grouped-prefill prewarm failure once per process."""
+    logger.warning("Grouped prefill prewarm failed; using lazy JIT", exc_info=True)
+
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -96,6 +109,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        moe_tp_size: int = 1,
     ) -> None:
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
@@ -107,6 +121,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size_per_partition = intermediate_size
         self.top_k = top_k
+        self.moe_tp_size = moe_tp_size
         self.params_dtype = params_dtype or torch.get_default_dtype()
         self.quant_config = quant_config
         self.moe_runner_backend = _resolve_moe_runner_backend()
@@ -377,20 +392,35 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Router expert ids as local ids (int32); -1 for other ranks' experts."""
+        from sglang.kernels.ops.moe.expert_map_topk import (
+            map_router_expert_ids_to_local as _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return local_topk_ids.contiguous()
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
-
         from sglang.kernels.ops.activation.activation import silu_and_mul
-        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        from sglang.kernels.ops.moe.moe_wna16_marlin import _muse_moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
+        from sglang.srt.layers.muse_spark.marlin_expert_tile import (
+            partition,
+            supports_partition,
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
@@ -401,37 +431,64 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        local_topk_ids = self._local_topk_ids(topk_ids)
+        if prefill_moe.use_for(self, num_tokens, forward_batch):
+            return (
+                prefill_moe.expert_outputs(self, hidden_states, local_topk_ids),
+                local_topk_ids,
+            )
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
-            )
-
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
-                )
-            )
-        else:
+        variants = []
+        if supports_partition(
+            hidden_states, local_topk_ids, block_size_m, self.global_num_experts
+        ):
+            # Preserve flat slots: each class masks the other experts.
+            small_ids, big_ids = partition(local_topk_ids, self.num_local_experts)
             align_num_experts = (
                 self.global_num_experts
                 if expert_map is not None
                 else self.num_local_experts
             )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+            for block_m, class_ids in ((16, small_ids), (block_size_m, big_ids)):
+                aligned = moe_align_block_size(
+                    class_ids,
+                    block_m,
+                    align_num_experts,
+                    return_inactive_prefix_count=expert_map is None,
+                )
+                variants.append((block_m, *aligned))
+        else:
+            if num_tokens == 1 and topk <= 32 and expert_map is None:
+                from sglang.kernels.ops.moe.moe_align_single_token import (
+                    moe_align_single_token,
+                )
+
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    moe_align_single_token(
+                        local_topk_ids, block_size_m, return_inactive_prefix_count=True
+                    )
+                )
+            else:
+                align_num_experts = (
+                    self.global_num_experts
+                    if expert_map is not None
+                    else self.num_local_experts
+                )
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    moe_align_block_size(
+                        local_topk_ids,
+                        block_size_m,
+                        align_num_experts,
+                        return_inactive_prefix_count=expert_map is None,
+                    )
+                )
+            variants.append(
+                (block_size_m, sorted_token_ids, expert_ids, num_tokens_post_padded)
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -450,72 +507,109 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        )
+        for block_m, sorted_ids, block_experts, padded in variants:
+            cache1 = _muse_moe_wna16_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_ids,
+                block_experts,
+                padded,
+                topk_weights,
+                moe_block_size=block_m,
+                top_k=topk,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens,
+                size_n=gemm1_n,
+                size_k=size_k,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                zero_inactive_output=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+            )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        for block_m, sorted_ids, block_experts, padded in variants:
+            output = _muse_moe_wna16_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_ids,
+                block_experts,
+                padded,
+                topk_weights,
+                moe_block_size=block_m,
+                top_k=1,
+                mul_topk_weights=False,
+                is_ep=expert_map is not None,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens * topk,
+                size_n=size_k,
+                size_k=size_n,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                zero_inactive_output=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=expert_map is None,
+            )
+        return output.view(num_tokens, topk, size_k), local_topk_ids
+
+    def _prewarm_marlin_modules(self) -> None:
+        """Preload fallback modules without launching kernels or collectives.
+
+        The model's activation configuration supplies the dtype.
+        Both GEMMs share a key; the wrapper disables sorted and prefix flags for EP.
+        The key is independent of row counts, active routes, and process rank.
+        """
+        if not self.use_marlin:
+            return
+        from sglang.kernels.ops.activation.activation import activation_module
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            _jit_moe_wna16_marlin_module,
+        )
+
+        is_ep = self._expert_map is not None
+        _jit_moe_wna16_marlin_module(
+            self.params_dtype, is_ep, False, not is_ep, False, not is_ep
+        )
+        activation_module(self.params_dtype)
+
+    def after_marlin_repack(self) -> None:
+        """Prepare grouped prefill after the final Marlin parameters exist."""
+        self._prewarm_marlin_modules()
+        prefill_moe.prepare(self)
+        if self._prefill_moe_min_tokens > 0:
+            try:
+                prefill_moe.prewarm(self)
+            except Exception:
+                # Compilation is optional; the forward can compile lazily.
+                # Every layer repeats the same failure, so warn once per process.
+                _warn_grouped_prewarm_failed()
 
     def _forward_marlin(
         self,
@@ -524,6 +618,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,11 +634,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if self._post_expert_norm_weight is not None and prefill_moe.use_finalized_for(
+            self, hidden_states.shape[0], forward_batch
+        ):
+            # Grouped prefill: the finalize reads the expert-sorted rows itself,
+            # so the slot-order expert outputs are never written.
+            return prefill_moe.finalized_outputs(
+                self,
+                hidden_states.contiguous(),
+                self._local_topk_ids(topk_ids),
+                topk_scores,
+                norm_weight=self._post_expert_norm_weight,
+                eps=self._post_expert_norm_eps,
+                weight_first=self._post_expert_norm_weight_first,
+            )
+        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids, forward_batch=forward_batch
+        )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -643,6 +753,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
         ] = None,
         *,
+        forward_batch: Optional[ForwardBatch] = None,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
@@ -652,6 +763,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                forward_batch=forward_batch,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

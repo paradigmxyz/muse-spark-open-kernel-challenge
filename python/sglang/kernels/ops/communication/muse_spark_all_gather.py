@@ -50,6 +50,7 @@ def _jit_module(n: int, world_size: int) -> Module:
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
+    """Return whether the fused gather supports the tensors and offset ranges."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -65,6 +66,10 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    # The gather kernel stores phase offsets in uint32_t.
+    # Check the workspace bound even for the small-projection path.
+    if 2 * comm.world_size * comm.max_push_size > 2**32:
+        return False
     return (
         1 <= m <= MAX_TOKENS
         and (

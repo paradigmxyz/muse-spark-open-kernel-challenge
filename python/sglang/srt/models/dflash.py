@@ -18,6 +18,12 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.dflash_rowsplit import (
+    admit,
+    build_plan,
+    project_rows,
+    projection_admits_rows,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -773,6 +779,13 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        try:
+            rowsplit_group = get_parallel().tp_group
+        except (AttributeError, RuntimeError, ValueError):
+            rowsplit_group = None
+        # build_plan's all_gather_object requires every rank to construct
+        # this module in the same order. It does not tolerate a skipped rank.
+        self._rowsplit_plan = build_plan(rowsplit_group)
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -826,6 +839,52 @@ class DFlashDraftModel(nn.Module):
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return ctx_hidden
+
+    def project_target_hidden_extend(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Distribute replicated context rows using group-uniform metadata.
+
+        EXTEND shape/dtype and model configuration are replicated in TP.
+        Capacity and communicator availability were validated at construction.
+        No rank-local capacity, layout, allocation or data predicate decides
+        admission here. Collective errors propagate without local retries.
+        A class that replaces ``project_target_hidden`` keeps that function
+        unless its body sets ``fc_admits_row_split`` true.
+        """
+        if not projection_admits_rows(self, DFlashDraftModel.project_target_hidden):
+            return self.project_target_hidden(target_hidden)
+        if (
+            self.quantizable
+            or type(self.fc) is not nn.Linear
+            or type(self.hidden_norm) is not RMSNorm
+            or not target_hidden.is_cuda
+            or target_hidden.ndim != 2
+            or target_hidden.shape[1] != self.fc.in_features
+            or target_hidden.dtype != self.fc.weight.dtype
+            or self.fc.bias is not None
+        ):
+            return self.project_target_hidden(target_hidden)
+        plan = self._rowsplit_plan
+        if not admit(
+            plan,
+            target_hidden.shape[0],
+            self.fc.in_features,
+            self.fc.out_features,
+            target_hidden.dtype,
+        ):
+            return self.project_target_hidden(target_hidden)
+        try:
+            group = get_parallel().tp_group
+        except (AttributeError, RuntimeError, ValueError):
+            return self.project_target_hidden(target_hidden)
+        if group.world_size != plan.world:
+            return self.project_target_hidden(target_hidden)
+        return project_rows(
+            target_hidden,
+            self.project_target_hidden,
+            world=plan.world,
+            rank=group.rank_in_group,
+            all_gather=group.all_gather,
+        )
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
