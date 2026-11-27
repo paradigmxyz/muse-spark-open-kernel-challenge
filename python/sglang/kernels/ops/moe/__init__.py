@@ -350,3 +350,24 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_prefill_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_prefill_experts:prefill_experts",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_expert_stream",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_expert_stream:expert_stream",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

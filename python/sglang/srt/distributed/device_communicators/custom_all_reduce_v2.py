@@ -279,13 +279,14 @@ class CustomAllReduceV2:
         pull_offset = push_bytes
         sem_offset = push_bytes + pull_bytes
 
-        self._symm_tensor, symm_mem = _allocate_symmetric_memory(
-            total_bytes, device=self.device, group=self.group
-        )
-        slabs = [
-            symm_mem.get_buffer(i, [total_bytes], torch.uint8)
-            for i in range(self.world_size)
-        ]
+        with torch.inference_mode(False):
+            self._symm_tensor, symm_mem = _allocate_symmetric_memory(
+                total_bytes, device=self.device, group=self.group
+            )
+            slabs = [
+                symm_mem.get_buffer(i, [total_bytes], torch.uint8)
+                for i in range(self.world_size)
+            ]
         # The push slots (lamport pos-zero markers) and the semaphores must
         # start zeroed; the pull buffer need not, but it rides along in the
         # one-shot memset.
@@ -321,10 +322,12 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +455,27 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staged_input(
+        self, num_tokens: int, hidden_size: int, dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as a [num_tokens, hidden_size] input, or None.
+
+        The multicast 2-shot pull reduces in that workspace, copying a plain
+        input in and the sum back out; custom_all_reduce of a tensor written
+        here reduces it in place and returns it, with neither copy. Offered only
+        while a CUDA graph is captured, for sizes taking that algorithm. Peers
+        touch the workspace only inside this communicator's all-reduce kernels,
+        so from the end of one to the start of the next it is this rank's: write
+        the input, all-reduce it and read the sum before the next all-reduce.
+        """
+        if self.disabled or self.override_algo is not None or not self._can_use_graph():
+            return None
+        nbytes = num_tokens * hidden_size * dtype.itemsize
+        config = self._pick_config(nbytes, True)
+        if config is None or not config.use_multicast or nbytes % 16:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(num_tokens, hidden_size)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

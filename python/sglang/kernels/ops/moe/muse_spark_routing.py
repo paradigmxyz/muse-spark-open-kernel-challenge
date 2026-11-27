@@ -778,12 +778,12 @@ class FusedMuseSparkRouting(BaseFusedOp):
 
         # See forward_triton: the SoL buffer is written by the router itself.
         cap = self.sol_topk_out
-        if cap is not None and gating_output.shape[0] > cap.shape[0]:
+        if cap is not None and gating_output.shape[-2] > cap.shape[0]:
             cap = None
         gating = gating_output.float().contiguous()
         packed = (
             torch.empty(
-                (gating.shape[0], topk), dtype=torch.int32, device=gating.device
+                (gating.shape[-2], topk), dtype=torch.int32, device=gating.device
             )
             if want_packed
             else None

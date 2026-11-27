@@ -519,6 +519,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.muse_spark_dense_cluster",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.muse_spark_dense_cluster:dense_cluster_gemm",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.muse_spark_router_gemm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.muse_spark_router_gemm:router_gemm",
@@ -531,6 +539,22 @@ register_kernel(
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
         capabilities=_SM10X,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.muse_spark_router_split_gemm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.muse_spark_router_split_gemm:router_split_gemm",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.muse_spark_router_stream",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.muse_spark_router_stream:router_stream",
+        capabilities=_SM90,
     )
 )
 register_kernel(

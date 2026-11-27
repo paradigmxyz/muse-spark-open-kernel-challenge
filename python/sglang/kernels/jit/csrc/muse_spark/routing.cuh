@@ -99,7 +99,7 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <typename Trait, bool kUsePDL, int kSplits>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
@@ -140,6 +140,32 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       expert[v * 4 + j] = base + j;
+  }
+
+  // kSplits > 1: gating_output stacks that many [T, E] FP32 partials (muse_spark/router_stream.cuh), added in split
+  // order as its sum kernel adds them, so the logits keep their bits. All loads go first; experts past E stay -inf.
+  if constexpr (kSplits > 1) {
+    const int64_t split_stride = params.num_tokens * params.stride_gm;
+    float4 partial[Trait::kVecsPerLane][kSplits - 1] = {};
+#pragma unroll
+    for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+      const int base = v * kGroupExperts + lane * 4;
+      if (base < params.num_experts) {
+#pragma unroll
+        for (int s = 1; s < kSplits; ++s)
+          partial[v][s - 1] = *reinterpret_cast<const float4*>(row + s * split_stride + base);
+      }
+    }
+#pragma unroll
+    for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+#pragma unroll
+      for (int s = 1; s < kSplits; ++s) {
+        score[v * 4 + 0] += partial[v][s - 1].x;
+        score[v * 4 + 1] += partial[v][s - 1].y;
+        score[v * 4 + 2] += partial[v][s - 1].z;
+        score[v * 4 + 3] += partial[v][s - 1].w;
+      }
+    }
   }
 
 #pragma unroll
@@ -274,9 +300,9 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 }  // namespace muse_spark
 
-template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL, int kSplits>
 void fused_muse_spark_routing(
-    tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+    tvm::ffi::TensorView gating_output,                        // [kSplits * T, E] fp32, see routing_kernel
     tvm::ffi::TensorView bias,                                 // [E] fp32
     tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
     tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
@@ -295,10 +321,12 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  SymbolicSize R{"gating_rows"};
+  TensorMatcher({R, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+  RuntimeCheck(R.unwrap() == kSplits * T.unwrap(), "gating_output must be [", kSplits, " * T, E]");
 
   const int num_tokens = static_cast<int>(T.unwrap());
   const int num_experts = static_cast<int>(E.unwrap());
@@ -353,7 +381,7 @@ void fused_muse_spark_routing(
 
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL, kSplits>, params);
 }
 
 }  // namespace sglang
