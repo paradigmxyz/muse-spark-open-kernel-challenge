@@ -51,6 +51,9 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Routing is skewed: busy experts see several times the mean rows, and each extra
+# block re-reads the expert's weights. Measured on H200 at 8 to 3K tokens.
+_MARLIN_MEAN_BLOCK_FILL = 0.4
 
 
 def _resolve_moe_runner_backend():
@@ -407,8 +410,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP every rank sees all tokens but only owns 1/ep_size of the routes,
+        # so the expected rows per local expert is routes / global experts.
+        mean_rows = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if mean_rows / block_size_m < _MARLIN_MEAN_BLOCK_FILL:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
