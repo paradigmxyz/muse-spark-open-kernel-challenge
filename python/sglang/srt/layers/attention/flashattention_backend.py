@@ -47,7 +47,13 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.kernels.ops.attention.muse_spark_prefill_attention_cutedsl import (
+    muse_spark_prefill_attention, muse_spark_prefill_attention_supported, prepare_muse_spark_prefill_attention)
+from sglang.kernels.ops.attention.muse_spark_verify_attention_cutedsl import (
+    compile_muse_spark_verify_attention, muse_spark_verify_attention, muse_spark_verify_attention_supported,
+    prepare_muse_spark_verify_attention)
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry, resolve_ragged_verify_layout
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -127,6 +133,8 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    # ForwardBatch.spec_verify_bs: those requests' page-table rows and key counts, copied (16-byte aligned).
+    spec_verify_metadata: Optional[FlashAttentionMetadata] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -355,6 +363,33 @@ class FlashAttentionBackend(AttentionBackend):
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
         self.full_cg_prefill_metadata = None
+
+        # Target verify / plain extend on the CuTe kernels in place of FA3 (layers checked in forward_extend).
+        fa3 = fa_impl_ver == 3 and not model_runner.is_draft_worker and self.local_attn_builder is None
+        self.muse_verify_attention = (
+            fa3 and self.topk <= 1 and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn and self.speculative_num_draft_tokens is not None)
+        if self.muse_verify_attention:
+            prepare_muse_spark_verify_attention(self.device)
+        # Tree masks (row r, bit i of byte j: query j sees block key i), written by the spec worker before each verify.
+        self.verify_tree_mask = None
+        if self.muse_verify_attention and get_spec().speculative_dflash_tree_verify:
+            causal = torch.tensor([(2 << j) - 1 for j in range(self.speculative_num_draft_tokens)], dtype=torch.uint8)
+            self.verify_tree_mask = causal.to(self.device).repeat(self.req_to_token_pool.req_to_token.shape[0], 1)
+        # Prefills attend verify tails eagerly: plan them as the decode graphs' batch sizes, compiled before serving.
+        self.spec_verify_plan_batches = None
+        if self.muse_verify_attention and get_spec().speculative_dflash_verify_in_prefill:
+            self.spec_verify_plan_batches = sorted(get_exec().graph.cuda_graph_config.decode.bs or [])
+            compile_muse_spark_verify_attention(
+                plan_batches=self.spec_verify_plan_batches, tree=self.verify_tree_mask is not None,
+                windows=(0, self.sliding_window_size + 1) if self.has_swa else (0,))
+        self.muse_prefill_attention = (
+            fa3 and not self.kv_index_translator.is_translating
+            and muse_spark_prefill_attention_supported(
+                num_q_heads=self.num_attention_heads, num_kv_heads=self.num_kv_heads, head_dim=self.head_dim,
+                page_size=self.page_size, kv_dtype=self.kv_cache_dtype, window=0))
+        if self.muse_prefill_attention:
+            prepare_muse_spark_prefill_attention(self.device)
 
         # In embedding mode with no chunked prefill and radix cache disabled,
         # skip KV cache write and use flash_attn_varlen_func with raw K/V
@@ -1368,6 +1403,12 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.spec_verify_bs:
+            n = forward_batch.spec_verify_bs
+            metadata.spec_verify_metadata = FlashAttentionMetadata(
+                cache_seqlens_int32=metadata.cache_seqlens_int32[-n:].clone(),
+                page_table=metadata.page_table[-n:].clone(),
+                swa_page_table=None if metadata.swa_page_table is None else metadata.swa_page_table[-n:].clone())
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1473,6 +1514,58 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def _muse_prefill_layer_supported(self, layer, forward_batch, metadata, q, is_swa_layer, causal) -> bool:
+        """Whether this plain-extend layer call runs on the CuTe prefill kernels."""
+        if (not causal or layer.is_cross_attention or layer.logit_cap or layer.v_head_dim != layer.head_dim
+                or metadata is self.full_cg_prefill_metadata or metadata.image_token_ranges is not None
+                or (is_swa_layer and metadata.swa_spec_metadata is not None)
+                or forward_batch.extend_seq_lens_cpu is None or forward_batch.seq_lens_cpu is None
+                or forward_batch.encoder_lens is not None or torch.cuda.is_current_stream_capturing()):
+            return False
+        bs = forward_batch.batch_size
+        if (len(forward_batch.extend_seq_lens_cpu) != bs or forward_batch.seq_lens_cpu.shape[0] != bs
+                or q.shape[0] != sum(forward_batch.extend_seq_lens_cpu)):
+            return False
+        return muse_spark_prefill_attention_supported(
+            num_q_heads=layer.tp_q_head_num, num_kv_heads=layer.tp_k_head_num, head_dim=layer.head_dim,
+            page_size=self.page_size, kv_dtype=self.kv_cache_dtype,
+            window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+            q_lens=forward_batch.extend_seq_lens_cpu[: bs - forward_batch.spec_verify_bs])
+
+    def muse_verify_applies(self, q: torch.Tensor, layer: RadixAttention, forward_batch: ForwardBatch) -> bool:
+        """Whether forward_extend runs this causal layer's target verify (no LSE, no sinks) on the CuTe kernels."""
+        metadata = self.forward_metadata
+        return (
+            self.muse_verify_attention and forward_batch.forward_mode.is_target_verify()
+            and not (is_cp_active(forward_batch) or self.fa_skip_kv_cache or layer.logit_cap)
+            and layer.v_head_dim == layer.head_dim and resolve_ragged_verify_layout(forward_batch) is None
+            and q.shape[0] == forward_batch.batch_size * metadata.max_seq_len_q
+            and muse_spark_verify_attention_supported(num_q_heads=layer.tp_q_head_num, num_kv_heads=layer.tp_k_head_num,
+                                                      head_dim=layer.head_dim, q_len=metadata.max_seq_len_q,
+                                                      page_size=self.page_size, kv_dtype=self.kv_cache_dtype))
+
+    @staticmethod
+    def _keep_query(q, q_rope, k_rope, layer, **_):
+        """prepare_paged_mha_query's results for a kernel that takes the queries as they are."""
+        return q, q_rope, k_rope, None, None
+
+    def muse_verify_kv_store(self, layer: RadixAttention, forward_batch: ForwardBatch):
+        """(k_cache, v_cache, slots): FP8 rows [slots, Hkv * D] for a CuTe-verify layer storing its K / V, or None."""
+        pool, loc = self.token_to_kv_pool, forward_batch.out_cache_loc
+        sub = pool
+        if isinstance(pool, SWAKVPool):
+            _, is_swa = pool.layers_mapping[layer.layer_id]
+            sub = pool.swa_kv_pool if is_swa else pool.full_kv_pool
+            if is_swa:
+                loc = self.forward_metadata.swa_out_cache_loc
+        if not (layer.k_scale is None and layer.v_scale is None
+                and type(sub)._store_kv_layer is MHATokenToKVPool._store_kv_layer and not sub.is_quantized_kv_cache
+                and sub.dtype == torch.float8_e4m3fn and not sub.use_hnd and sub.kv_cache_layout == "nhd"
+                and loc is not None and forward_batch.dcp_kv_mask is None):
+            return None
+        k, v = pool.get_key_buffer(layer.layer_id), pool.get_value_buffer(layer.layer_id)
+        return k.view(k.shape[0], -1), v.view(v.shape[0], -1), loc
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1493,6 +1586,8 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        o_gate: Optional[torch.Tensor] = None,
+        o_gate_eps: float = 0.0,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1569,7 +1664,24 @@ class FlashAttentionBackend(AttentionBackend):
             if is_swa_layer
             else (-1, -1)
         )
-        q, q_rope, k_rope, fa_k_descale, fa_v_descale = self.prepare_paged_mha_query(
+        use_muse_verify = (
+            causal and not (return_lse or sinks is not None) and self.muse_verify_applies(q, layer, forward_batch))
+        tree_mask = None
+        if self.verify_tree_mask is not None and forward_batch.forward_mode.is_target_verify():
+            if not use_muse_verify:
+                raise RuntimeError(f"token-tree verify needs the CuTe verify attention, layer {layer.layer_id}")
+            tree_mask = self.verify_tree_mask[: forward_batch.batch_size]
+        if o_gate is not None and not use_muse_verify:
+            raise RuntimeError("o_gate is fused only into the CuTe verify attention")
+        use_muse_prefill = (
+            self.muse_prefill_attention and forward_batch.forward_mode == ForwardMode.EXTEND
+            and self._muse_prefill_layer_supported(layer, forward_batch, metadata, q, is_swa_layer, causal)
+            and not (cp_active or self.fa_skip_kv_cache or return_lse) and sinks is None and score_mod is None
+            and rel_bias is None)
+        n_extend_reqs = forward_batch.batch_size - forward_batch.spec_verify_bs
+        # The CuTe verify kernel rounds the BF16 queries to E4M3 itself.
+        prepare = self._keep_query if use_muse_verify else self.prepare_paged_mha_query
+        q, q_rope, k_rope, fa_k_descale, fa_v_descale = prepare(
             q,
             q_rope,
             k_rope,
@@ -1683,6 +1795,16 @@ class FlashAttentionBackend(AttentionBackend):
             cache_seqlens = metadata.cache_seqlens_int32
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
+            if metadata.spec_verify_metadata is not None:
+                # The extend rows attend below on their own view, the verify tail after them.
+                n_extend = q.shape[0] - forward_batch.spec_verify_bs * self.speculative_num_draft_tokens
+                if _fa_out is None:
+                    _fa_out = q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16)
+                verify_q, verify_out, full_out = q[n_extend:], _fa_out[n_extend:], _fa_out
+                q, _fa_out = q[:n_extend], _fa_out[:n_extend]
+                page_table, cache_seqlens = page_table[:n_extend_reqs], cache_seqlens[:n_extend_reqs]
+                cu_seqlens_q, cu_seqlens_k = cu_seqlens_q[: n_extend_reqs + 1], cu_seqlens_k[: n_extend_reqs + 1]
+                max_seqlen_q = max(forward_batch.extend_seq_lens_cpu[:n_extend_reqs])
 
         # Use Flash Attention for prefill
         if not self.use_mla:
@@ -1785,9 +1907,25 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif use_muse_prefill and q.dtype == torch.float8_e4m3fn:
+                result = muse_spark_prefill_attention(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), k_cache=key_cache,
+                    v_cache=value_cache, page_table=page_table, cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q,
+                    q_lens=forward_batch.extend_seq_lens_cpu[:n_extend_reqs],
+                    seq_lens=forward_batch.seq_lens_cpu[:n_extend_reqs].tolist(),
+                    window=layer.sliding_window_size + 1 if is_swa_layer else 0, softmax_scale=layer.scaling,
+                    k_scale=layer.k_scale, v_scale=layer.v_scale, out=_fa_out)
+            elif use_muse_verify:
+                result = muse_spark_verify_attention(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), k_cache=key_cache,
+                    v_cache=value_cache, page_table=page_table, cache_seqlens=cache_seqlens,
+                    window=layer.sliding_window_size + 1 if is_swa_layer else 0, softmax_scale=layer.scaling,
+                    k_scale=layer.k_scale, v_scale=layer.v_scale,
+                    out=None if _fa_out is None else _fa_out.view(q.shape[0], -1), gate=o_gate, gate_eps=o_gate_eps,
+                    tree_mask=tree_mask)
             else:
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q.reshape(-1, layer.tp_q_head_num, layer.head_dim),  # a strided q costs no copy
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1805,6 +1943,18 @@ class FlashAttentionBackend(AttentionBackend):
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+            if (vm := metadata.spec_verify_metadata) is not None:
+                # The verify tail on the CuTe verify kernel; bf16 holds the E4M3-rounded q exactly.
+                n, swa = forward_batch.spec_verify_bs, is_swa_layer and vm.swa_page_table is not None
+                muse_spark_verify_attention(
+                    q=verify_q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim).to(torch.bfloat16),
+                    k_cache=key_cache, v_cache=value_cache, page_table=vm.swa_page_table if swa else vm.page_table,
+                    cache_seqlens=vm.cache_seqlens_int32, window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+                    softmax_scale=layer.scaling, k_scale=layer.k_scale, v_scale=layer.v_scale,
+                    out=verify_out.view(verify_q.shape[0], -1),
+                    tree_mask=None if self.verify_tree_mask is None else self.verify_tree_mask[:n],
+                    plan_batch=next((b for b in self.spec_verify_plan_batches if b >= n), None))
+                result = full_out
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

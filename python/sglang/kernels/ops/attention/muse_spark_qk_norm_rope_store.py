@@ -306,8 +306,9 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_query: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store, fp8_query)
 
     def _forward_triton(
         self,
@@ -315,16 +316,21 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_query: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        # fp8_query None: q FP8 iff an FP8 store; False: BF16; True: FP8 also without a store (as .to(float8_e4m3fn)).
+        fp8_q = fp8_query is not False and (
+            fp8_kv if kv_store is not None else bool(fp8_query)
+        )
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
+            dtype=torch.float8_e4m3fn if fp8_q else qkv.dtype,
             device=qkv.device,
         )
         k_out = torch.empty(
@@ -362,7 +368,7 @@ class FusedQKNorm(BaseFusedOp):
             block_m,
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
-            FP8_KV_STORE=fp8_kv,
+            FP8_KV_STORE=fp8_kv or fp8_q,
             num_warps=num_warps,
             **pdl,
         )

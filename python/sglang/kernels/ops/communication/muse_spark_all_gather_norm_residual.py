@@ -78,14 +78,14 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
-        return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
         )
     except RuntimeError:
         return False
+    if not _supports_clusters() and cluster_size < 4:
+        return False  # SM90 (H200) only gains with 4+ CTAs per row, i.e. at 32 rows or fewer
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks
     )

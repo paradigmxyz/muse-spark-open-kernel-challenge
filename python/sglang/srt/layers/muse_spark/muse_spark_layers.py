@@ -17,9 +17,38 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+
+def _jit_rmsnorm(
+    x: torch.Tensor, weight: Optional[torch.Tensor], eps: float
+) -> Optional[torch.Tensor]:
+    # sglang's JIT rmsnorm on CUDA (within 1 bf16 ulp of F.rms_norm, faster at decode sizes); None: F.rms_norm.
+    if not (
+        _is_cuda
+        and weight is not None
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == x.dtype
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.layernorm.norm import (
+        _is_supported_rmsnorm_hidden_size,
+        rmsnorm,
+    )
+
+    hidden = x.shape[-1]
+    if not _is_supported_rmsnorm_hidden_size(hidden) or weight.shape != (hidden,):
+        return None
+    x_2d = x.view(-1, hidden)
+    out = torch.empty_like(x_2d)
+    rmsnorm(x_2d, weight, out, eps)
+    return out.view(x.shape)
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +143,9 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        output = _jit_rmsnorm(x, weight, self.eps)
+        if output is not None:
+            return output
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

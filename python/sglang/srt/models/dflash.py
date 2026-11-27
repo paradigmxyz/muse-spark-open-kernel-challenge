@@ -143,6 +143,18 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    if lse is None and vals.is_cuda and vals.dtype == torch.bfloat16:
+        from sglang.kernels.ops.speculative.dflash_tree import merge_shard_topk
+
+        # One gather of (id, value) bit patterns and one merge kernel, not two gathers, a top-k and a gather.
+        pairs = torch.cat((ids.int().view(vals.dtype), vals), -1)
+        pairs = tensor_model_parallel_all_gather(pairs, dim=0).view(torch.int16)
+        return (
+            *merge_shard_topk(
+                pairs, len(vals), k, lm_head.shard_indices.num_org_elements_padded
+            ),
+            None,
+        )
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
@@ -558,7 +570,8 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
-        self.kernel_projection = nn.Linear(
+        # A linear layer, so the projection takes the BF16 GEMM dispatch.
+        self.kernel_projection = ReplicatedLinear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
 
@@ -579,7 +592,10 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        projected = DFlashDraftModel._fc_gemm_ag(self.kernel_projection, hidden_states)
+        if projected is None:
+            projected = self.kernel_projection(hidden_states)[0]
+        coefficients = projected.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -827,7 +843,26 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _fc_gemm_ag(fc: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """fc(x) for replicated x: each rank's row block of the weight, then a multicast all-gather (or None)."""
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+        if fc.bias is not None or not x.is_cuda:
+            return None
+        comm = get_parallel().tp_group.ca_comm
+        return (
+            gemm_ag(comm, x, fc.weight)
+            if gemm_ag_supported(comm, x, fc.weight)
+            else None
+        )
+
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, replicated: bool = False
+    ) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
@@ -839,9 +874,11 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = self._fc_gemm_ag(self.fc, target_hidden) if replicated else None
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -997,6 +1034,24 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import add_packed_weight
+
+        convs = [
+            m.kernel_projection
+            for m in self.layers.modules()
+            if isinstance(m, DFlashGroupedConv)
+        ]
+        for module in self.layers.modules():
+            if isinstance(module, LinearBase) and module.weight.dtype == torch.bfloat16:
+                w, tp = module.weight, get_parallel()
+                if module in convs:  # this rank's row block of _fc_gemm_ag
+                    w = w[
+                        tp.tp_rank * len(w) // tp.tp_size : (tp.tp_rank + 1)
+                        * len(w)
+                        // tp.tp_size
+                    ]
+                add_packed_weight(w)  # the packed skinny GEMM's shapes only
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1076,7 +1131,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, replicated: bool = False
+    ) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
