@@ -744,6 +744,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
+        if forward_batch.mixed_verify_logits_indices is not None:
+            return forward_batch.mixed_verify_logits_indices.numel()
         if not forward_batch.return_logprob:
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
@@ -1421,6 +1423,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # Only body-capture backends run the LM head eagerly with per-call row selection.
+        if forward_batch.mixed_verify_logits_indices is not None and not self._uses_eager_prefill_tail():
+            return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -2005,6 +2010,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,
+            mixed_verify_logits_indices=forward_batch.mixed_verify_logits_indices,
+            mixed_verify_sharded_logits=forward_batch.mixed_verify_sharded_logits,
             extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
@@ -2277,7 +2284,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _trim_logits_output(
-        self, output: LogitsProcessorOutput
+        self, output: LogitsProcessorOutput, mixed_verify_rows: Optional[int] = None
     ) -> LogitsProcessorOutput:
         # Preserve mm_input_embeds for speculative decoding.
         mm_input_embeds = None
@@ -2287,6 +2294,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
         logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
+        if mixed_verify_rows is not None:
+            logits_rows = mixed_verify_rows
         return LogitsProcessorOutput(
             next_token_logits=(
                 output.next_token_logits[:logits_rows]
@@ -2314,15 +2323,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,
+            dflash_prefill_context_done=output.dflash_prefill_context_done,
+            dflash_prefill_kv_projected=output.dflash_prefill_kv_projected,
         )
 
     def _finalize_execute_output(
-        self, output
+        self, output, mixed_verify_rows: Optional[int] = None
     ) -> Optional[Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]]:
         if output is None:
             return None
         if isinstance(output, LogitsProcessorOutput):
-            return self._trim_logits_output(output)
+            return self._trim_logits_output(output, mixed_verify_rows)
         if isinstance(output, EmbeddingPoolerOutput):
             return output
         assert isinstance(output, PPProxyTensors)
@@ -2393,4 +2404,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
-            return self._finalize_execute_output(output)
+            indices = forward_batch.mixed_verify_logits_indices
+            return self._finalize_execute_output(
+                output, indices.numel() if indices is not None else None
+            )

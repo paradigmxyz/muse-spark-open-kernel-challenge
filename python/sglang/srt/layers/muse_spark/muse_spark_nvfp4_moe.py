@@ -84,6 +84,8 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    _supports_humming_nvfp4 = True
+
     def create_weights(
         self,
         layer,
@@ -141,6 +143,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_humming():
+            from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+                prepare_humming_nvfp4,
+            )
+
+            return prepare_humming_nvfp4(layer)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()

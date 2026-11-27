@@ -2366,6 +2366,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    # Muse supplies its own packed Humming weight preparation and forward.
+    _supports_humming_nvfp4 = False
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2379,7 +2382,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        use_humming = (
+            self._supports_humming_nvfp4
+            and moe_runner_backend.is_humming()
+            and is_cuda()
+            and get_device_capability() == (9, 0)
+        )
+        if not get_platform().is_blackwell and not (
+            use_marlin_fallback or use_humming
+        ):
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "

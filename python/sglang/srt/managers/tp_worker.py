@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
+    ForwardMode,
     PPProxyTensors,
 )
 from sglang.srt.model_executor.graph_memory_usage import (
@@ -629,7 +630,55 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        mixed_verify_prompt_count: Optional[int] = None,
+        mixed_verify_sharded_logits: bool = False,
     ) -> GenerationBatchResult:
+        # This explicit entry accepts real prompt rows followed by fully reserved
+        # DFLASH linear chains. Their caller owns prompt sampling and tail settlement.
+        if mixed_verify_prompt_count is not None:
+            parallel = get_parallel()
+            if (
+                batch is None
+                or not is_verify
+                or capture_hidden_mode != CaptureHiddenMode.FULL
+                or not return_kv_loc_plan
+                or not batch.spec_algorithm.is_dflash()
+                or self.model_runner.is_draft_worker
+                or self.is_dllm()
+                or (parallel.dp_size, parallel.pp_size, parallel.attn_cp_size, parallel.attn_dcp_size)
+                != (1, 1, 1, 1)
+                or get_exec().features.enable_encoder_swa_bounded_replay
+                or batch.beam_tail is not None
+                or any(req.beam_group is not None for req in batch.reqs)
+            ):
+                raise ValueError("mixed DFLASH target forward requires a TP-only causal verification batch")
+            # Check the host-owned layout before init_new launches position and KV
+            # preparation. The scheduler must supply its resolved CPU mirror and slots.
+            lengths = batch.extend_lens
+            prefixes = batch.prefix_lens
+            seq_cpu = batch.seq_lens_cpu
+            rows = len(batch.reqs)
+            width = get_spec().speculative_num_draft_tokens
+            if (
+                batch.forward_mode != ForwardMode.EXTEND
+                or batch.input_embeds is not None
+                or batch.replace_embeds is not None
+                or type(mixed_verify_prompt_count) is not int
+                or not 0 < mixed_verify_prompt_count < rows
+                or type(width) is not int or width < 2
+                or not isinstance(lengths, list) or len(lengths) != rows
+                or not isinstance(prefixes, list) or len(prefixes) != rows
+                or any(type(n) is not int or n <= 0 for n in lengths)
+                or any(type(p) is not int or p < 0 for p in prefixes)
+                or any(n != width for n in lengths[mixed_verify_prompt_count:])
+                or seq_cpu is None or seq_cpu.device.type != "cpu"
+                or seq_cpu.tolist() != [p + n for p, n in zip(prefixes, lengths)]
+                or batch.seq_lens.shape != (rows,) or batch.req_pool_indices.shape != (rows,)
+                or batch.input_ids is None or batch.input_ids.shape != (sum(lengths),)
+                or batch.extend_num_tokens != batch.input_ids.numel()
+                or batch.out_cache_loc is None or batch.out_cache_loc.shape != batch.input_ids.shape
+            ):
+                raise ValueError("inconsistent resolved lengths or slots for mixed target verification")
         # Get forward batch from schedule batch
         folded = None
         if batch is not None:
@@ -656,6 +705,9 @@ class TpModelWorker(BaseTpWorker):
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
             )
+            if mixed_verify_prompt_count is not None:
+                forward_batch.set_mixed_verify_rows(mixed_verify_prompt_count)
+                forward_batch.mixed_verify_sharded_logits = mixed_verify_sharded_logits
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
         else:
@@ -709,6 +761,24 @@ class TpModelWorker(BaseTpWorker):
                 ),
             )
 
+            if mixed_verify_prompt_count is not None:
+                indices = forward_batch.mixed_verify_logits_indices
+                if (
+                    logits_output is None
+                    or logits_output.next_token_logits is None
+                    or logits_output.next_token_logits.ndim != 2
+                    or logits_output.next_token_logits.shape[0] != indices.numel()
+                    or logits_output.hidden_states is None
+                    or logits_output.hidden_states.ndim != 2
+                    or logits_output.hidden_states.shape[0] != batch.extend_num_tokens
+                ):
+                    raise RuntimeError("mixed target returned an incomplete logits or hidden-state layout")
+                width = logits_output.next_token_logits.shape[1]
+                vocab = self.model_runner.model_config.vocab_size
+                if width != vocab and not (
+                    mixed_verify_sharded_logits and 0 < width < vocab <= width * get_parallel().tp_group.world_size
+                ):
+                    raise RuntimeError("mixed target returned an incomplete vocabulary")
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 
             if is_verify:

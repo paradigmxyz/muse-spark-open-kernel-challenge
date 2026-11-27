@@ -2493,6 +2493,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    mixed_dflash_roles: Optional[Tuple[ScheduleBatch, ScheduleBatch]] = None
 
     # For split prefill
     split_index: int = 0

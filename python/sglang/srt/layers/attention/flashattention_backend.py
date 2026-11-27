@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.metadata import (
     prepare_swa_spec_page_table_triton,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
+from sglang.kernels.ops.attention.paged_verify_attention import paged_verify_attention
 from sglang.kernels.ops.attention.suffix_attention_merge import (
     can_use_fused_suffix_attention_merge,
     merge_suffix_attention_in_place,
@@ -20,6 +21,12 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.direct_prompt_kv import (
+    complete_direct_prompt_kv,
+    prepare_direct_prompt_kv,
+    supports_direct_prompt_pool,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -35,7 +42,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
@@ -43,6 +50,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -51,7 +59,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_device_capability, get_device_core_count
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -127,6 +135,8 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    # Per-128-row physical origins for the full target verify page table.
+    verify_tile_origins: torch.Tensor = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -317,6 +327,22 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             raise ValueError(f"Invalid version: {self.fa_impl_ver=}")
 
+        self._muse_verify_encodings = None
+        if (
+            self.fa_impl_ver == 3 and device_capability[0] == 9
+            and self.kv_cache_dtype == torch.float8_e4m3fn and self.kv_cache_dtype_str != "auto"
+            and not self.is_draft_runner and not self.use_mla and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating and not get_memory().enable_unified_memory
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import bf16_e4m3_encodings
+            pool = self.token_to_kv_pool
+            owners = (pool.full_kv_pool, pool.swa_kv_pool) if type(pool) is SWAKVPool else (pool,)
+            for owner in owners:
+                if type(owner) is MHATokenToKVPool:
+                    owner.enable_muse_verify_capacity()
+            self._muse_verify_encodings = bf16_e4m3_encodings(self.device)
+
         self.flash_attn_varlen_func = flash_attn_varlen_func
         self.flash_attn_with_kvcache = flash_attn_with_kvcache
 
@@ -337,6 +363,30 @@ class FlashAttentionBackend(AttentionBackend):
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
+        self._direct_fp8_prompt = (
+            self.fa_impl_ver == 3 and get_platform().is_sm90 and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn and self.kv_cache_dtype_str != "auto"
+            and not self.is_draft_runner and not self.use_mla and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating and not self.is_prefill_aware_swa
+            and self.local_attn_builder is None and not self.is_encoder_decoder
+            and not get_parallel().enable_prefill_cp and get_parallel().attn_dcp_size == 1
+            and not get_parallel().attn_dp_enabled and not deterministic
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and supports_direct_prompt_pool(self.token_to_kv_pool, self.kv_cache_dtype)
+        )
+        self._hopper_verify_sms = (
+            get_device_core_count(model_runner.gpu_id)
+            if (
+                fa_impl_ver == 3
+                and get_platform().is_sm90
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+                and not deterministic
+                and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+                and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
+                and get_parallel().attn_dcp_size == 1
+            )
+            else 0
+        )
         if self._get_fa_runtime_policy is None:
             self.num_splits = 1 if deterministic else 0
             self.decode_num_splits = self.num_splits
@@ -351,6 +401,7 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._draft_window_left = self._draft_graph_window(model_runner)
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -486,7 +537,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.page_table,
                 self.req_to_token,
                 forward_batch.req_pool_indices,
-                self.max_num_pages,
+                metadata.page_table.shape[1],
                 forward_batch.seq_lens,
                 self.speculative_num_draft_tokens,
                 self.page_size,
@@ -1438,6 +1489,84 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def muse_verify_fp8_store(self, norm, layer, batch, qkv, positions, cos_sin):
+        from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
+        from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm, VerifyFP8Store
+        from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache
+        from sglang.kernels.spec import KernelBackend
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
+
+        table = self._muse_verify_encodings
+        if (
+            table is None or type(self) is not FlashAttentionBackend
+            or type(layer) is not RadixAttention or type(norm) is not FusedQKNorm
+            or qkv.dtype != torch.bfloat16 or qkv.device != table.device
+            or qkv.ndim != 2 or qkv.stride(1) != 1 or not qkv.shape[0]
+            or qkv.shape[1] < (norm._num_q_heads + 2 * norm._num_kv_heads) * norm._head_dim
+            or layer.head_dim > 256 or layer.head_dim != layer.v_head_dim
+            or layer.tp_k_head_num != layer.tp_v_head_num or layer.is_cross_attention
+            or layer.k_scale is not None or layer.v_scale is not None
+            or self.fa_skip_kv_cache or batch.dcp_kv_mask is not None or is_cp_active(batch)
+            or is_in_prefill_graph_scope() or envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return None
+        if positions is not None and (
+            positions.shape != (qkv.shape[0],) or not positions.is_contiguous()
+            or positions.dtype not in (torch.int32, torch.int64) or positions.device != qkv.device
+            or cos_sin is None or cos_sin.device != qkv.device or cos_sin.ndim != 2
+            or cos_sin.dtype != torch.float32 or cos_sin.shape[1] != norm._head_dim
+            or norm._head_dim % 2 or not cos_sin.is_contiguous()
+        ):
+            return None
+        # Change the outputs only when the ordinary QK operator dispatches to
+        # this same Triton implementation and both module boundaries are unobserved.
+        if (
+            get_fused_op_backend() is not None or norm.is_torch_compile
+            or getattr(norm._forward_method, "__func__", None) is not BaseFusedOp._forward_backend_dynamic
+            or norm._dynamic_backend_candidates[:1] != (KernelBackend.TRITON,)
+            or {"backend_eligible", "forward_triton", "_forward_triton"} & vars(norm).keys()
+            or torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks
+            or any(m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+                   or m._compiled_call_impl is not None for m in (norm, layer))
+        ):
+            return None
+
+        pool = self.token_to_kv_pool
+        write = KVWriteLoc.for_layer(batch, layer, swa_loc=self.forward_metadata.swa_out_cache_loc)
+        owner, slots = pool, write.loc
+        if type(pool) is SWAKVPool:
+            _, sliding = pool.layers_mapping[layer.layer_id]
+            owner = pool.swa_kv_pool if sliding else pool.full_kv_pool
+            slots = write.swa_loc if sliding else write.loc
+        if (
+            type(owner) is not MHATokenToKVPool or slots is None or owner.requires_physical_write_loc
+            or owner.is_quantized_kv_cache or owner.kv_cache_layout != "nhd"
+            or owner.dtype != torch.float8_e4m3fn or owner.store_dtype.itemsize != 1
+            or "set_kv_buffer" in vars(pool) or "set_kv_buffer" in vars(owner)
+            or "_store_kv_layer" in vars(owner)
+            or owner._muse_verify_capacity is None
+            or not can_use_store_cache(owner.row_dim, owner.v_row_dim)
+            or slots.ndim != 1 or slots.shape[0] != qkv.shape[0]
+            or not slots.is_contiguous() or slots.dtype not in (torch.int32, torch.int64)
+            or slots.device != qkv.device
+        ):
+            return None
+        key, value = pool.get_kv_buffer(layer.layer_id)
+        capacity = owner.size + owner.page_size
+        if any(
+            t.ndim != 3 or t.shape[1:] != (norm._num_kv_heads, norm._head_dim)
+            or t.dtype != torch.float8_e4m3fn or t.device != qkv.device or not t.is_contiguous()
+            or not 0 < capacity <= t.shape[0] for t in (key, value)
+        ):
+            return None
+        store = VerifyFP8Store(key.flatten(1), value.flatten(1), slots, table, owner._muse_verify_capacity)
+        if not norm.backend_eligible(KernelBackend.TRITON, qkv, positions, cos_sin, store):
+            return None
+        return store
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
@@ -1500,6 +1629,7 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+        direct_prompt_kv = None
 
         if k is not None:
             assert v is not None
@@ -1535,18 +1665,17 @@ class FlashAttentionBackend(AttentionBackend):
                 else:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
-                        k,
-                        v,
-                        k_scale,
-                        v_scale,
-                    )
+                    write = KVWriteLoc.for_layer(forward_batch, layer, swa_loc=self.forward_metadata.swa_out_cache_loc)
+                    write_k, write_v = k, v
+                    if (self._direct_fp8_prompt and not return_lse and sinks is None and score_mod is None
+                            and rel_bias is None and q_rope is None and k_rope is None):
+                        direct_prompt_kv = prepare_direct_prompt_kv(
+                            self, q, k, v, layer, forward_batch, write, k_scale, v_scale
+                        )
+                        if direct_prompt_kv is not None:
+                            key, value, _, halo = direct_prompt_kv
+                            write_k, write_v = key[halo:], value[halo:]
+                    self.token_to_kv_pool.set_kv_buffer(layer, write, write_k, write_v, k_scale, v_scale)
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
@@ -1786,25 +1915,69 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                query = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                result = None
+                if (
+                    self._hopper_verify_sms
+                    and self.topk <= 1
+                    and forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.spec_algorithm is not None
+                    and forward_batch.spec_algorithm.is_dflash()
+                    and getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+                    is None
+                    and forward_batch.dcp_kv_mask is None
+                    and not self._disable_scheduler_metadata_precompute
+                    and not self.kv_index_translator.is_translating
+                    and not use_local_attn
+                    and not return_lse
+                    and causal
+                    and layer.logit_cap == 0.0
+                    and kwargs.keys() <= {"k_descale", "v_descale"}
+                ):
+                    result = paged_verify_attention(
+                        query,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        max_q=max_seqlen_q,
+                        window_left=window_size[0],
+                        softmax_scale=layer.scaling,
+                        k_descale=fa_k_descale,
+                        v_descale=fa_v_descale,
+                        out=_fa_out,
+                        num_sms=self._hopper_verify_sms,
+                        **({"origins": metadata.verify_tile_origins}
+                           if window_size[0] < 0 and page_table is metadata.page_table
+                           and getattr(metadata, "verify_tile_origins", None) is not None else {}),
+                    )
+                if result is None:
+                    if direct_prompt_kv is not None:
+                        key_cache, value_cache, cache_seqlens = complete_direct_prompt_kv(
+                            metadata, direct_prompt_kv, key_cache, value_cache, page_table, cache_seqlens,
+                        )
+                        page_table = None
+                        cu_seqlens_k = None
+                    result = flash_attn_with_kvcache(
+                        q=query,
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2546,6 +2719,17 @@ class FlashAttentionBackend(AttentionBackend):
                 device=self.device,
             )
 
+            verify_context_len = self.max_context_len
+            spec_algorithm = SpeculativeAlgorithm.from_string(
+                get_spec().speculative_algorithm
+            )
+            if spec_algorithm.is_dflash():
+                # The GPU prefix can advance before the host retires the prior
+                # verify. The request map reserves both blocks. Size the verify
+                # tables from that storage bound so seqused_k can never point
+                # past a captured row at the end of the admitted context.
+                verify_context_len = max(verify_context_len, self.req_to_token.shape[1])
+            max_verify_pages = (verify_context_len + self.page_size - 1) // self.page_size
             self.target_verify_metadata = {
                 "cache_seqlens": torch.zeros(
                     max_bs, dtype=torch.int32, device=self.device
@@ -2562,14 +2746,25 @@ class FlashAttentionBackend(AttentionBackend):
                 ),
                 "page_table": torch.zeros(
                     max_bs,
-                    max_num_pages,
+                    max_verify_pages,
                     dtype=torch.int32,
                     device=self.device,
                 ),
                 "strided_indices": torch.arange(
-                    0, self.max_context_len, self.page_size, device=self.device
+                    0, verify_context_len, self.page_size, device=self.device
                 ),
             }
+
+            if (
+                self._hopper_verify_sms and self.page_size == 1 and spec_algorithm.is_dflash()
+                and not self.is_draft_runner and self.topk <= 1 and not self.is_encoder_decoder
+                and not self.is_prefill_aware_swa and not self.use_mla and self._kv_shard_pool is None
+                and not self.kv_index_translator.is_translating
+                and not self.kv_index_translator.reads_are_translated
+            ):
+                self.target_verify_metadata["verify_tile_origins"] = torch.full(
+                    (max_bs, (max_verify_pages + 127) // 128), -1, dtype=torch.int32, device=self.device,
+                )
 
             # topk<=1 never extracts the mask; both metadata paths gate on topk > 1.
             self._verify_mask = maybe_create_verify_mask(
@@ -2608,7 +2803,7 @@ class FlashAttentionBackend(AttentionBackend):
             if self.use_sliding_window_kv_pool:
                 self.target_verify_metadata["swa_page_table"] = torch.zeros(
                     max_bs,
-                    max_num_pages,
+                    max_verify_pages,
                     dtype=torch.int32,
                     device=self.device,
                 )
@@ -2833,6 +3028,8 @@ class FlashAttentionBackend(AttentionBackend):
                     : (bs + 1)
                 ]
                 metadata.page_table = self.target_verify_metadata["page_table"][:bs, :]
+                if "verify_tile_origins" in self.target_verify_metadata:
+                    metadata.verify_tile_origins = self.target_verify_metadata["verify_tile_origins"][:bs]
                 if self.use_sliding_window_kv_pool:
                     metadata.swa_page_table = self.target_verify_metadata[
                         "swa_page_table"
@@ -2950,6 +3147,38 @@ class FlashAttentionBackend(AttentionBackend):
         src = seq_lens_cpu if seq_lens_cpu is not None else seq_lens.cpu()
         return src.max().item()
 
+    def _draft_graph_window(self, model_runner) -> int:
+        # At head dimension 128 the SM90 FA4 paged local attention uses 128-key tiles.
+        if (
+            not self.is_draft_runner or self.fa_impl_ver != 4 or not get_platform().is_sm90
+            or self.page_size != 1 or self.kv_cache_dtype != torch.bfloat16
+            or self.kv_index_translator.is_translating or self.use_sliding_window_kv_pool
+            or self.local_attn_builder is not None or self._kv_shard_pool is not None
+            or self.is_encoder_decoder or self.is_prefill_aware_swa or self.use_mla or self.topk > 1
+            or get_parallel().attn_dp_enabled or get_parallel().attn_dcp_size != 1
+            or get_parallel().enable_prefill_cp or self.attn_cp_size != 1
+            or get_exec().deterministic.enable_deterministic_inference
+            or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or get_spec().speculative_draft_window_size is not None
+        ):
+            return -1
+        from sglang.srt.models.dflash import DFlash2DraftModel
+
+        model = model_runner.model
+        if type(model) is not DFlash2DraftModel or self.speculative_num_draft_tokens != model.block_size:
+            return -1
+        windows = []
+        for block in model.layers:
+            layer = block.self_attn.attn
+            if (
+                layer.head_dim != 128 or layer.v_head_dim != 128 or layer.is_cross_attention
+                or layer.attn_type != AttentionType.ENCODER_ONLY
+                or layer.sliding_window_size is None or layer.sliding_window_size < 0
+            ):
+                return -1
+            windows.append(layer.sliding_window_size)
+        return max(windows, default=-1)
+
     def _set_decode_page_metadata(
         self,
         plan: KVLocPlan,
@@ -2957,6 +3186,7 @@ class FlashAttentionBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_len_delta: int,
+        window_left: int = -1,
     ) -> None:
         """Fill `cache_seqlens_int32`, `cu_seqlens_k` and the page table(s).
 
@@ -2970,7 +3200,7 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.page_table,
             self.req_to_token,
             req_pool_indices,
-            self.max_num_pages,
+            metadata.page_table.shape[1],
             seq_lens,
             seq_len_delta,
             self.page_size,
@@ -2981,6 +3211,9 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
             skip_page_table=translated,
+            window_left=window_left,
+            **({"origins": metadata.verify_tile_origins}
+               if getattr(metadata, "verify_tile_origins", None) is not None else {}),
         )
         if translated:
             # The plan's table reaches `cache_seqlens_int32`, which the kernels
@@ -3189,7 +3422,8 @@ class FlashAttentionBackend(AttentionBackend):
                 # max_seq_len_k left unset -- unread here (scheduler_metadata is
                 # normal-decode-only).
                 self._set_decode_page_metadata(
-                    plan, metadata, req_pool_indices, verify_lens, verify_delta
+                    plan, metadata, req_pool_indices, verify_lens, verify_delta,
+                    window_left=self._draft_window_left if ragged_layout is None and encoder_lens is None else -1,
                 )
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states

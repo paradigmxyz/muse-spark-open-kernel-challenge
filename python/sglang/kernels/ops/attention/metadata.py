@@ -223,6 +223,9 @@ def _fused_decode_metadata_kernel(
     BLOCK_COLS: tl.constexpr,
     SKIP_PAGE_TABLE: tl.constexpr,
     ZERO_TAIL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    origins=None,
+    ORIGIN_STRIDE: tl.constexpr = 0,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -233,6 +236,8 @@ def _fused_decode_metadata_kernel(
         for idx in range(B):
             seq = tl.load(seq_lens + idx * seq_lens_stride_0)
             val = (seq + SEQ_LEN_DELTA).to(tl.int32)
+            if WINDOW_LEFT >= 0:
+                val -= (tl.maximum(seq.to(tl.int32) - WINDOW_LEFT, 0) // 128) * 128
             tl.store(cache_seqlens_int32 + idx * cache_seqlens_int32_stride_0, val)
             tl.store(cu_seqlens_k + idx * cu_seqlens_k_stride_0, acc)
             acc += val
@@ -244,8 +249,12 @@ def _fused_decode_metadata_kernel(
         return
 
     seq_len = tl.load(seq_lens + pid_b * seq_lens_stride_0).to(tl.int32)
+    first = 0
+    if WINDOW_LEFT >= 0:
+        # Translate by a whole FA4 K tile to preserve both split and reduction boundaries.
+        first = (tl.maximum(seq_len - WINDOW_LEFT, 0) // 128) * 128
     num_live_pages = tl.minimum(
-        tl.cdiv(seq_len + SEQ_LEN_DELTA, PAGE_SIZE), max_seq_pages
+        tl.cdiv(seq_len + SEQ_LEN_DELTA - first, PAGE_SIZE), max_seq_pages
     )
     col_start = pid_c * BLOCK_COLS
     if not ZERO_TAIL and col_start >= num_live_pages:
@@ -257,7 +266,7 @@ def _fused_decode_metadata_kernel(
     token_ids = tl.load(
         req_to_token
         + row_idx * req_to_token_stride_0
-        + cols * PAGE_SIZE * req_to_token_stride_1,
+        + (first + cols * PAGE_SIZE) * req_to_token_stride_1,
         mask=live_mask,
         other=0,
         cache_modifier=".cg",
@@ -272,6 +281,17 @@ def _fused_decode_metadata_kernel(
         mask=store_mask,
         cache_modifier=".cg",
     )
+    if origins is not None:
+        tl.static_assert(PAGE_SIZE == 1 and WINDOW_LEFT < 0 and not SKIP_PAGE_TABLE)
+        # Every physical row must match; equal endpoints alone do not certify a tile.
+        candidates = tl.reshape(full_pages.to(tl.int64) - cols % 128, (BLOCK_COLS // 128, 128))
+        lo = tl.min(candidates, 1)
+        hi = tl.max(candidates, 1)
+        tiles = pid_c * (BLOCK_COLS // 128) + tl.arange(0, BLOCK_COLS // 128)
+        valid = (lo == hi) & (lo > 0) & (lo <= 2147483647 - 127)
+        valid &= (tiles + 1) * 128 <= num_live_pages
+        tl.store(origins + pid_b * ORIGIN_STRIDE + tiles, tl.where(valid, lo, -1).to(tl.int32),
+                 tiles < tl.cdiv(max_seq_pages, 128))
     if swa_page_table is not None:
         swa_pages = _resolve_metadata_page_ids(
             token_ids,
@@ -518,6 +538,8 @@ def normal_decode_set_metadata(
     full_v2p: Optional[torch.Tensor] = None,
     swa_v2p: Optional[torch.Tensor] = None,
     zero_tail: bool = False,
+    window_left: int = -1,
+    origins: Optional[torch.Tensor] = None,
 ):
     """Fill sequence lengths, their prefix sum and page tables in one launch.
 
@@ -536,6 +558,10 @@ def normal_decode_set_metadata(
     assert page_size > 0 and (page_size & (page_size - 1)) == 0, (
         f"page_size must be a power of two, got {page_size}"
     )
+    if window_left >= 0:
+        assert page_size == 1 and not skip_page_table and not zero_tail
+        assert swa_page_table is None and full_v2p is None and swa_v2p is None
+        max_seq_pages = min(max_seq_pages, window_left + seq_len_delta + 127)
     if swa_page_table is not None and not skip_page_table:
         assert (full_to_swa_index_mapping is None) != (swa_v2p is None), (
             "SWA output requires exactly one token-slot or page mapping"
@@ -549,6 +575,12 @@ def normal_decode_set_metadata(
         or (page_size == 1 and swa_page_table is None and full_v2p is None)
         else 128
     )
+    origin_args = {}
+    if origins is not None:
+        assert page_size == 1 and not skip_page_table and window_left < 0
+        assert origins.shape == (batch_size, triton.cdiv(max_seq_pages, 128))
+        assert origins.dtype == torch.int32 and origins.stride(1) == 1
+        origin_args = dict(origins=origins, ORIGIN_STRIDE=origins.stride(0))
     grid = (
         (1, 1)
         if skip_page_table or max_seq_pages == 0
@@ -587,6 +619,8 @@ def normal_decode_set_metadata(
         BLOCK_COLS=block_cols,
         SKIP_PAGE_TABLE=skip_page_table,
         ZERO_TAIL=zero_tail,
+        WINDOW_LEFT=window_left,
+        **origin_args,
         num_warps=block_cols // 32,
         num_stages=3,
     )

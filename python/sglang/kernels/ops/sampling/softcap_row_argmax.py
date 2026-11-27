@@ -15,6 +15,7 @@ def _softcap_row_argmax_kernel(
     col_offset,
     softcapping_value,
     BLOCK_SIZE: tl.constexpr,
+    FIRST_NAN: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     best_val = -float("inf")
@@ -26,6 +27,10 @@ def _softcap_row_argmax_kernel(
         x = x / softcapping_value
         x = libdevice.tanh(x)
         x = x * softcapping_value
+        if FIRST_NAN:
+            # A finite cap bounds every numeric result. Rank a NaN above all
+            # of them so the ordinary first-index tie rule matches torch.argmax.
+            x = tl.where(x != x, float("inf"), x)
         x = tl.where(mask, x, -float("inf"))
         block_val, block_idx = tl.max(
             x, axis=0, return_indices=True, return_indices_tie_break_left=True
@@ -37,7 +42,7 @@ def _softcap_row_argmax_kernel(
     tl.store(out_ptr + row * 2 + 1, (best_idx + col_offset).to(tl.float32))
 
 
-def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset):
+def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset, *, first_nan=False):
     """Per row of a vocab shard: ``(max, first argmax + col_offset)`` of the
     softcapped logits over the first ``valid_width`` columns, as fp32 ``[rows, 2]``."""
     assert logits.dtype == torch.float32 and logits.stride(1) == 1
@@ -51,6 +56,7 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         col_offset,
         final_logit_softcapping,
         BLOCK_SIZE=4096,
+        FIRST_NAN=first_nan,
         num_warps=8,
     )
     return out
