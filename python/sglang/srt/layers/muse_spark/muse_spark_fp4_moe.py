@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -175,6 +176,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self.use_wgs_moe = False
+        if self.use_marlin:
+         from sglang.srt.layers.muse_spark import muse_spark_wgs_moe
+         self.use_wgs_moe = muse_spark_wgs_moe.eligible(self) is None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -377,11 +382,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    @property
+    def accepts_local_topk_ids(self) -> bool:
+     return self.use_marlin and self._expert_map is not None
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -402,7 +411,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
@@ -517,6 +526,41 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_wgs(
+     self,
+     hidden_states: torch.Tensor,
+     topk_scores: torch.Tensor,
+     topk_ids: torch.Tensor,
+     post_expert_norm: nn.Module,
+     topk_ids_are_local: bool,
+     staged_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+     from sglang.srt.layers.moe.token_dispatcher.standard import (_map_topk_ids_to_local_experts)
+     from sglang.srt.layers.muse_spark import muse_spark_wgs_moe
+     if self._post_expert_norm is not post_expert_norm:
+      self.set_post_expert_norm(post_expert_norm)
+     if self._post_expert_norm_weight is None or not self._post_expert_norm_weight_first:
+      raise ValueError(
+       "The RS-wgmma NVFP4 expert kernel fuses the weight-first post-expert RMSNorm "
+       "(MuseSpark1xRMSNormWithInputScale); this checkpoint uses another form."
+      )
+     muse_spark_wgs_moe.log_engaged(float(self._post_expert_norm_eps))
+     local_topk_ids = topk_ids.to(torch.int32)
+     gids = None
+     if not topk_ids_are_local and muse_spark_wgs_moe.steals(self, local_topk_ids.shape[0]):
+      gids = local_topk_ids.contiguous()
+     elif not topk_ids_are_local:
+      local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, self._expert_map)
+     return muse_spark_wgs_moe.forward(
+      self,
+      hidden_states,
+      topk_scores,
+      local_topk_ids,
+      self._post_expert_norm_weight,
+      self._post_expert_norm_eps,
+      out=staged_out,
+      gids=gids,
+     )
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +568,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False,
+        forward_mode: Optional[ForwardMode] = None,
+        staged_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,8 +585,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_wgs_moe:
+         return self._forward_wgs(hidden_states, topk_scores, topk_ids, post_expert_norm, topk_ids_are_local, staged_out=staged_out)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            topk_ids_are_local=topk_ids_are_local,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +696,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
+        forward_mode: Optional[ForwardMode] = None,
+        staged_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,7 +707,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
+                forward_mode=forward_mode,
+                staged_out=staged_out,
             )
+        assert not topk_ids_are_local, "rank-local router ids are Marlin-only"
+        assert staged_out is None, "staged_out is Marlin-only"
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 

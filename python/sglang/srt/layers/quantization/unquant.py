@@ -270,6 +270,108 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+# BF16 dense GEMM tactics for SM90, keyed by (M, N, K). They select the in-tree warp split-K kernel
+# (kernels/ops/gemm/dense_bf16_gemm_warp_splitk.py) for these draft-model shapes. Inputs and outputs stay BF16
+# and the kernel accumulates every split-K partial in FP32; only the order the K partials are added differs
+# from the default GEMM, so a result can differ in its last BF16 bit. Off under deterministic inference.
+_SM90_WARP_SPLITK_TACTICS = {
+    (8, 2304, 8192): (16, 8, 256, 5, 1),
+    (8, 8192, 1024): (32, 8, 128, 8, 2),
+    (8, 1024, 4096): (16, 8, 256, 16, 2),
+    (8, 512, 8192): (16, 8, 256, 16, 2),
+    (16, 2304, 8192): (32, 16, 256, 9, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2),
+    (32, 2304, 8192): (32, 32, 256, 6, 2),
+    (16, 1024, 4096): (16, 8, 256, 16, 2),
+    (24, 1024, 4096): (16, 16, 256, 13, 2),
+    (32, 1024, 4096): (16, 16, 256, 13, 2),
+    (16, 512, 8192): (16, 8, 256, 16, 2),
+    (16, 8192, 1024): (32, 16, 256, 4, 2),
+    (24, 8192, 1024): (32, 32, 256, 2, 2),
+    (32, 8192, 1024): (32, 32, 256, 2, 2),
+    (24, 512, 8192): (16, 16, 256, 13, 2),
+    (32, 512, 8192): (16, 16, 256, 13, 2),
+    (8, 2048, 8192): (16, 8, 128, 16, 1),
+    (8, 1280, 8192): (16, 8, 128, 16, 1),
+    (8, 7168, 8192): (16, 8, 128, 4, 2),
+    (8, 8192, 3584): (32, 8, 256, 5, 2),
+    (32, 2048, 8192): (16, 32, 256, 9, 2),
+    (32, 1280, 8192): (16, 32, 256, 9, 2),
+}
+_sm90_wsk_run = None
+_sm90_wsk_tactics = {}
+_sm90_wsk_compiled = set()
+_sm90_wsk_engaged = set()
+def _init_sm90_warp_splitk() -> None:
+ global _sm90_wsk_run, _sm90_wsk_tactics
+ _sm90_wsk_run = None
+ _sm90_wsk_tactics = {}
+ _sm90_wsk_compiled.clear()
+ _sm90_wsk_engaged.clear()
+ if not _is_cuda or envs.SGLANG_DISABLE_SM90_WARP_SPLITK_GEMM.get():
+  return
+ if get_exec().deterministic.enable_deterministic_inference:
+  return
+ if torch.cuda.get_device_capability() != (9, 0):
+  return
+ from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (WarpSplitKTactic, run_warp_splitk_dense)
+ _sm90_wsk_tactics = {key: WarpSplitKTactic(*value) for key, value in _SM90_WARP_SPLITK_TACTICS.items()}
+ _sm90_wsk_run = run_warp_splitk_dense
+def precompile_sm90_warp_splitk() -> bool:
+ if _sm90_wsk_run is None:
+  return False
+ device = torch.cuda.current_device()
+ for (m, n, k), tactic in _sm90_wsk_tactics.items():
+  x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
+  weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+  out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
+  _sm90_wsk_run(x, weight.T, out, True, tactic)
+  _sm90_wsk_compiled.add((m, n, k))
+ torch.cuda.synchronize()
+ logger.info(
+  "SM90 warp split-K BF16 GEMM precompiled: rank %d keys=%s",
+  torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+  sorted(_sm90_wsk_compiled),
+ )
+ return True
+def _sm90_warp_splitk_linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+ if _sm90_wsk_run is None or bias is not None:
+  return None
+ k = x.shape[-1]
+ m = x.numel() // k if k else 0
+ key = (m, weight.shape[0], weight.shape[1])
+ tactic = _sm90_wsk_tactics.get(key)
+ if (
+  tactic is None
+  or x.dtype != torch.bfloat16
+  or weight.dtype != torch.bfloat16
+  or not x.is_contiguous()
+  or not weight.is_contiguous()
+  or x.data_ptr() % 32
+  or weight.data_ptr() % 32
+  or x.requires_grad
+  or weight.requires_grad
+ ):
+  return None
+ if key not in _sm90_wsk_compiled:
+  if torch.cuda.is_current_stream_capturing():
+   raise RuntimeError(
+    f"SM90 warp split-K GEMM {key} was not precompiled before CUDA "
+    "graph capture; JIT-compiling inside capture is unsafe. Call "
+    "precompile_sm90_warp_splitk() after model load, or set "
+    "SGLANG_DISABLE_SM90_WARP_SPLITK_GEMM=1."
+   )
+ out = torch.empty((m, weight.shape[0]), dtype=x.dtype, device=x.device)
+ _sm90_wsk_run(x.view(m, k), weight.T, out, True, tactic)
+ _sm90_wsk_compiled.add(key)
+ if key not in _sm90_wsk_engaged:
+  _sm90_wsk_engaged.add(key)
+  logger.info(
+   "SM90 warp split-K BF16 GEMM route engaged: rank %d key=%s",
+   torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+   key,
+  )
+ return out.view(*x.shape[:-1], weight.shape[0])
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
@@ -373,6 +475,8 @@ def initialize_bf16_gemm_config() -> None:
         _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
+    if backend.is_auto():
+     _init_sm90_warp_splitk()
 
 
 def _bf16_gemm_dispatch_fake(
@@ -455,7 +559,10 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        output = _sm90_warp_splitk_linear(x, weight, bias)
+        if output is None:
+         return F.linear(x, weight, bias)
+        return output
 
     if addend is not None:
         output.add_(addend)
@@ -611,6 +718,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        output = _sm90_warp_splitk_linear(x, layer.weight, bias)
+        if output is not None:
+         return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

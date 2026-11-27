@@ -281,3 +281,49 @@ class Spec(msgspec.Struct):
         int,
         "Fail startup if the tokenized external ngram corpus exceeds this many tokens. Tune this based on your CPU memory budget.",
     ] = 10000000
+    speculative_dflash_lookup: A[
+        bool,
+        "DFLASH only. Request-local token lookup: draft slots 1-7 take the "
+        "request's own matched continuation (all-greedy batches only). Off by default.",
+    ] = False
+    speculative_dflash_lookup_ngram: A[int, "DFLASH only. N-gram (suffix) length for the request-local token lookup."] = 4
+    speculative_dflash_lookup_window: A[
+        Optional[int],
+        "DFLASH only. Request-local lookup window in tokens (default 16384; env "
+        "SGLANG_SPECULATIVE_DFLASH_LOOKUP_WINDOW when unset).",
+    ] = None
+    speculative_dflash_lookup_long_verify: A[
+        bool,
+        "DFLASH only; needs --speculative-dflash-lookup. Verify two draft blocks when a "
+        "row's request-local match is long (greedy, lossless; own graph set). Off by default.",
+    ] = False
+    speculative_dflash_lookup_long_verify_max_bs: A[
+        int,
+        "DFLASH long verify: largest batch size that may verify wide (also the "
+        "largest wide graph captured; bounds its memory).",
+    ] = 8
+    speculative_dflash_lookup_long_verify_min_match: A[
+        int,
+        "DFLASH long verify: a row qualifies when its request-local match "
+        "(tokens ending at the frontier equal to those ending at the match) is "
+        "at least this long.",
+    ] = 16
+    speculative_dflash_lookup_long_verify_ragged: A[
+        bool,
+        "DFLASH long verify, ragged: each row verifies its own width (the block, or "
+        "for a qualifying row min(max-width, max(2 x block, alpha x its match))), packed "
+        "as a ragged token-tier verify at every batch size up to -max-bs.",
+    ] = False
+    speculative_dflash_lookup_long_verify_max_width: A[
+        int,
+        "DFLASH long verify: widest verify per row (block multiple, <= 64); 0 = 2 x block.",
+    ] = 0
+    speculative_dflash_lookup_long_verify_alpha: A[
+        float,
+        "DFLASH ragged long verify: verify tokens per matched token (the row's own match).",
+    ] = 2.0
+    speculative_dflash_lookup_long_verify_logits_rows: A[
+        int,
+        "DFLASH long verify: rows of the shared graph logits buffer (0 = stock: "
+        "max decode bs x draft tokens); 512 lets the wide graphs reach bs 32 x 16.",
+    ] = 0

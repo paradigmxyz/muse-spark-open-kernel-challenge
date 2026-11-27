@@ -53,6 +53,7 @@ def calculate_gain_center(
 
 
 class MuseSpark1xRMSNorm(nn.Module):
+    row_jit_tokens: Optional[Tuple[int, int]] = None
     def __init__(
         self,
         hidden_size: int,
@@ -114,6 +115,10 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if self.row_jit_tokens is not None:
+         from sglang.kernels.ops.layernorm.muse_spark_row_rms_norm_jit import (row_rms_norm, row_rms_norm_supported)
+         if row_rms_norm_supported(x, weight, self.eps, self.row_jit_tokens):
+          return row_rms_norm(x, weight, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

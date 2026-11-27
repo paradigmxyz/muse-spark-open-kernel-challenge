@@ -14,6 +14,7 @@ attention softmax scale, so no scale is applied here.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -24,9 +25,26 @@ from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
+logger = logging.getLogger(__name__)
 FP8_E4M3_MAX = 448.0
 
 
+# FA3 FP8 KV store. A BF16 value becomes the E4M3 byte the cache holds through PTX cvt.rn.satfinite (round to
+# nearest even, saturating): the conversion torch's BF16 -> float8_e4m3fn cast performs, so the cache format and
+# its contents are unchanged. fa3_e4m3_store_matches_aten() checks that on the device for all 65,536 BF16 bit
+# patterns before first use; on any mismatch the stock cache writer stays in place.
+@triton.jit
+def _fa3_e4m3_bytes(value):
+ bits = value.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+ packed = tl.inline_asm_elementwise(
+  asm="cvt.rn.satfinite.e4m3x2.f32 $0, 0f00000000, $1;",
+  constraints="=h,f",
+  args=[bits.to(tl.float32, bitcast=True)],
+  dtype=tl.uint16,
+  is_pure=True,
+  pack=1,
+ )
+ return packed.to(tl.uint8)
 @triton.jit
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
@@ -49,6 +67,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    FA3_STORE: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -102,30 +121,81 @@ def _qk_rms_norm_fwd_kernel(
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
-    if FP8_KV_STORE:
+    if FP8_KV_STORE and not FA3_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    cache_cols = cols
+    if FA3_STORE:
+     cache_cols = tl.max_contiguous(tl.arange(0, BD), 8)
     if HAS_KV_STORE:
-        x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+        if FA3_STORE:
+         value = tl.where(is_v[:, None], raw, x.to(QKV.dtype.element_ty))
+         store_value = _fa3_e4m3_bytes(value)
+        else:
+         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
+         if FP8_KV_STORE:
+          x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+         store_value = x
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
+        if FA3_STORE:
+         loc = tl.inline_asm_elementwise(
+          asm="{ .reg .pred bad; setp.ge.u64 bad, $1, $2; @bad trap; mov.b64 $0, $1; }",
+          constraints="=l,l,l", args=[loc, tl.full((BLOCK_M,), kv_capacity, tl.int64)],
+          dtype=tl.int64, is_pure=False, pack=1,
+         )
         kv_mask = mask & (loc != 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
+            K_CACHE + kv_dst[:, None] + cache_cols[None, :], store_value, mask=kv_mask & is_k[:, None]
         )
         tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
+            V_CACHE + kv_dst[:, None] + cache_cols[None, :], store_value, mask=kv_mask & is_v[:, None]
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    if FA3_STORE:
+     q_value = store_value
+    else:
+     q_value = x
+    tl.store(Q_OUT + q_dst[:, None] + cache_cols[None, :], q_value, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+@triton.jit
+def _fa3_e4m3_probe_kernel(X, OUT, N, BLOCK: tl.constexpr):
+ offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+ mask = offs < N
+ tl.store(OUT + offs, _fa3_e4m3_bytes(tl.load(X + offs, mask=mask)), mask=mask)
+_FA3_E4M3_MATCHES_ATEN: dict[int, bool] = {}
+def fa3_e4m3_store_matches_aten(device: torch.device) -> bool:
+ index = device.index if device.index is not None else torch.cuda.current_device()
+ cached = _FA3_E4M3_MATCHES_ATEN.get(index)
+ if cached is not None:
+  return cached
+ if torch.cuda.is_current_stream_capturing():
+  return False
+ bits = torch.arange(-(1 << 15), 1 << 15, dtype=torch.int16, device=device)
+ values = bits.view(torch.bfloat16).contiguous()
+ fused = torch.empty(values.shape, dtype=torch.uint8, device=device)
+ block = 1024
+ _fa3_e4m3_probe_kernel[(triton.cdiv(values.numel(), block),)](values, fused, values.numel(), BLOCK=block)
+ stock = values.to(torch.float8_e4m3fn).view(torch.uint8)
+ nan = torch.isnan(values)
+ matches = bool(
+  torch.equal(fused[~nan], stock[~nan])
+  and torch.all((fused[nan] & 0x7F) == 0x7F)
+  and torch.all((stock[nan] & 0x7F) == 0x7F)
+ )
+ _FA3_E4M3_MATCHES_ATEN[index] = matches
+ dist = torch.distributed
+ if not dist.is_initialized() or dist.get_rank() == 0:
+  logger.info("FA3 E4M3 store probe on cuda:%d: %s", index, "matches ATen" if matches else "MISMATCH, the stock cache writer is used")
+ return matches
+def fa3_e4m3_store_probe_result(device: torch.device) -> Optional[bool]:
+ index = device.index if device.index is not None else torch.cuda.current_device()
+ return _FA3_E4M3_MATCHES_ATEN.get(index)
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
@@ -315,6 +385,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        fa3_store: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -331,20 +403,24 @@ class FusedQKNorm(BaseFusedOp):
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
         )
         has_kv = kv_store is not None
+        assert has_kv or not fa3_store, "fa3_store needs the K/V cache targets"
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
         has_rope = positions is not None
-        pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+        pdl = {"USE_PDL": True, "launch_pdl": True} if not fa3_store and is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
+            if fa3_store:
+             assert fp8_kv and qkv.dtype == torch.bfloat16
+             k_cache, v_cache = k_cache.view(torch.uint8), v_cache.view(torch.uint8)
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
-            q_out,
+            q_out.view(torch.uint8) if fa3_store else q_out,
             k_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
@@ -363,6 +439,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FA3_STORE=fa3_store,
             num_warps=num_warps,
             **pdl,
         )

@@ -16,7 +16,9 @@ import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
+    PREFILL_GATHER_BLOCK,
     all_gather,
+    gather_chunk_rows,
 )
 
 if TYPE_CHECKING:
@@ -68,4 +70,12 @@ def gemm_ag(
     local = gemm_local(comm, x, weight)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
-    return all_gather(comm, local, out, b, c)
+    rows = x.shape[0]
+    step = gather_chunk_rows(comm, weight.shape[0])
+    block = PREFILL_GATHER_BLOCK if rows > MAX_TOKENS else 128
+    if rows <= step:
+     return all_gather(comm, local, out, b, c, block)
+    for r0 in range(0, rows, step):
+     r1 = min(r0 + step, rows)
+     all_gather(comm, local[r0:r1], out[r0:r1], None if b is None else b[r0:r1], None if c is None else c[r0:r1], block)
+    return out

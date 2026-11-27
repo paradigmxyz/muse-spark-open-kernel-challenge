@@ -536,6 +536,9 @@ class Envs:
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
+    SGLANG_SPECULATIVE_DFLASH_LOOKUP = EnvBool(False)
+    SGLANG_SPECULATIVE_DFLASH_LOOKUP_WINDOW = EnvInt(16384)
+    SGLANG_SPECULATIVE_DFLASH_LOOKUP_BUILD_CHUNK = EnvInt(4096)
     # ===================================================================
     # DSpark speculative decoding
     # ===================================================================
@@ -1349,6 +1352,7 @@ class Envs:
     # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
     # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
+    SGLANG_DISABLE_SM90_WARP_SPLITK_GEMM = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1532,7 +1536,7 @@ class Envs:
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
     # constructor sizes take precedence over this.
-    SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(16 * 1024)
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(128 * 1024)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
     # See docs/references/environment_variables.
@@ -2024,6 +2028,8 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_MUSE_SP_SM90_MIN_TOKENS = EnvInt(3072)
+    SGLANG_MUSE_SKEW_STEAL = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

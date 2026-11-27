@@ -123,6 +123,7 @@ def validate_layernorm_sp(
     from sglang.srt.layers.layernorm_sp import (
         SP_SUPPORTED_ARCHITECTURES,
         is_muse_spark_architecture,
+        muse_sp_uses_ag_rs,
     )
 
     if enable_megamoe_for_layernorm_sp and not is_muse_spark_architecture(architecture):
@@ -153,7 +154,15 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        if muse_sp_uses_ag_rs():
+            if enable_megamoe_for_layernorm_sp:
+             raise ValueError("Muse MegaMoE LayerNorm SP needs Blackwell.")
+            if moe_a2a_backend != "none" or moe_runner_backend != "marlin":
+             raise ValueError(
+              "Muse Spark --enable-layernorm-sp on SM90 requires "
+              "--moe-a2a-backend none and --moe-runner-backend marlin."
+             )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -164,7 +173,7 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not muse_sp_uses_ag_rs():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

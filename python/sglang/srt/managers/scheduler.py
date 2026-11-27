@@ -1401,6 +1401,12 @@ class Scheduler(
         if self._prefill_decode_interval_remaining == 0:
             return False
 
+        # Never defer a request part-way through a chunked prefill, the exemption the pin's PrefillDelayer gives it
+        # (schedule_policy.add_chunked_req); between prefills the interval acts as before. Reads scheduler state
+        # only. getattr: a Scheduler built with __new__ (the pin's CPU test) has no chunked_req.
+        if getattr(self, "chunked_req", None) is not None:
+         self._prefill_decode_interval_remaining = 0
+         return False
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs:

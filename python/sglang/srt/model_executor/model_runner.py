@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import sys
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Union
@@ -966,7 +967,8 @@ class ModelRunner:
         This includes outputs produced inside a graph as well as eager logits
         tails that reuse the runner-owned buffer after graph replay.
         """
-        return self.max_decode_logits_rows()
+        extra = get_spec().speculative_dflash_lookup_long_verify_logits_rows
+        return max(self.max_decode_logits_rows(), int(extra or 0))
 
     def alloc_memory_pool(
         self,
@@ -1198,6 +1200,8 @@ class ModelRunner:
             defer_distributed_setup=defer_decode_capture,
         )
         self.eager_runner = capture.eager_runner
+        if (wgs := sys.modules.get("sglang.srt.layers.muse_spark.muse_spark_wgs_moe")) is not None:
+         wgs.skew_reset()
         self.prefill_cuda_graph_runner = capture.prefill.runner
         self.decode_cuda_graph_runner = capture.decode.runner
         # Reuse startup decode graphs on a subsequent PD role switch.
