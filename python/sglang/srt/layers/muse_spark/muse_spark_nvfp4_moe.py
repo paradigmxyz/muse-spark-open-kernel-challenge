@@ -11,6 +11,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils.common import get_device_capability, is_cuda
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -84,6 +85,42 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    supports_nvfp4_w4a16_sm90 = True
+
+    @staticmethod
+    def nvfp4_w4a16_sm90_unavailable_reason(
+        quant_config, num_experts, hidden_size, intermediate_size, params_dtype
+    ) -> str:
+        """Why these experts cannot use the Hopper packed kernel in this process; empty when they can.
+
+        The layer asks before it creates weights, so the answer never has to undo a repack.
+        """
+        from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import (
+            nvfp4_w4a16_sm90_unavailable_reason,
+        )
+        from sglang.srt.layers.moe import get_moe_a2a_backend
+        from sglang.srt.runtime_context import get_exec
+
+        if not (is_cuda() and get_device_capability() == (9, 0)):
+            return "it needs an sm_90 (Hopper) GPU"
+        if (
+            quant_config.group_size != 16
+            or params_dtype != torch.bfloat16
+            or not quant_config.is_checkpoint_nvfp4_serialized
+        ):
+            return "it needs serialized NVFP4 weights, group size 16 and BF16 activations"
+        runtime = get_exec()
+        if (
+            not get_moe_a2a_backend().is_none()
+            or (runtime.moe.enable_eplb and runtime.moe.ep_num_redundant_experts)
+            or runtime.offload.cpu_offload_gb > 0
+            or runtime.offload.offload_group_size > 0
+        ):
+            return "it needs standard dispatch, resident weights and one slot per expert"
+        return nvfp4_w4a16_sm90_unavailable_reason(
+            hidden_size, intermediate_size, num_experts
+        )
+
     def create_weights(
         self,
         layer,
@@ -96,6 +133,23 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
+        checkpoint_views = {}
+        backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_nvfp4_w4a16_sm90():
+            from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+                allocate_experts,
+                checkpoint_views_from_packed,
+            )
+
+            # The layer selects this backend only when the reason is empty; a direct caller gets the reason.
+            reason = self.nvfp4_w4a16_sm90_unavailable_reason(
+                self.quant_config, n, h, i, params_dtype
+            )
+            if reason:
+                raise ValueError(f"Hopper packed experts cannot be used: {reason}")
+            layer.sm90_experts = allocate_experts(n, h, i)
+            checkpoint_views = checkpoint_views_from_packed(layer.sm90_experts)
+            layer.sm90_is_packed = False
         for name, shape, dtype in (
             ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
             ("down_proj", (n, h, i // 2), torch.uint8),
@@ -109,7 +163,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             layer.register_parameter(
                 name,
                 torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
+                    checkpoint_views[name] if name in checkpoint_views else torch.empty(shape, dtype=dtype),
+                    requires_grad=False,
                 ),
             )
 
@@ -139,8 +194,23 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         return result
 
     def process_weights_after_loading(self, layer):
-        """Prepare the TRT-LLM layout from native HF parameters in place."""
+        """Prepare the selected runner’s weight layout from native HF parameters."""
         backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_nvfp4_w4a16_sm90():
+            if layer.sm90_is_packed:
+                return
+            from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+                repack_modelopt_nvfp4_moe_for_sm90,
+            )
+
+            repack_modelopt_nvfp4_moe_for_sm90(
+                layer.gate_up_proj, layer.gate_up_proj_weight_scale,
+                layer.gate_up_proj_weight_scale_2[:, 0],
+                layer.down_proj, layer.down_proj_weight_scale, layer.down_proj_weight_scale_2,
+                out=layer.sm90_experts,
+            )
+            layer.sm90_is_packed = True
+            return
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
@@ -170,6 +240,15 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                     "Muse NVFP4 requires one FP8 scale per 16 weight elements"
                 )
         self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
+
+    def restore_weights_before_loading(self, layer) -> None:
+        if getattr(layer, "sm90_is_packed", False):
+            from sglang.kernels.ops.quantization.nvfp4_sm90_repack import restore_checkpoint_layout
+
+            restore_checkpoint_layout(layer.sm90_experts)
+            layer.sm90_is_packed = False
+        else:
+            super().restore_weights_before_loading(layer)
 
     def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
         if getattr(layer, "use_megamoe", False):

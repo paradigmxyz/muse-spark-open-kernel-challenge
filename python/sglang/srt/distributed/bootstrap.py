@@ -174,8 +174,7 @@ def init_parallel_runtime(
     ):
         _prewarm_tp_lm_head_all_to_all()
 
-    # EPLB uses the default process group, not the TP/EP coordinators.
-    # Limit warmup to static, single-node full-EP layouts for now.
+    # Warm the transport that will actually move expert weights before sizing KV.
     if (
         device == "cuda"
         and backend == "nccl"
@@ -185,7 +184,12 @@ def init_parallel_runtime(
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
     ):
-        _prewarm_eplb_p2p()
+        from sglang.srt.eplb.expert_slot_exchange import uses_tp_slot_exchange
+
+        if uses_tp_slot_exchange():
+            _prewarm_eplb_tp_gather()
+        else:
+            _prewarm_eplb_p2p()
 
     logger.info(f"Init parallel ends. elapsed={time.perf_counter() - tic:.2f} s")
 
@@ -366,6 +370,23 @@ def _prewarm_nccl() -> None:
         f"NCCL/RCCL/HCCL warmup completed in {warmup_elapsed:.3f}s "
         f"(tp_size={parallel.tp_size}, pp_size={parallel.pp_size}, "
         f"ep_size={parallel.moe_ep_size})"
+    )
+
+
+def _prewarm_eplb_tp_gather() -> None:
+    group = get_tp_group()
+    free_before, _ = torch.cuda.mem_get_info()
+    # The packed weights use the bulk TP gather, including on the first move.
+    payload = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+    gathered = group.all_gather(payload, dim=0)
+    torch.cuda.synchronize()
+    del gathered, payload
+    torch.cuda.empty_cache()
+    free_after, _ = torch.cuda.mem_get_info()
+    logger.info(
+        "EPLB TP all-gather warmup completed (world_size=%d, free memory delta=%.2f MiB)",
+        group.world_size,
+        (free_before - free_after) / (1 << 20),
     )
 
 

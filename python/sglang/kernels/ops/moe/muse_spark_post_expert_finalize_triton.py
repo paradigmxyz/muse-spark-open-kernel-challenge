@@ -21,6 +21,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -37,7 +38,10 @@ def _post_expert_norm_weighted_sum_kernel(
         base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
-            live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+            expert = tl.load(ids_ptr + tok * TOPK + k)
+            live = expert >= 0
+            if LOCAL_EXPERTS >= 0:
+                live &= expert < LOCAL_EXPERTS
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -73,6 +77,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    num_local_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -116,6 +121,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
         HAS_IDS=slot_expert_ids is not None,
+        LOCAL_EXPERTS=-1 if num_local_experts is None else num_local_experts,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,

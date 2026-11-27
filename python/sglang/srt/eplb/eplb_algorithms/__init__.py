@@ -13,6 +13,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
+    pairwise_exchange = auto()
     # TODO may have more algorithm later
 
 
@@ -23,7 +24,21 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    current_layout: Optional[torch.Tensor] = None,
 ):
+    if algorithm == EplbAlgorithm.pairwise_exchange:
+        from sglang.srt.eplb.eplb_algorithms import pairwise_exchange
+
+        if (
+            current_layout is None
+            or num_nodes != 1
+            or num_physical_experts != tokens_per_expert.shape[-1]
+        ):
+            raise ValueError("Pairwise exchange requires an existing single-node placement without replicas")
+        return pairwise_exchange.rebalance_experts(
+            tokens_per_expert, current_layout, num_local_physical_experts
+        )
+
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),

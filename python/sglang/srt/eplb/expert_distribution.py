@@ -113,7 +113,7 @@ def _is_model_capture_mode() -> bool:
 
 # --------------------------------------- Entrypoint -----------------------------------------
 
-_OutputMode = Literal["file", "object"]
+_OutputMode = Literal["file", "object", "placement"]
 EPLB_BALANCEDNESS_WINDOW_SIZES = (10, 100, 1000)
 
 
@@ -169,7 +169,7 @@ class ExpertDistributionRecorder(ABC):
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
 
-    def get_current_pass_count_buffer(self, layer_idx: int):
+    def get_current_pass_count_buffer(self, layer_idx: int, *, include_capture: bool = False):
         return None
 
     def on_deepep_dispatch_normal(
@@ -267,6 +267,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._record_current_pass = False
             return
         self._record_current_pass = should_record_forward_pass(forward_batch)
+        if self._expert_location_metadata.prefill_only_local_map is not None:
+            self._record_current_pass &= forward_batch.forward_mode.is_extend_without_speculative()
         if not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
@@ -285,10 +287,15 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
-    def get_current_pass_count_buffer(self, layer_idx: int):
-        if not self._recording or not self._record_current_pass:
+    def get_current_pass_count_buffer(self, layer_idx: int, *, include_capture: bool = False):
+        if include_capture:
+            # As with on_select_experts, captured kernels keep the gatherer's
+            # storage address, which the recorder resets and reads at replay.
+            gatherer = self._active_hook_gatherer()
+        elif self._recording and self._record_current_pass:
+            gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        else:
             return None
-        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
         if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
             return None
         return gatherer._data[layer_idx]
@@ -316,7 +323,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             local_physical_count_of_layer=local_physical_count_of_layer,
         )
 
-    def _on_hook(self, hook_name: str, **kwargs):
+    def _active_hook_gatherer(self):
         if self._disable_all:
             return
         if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
@@ -325,12 +332,16 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._recording or torch.get_device_module().is_current_stream_capturing()
         ):
             return
-        gatherer = self._single_pass_gatherers[
+        return self._single_pass_gatherers[
             self._accumulator.get_single_pass_gatherer_key(
                 self._current_debug_name.value
             )
         ]
-        getattr(gatherer, hook_name)(layer_idx=self._current_layer_idx.value, **kwargs)
+
+    def _on_hook(self, hook_name: str, **kwargs):
+        gatherer = self._active_hook_gatherer()
+        if gatherer is not None:
+            getattr(gatherer, hook_name)(layer_idx=self._current_layer_idx.value, **kwargs)
 
     def _reset(self):
         """Reset the expert distribution recorder."""
@@ -980,8 +991,27 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
+        counts = self._global_physical_count_of_buffered_step.get_all()
+        if output_mode == "placement":
+            from sglang.srt.runtime_context import get_parallel
+
+            # The pairwise solver needs totals over the window. Every rank uses
+            # the same physical layout until the manager publishes the next one.
+            # Bound the temporary int64 conversion for long windows.
+            # In the Muse layout a 64-step tile uses at most 7.75 MiB.
+            local = counts.new_zeros((1, *counts.shape[1:]), dtype=torch.int64)
+            for block in counts.split(64, dim=0):
+                local.add_(block.sum(dim=0, keepdim=True, dtype=torch.int64))
+            gathered = get_parallel().tp_group.all_gather(local, dim=0)
+            if self._rank == 0:
+                logger.info(
+                    "EPLB gathered window totals over TP (buffer_steps=%d, bytes_per_rank=%d)",
+                    counts.shape[0],
+                    local.numel() * local.element_size(),
+                )
+            counts = gathered.sum(dim=0, keepdim=True)
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
+            counts,
             num_layers=self._expert_location_metadata.num_layers,
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
@@ -991,9 +1021,10 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             self._first_dump = False
             torch.get_device_module().empty_cache()
 
-        torch.distributed.all_reduce(
-            logical_count_of_buffered_step, op=torch.distributed.ReduceOp.SUM
-        )
+        if output_mode != "placement":
+            torch.distributed.all_reduce(
+                logical_count_of_buffered_step, op=torch.distributed.ReduceOp.SUM
+            )
 
         output = dict(
             rank=self._rank,
@@ -1004,7 +1035,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         if output_mode == "file":
             if self._rank == 0:
                 _dump_to_file(f"expert_distribution_recorder_{time.time()}.pt", output)
-        elif output_mode == "object":
+        elif output_mode in ("object", "placement"):
             return output
         else:
             raise NotImplementedError

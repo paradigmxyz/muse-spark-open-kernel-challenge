@@ -48,7 +48,11 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    sharded_weight: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -64,7 +68,10 @@ def gemm_ag_supported(
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
-    n = weight.shape[0]
+    n = weight.shape[0] * (comm.world_size if sharded_weight else 1)
+    hopper_shard = sharded_weight and torch.cuda.get_device_capability(x.device)[0] == 9
+    # Each source rank writes one slice into the shared phase, so a slot holds a slice.
+    slot_columns = weight.shape[0] if hopper_shard else n
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -72,12 +79,12 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (hopper_shard or torch.cuda.get_device_capability(x.device) == (10, 3))
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * slot_columns * 2 <= comm.max_push_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

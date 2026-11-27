@@ -51,7 +51,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_cuda_version, get_device_capability, torch_release
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -108,6 +108,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_schedules: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -278,6 +279,19 @@ class FlashAttentionBackend(AttentionBackend):
         # Select version
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
+        # ATen 2.14 uses saturating E4M3 copies on CUDA 13 with SM89+. Earlier
+        # conversions can produce NaN on overflow, so keep their original store path.
+        self._fuse_fp8_store = (
+            fa_impl_ver == 3
+            and device_capability[0] == 9
+            and get_cuda_version() >= (13, 0)
+            and torch_release >= (2, 14)
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto"
+            and not self.kv_cache_is_mxfp8
+        )
+        if self._fuse_fp8_store:
+            self._fp8_unit_scale = torch.ones(1, dtype=torch.float32, device=model_runner.device)
         if self.fa_impl_ver == 3:
             from sgl_kernel.flash_attn import (
                 flash_attn_varlen_func,
@@ -434,6 +448,40 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _prepare_verify_schedules(self, metadata):
+        """Refresh the schedules shared by layers in this causal verify batch."""
+        if (
+            self._get_scheduler_metadata is None or self.use_mla or self.topk > 1
+            or self._disable_scheduler_metadata_precompute or self.local_attn_builder is not None
+            or metadata.page_table is None or not metadata.page_table.numel()
+        ):
+            return
+        if metadata.verify_schedules is None:
+            metadata.verify_schedules = {}
+        tables = [((-1, -1), metadata.page_table)]
+        if self.has_swa:
+            table = metadata.swa_page_table
+            tables.append(((self.sliding_window_size, 0), metadata.page_table if table is None else table))
+        for window, table in tables:
+            # The paged FA3 call derives its maximum K length from the page
+            # table width, including the unused tail of a captured graph.
+            shape = (window, metadata.max_seq_len_q, table.shape[1])
+            schedule = self._get_scheduler_metadata(
+                batch_size=metadata.cache_seqlens_int32.numel(),
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=table.shape[1] * self.page_size,
+                num_heads=self.num_attention_heads, num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim, cache_seqlens=metadata.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype, cu_seqlens_q=metadata.cu_seqlens_q,
+                page_size=self.page_size, causal=True, window_size=window,
+                has_softcap=self.has_softcap, num_splits=self.num_splits,
+            )
+            if shape in metadata.verify_schedules:
+                # Keep the address already captured by the layer graph.
+                metadata.verify_schedules[shape].copy_(schedule)
+            else:
+                metadata.verify_schedules[shape] = schedule
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1368,6 +1416,8 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.forward_mode.is_target_verify():
+            self._prepare_verify_schedules(metadata)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1438,9 +1488,15 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, dtype=torch.bfloat16):
+        if dtype != torch.bfloat16 and not (
+            dtype == torch.float8_e4m3fn and self._fuse_fp8_store
+            and self.fa_impl_ver == 3 and layer.head_dim <= 256
+            and layer.k_scale is None and layer.v_scale is None
+        ):
+            return None
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != dtype
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1458,7 +1514,9 @@ class FlashAttentionBackend(AttentionBackend):
         )
         locations = (
             write_loc.swa_loc
-            if self.use_sliding_window_kv_pool and layer.sliding_window_size >= 0
+            if self.use_sliding_window_kv_pool
+            and layer.sliding_window_size is not None
+            and layer.sliding_window_size >= 0
             else write_loc.loc
         )
         if locations is None:
@@ -1472,6 +1530,41 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def _maybe_store_fp8(self, q, k, v, layer, forward_batch):
+        if (
+            q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype
+            or layer.k_scale is not None or layer.v_scale is not None
+            or layer.head_dim > 256 or q.shape[0] == 0 or v.shape != k.shape
+            or q.shape[0] != k.shape[0]
+        ):
+            return None
+        for x in (q, k, v):
+            if x.ndim not in (2, 3) or x.stride(-1) != 1:
+                return None
+            if x.ndim == 3 and x.stride(1) != x.shape[2]:
+                return None
+        buffers = self.get_fused_kv_write_buffers(layer, forward_batch, dtype=torch.float8_e4m3fn)
+        if buffers is None:
+            return None
+        k_cache, v_cache, loc = buffers
+        if (
+            k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != k_cache.dtype
+            or k_cache.shape != v_cache.shape or loc.ndim != 1
+            or loc.shape[0] != q.shape[0] or loc.stride(0) != 1
+            or loc.dtype not in (torch.int32, torch.int64)
+            or k.numel() != k.shape[0] * layer.tp_k_head_num * layer.head_dim
+        ):
+            return None
+        from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+            fused_fp8_qkv_kv_cache,
+        )
+
+        # The pinned kernel performs the existing E4M3 conversions and both
+        # paged writes in one launch. Use a persistent unit scale at capture.
+        return fused_fp8_qkv_kv_cache(
+            q, k, v, k_cache, v_cache, loc, self._fp8_unit_scale, self._fp8_unit_scale
+        ).view(q.shape)
 
     def forward_extend(
         self,
@@ -1504,6 +1597,10 @@ class FlashAttentionBackend(AttentionBackend):
         if k is not None:
             assert v is not None
 
+            if save_kv_cache and self._fuse_fp8_store and forward_batch.forward_mode.is_target_verify():
+                fused_q = self._maybe_store_fp8(q, k, v, layer, forward_batch)
+                if fused_q is not None:
+                    q, save_kv_cache = fused_q, False
             if save_kv_cache and not self.fa_skip_kv_cache:
                 if self.use_mla:
                     if cp_active:
@@ -1786,6 +1883,23 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                if (
+                    metadata.verify_schedules and causal and not use_cascade_attn
+                    and not layer.is_cross_attention and not use_local_attn
+                    and cache_seqlens is metadata.cache_seqlens_int32
+                    and cu_seqlens_q is metadata.cu_seqlens_q
+                    and q.dtype == self.kv_cache_dtype
+                    # The standalone scheduler infers total Q from the batch
+                    # shape. Ragged batches can have a different split count.
+                    and q.shape[0] == cache_seqlens.numel() * max_seqlen_q
+                    and layer.tp_q_head_num == self.num_attention_heads
+                    and layer.tp_k_head_num == layer.tp_v_head_num == self.num_kv_heads
+                    and layer.head_dim == layer.v_head_dim == self.head_dim
+                    and (layer.logit_cap > 0) == self.has_softcap
+                ):
+                    kwargs["scheduler_metadata"] = metadata.verify_schedules.get(
+                        (window_size, max_seqlen_q, page_table.shape[1])
+                    )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -2096,6 +2210,10 @@ class FlashAttentionBackend(AttentionBackend):
         decode_lse = None
         if k is not None:
             assert v is not None
+            if save_kv_cache and self._fuse_fp8_store:
+                fused_q = self._maybe_store_fp8(q, k, v, layer, forward_batch)
+                if fused_q is not None:
+                    q, save_kv_cache = fused_q, False
             if save_kv_cache:
                 if not self.use_mla:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
@@ -3387,6 +3505,8 @@ class FlashAttentionBackend(AttentionBackend):
                 self.req_to_token[text_row, text_col]
             )
 
+        if forward_mode.is_target_verify():
+            self._prepare_verify_schedules(metadata)
         self.forward_metadata = metadata
         self.forward_metadata_spec_decode_expand = metadata_expand
 

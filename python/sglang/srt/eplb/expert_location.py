@@ -69,6 +69,9 @@ class ExpertLocationMetadata:
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
+    # For single-owner routing that records load on prefill. Captured decode
+    # routers keep a row of this tensor and see native placement updates in place.
+    prefill_only_local_map: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -171,6 +174,7 @@ class ExpertLocationMetadata:
             physical_to_logical_map=physical_to_logical_map,
             logical_to_all_physical_map=logical_to_all_physical_map,
             moe_ep_rank=moe_ep_rank,
+            prefill_only_local_routing=model_config_for_expert_location.prefill_only_local_routing,
         )
 
     @staticmethod
@@ -198,6 +202,17 @@ class ExpertLocationMetadata:
 
         from sglang.srt.eplb import eplb_algorithms
 
+        algorithm = eplb_algorithms.compute_algorithm(
+            raw_algorithm=get_exec().moe.eplb_algorithm, num_groups=num_groups, num_nodes=num_nodes
+        )
+        current_layout = None
+        if algorithm == eplb_algorithms.EplbAlgorithm.pairwise_exchange:
+            if use_flat_topology or get_exec().moe.ep_join_mode == "scale":
+                raise ValueError("Pairwise exchange requires a fixed expert-parallel group")
+            current = get_global_expert_location_metadata()
+            if current is not None:
+                current_layout = current.physical_to_logical_map_cpu
+
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
@@ -205,16 +220,14 @@ class ExpertLocationMetadata:
                 num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,
                 num_nodes=num_nodes,
-                algorithm=eplb_algorithms.compute_algorithm(
-                    raw_algorithm=get_exec().moe.eplb_algorithm,
-                    num_groups=num_groups,
-                    num_nodes=num_nodes,
-                ),
+                algorithm=algorithm,
+                current_layout=current_layout,
             )
         )
 
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
+            prefill_only_local_routing=model_config_for_expert_location.prefill_only_local_routing,
             physical_to_logical_map=physical_to_logical_map.to(get_device().device),
             logical_to_all_physical_map=logical_to_all_physical_map.to(
                 get_device().device
@@ -270,9 +283,18 @@ class ExpertLocationMetadata:
         physical_to_logical_map: torch.Tensor,
         logical_to_all_physical_map: torch.Tensor,
         moe_ep_rank: Optional[int] = None,
+        prefill_only_local_routing: bool = False,
     ):
 
         _, num_physical_experts = physical_to_logical_map.shape
+        local_map = None
+        if prefill_only_local_routing:
+            if logical_to_all_physical_map.shape[1:] != (num_physical_experts, 1):
+                raise ValueError("Prefill-only local routing requires one physical slot per logical expert")
+            rank = get_parallel().moe_ep_rank if moe_ep_rank is None else moe_ep_rank
+            per_rank = num_physical_experts // ep_size
+            local = logical_to_all_physical_map[:, :, 0].to(torch.int32) - rank * per_rank
+            local_map = torch.where((local >= 0) & (local < per_rank), local, -1)
 
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
@@ -286,6 +308,7 @@ class ExpertLocationMetadata:
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
+            prefill_only_local_map=local_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
             logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
@@ -326,6 +349,7 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "prefill_only_local_map",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)
@@ -749,6 +773,7 @@ class ModelConfigForExpertLocation:
     num_layers: int
     num_logical_experts: int
     num_groups: Optional[int] = None
+    prefill_only_local_routing: bool = False
 
     @staticmethod
     def from_model_config(model_config: ModelConfig):

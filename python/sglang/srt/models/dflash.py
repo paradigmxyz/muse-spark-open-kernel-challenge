@@ -39,7 +39,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -48,7 +48,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -683,6 +683,7 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    shard_context_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,6 +760,7 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self.context_projection_group = None
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -769,9 +771,24 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
+            width = hidden_size
+            if self.shard_context_projection and is_cuda():
+                group = get_parallel().tp_group
+                if (
+                    group.world_size > 1
+                    and hidden_size % group.world_size == 0
+                    and not get_exec().deterministic.enable_deterministic_inference
+                ):
+                    self.context_projection_group = group
+                    width = hidden_size // group.world_size
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * hidden_size, width, bias=False
             )
+            if self.context_projection_group is not None:
+                set_weight_attrs(
+                    self.fc.weight,
+                    {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+                )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -842,6 +859,9 @@ class DFlashDraftModel(nn.Module):
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        elif self.context_projection_group is not None:
+            # Reassemble the full feature vector before its per-token RMSNorm.
+            projected = self.context_projection_group.all_gather(projected, dim=-1)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -960,6 +980,10 @@ class DFlashDraftModel(nn.Module):
                             getattr(param, "pack_factor", None) is None
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
+                    elif self.context_projection_group is not None:
+                        expected_shape = (int(self.config.hidden_size), self.fc.in_features)
+                        loaded_shape = tuple(loaded_weight.shape)
+                        shape_matches = loaded_shape == expected_shape
                     else:
                         expected_shape = tuple(param.shape)
                         loaded_shape = tuple(loaded_weight.shape)
@@ -1263,6 +1287,10 @@ class CandidateSelector(nn.Module):
 
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+
+    # SINGLE_GROUP draft execution replicates input token rows within each
+    # draft TP group, including a locally placed draft under attention DP.
+    shard_context_projection = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
