@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
+    SMALL_PROJECTION_MAX_TOKENS,
     all_gather,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -41,8 +42,11 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.has_multicast
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
+        and projection_max_tokens(comm.device, n) > SMALL_PROJECTION_MAX_TOKENS
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(
+            projection_max_tokens(comm.device, n, overlapped=True) * n * 2
+        )
 
 
 def gemm_local(

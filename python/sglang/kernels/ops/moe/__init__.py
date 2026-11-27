@@ -344,6 +344,22 @@ for _bk in ("torch", "jit", "triton"):
 del _bk
 register_kernel(
     KernelSpec(
+        op="moe.scale_rows_silu_and_mul",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.expert_row_scale_triton:scale_rows_silu_and_mul",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_decode_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_decode_moe:muse_spark_decode_moe",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.muse_spark_post_expert_finalize",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum",

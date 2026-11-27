@@ -50,6 +50,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mixed_verify import split_row_tokens
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -291,6 +292,14 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if batch.forward_mode.is_mixed() and result.accept_lens is not None:
+                # DFLASH mixed verify: each running request commits a run of tokens.
+                next_token_ids = split_row_tokens(
+                    next_token_ids=next_token_ids,
+                    accept_lens=result.accept_lens.tolist(),
+                    num_tails=len(batch.decoding_reqs),
+                    width=result.speculative_num_draft_tokens,
+                )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +369,12 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):
+                        # Committed before the finish check, as a decode verify does.
+                        req.kv.kv_committed_len += len(next_token_id)
+                        req.output_ids.extend(next_token_id)
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +386,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and not isinstance(next_token_id, list)
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()

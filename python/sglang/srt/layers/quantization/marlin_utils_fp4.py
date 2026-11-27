@@ -44,19 +44,32 @@ def nvfp4_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
     return marlin_scales[:, 1::2].contiguous()
 
 
-def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tensor:
-    assert global_scale.dtype in [torch.half, torch.bfloat16]
-    global_scale_shape = global_scale.shape
+def _nvfp4_marlin_global_scale_bias(dtype: torch.dtype) -> float:
+    assert dtype in [torch.half, torch.bfloat16]
     fp4_exponent = 2
-    if global_scale.dtype == torch.half:
+    if dtype == torch.half:
         target_exponent = 5
-    elif global_scale.dtype == torch.bfloat16:
+    elif dtype == torch.bfloat16:
         target_exponent = 8
     exponent_bias = 2 ** (target_exponent - 1) - 2 ** (fp4_exponent - 1)
-    global_scale = global_scale * (2.0 ** (exponent_bias - 7))
+    return 2.0 ** (exponent_bias - 7)
+
+
+def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tensor:
+    global_scale_shape = global_scale.shape
+    global_scale = global_scale * _nvfp4_marlin_global_scale_bias(global_scale.dtype)
     if global_scale_shape == torch.Size([]):
         global_scale = global_scale.reshape(1)
     return global_scale
+
+
+def nvfp4_marlin_restore_global_scale(
+    marlin_global_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Inverse of nvfp4_marlin_process_global_scale; exact, as the bias is a power of 2."""
+    return marlin_global_scale / _nvfp4_marlin_global_scale_bias(
+        marlin_global_scale.dtype
+    )
 
 
 def fake_apply_fp4_marlin_linear(

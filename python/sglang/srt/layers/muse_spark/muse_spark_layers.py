@@ -10,6 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import (
+    _is_supported_rmsnorm_hidden_size,
+    rmsnorm,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -63,10 +67,18 @@ class MuseSpark1xRMSNorm(nn.Module):
         post_norm_gain_center_type: str = "one",
         output_norm_gain_center_type: str = "zero",
         residual_id: Optional[int] = None,
+        use_jit_kernel: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.eps = eps
+        # JIT rmsnorm computes torch's x * rstd * w in fp32; only the sum order differs.
+        self.use_jit_kernel = (
+            use_jit_kernel
+            and not _is_cpu
+            and torch.cuda.is_available()
+            and _is_supported_rmsnorm_hidden_size(hidden_size)
+        )
         self.has_weight = has_weight
         self.zero_centered_gamma = zero_centered_gamma
         self.weight = nn.Parameter(torch.empty(hidden_size)) if has_weight else None
@@ -114,6 +126,17 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            self.use_jit_kernel
+            and weight is not None
+            and weight.dtype == dtype
+            and dtype in (torch.bfloat16, torch.float16)
+            and x.dim() == 2
+            and x.is_contiguous()
+        ):
+            out = torch.empty_like(x)
+            rmsnorm(x, weight, out, self.eps)
+            return out
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

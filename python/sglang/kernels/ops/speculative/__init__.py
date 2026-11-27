@@ -16,6 +16,7 @@ _TRITON_KERNELS = [
     ("cache_locs", "fill_front_out_cache_loc_func"),
     ("cache_locs", "generate_draft_decode_kv_indices"),
     ("cache_locs", "generate_draft_decode_window_kv_indices"),
+    ("context_lookup", "propose_from_context"),
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),

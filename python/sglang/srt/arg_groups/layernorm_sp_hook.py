@@ -39,6 +39,16 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
     )
+    if cfg.layernorm_sp_min_tokens > 0:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        if cfg.cuda_graph_config.prefill.backend == Backend.FULL:
+            # The full prefill graph decides SP on its padded bucket while the
+            # eager logits tail sees the raw token count.
+            raise ValueError(
+                "--layernorm-sp-min-tokens is not supported with the full "
+                "prefill CUDA graph backend."
+            )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
 
@@ -153,7 +163,16 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        # Marlin (SM80-SM90) has no A2A: it all-gathers the expert input and
+        # reduce-scatters the expert output.
+        marlin = moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        if marlin:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none."
+                )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -162,12 +181,12 @@ def validate_layernorm_sp(
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or --moe-runner-backend marlin."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not marlin and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
             )
     if attn_dp_enabled:
         raise ValueError(

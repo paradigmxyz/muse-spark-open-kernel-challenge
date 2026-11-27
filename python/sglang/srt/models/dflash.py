@@ -17,6 +17,10 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemAllGatherer,
+    recommended_max_tokens,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -56,6 +60,10 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
+
+# From this many tokens on, the target-context projection is compute-bound, so
+# splitting its rows across TP ranks saves more than the all-gather costs.
+_SPLIT_CONTEXT_PROJECTION_MIN_TOKENS = 256
 
 try:
     from flashinfer import top_k as _flashinfer_top_k
@@ -144,8 +152,11 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    # One gather of (fp32 bits, id) int64 pairs instead of two typed gathers.
+    pairs = torch.stack((vals.float().view(torch.int32).long(), global_ids), dim=-1)
+    gathered = tensor_model_parallel_all_gather(pairs.view(vals.shape[0], -1), dim=-1)
+    gathered_vals = gathered.view(torch.float32)[:, ::4].contiguous()
+    gathered_ids = gathered[:, 1::2]
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -683,6 +694,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Shard the unquantized `fc` by output columns under TP (project_target_hidden gathers).
+    supports_column_parallel_fc = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -768,6 +781,20 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif self.supports_column_parallel_fc and get_parallel().tp_size > 1:
+            # At decode sizes a replicated fc reads its whole weight on every
+            # rank each step; shard its output columns instead.
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=False,
+                prefix=f"{prefix}.fc" if prefix else "fc",
+            )
+            # Rows are the verify tokens of a decode batch or a prefill chunk.
+            self._fc_gatherer = MultimemAllGatherer(
+                max_tokens=recommended_max_tokens(include_prefill=True)
+            )
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -829,7 +856,7 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(getattr(self.fc, "input_size", None) or self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,6 +866,25 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if isinstance(self.fc, ColumnParallelLinear):
+            return self.hidden_norm(self._fc_gatherer(self.fc(target_hidden)[0]))
+        parallel = get_parallel()
+        tp_size = parallel.attn_tp_size
+        num_tokens = target_hidden.shape[0]
+        if tp_size == 1 or num_tokens < _SPLIT_CONTEXT_PROJECTION_MIN_TOKENS:
+            return self._project_context_rows(target_hidden)
+        # fc is replicated and the attention-TP ranks see the same tokens, so
+        # each rank projects its share of the rows and the shares are gathered.
+        shard = -(-num_tokens // tp_size)
+        start = parallel.attn_tp_rank * shard
+        local = self._project_context_rows(target_hidden[start : start + shard])
+        if local.shape[0] < shard:
+            local = F.pad(local, (0, 0, 0, shard - local.shape[0]))
+        projected = local.new_empty((shard * tp_size, local.shape[1]))
+        parallel.attn_tp_group.all_gather_into_tensor(projected, local)
+        return projected[:num_tokens]
+
+    def _project_context_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
@@ -962,6 +1008,8 @@ class DFlashDraftModel(nn.Module):
                         )
                     else:
                         expected_shape = tuple(param.shape)
+                        if isinstance(self.fc, ColumnParallelLinear):
+                            expected_shape = (self.fc.output_size, self.fc.input_size)
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1059,6 +1107,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    supports_column_parallel_fc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

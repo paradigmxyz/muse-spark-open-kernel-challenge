@@ -250,6 +250,13 @@ class Parallel(msgspec.Struct):
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
         "NVLink/NVSwitch.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        int,
+        "Run --enable-layernorm-sp only for prefill forwards of at least this many "
+        "tokens; smaller ones keep the replicated all-reduce path. Sharding pays "
+        "once the per-rank compute it saves exceeds the extra collective latency "
+        "(on 8xH200 with the NCCL all-gather/reduce-scatter path, about 2048).",
+    ] = 0
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

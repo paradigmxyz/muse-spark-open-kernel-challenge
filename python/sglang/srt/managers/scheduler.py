@@ -331,6 +331,11 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mixed_verify import (
+    can_mix_verify,
+    num_mixed_tail_tokens,
+    resolve_mixed_verify_block_size,
+)
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -1375,6 +1380,23 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        )
+        # Under DFLASH mixed verify a running request joins a mixed batch as its
+        # whole verify block instead of one token; None keeps 1-token rows.
+        self.mixed_verify_block_size = resolve_mixed_verify_block_size(
+            is_mixed_chunk=self.is_mixed_chunk,
+            is_hybrid_ssm=self.is_hybrid_ssm,
+            spec=get_spec(),
+        )
+        if (
+            get_spec().speculative_dflash_mixed_verify
+            and not self.mixed_verify_block_size
+        ):
+            # The flag turned mixed chunk on for its verify rows; without them each
+            # mixed step gives running requests one token, so prefill alone instead.
+            self.is_mixed_chunk = False
+        self.mixed_verify_min_running_reqs = (
+            get_spec().speculative_dflash_mixed_verify_min_running_reqs
         )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
@@ -4138,6 +4160,9 @@ class Scheduler(
             # in the waiting queue.
             return None, running_batch
 
+        # Captured before the adder, which advances or clears the chunked request.
+        continues_chunked_req = self.chunked_req is not None
+
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
@@ -4162,7 +4187,13 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            num_mixed_tail_tokens(
+                running_bs=running_bs,
+                is_mixed_chunk=self.is_mixed_chunk,
+                mixed_verify_block_size=self.mixed_verify_block_size,
+                continues_chunked_req=continues_chunked_req,
+                min_running_reqs=self.mixed_verify_min_running_reqs,
+            ),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4381,6 +4412,16 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and (
+                self.mixed_verify_block_size is None
+                or can_mix_verify(
+                    new_batch=new_batch,
+                    running_batch=running_batch,
+                    carries_chunked_prefill=continues_chunked_req
+                    or self.chunked_req is not None,
+                    min_running_reqs=self.mixed_verify_min_running_reqs,
+                )
+            )
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
@@ -4392,7 +4433,9 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(
+                    running_batch, tail_tokens=self.mixed_verify_block_size or 1
+                )
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

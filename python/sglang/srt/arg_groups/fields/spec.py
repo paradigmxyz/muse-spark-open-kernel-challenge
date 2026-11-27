@@ -71,6 +71,28 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup_min: A[
+        Optional[int],
+        "DFLASH only, greedy batches. When a request's last N tokens (N >= this value, "
+        "at most 16) also occur earlier in its own prompt or output, propose the "
+        "tokens that followed that occurrence instead of the draft model's block "
+        "(prompt lookup decoding). The target still verifies every token, so outputs "
+        "are unchanged; it helps when outputs copy from the context. Off by default.",
+    ] = None
+    speculative_dflash_mixed_verify: A[
+        bool,
+        "DFLASH only. Run each running request's verify block inside prefill batches "
+        "instead of pausing decode for the prefill (implies --enable-mixed-chunk). "
+        "Applies to greedy batches without logprobs or grammars that hold no chunk "
+        "of a prompt split by --chunked-prefill-size; others prefill alone.",
+    ] = False
+    speculative_dflash_mixed_verify_min_running_reqs: A[
+        int,
+        "With --speculative-dflash-mixed-verify, mix a prefill batch with running "
+        "requests only when at least this many are running. Small running batches "
+        "gain little from riding along with a prefill and add their verify rows to "
+        "its latency; below the threshold they wait for the prefill as without the flag.",
+    ] = 8
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
