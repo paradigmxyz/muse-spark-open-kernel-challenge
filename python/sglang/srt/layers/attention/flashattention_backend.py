@@ -37,6 +37,11 @@ from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+try:  # Muse Spark verify attention from the kernel round (self-checked per bucket, stock FA3 fallback)
+    from sglang.srt.layers.muse_fast import attn as _muse_fast_attn
+except Exception:  # noqa: BLE001
+    _muse_fast_attn = None
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -1786,25 +1791,56 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+
+                def _stock_extend():
+                    return flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
+
+                if (
+                    _muse_fast_attn is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                    and not use_cascade_attn
+                    and not return_lse
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and set(kwargs) <= {"k_descale", "v_descale"}
+                ):
+                    result = _muse_fast_attn.attention(
+                        q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        max_seqlen_q,
+                        layer.scaling,
+                        causal,
+                        window_size,
+                        layer.logit_cap,
+                        kwargs.get("k_descale"),
+                        kwargs.get("v_descale"),
+                        _fa_out,
+                        _stock_extend,
+                    )
+                else:
+                    result = _stock_extend()
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
