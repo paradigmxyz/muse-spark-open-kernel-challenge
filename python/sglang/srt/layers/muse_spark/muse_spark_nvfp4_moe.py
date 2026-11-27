@@ -124,7 +124,56 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_sm90_streaming(self, layer):
+        """Permute the native HF tensors into the SM90 streaming layout; the packed
+        originals are dropped so the model keeps one copy of the experts."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 import permute_experts
+
+        copy_or_rebind_param(
+            layer,
+            "w13_stream",
+            permute_experts(
+                layer.gate_up_proj.data,
+                layer.gate_up_proj_weight_scale.data,
+                gate_up=True,
+            ),
+        )
+        copy_or_rebind_param(
+            layer,
+            "w2_stream",
+            permute_experts(
+                layer.down_proj.data, layer.down_proj_weight_scale.data, gate_up=False
+            ),
+        )
+        copy_or_rebind_param(
+            layer,
+            "w13_weight_scale_2",
+            layer.gate_up_proj_weight_scale_2.data.to(torch.float32).contiguous(),
+        )
+        copy_or_rebind_param(
+            layer,
+            "w2_weight_scale_2",
+            layer.down_proj_weight_scale_2.data.to(torch.float32).contiguous(),
+        )
+        for native in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+            "gate_up_proj_weight_scale_2",
+            "down_proj_weight_scale_2",
+            "gate_up_proj_input_scale",
+            "down_proj_input_scale",
+        ):
+            if native in layer._parameters:
+                del layer._parameters[native]
+        # The loader runs this after post_load_weights, so the effective
+        # post-expert norm weight the runner binds already exists.
+        layer.init_sm90_streaming(layer.post_expert_norm)
+
     def _process_weights_for_marlin(self, layer):
+        if layer.use_sm90_streaming:
+            return self._process_weights_for_sm90_streaming(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

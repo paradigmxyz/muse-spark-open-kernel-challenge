@@ -26,9 +26,14 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 import (
+    MoeRunner,
+    sm90_streaming_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -132,6 +137,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Hopper: stream the experts through the SM90 kernels; the quant method
+        # then builds their weight layout in place of Marlin's.
+        self.use_sm90_streaming = (
+            self.use_marlin
+            and envs.SGLANG_MUSE_SPARK_SM90_STREAMING_MOE.get()
+            and sm90_streaming_supported(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+            )
+        )
+        self._sm90_runner: Optional[MoeRunner] = None
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -377,6 +394,49 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def init_sm90_streaming(self, post_expert_norm: Optional[nn.Module]) -> None:
+        """Bind the post-expert norm and build the kernels at load time, before any
+        forward (and before CUDA graph capture) reaches them."""
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            self._post_expert_norm_weight is None
+            or not self._post_expert_norm_weight_first
+        ):
+            raise ValueError(
+                "The SM90 streaming MoE path fuses the weight-first post-expert "
+                "RMSNorm (rms_norm(weight * x)); set "
+                "SGLANG_MUSE_SPARK_SM90_STREAMING_MOE=0 for other norm forms."
+            )
+        if self._sm90_runner is None:
+            self._sm90_runner = MoeRunner(
+                w13=self.w13_stream,
+                w2=self.w2_stream,
+                w13_global_scale=self.w13_weight_scale_2,
+                w2_global_scale=self.w2_weight_scale_2,
+                local_expert_offset=self.local_expert_offset,
+                num_local_experts=self.num_local_experts,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+            )
+
+    def _forward_sm90_streaming(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        if self._sm90_runner is None or self._post_expert_norm is not post_expert_norm:
+            self.init_sm90_streaming(post_expert_norm)
+        return self._sm90_runner.forward(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            post_norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +598,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_sm90_streaming:
+            return self._forward_sm90_streaming(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
