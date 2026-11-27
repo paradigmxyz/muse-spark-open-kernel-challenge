@@ -524,7 +524,27 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        use_spark_moe: bool = False,
+        use_spark_prefill: bool = False,
+        row_keep: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        from sglang.srt.layers.moe.muse_spark_moe import (
+            try_muse_spark_moe_forward,
+        )
+
+        swapped = try_muse_spark_moe_forward(
+            self,
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            post_expert_norm,
+            pre_expert_norm,
+            use_custom_kernel=use_spark_moe,
+            use_shared_prefill=use_spark_prefill,
+            row_keep=row_keep,
+        )
+        if swapped is not None:
+            return swapped
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -644,6 +664,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        use_spark_moe: bool = False,
+        use_spark_prefill: bool = False,
+        row_keep: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +675,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                use_spark_moe=use_spark_moe,
+                use_spark_prefill=use_spark_prefill,
+                row_keep=row_keep,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

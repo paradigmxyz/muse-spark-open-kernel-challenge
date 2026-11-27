@@ -27,13 +27,32 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
         return
     architectures = model_config_of(server_args).hf_config.architectures
+    architecture = architectures[0] if architectures else None
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    muse_marlin_bridge = (
+        is_muse_spark_architecture(architecture)
+        and not use_megamoe
+        and (cfg.moe_a2a_backend, cfg.moe_runner_backend) == ("none", "marlin")
+    )
+    if muse_marlin_bridge and not muse_spark_sp_launch_eligible(cfg):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+
+        declare_resolution(
+            server_args, "handle_layernorm_sp", enable_layernorm_sp=False
+        )
+        logger.warning(
+            "Muse Spark LayerNorm SP launch guards failed; keeping replicated prefill."
+        )
+        return
     validate_layernorm_sp(
-        architecture=architectures[0] if architectures else None,
+        architecture=architecture,
         tp_size=cfg.tp_size,
         ep_size=cfg.ep_size,
         quantization=cfg.quantization,
         moe_a2a_backend=cfg.moe_a2a_backend,
         moe_runner_backend=cfg.moe_runner_backend,
+        muse_marlin_bridge=muse_marlin_bridge,
         attn_dp_enabled=attn_dp_enabled_of(cfg),
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
@@ -118,6 +137,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    muse_marlin_bridge: bool = False,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -159,12 +179,12 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and not muse_marlin_bridge:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not muse_marlin_bridge:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
@@ -189,6 +209,27 @@ def validate_layernorm_sp(
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
         )
+
+
+def muse_spark_sp_launch_eligible(cfg) -> bool:
+    """Whether this launch keeps the Marlin-bridge SP prefill invariants."""
+    from sglang.srt.layers.muse_spark_switches import (
+        MUSE_SPARK_LAYERNORM_SP_MIN_TOKENS as min_tokens,
+    )
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    buckets = tuple(int(size) for size in (cfg.cuda_graph_config.prefill.bs or ()))
+    return (
+        cfg.tp_size == cfg.ep_size
+        and cfg.tp_size in (4, 8)
+        and cfg.quantization == "modelopt_fp4"
+        and (cfg.moe_a2a_backend, cfg.moe_runner_backend) == ("none", "marlin")
+        and not cfg.enable_mixed_chunk
+        and cfg.chunked_prefill_size > min_tokens
+        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+        and min_tokens in buckets
+        and max(buckets, default=0) >= cfg.chunked_prefill_size
+    )
 
 
 def validate_muse_megamoe_token_budget(

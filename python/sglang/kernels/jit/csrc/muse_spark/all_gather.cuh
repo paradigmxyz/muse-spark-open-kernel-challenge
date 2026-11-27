@@ -142,7 +142,7 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes) * kWorld)
         << "gathered rows exceed the push slot size " << push.slot_bytes;
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 

@@ -100,6 +100,7 @@ def prepare_mha_write_back_staging(
     page_size: int,
     page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
+    page_limit: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
         return None
@@ -111,7 +112,7 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    token_capacity = min(page_capacity, page_limit) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +373,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            _WRITE_BACK_STAGING_PAGE_CHUNK
+            if write_back_staging is None
+            else write_back_staging[0].shape[0] // self.page_size,
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
@@ -626,6 +632,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        page_runs=getattr(device_pool, "hicache_page_runs", False),
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

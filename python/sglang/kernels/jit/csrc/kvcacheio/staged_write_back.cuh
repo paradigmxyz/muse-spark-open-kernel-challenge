@@ -183,6 +183,55 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
+#ifdef SGL_MUSE_PAGE_RUNS  // hicache.py: Muse Spark's MHA pools, pages under 128 KB
+// Packed staging rows: a run of consecutive destination pages goes out as one copy.
+inline void copy_page_first_page_runs(
+    const std::vector<tvm::ffi::TensorView>& src_ptrs,
+    const std::vector<tvm::ffi::TensorView>& dst_ptrs,
+    const int64_t* dst_indices_ptr,
+    int64_t num_pages,
+    int64_t page_size,
+    cudaStream_t stream) {
+  using namespace host;
+
+  RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+  for (const auto tensor_id : irange(src_ptrs.size())) {
+    RuntimeCheck(
+        src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
+        "Source and destination tensors must have the same dtype");
+    const int64_t elem_size = host::dtype_bytes(src_ptrs[tensor_id].dtype());
+    const int64_t src_stride0 = src_ptrs[tensor_id].stride(0);
+    const int64_t dst_stride0 = dst_ptrs[tensor_id].stride(0);
+    RuntimeCheck(src_stride0 == dst_stride0, "Source and destination page spans must match");
+    const size_t row_bytes = static_cast<size_t>(src_stride0 * elem_size);
+    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
+    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
+    for (int64_t begin = 0; begin < num_pages;) {
+      const int64_t first_row = dst_indices_ptr[begin * page_size];
+      int64_t end = begin + 1;
+      while (end < num_pages && dst_indices_ptr[end * page_size] == first_row + (end - begin) * page_size) {
+        ++end;
+      }
+      const size_t page_bytes = static_cast<size_t>(page_size) * row_bytes;
+      char* dst_run = dst_base + static_cast<size_t>(first_row) * row_bytes;
+      const char* src_run = src_base + static_cast<size_t>(begin * page_size) * row_bytes;
+      const size_t run_pages = static_cast<size_t>(end - begin);
+      const cudaError_t err = cudaMemcpyAsync(dst_run, src_run, run_pages * page_bytes, cudaMemcpyDeviceToHost, stream);
+      if (err == cudaErrorInvalidValue && run_pages > 1) {
+        // a range across two cudaHostRegister chunks is rejected; each page lies in one
+        (void)cudaGetLastError();
+        for (size_t page = 0; page < run_pages; ++page) {
+          RuntimeDeviceCheck(cudaMemcpyAsync(
+              dst_run + page * page_bytes, src_run + page * page_bytes, page_bytes, cudaMemcpyDeviceToHost, stream));
+        }
+      } else {
+        RuntimeDeviceCheck(err);
+      }
+      begin = end;
+    }
+  }
+}
+#endif
 template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
 struct HiCacheStagedWriteBackKernel {
  private:
@@ -276,6 +325,10 @@ struct HiCacheStagedWriteBackKernel {
         copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
       }
     } else {
+#ifdef SGL_MUSE_PAGE_RUNS
+      copy_page_first_page_runs(
+          {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
+#else
       if (!try_copy_page_first_pages_batch(
               {staging_k, staging_v},
               {k_cache_dst, v_cache_dst},
@@ -287,6 +340,7 @@ struct HiCacheStagedWriteBackKernel {
         copy_page_first_pages_fallback(
             {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
       }
+#endif
     }
   }
 

@@ -6361,6 +6361,15 @@ def run_scheduler_process(
     try:
         scheduler = Scheduler(server_args, port_args)
 
+        # Muse Spark: one line per rank with the fast paths' startup state
+        model = getattr(
+            getattr(getattr(scheduler, "tp_worker", None), "model_runner", None),
+            "model",
+            None,
+        )
+        if hasattr(model, "log_muse_spark_levers"):
+            model.log_muse_spark_levers()
+
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 

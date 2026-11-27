@@ -350,3 +350,16 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+# Muse Spark NVFP4 experts, routed (decode/verify) and grouped (prefill); SM90 only.
+for _name in ("moe_wgs", "moe_grouped"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_{_name}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.muse_spark_{_name}:{_name}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _name

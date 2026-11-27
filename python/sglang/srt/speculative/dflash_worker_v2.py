@@ -85,6 +85,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_sampler_capture_hook,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative import muse_spark_lookup
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -276,6 +277,9 @@ class _SelectorDraftSampler:
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
+        # Set by a target that skips verify rows the drafter does not expect to survive.
+        self.row_keep: Optional[torch.Tensor] = None
+        self.row_cut = 0.0
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -311,6 +315,23 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.row_keep is not None:
+            self._cut_rows(scores, q_rows, bs)
+
+    def _cut_rows(self, scores, q_rows, bs: int) -> None:
+        """row_keep[b, r]: row 0, or rows whose drafted prefix d_1..d_r survives with probability >= row_cut under
+        the selector's softmax along the walked path (greedy q is the point mass on that path)."""
+        idx = q_rows.argmax(-1)
+        # Predecessor of slot e is the walked candidate of slot e - 1; slot 0's rows all hold the anchor.
+        prev = idx.roll(1, 1)[..., None, None].expand(-1, -1, 1, scores.shape[-1])
+        p = scores.gather(2, prev).squeeze(2).float().softmax(-1)
+        keep = self.row_keep[: bs * self.block_size].view(bs, self.block_size)
+        keep[:, 0] = True
+        torch.ge(
+            p.gather(-1, idx[..., None]).squeeze(-1).cumprod(-1),
+            self.row_cut,
+            out=keep[:, 1:],
+        )
 
 
 class _DominoDraftSampler:
@@ -438,7 +459,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
+        self._row_keep: Optional[torch.Tensor] = None  # see _bind_row_cut
         self.draft_model = bundle.draft_model
+        # A target that applies the context FC to its own SP shards returns rows of the FC's output width.
+        bind = getattr(target_worker.model_runner.model, "bind_dflash_fc", None)
+        self._fc_done_width = bind(self.draft_model) if bind is not None else None
+        # Or one that splits the FC across TP ranks for small batches (None: the draft's own FC).
+        self._fc_split = getattr(
+            target_worker.model_runner.model, "dflash_fc_split", None
+        )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -614,6 +643,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._lookup = None  # set in alloc_memory_pool: the request rows exist from then on
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +711,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if req_to_token_pool is not None:
+            tp = get_parallel().tp_group
+            self._lookup = muse_spark_lookup.create(
+                req_to_token_pool.req_to_token,
+                get_parallel().tp_rank,
+                tp.cpu_group if tp.world_size > 1 else None,
+            )
 
     def init_attention_backends(self):
         with (
@@ -745,11 +782,31 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                self._bind_row_cut()
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+    def _bind_row_cut(self) -> None:
+        """A target may skip verify rows the drafter does not expect to survive: the selector's draft graph writes the
+        target's per-row flags, and greedy accept never takes a skipped row's token."""
+        bind = getattr(self._target_worker.model_runner.model, "dflash_row_keep", None)
+        got = bind() if bind is not None else None
+        sampler = self._draft_sampler
+        if not isinstance(sampler, _SelectorDraftSampler) or got is None:
+            return
+        keep, cut = got
+        if keep.numel() < sampler.q_out.shape[0] * self.block_size:
+            return
+        sampler.row_keep, sampler.row_cut, self._row_keep = keep, float(cut), keep
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH verify row cut: greedy verify skips rows whose drafted prefix "
+                "survives < %g under the selector's scores.",
+                cut,
+            )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1926,7 +1983,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = (
+                self.draft_model.hidden_norm(target_hidden)
+                if target_hidden.shape[-1] == self._fc_done_width
+                else self._fc_split(target_hidden)
+                if self._fc_split is not None
+                else None
+            )
+            if ctx_hidden is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2414,6 +2479,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._lookup is not None:
+                self._lookup.upload(batch.reqs)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2807,9 +2874,33 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
+        # Greedy chains from the selector's graph skip the rows it cut (_bind_row_cut); otherwise verify every row.
+        row_cut = (
+            self._row_keep is not None
+            and draft_out.can_run_graph
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+            and not batch.return_logprob
+        )
+        if self._row_keep is not None and not row_cut:
+            self._row_keep.fill_(True)
+
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._lookup is not None:
+            # The cut scored the drafter's tokens: a request whose drafts the lookup replaces verifies every row.
+            drafted = draft_tokens.clone() if row_cut else None
+            self._lookup.before_verify(
+                batch.req_pool_indices,
+                prefix_lens,
+                draft_tokens,
+                self._selector_sample is None
+                and muse_spark_lookup.allowed(batch.sampling_info, batch.has_grammar),
+            )
+            if drafted is not None:
+                keep = self._row_keep[: bs * block_size].view(bs, block_size)
+                keep |= (draft_tokens != drafted).any(dim=1, keepdim=True)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2919,6 +3010,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
+        if row_cut:  # a skipped row was not verified, so its token is never accepted
+            candidates = draft_tokens.masked_fill(
+                ~self._row_keep[: bs * block_size].view(bs, block_size), -1
+            )
         (
             accept_len,
             commit_lens,
@@ -2934,6 +3029,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._lookup is not None:
+            self._lookup.after_accept(out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

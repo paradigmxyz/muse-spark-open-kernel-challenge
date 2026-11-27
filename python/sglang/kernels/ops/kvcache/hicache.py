@@ -56,7 +56,7 @@ def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> 
 
 @cache_once
 def _jit_hicache_staged_module(
-    *, element_size: int, unroll: int, block_quota: int
+    *, element_size: int, unroll: int, block_quota: int, page_runs: bool = False
 ) -> Module:
     args = make_cpp_args(
         element_size,
@@ -67,6 +67,7 @@ def _jit_hicache_staged_module(
     return load_jit(
         "hicache_staged",
         *args,
+        *(["page_runs"] if page_runs else []),
         cuda_files=[
             "kvcacheio/staged_write_back.cuh",
         ],
@@ -80,6 +81,7 @@ def _jit_hicache_staged_module(
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_mla_lf_pf_staged",
             ),
         ],
+        extra_cuda_cflags=["-DSGL_MUSE_PAGE_RUNS"] if page_runs else None,
     )
 
 
@@ -406,6 +408,11 @@ def transfer_hicache_all_layer_mla(
     )
 
 
+def _use_page_runs(staging: torch.Tensor, page_size: int) -> bool:
+    """Pages under 128 KB copy as merged runs instead of one copy per page."""
+    return page_size * staging[0].numel() * staging.element_size() < 128 * 1024
+
+
 @debug_kernel_api
 def transfer_hicache_all_layer_staged_lf_pf(
     k_ptr_src: torch.Tensor,
@@ -421,9 +428,11 @@ def transfer_hicache_all_layer_staged_lf_pf(
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
+    page_runs: bool = False,
 ) -> None:
     element_dim = staging_k[0, 0].numel()
     element_size = element_size or (element_dim * staging_k.element_size())
+    page_runs = page_runs and _use_page_runs(staging_k, page_size)
     block_quota = block_quota or DEFAULT_BLOCK_QUOTA
     unroll = unroll or _default_unroll(element_size)
     src_page_indices = src_indices[::page_size].contiguous()
@@ -431,6 +440,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
         element_size=element_size,
         unroll=unroll,
         block_quota=block_quota,
+        page_runs=page_runs,
     )
     staging_page_capacity = staging_k.shape[0] // page_size
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
