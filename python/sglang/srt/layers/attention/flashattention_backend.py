@@ -236,6 +236,14 @@ class FlashAttentionBackend(AttentionBackend):
                 is_draft_worker=True,
                 num_draft_tokens=int(self.speculative_num_draft_tokens),
             )
+        # Bind target-only eligibility without changing the draft attention path.
+        from sglang.kernels.ops.attention.muse_spark_uniform8_attention import (
+            fixed_dflash8_target,
+        )
+        self.muse_fixed_dflash8_target = fixed_dflash8_target(
+            model_runner.spec_algorithm, self.is_draft_runner,
+            self.speculative_num_draft_tokens, self.topk,
+        )
         self.speculative_step_id = speculative_step_id
 
         self.local_attn_builder = self._maybe_init_local_attn_builder(model_runner)

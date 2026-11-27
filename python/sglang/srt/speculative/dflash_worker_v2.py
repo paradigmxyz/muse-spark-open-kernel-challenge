@@ -300,6 +300,23 @@ class _SelectorDraftSampler:
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+        # Keep the draw unchanged. Write all selector outputs to static buffers.
+        if scores.is_cuda and candidate_ids.shape[-1] == 16:
+            from sglang.kernels.ops.speculative.dflash_selector_static_outputs import (
+                selector_walk_static_outputs,
+            )
+
+            selector_walk_static_outputs(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=self.uniforms[:bs].uniform_(),
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                tokens_out=self.out[: bs * (self.block_size - 1)],
+                candidate_out=self.candidate_out[:bs],
+                q_out=self.q_out[:bs],
+            )
+            return
         # In-graph philox draw: each replay advances the generator and redraws.
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,

@@ -19,6 +19,23 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.attention.muse_spark_uniform8_attention import (
+    try_dflash_uniform8_gated_attention,
+)
+from sglang.kernels.ops.attention.muse_spark_fused_fa3_qk_norm_kv_store import (
+    UnsupportedFP8CastPolicy,
+    fused_fa3_qk_norm_kv_store,
+    get_fp8_cast_policy,
+    prepare_fp8_cast_policy,
+)
+from sglang.kernels.ops.gemm.muse_spark_router_triton import (
+    fused_router_triton,
+    fused_router_triton_supported,
+)
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
@@ -227,7 +244,7 @@ class MuseSpark1xRouter(nn.Module):
 
     @torch.no_grad()
     def _build_split2(self) -> None:
-        w = self.weight.data
+        w = self.weight
         key = (w.data_ptr(), w.shape, w._version)
         if self._split2_key == key:
             return
@@ -238,6 +255,13 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if fused_router_triton_supported(hidden_states, self.weight):
+            if hidden_states.shape[0] == 1:
+                return fused_router_triton(hidden_states, self.weight)
+            self._build_split2()
+            return fused_router_triton(
+                hidden_states, self.weight, self._split2_hi, self._split2_lo
+            )
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -367,6 +391,109 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+    def _fused_fa3_qk_norm(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Return normalized Q/K only after the FA3 cache write completes."""
+        backend = get_attn_backend()
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.fa_impl_ver == 3
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and backend.kv_cache_dtype_str != "auto"
+            and not backend.kv_cache_is_mxfp8
+            and not backend.use_mla
+            and not backend.kv_index_translator.is_translating
+            and not get_memory().enable_unified_memory
+            and not backend.fa_skip_kv_cache
+            and backend._kv_shard_pool is None
+            and backend.forward_metadata is not None
+            and self._fused_qk_norm is not None
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 64)
+            and qkv.is_cuda and qkv.dtype == torch.bfloat16
+            and qkv.ndim == 2 and 0 < qkv.shape[0] <= 256
+            and qkv.shape[1] == 2304 and qkv.stride(1) == 1
+            and qkv.stride(0) >= qkv.shape[1]
+            and self.attn.k_scale is None and self.attn.v_scale is None
+            and not self.attn.is_cross_attention
+            and forward_batch.dcp_kv_mask is None
+            and (forward_batch.forward_mode.is_decode()
+                 or forward_batch.forward_mode.is_target_verify())
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dcp_size == 1
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        pool = get_token_to_kv_pool()
+        if pool.dtype != torch.float8_e4m3fn:
+            return None
+        sub_pool = pool
+        cache_loc = forward_batch.out_cache_loc
+        if isinstance(pool, SWAKVPool):
+            mapping = pool.layers_mapping.get(self.layer_idx)
+            if mapping is None:
+                return None
+            _, is_swa = mapping
+            sub_pool = pool.swa_kv_pool if is_swa else pool.full_kv_pool
+            if is_swa:
+                # Use the scheduler snapshot. A live mapping gather can race reuse.
+                cache_loc = backend.forward_metadata.swa_out_cache_loc
+        if not (
+            isinstance(sub_pool, MHATokenToKVPool)
+            and not sub_pool.is_quantized_kv_cache and not sub_pool.use_hnd
+            and sub_pool.kv_cache_layout in ("nhd", "page_major")
+            and (not sub_pool.requires_physical_write_loc
+                 or forward_batch.out_cache_loc_is_physical)
+            and cache_loc is not None and cache_loc.device == qkv.device
+            and cache_loc.ndim == 1 and cache_loc.dtype in (torch.int32, torch.int64)
+            and cache_loc.shape[0] >= qkv.shape[0] and cache_loc.stride(0) > 0
+        ):
+            return None
+        # Accessors preserve hierarchical-cache transfer synchronization.
+        k_cache, v_cache = pool.get_kv_buffer(self.layer_idx)
+        for cache in (k_cache, v_cache):
+            if not (
+                cache.device == qkv.device and cache.dtype == torch.float8_e4m3fn
+                and cache.ndim == 3 and cache.shape[1:] == (2, 64)
+                and cache.stride(2) == 1 and cache.stride(1) == 64
+                and cache.stride(0) >= 128
+            ):
+                return None
+        if k_cache.shape != v_cache.shape:
+            return None
+        cos_sin_cache = None
+        if self.rotary_emb is not None:
+            cos_sin_cache = self.rotary_emb.cos_sin_cache
+            if not (
+                positions is not None and positions.device == qkv.device
+                and positions.ndim == 1 and positions.shape[0] >= qkv.shape[0]
+                and positions.dtype in (torch.int32, torch.int64)
+                and positions.is_contiguous()
+                and cos_sin_cache.device == qkv.device
+                and cos_sin_cache.dtype == torch.float32
+                and cos_sin_cache.ndim == 2 and cos_sin_cache.shape[1] == 64
+                and cos_sin_cache.is_contiguous()
+            ):
+                return None
+        policy = get_fp8_cast_policy(qkv.device)
+        if policy is False:
+            return None
+        if policy is None:
+            # Full CUDA graphs run eager warmups before capture. Probe constants
+            # there once per device; never synchronize captured inference inputs.
+            if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+                return None
+            try:
+                prepare_fp8_cast_policy(qkv.device)
+            except UnsupportedFP8CastPolicy:
+                return None
+        return fused_fa3_qk_norm_kv_store(
+            qkv, positions if cos_sin_cache is not None else None, cos_sin_cache,
+            k_cache.view(k_cache.shape[0], -1), v_cache.view(v_cache.shape[0], -1),
+            cache_loc, num_q_heads=16, num_kv_heads=2, head_dim=64, eps=self.norm_eps,
+        )
+
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -416,6 +543,21 @@ class MuseSpark1xAttention(nn.Module):
         else:
             q, k, v = qkv.split(split_sizes, dim=-1)
             o_gate = None
+        fa3_qk = self._fused_fa3_qk_norm(qkv, positions, forward_batch)
+        if fa3_qk is not None:
+            q, k = fa3_qk
+            parallel = get_parallel()
+            output = try_dflash_uniform8_gated_attention(
+                self, get_attn_backend(), forward_batch, q, qkv, positions,
+                attn_cp_size=parallel.attn_cp_size,
+                attn_dcp_size=parallel.attn_dcp_size,
+                cp_active=is_cp_active(forward_batch),
+            )
+            if output is None:
+                output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                output = self._fused_o_norm_gate(output, o_gate)
+            output, _ = self.o_proj(output)
+            return output
         fuse_rope = self._fused_qk_norm is not None and self.rotary_emb is not None
         kv_store = (
             self._fused_kv_store(forward_batch)
