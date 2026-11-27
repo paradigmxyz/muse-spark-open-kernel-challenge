@@ -182,6 +182,14 @@ def _uses_gptq_int4_experts(
     )
 
 
+# Hoisting the activation quantize ahead of the router overlaps it with the
+# router on the side stream. It pays while the quantize is short enough to hide
+# behind the router, which holds for decode and verify batches and not for
+# prefill, where the hoist only delays the expert GEMM. This bound separates
+# the two; it is not a measured crossover.
+PREPARE_EARLY_MAX_TOKENS = 256
+
+
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
@@ -790,8 +798,7 @@ class MuseSpark1xMoE(nn.Module):
         sp_active = getattr(get_forward(), "sp_active", False)
         prepare_early = (
             self.nvfp4_checkpoint
-            # Measured to help up to 128 tokens (decode c<=128); untested above.
-            and hidden_states.shape[0] <= 128
+            and hidden_states.shape[0] <= PREPARE_EARLY_MAX_TOKENS
             and not sp_active
             and not getattr(self.experts, "use_marlin", False)
         )
