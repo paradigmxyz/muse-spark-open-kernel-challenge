@@ -56,6 +56,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_context_distribution import (
+    DFlashContextDistribution,
+)
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -439,6 +442,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self._context_distribution = DFlashContextDistribution(
+            os.environ.get(
+                "SGLANG_EXPERIMENTAL_DFLASH_CONTEXT_DISTRIBUTION", "feature-owned"
+            )
+        )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -596,6 +604,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        self._fused_draft_kv_direct: Optional[object] = None
+        self._direct_kv_tp_group = None
+        self._direct_kv_tp_rank = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -681,6 +692,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+            self._init_fused_draft_kv_direct()
 
     def init_attention_backends(self):
         with (
@@ -999,6 +1011,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _init_fused_kv_helper(self) -> None:
         """Initialize the fused KV materialization helper with pre-stacked weights."""
+        self._fused_draft_kv_direct = None
         try:
             layers = self.draft_model.layers
             fused_disable_reason: Optional[str] = None
@@ -1089,6 +1102,54 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+
+    def _init_fused_draft_kv_direct(self) -> None:
+        """Bind the allocated local pool after stock model/scale capability gates."""
+        self._fused_draft_kv_direct = None
+        self._direct_kv_tp_group = None
+        self._direct_kv_tp_rank = None
+        logger.info(
+            "DFLASH handoff setup: torch=%s cuda=%s projection_mode=%s "
+            "projection_dispatch=unobserved",
+            torch.__version__, torch.version.cuda, self._context_distribution.mode,
+        )
+        if self._fused_kv_helper is None:
+            logger.info("DFLASH direct KV setup: ineligible; stock fused helper unavailable")
+            return
+        pool = self.draft_model_runner.token_to_kv_pool
+        try:
+            if pool.dtype == torch.bfloat16:
+                from sglang.kernels.ops.speculative.fused_draft_kv_direct_bf16_v1 import (
+                    DraftKVDirectBF16V1,
+                )
+
+                direct_writer = DraftKVDirectBF16V1
+            else:
+                from sglang.kernels.ops.speculative.fused_draft_kv_direct import (
+                    DraftKVDirect,
+                )
+
+                direct_writer = DraftKVDirect
+            direct = direct_writer(
+                self._fused_kv_helper,
+                pool,
+                [layer.self_attn.attn for layer in self.draft_model.layers],
+            )
+        except ValueError as e:
+            logger.info("DFLASH direct KV setup: ineligible; retaining stock helper: %s", e)
+            return
+        self._direct_kv_tp_group = get_parallel().tp_group
+        self._direct_kv_tp_rank = int(self._direct_kv_tp_group.rank_in_group)
+        self._fused_draft_kv_direct = direct
+        props = torch.cuda.get_device_properties(self._fused_kv_helper.flat_kv_weight_t.device)
+        logger.info(
+            "DFLASH direct KV setup: device=%s capability=%s.%s pool_dtype=%s tp_rank=%s",
+            props.name, props.major, props.minor, pool.dtype, get_parallel().tp_group.rank_in_group,
+        )
+        logger.info(
+            "DFLASH direct KV setup: eligible adapter=%s; per-call dispatch=unobserved",
+            type(direct).__name__,
+        )
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -1926,7 +1987,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._context_distribution(
+                self.draft_model, target_hidden, get_parallel().tp_group
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -1961,6 +2024,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         )
                         self._use_fused_kv_materialize = False
                         self._fused_kv_helper = None
+                        self._fused_draft_kv_direct = None
 
                 for layer in self.draft_model.layers:
                     attn = layer.self_attn
@@ -1999,6 +2063,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                     self._use_fused_kv_materialize = False
                     self._fused_kv_helper = None
+                    self._fused_draft_kv_direct = None
 
             self._append_target_hidden_sequential(
                 ctx_hidden=ctx_hidden,
@@ -2049,6 +2114,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
+
+        direct = self._fused_draft_kv_direct
+        if (
+            direct is not None
+            and direct.helper is self._fused_kv_helper
+            and direct.pool is token_to_kv_pool
+            and self._direct_kv_tp_group is get_parallel().tp_group
+            and self._direct_kv_tp_rank == int(get_parallel().tp_group.rank_in_group)
+            and ctx_cache_loc_2d is not None
+            and commit_lens is not None
+            and direct.eligibility_reason(
+                ctx_hidden, ctx_positions, ctx_cache_loc_2d, commit_lens
+            )
+            is None
+        ):
+            direct.materialize(
+                ctx_hidden, ctx_positions, ctx_cache_loc_2d, commit_lens
+            )
+            return
 
         def _write_layer_kv(
             layer_idx: int,
