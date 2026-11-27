@@ -609,6 +609,15 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        # Marlin has no dispatched form, and BF16 experts have one only with
+        # the SM10x TRT-LLM kernels, so SP prefill keeps those experts
+        # expert-parallel over the gathered sequence.
+        if isinstance(self.experts, MuseSpark1xFp4Experts):
+            self.sp_gathers_expert_input = self.experts.use_marlin
+        else:
+            self.sp_gathers_expert_input = isinstance(
+                self.experts, MuseSpark1xBf16Experts
+            ) and not (is_cuda() and get_device_capability()[0] == 10)
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -650,6 +659,16 @@ class MuseSpark1xMoE(nn.Module):
             )
             self._fused_routing_op = op
         return op
+
+    def _router_local_expert_map(self, sp_active: bool) -> Optional[torch.Tensor]:
+        # The expert capturer and the SP dispatch both read global ids off the router.
+        if (
+            sp_active
+            or not isinstance(self.experts, MuseSpark1xFp4Experts)
+            or get_global_experts_capturer() is not None
+        ):
+            return None
+        return self.experts.router_expert_map()
 
     def forward(
         self,
@@ -823,6 +842,9 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        routing_op = self._routing_op()
+        local_expert_map = self._router_local_expert_map(sp_active)
+        routing_op.set_local_expert_mapping(local_expert_map)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,7 +855,7 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -871,6 +893,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=local_expert_map is not None,
             )
         else:
             if self.pre_expert_norm is not None:
@@ -895,6 +918,10 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
+        if self.sp_gathers_expert_input:
+            return self._forward_sp_gathered_experts(
+                expert_input, topk_scores, topk_ids
+            )
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
@@ -916,6 +943,23 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+    def _forward_sp_gathered_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """All-gather the normed shards and routes, run this rank's experts on
+        the whole sequence, and reduce-scatter the partial sums back to shards."""
+        num_tokens = layernorm_sp.sp_num_tokens()
+        expert_input = layernorm_sp.sp_exit_gather(expert_input, num_tokens=num_tokens)
+        topk_scores = layernorm_sp.sp_exit_gather(topk_scores, num_tokens=num_tokens)
+        topk_ids = layernorm_sp.sp_exit_gather(topk_ids, num_tokens=num_tokens)
+        output = self.experts(
+            expert_input, topk_scores, topk_ids, self.experts.post_expert_norm
+        )
+        return layernorm_sp.sp_reduce_scatter(output)
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1161,15 +1205,23 @@ class MuseSpark1xModel(nn.Module):
         if layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            # The CUTLASS collectives are tcgen05 kernels; older archs keep the
+            # separate GEMM and NCCL all-gather / reduce-scatter.
+            sp_use_cutlass = is_cuda() and get_device_capability()[0] >= 10
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
+                    linear._sp_use_cutlass = sp_use_cutlass
+                    linear._sp_plain_collective = not sp_use_cutlass
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
-                get_parallel(), "enable_megamoe_for_layernorm_sp", False
+            if (
+                moe_layers
+                and not all(layer.sp_gathers_expert_input for layer in moe_layers)
+                and not getattr(
+                    get_parallel(), "enable_megamoe_for_layernorm_sp", False
+                )
             ):
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
                     FlashinferDispatcher,
