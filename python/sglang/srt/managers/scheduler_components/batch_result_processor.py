@@ -996,6 +996,9 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
+        # Finished requests release their KV (radix insert + free) after
+        # stream_output, so this step's last tokens reach the clients first.
+        deferred = [] if envs.SGLANG_RELEASE_FINISHED_AFTER_STREAM.get() else None
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1052,7 +1055,9 @@ class SchedulerBatchResultProcessor:
                 self._handle_sampling_mask_abort(req)
                 continue
 
-            self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
+            self._handle_finish_state_updated_req(
+                req, batch, result, i, logits_output, deferred=deferred
+            )
 
             if req.return_logprob:
                 self._apply_decode_logprobs(
@@ -1097,6 +1102,8 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+        if deferred:
+            self._release_deferred(deferred)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1381,6 +1388,7 @@ class SchedulerBatchResultProcessor:
         result: GenerationBatchResult,
         i: int,
         logits_output: LogitsProcessorOutput,
+        deferred: Optional[list] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1454,6 +1462,8 @@ class SchedulerBatchResultProcessor:
                 # Asynchronously offload KV cache; release_kv_cache will be called after Device->Host transfer completes
                 if not self.decode_offload_manager.offload_kv_cache(req):
                     self.decode_offload_manager.finalize_release_on_finish(req)
+            elif deferred is not None:
+                deferred.append((req, req.finished_len))
             else:
                 if get_memory().enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
@@ -1492,6 +1502,23 @@ class SchedulerBatchResultProcessor:
             + result.num_non_draft_tokens_per_req
         )
         return len(retained[i]) == num_verified
+
+    def _release_deferred(self, deferred: list) -> None:
+        """Release finished requests deferred past stream_output, each with the
+        finished_len it had before streaming (as the inline release sees it)."""
+        for req, finished_len in deferred:
+            streamed_len = req.finished_len
+            req.finished_len = finished_len
+            if get_memory().enable_hisparse:
+                self.hisparse_coordinator.request_finished(req)
+            self._prepare_kv_cache_release(req)
+            checkpoint = (
+                req.mamba_lazy_checkpoint
+                if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                else True
+            )
+            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            req.finished_len = streamed_len
 
     def _maybe_update_reasoning_tokens(
         self,

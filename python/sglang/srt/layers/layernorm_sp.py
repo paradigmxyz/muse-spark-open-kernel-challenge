@@ -35,7 +35,8 @@ nothing in this module executes.
 
 from __future__ import annotations
 
-from typing import Optional
+import dataclasses
+from typing import Callable, Optional
 
 import torch
 
@@ -67,22 +68,79 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    if not get_flags().sp.enabled and architectures and architectures[0] in MUSE_SP_ARCHITECTURES:
+        # Muse Spark on Hopper TP: SP prefill without --enable-layernorm-sp, because on SM90 it
+        # keeps stock's bits (muse_spark_hopper/prefill_sp2.py checks that on this GPU at load)
+        # and shortens prefill; SGLANG_MUSE_SPARK_HOPPER_PREFILL_SP2=0 keeps the non-SP path.
+        from sglang.srt.layers.muse_spark_hopper import prefill_sp2
+
+        get_flags().sp.enabled = prefill_sp2.wanted(architectures)
+        set_sp_min_tokens(prefill_sp2.SP_MIN_TOKENS if get_flags().sp.enabled else 0)
+
+
+# Forwards with fewer tokens keep the non-SP path (0: every size); see set_sp_min_tokens.
+_SP_MIN_TOKENS = 0
+
+
+def set_sp_min_tokens(num_tokens: int) -> None:
+    """Size floor of SP forwards, set once at load by the model's SP setup."""
+    global _SP_MIN_TOKENS
+    _SP_MIN_TOKENS = int(num_tokens)
+
+
+def sp_min_tokens() -> int:
+    return _SP_MIN_TOKENS
+
+
+@dataclasses.dataclass
+class SPLinearHooks:
+    """Per-linear replacements of the SP participant steps, registered by a model
+    (muse_spark_hopper/prefill_sp2.py on Hopper). all_gather_matmul and
+    matmul_reduce_scatter may return None to keep the default step; reduce_scatter,
+    when set, replaces the default reduce-scatter (it writes ``local`` in place).
+
+    plain: never take the fused all-gather + matmul paths.
+    all_gather_matmul(x_local, weight): the full [M, N] output of a column participant.
+    matmul_reduce_scatter(linear, x, bias): this rank's rows of a row participant.
+    reduce_scatter(local, full): replaces the TP group's reduce_scatter_tensor.
+    """
+
+    plain: bool = False
+    all_gather_matmul: Optional[Callable] = None
+    matmul_reduce_scatter: Optional[Callable] = None
+    reduce_scatter: Optional[Callable] = None
+
+
+def set_sp_linear_hooks(linear, hooks: SPLinearHooks) -> None:
+    linear.sp_linear_hooks = hooks
+
+
+def _sp_hooks(linear) -> SPLinearHooks:
+    return getattr(linear, "sp_linear_hooks", None) or _NO_HOOKS
+
+
+_NO_HOOKS = SPLinearHooks()
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+
+    ``num_tokens`` (the count the body and the exit gathers all see): applies
+    the size floor of Hopper SP prefill (muse_spark_hopper/prefill_sp2.py).
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    return num_tokens is None or num_tokens >= _SP_MIN_TOKENS
 
 
 class _SPForwardState:
@@ -156,7 +214,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,6 +249,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if _sp_hooks(linear).plain:
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -229,6 +289,10 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
+        ag_mm = _sp_hooks(linear).all_gather_matmul
+        output = ag_mm(input_parallel, linear.weight) if ag_mm is not None else None
+        if output is not None:
+            return output[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
@@ -279,7 +343,11 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
+    mm_rs = _sp_hooks(linear).matmul_reduce_scatter
+    output = mm_rs(linear, x, bias) if mm_rs is not None else None
+    if output is not None:
+        return output
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    (_sp_hooks(linear).reduce_scatter or get_parallel().tp_group.reduce_scatter_tensor)(output, full)
     return output

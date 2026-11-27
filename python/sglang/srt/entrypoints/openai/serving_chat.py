@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import copy
 import json
 import logging
+import os
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -56,6 +60,7 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
 )
+from sglang.srt.entrypoints.openai.chat_encode_cache import ChatPrefixEncodeCache
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
@@ -149,6 +154,10 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+# Guards _chat_template_cache when requests are converted on several threads.
+_CHAT_TEMPLATE_CACHE_LOCK = threading.Lock()
+# Set in chat conversion pool threads: the pool's private copy of the tokenizer.
+_CONVERSION_THREAD = threading.local()
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -471,6 +480,8 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        # Made here, at server start: copying a large tokenizer takes about a second.
+        self._pool_tokenizer = self._make_pool_tokenizer()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1249,9 +1260,8 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
-    ) -> bool:
+    def _text_only_ids_reusable(self, is_multimodal: bool) -> bool:
+        """The server-level half of _can_reuse_text_only_prompt_ids."""
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
         is_moss_vl = (
@@ -1265,6 +1275,13 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        return (
+            self._text_only_ids_reusable(is_multimodal)
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
@@ -1272,6 +1289,67 @@ class OpenAIServingChat(OpenAIServingBase):
             and not processed_messages.audio_data
             and not processed_messages.modalities
         )
+
+    async def _convert_to_internal_request_async(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request = None,
+    ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
+        """Convert the request off the event loop.
+
+        Rendering the chat template and tokenizing a long conversation takes
+        tens of milliseconds and holds the event loop meanwhile, which delays
+        every other request's streaming. With SGLANG_CHAT_TOKENIZE_THREADS > 0
+        (default 16) the conversion runs on a thread pool, so the event loop keeps
+        streaming; 0 leaves it to the base class. The token ids are the same.
+
+        Thread safety: the pool threads encode and decode with one private copy of
+        the tokenizer (_pool_tokenizer, made at server start), so the shared
+        tokenizer, which other code may reconfigure (e.g. a multimodal processor's
+        padding=True), is never used for encoding from two threads at once. The
+        copy's padding and truncation are off and the pool never changes them (its
+        encodes pass no padding or truncation arguments), so its Rust tokenizer is
+        only ever borrowed immutably, which concurrent threads may do. Rendering the
+        chat template only reads the tokenizer's template and special tokens.
+        """
+        n = min(envs.SGLANG_CHAT_TOKENIZE_THREADS.get(), os.cpu_count() or 1)
+        pool_tokenizer = getattr(self, "_pool_tokenizer", None)
+        if n <= 0 or self.chat_encoding_spec is not None or pool_tokenizer is None:
+            return await super()._convert_to_internal_request_async(request, raw_request)
+        pool = self.__dict__.get("_chat_ingest_pool")
+        if pool is None:
+            pool = self._chat_ingest_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=n,
+                thread_name_prefix="chat-ingest",
+                initializer=self._init_conversion_thread,
+            )
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, self._convert_to_internal_request, request, raw_request
+        )
+
+    def _make_pool_tokenizer(self):
+        """The chat conversion pool's tokenizer: a copy of the shared one with padding and
+        truncation off (None when the pool is off or the tokenizer cannot be copied)."""
+        if envs.SGLANG_CHAT_TOKENIZE_THREADS.get() <= 0:
+            return None
+        try:
+            tokenizer = copy.deepcopy(self.tokenizer_manager.tokenizer)
+            backend = getattr(tokenizer, "backend_tokenizer", None)
+            if backend is not None:
+                backend.no_padding()
+                backend.no_truncation()
+            return tokenizer
+        except Exception as e:  # noqa: BLE001 - without a copy, conversion stays inline
+            logger.warning("Chat conversion pool off: tokenizer copy failed (%r)", e)
+            return None
+
+    def _init_conversion_thread(self) -> None:
+        _CONVERSION_THREAD.tokenizer = getattr(self, "_pool_tokenizer", None)
+
+    def _conversion_tokenizer(self):
+        """The tokenizer this thread encodes / decodes chat prompts with: the shared one on
+        the event loop, the pool's private copy in a chat conversion pool thread."""
+        return getattr(_CONVERSION_THREAD, "tokenizer", None) or self.tokenizer_manager.tokenizer
 
     def _convert_to_internal_request(
         self,
@@ -2194,13 +2272,23 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # A text-only request to a multimodal model goes to the engine as token
+            # ids, so the decoded prompt text is never used: skip the template
+            # cache and the decode of the whole conversation.
+            ids_only = (
+                self._text_only_ids_reusable(is_multimodal)
+                and not image_data
+                and not audio_data
+                and not video_data
+                and not modalities
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=is_multimodal and not ids_only,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2217,7 +2305,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=is_multimodal and not ids_only,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2235,11 +2323,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 decoded_prompt = None
 
             if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
-                )
+                if ids_only and isinstance(prompt_ids, list) and prompt_ids:
+                    prompt = ""
+                else:
+                    prompt = (
+                        decoded_prompt
+                        if decoded_prompt is not None
+                        else self._conversion_tokenizer().decode(prompt_ids)
+                    )
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -2288,9 +2379,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 pass
 
         if cache_key is not None:
-            cached = self._chat_template_cache.get(cache_key)
+            with _CHAT_TEMPLATE_CACHE_LOCK:
+                cached = self._chat_template_cache.get(cache_key)
+                if cached is not None:
+                    self._chat_template_cache.move_to_end(cache_key)
             if cached is not None:
-                self._chat_template_cache.move_to_end(cache_key)
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
@@ -2328,21 +2421,48 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                prompt_ids = self._encode_rendered_prompt(
+                    rendered_prompt, encode_kwargs, messages, tools, template_kwargs
                 )
         decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
+            self._conversion_tokenizer().decode(prompt_ids)
             if cache_key is not None
             else None
         )
 
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
-            if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
-                self._chat_template_cache.popitem(last=False)
+            with _CHAT_TEMPLATE_CACHE_LOCK:
+                self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+                if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
+                    self._chat_template_cache.popitem(last=False)
 
         return prompt_ids, decoded_prompt
+
+    def _encode_rendered_prompt(
+        self, text: str, encode_kwargs: Dict[str, Any], messages, tools, template_kwargs
+    ) -> List[int]:
+        """tokenizer.encode(text, **encode_kwargs), reusing the ids of an earlier turn's prompt
+        whose messages are an exact prefix of these (chat_encode_cache.py; the same ids)."""
+        context = message_keys = None
+        cache = self.__dict__.get("_prefix_encode_cache")
+        if cache is None:
+            with _CHAT_TEMPLATE_CACHE_LOCK:
+                cache = self.__dict__.get("_prefix_encode_cache")
+                if cache is None:
+                    cache = self._prefix_encode_cache = ChatPrefixEncodeCache(
+                        self.tokenizer_manager.tokenizer,
+                        encode_kwargs,
+                        envs.SGLANG_CHAT_PREFIX_ENCODE_CACHE_SIZE.get(),
+                    )
+        if cache.enabled:
+            try:
+                context = orjson.dumps(
+                    (getattr(self.tokenizer_manager.tokenizer, "chat_template", None), tools, template_kwargs)
+                )
+                message_keys = tuple(orjson.dumps(m) for m in messages)
+            except TypeError:
+                pass
+        return cache.encode(text, encode_kwargs, context, message_keys, self._conversion_tokenizer())
 
     def _apply_conversation_template(
         self,

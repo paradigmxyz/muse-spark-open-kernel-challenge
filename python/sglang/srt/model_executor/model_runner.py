@@ -1897,6 +1897,12 @@ class ModelRunner:
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
 
+        # Per-forward bookkeeping a model can opt into (e.g. Muse Spark's adaptive
+        # expert placement on Hopper).
+        on_forward_pass_end = getattr(self.model, "on_forward_pass_end", None)
+        if on_forward_pass_end is not None and not self.is_draft_worker:
+            on_forward_pass_end(forward_batch)
+
         if dumper.may_enable:
             dumper.step()
 

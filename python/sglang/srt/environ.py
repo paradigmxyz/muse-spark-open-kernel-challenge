@@ -344,6 +344,13 @@ class Envs:
     SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION = EnvBool(True)
     SGLANG_EXPOSE_OWN_ENV_VARS = EnvBool(False)
     SGLANG_DIAG_BYPASS_HEALTH_GENERATE = EnvBool(False)
+    # Convert /v1/chat/completions requests (chat template + tokenization) on a pool of
+    # this many threads instead of the event loop (capped at the CPU count; 0: inline). Each
+    # thread encodes with its own tokenizer copy (OpenAIServingChat._conversion_tokenizer).
+    SGLANG_CHAT_TOKENIZE_THREADS = EnvInt(16)
+    # Recent chat prompts whose token ids a later turn may reuse (entrypoints/openai/
+    # chat_encode_cache.py: incremental encoding with the same ids; 0: off).
+    SGLANG_CHAT_PREFIX_ENCODE_CACHE_SIZE = EnvInt(64)
 
     # ===================================================================
     # Logging
@@ -686,6 +693,8 @@ class Envs:
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
+    # Release finished requests' KV after the step's outputs are streamed, not before.
+    SGLANG_RELEASE_FINISHED_AFTER_STREAM = EnvBool(True)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
@@ -728,6 +737,11 @@ class Envs:
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
+    # Muse Spark on Hopper: free out-of-window SWA slots as caching proceeds and size
+    # the SWA pool at this fraction of the full pool (arg_groups/muse_spark_hook.py; 0: off).
+    SGLANG_MUSE_SPARK_HOPPER_FREE_OOW = EnvFloat(0.2)
+    # Cap in MiB of the prefill CUDA graph pool's pre-carved span (runner_utils/pool.py; 0: no cap).
+    SGLANG_GRAPH_POOL_PRECARVE_MAX_MB = EnvInt(0)
     # The tree-core registry falls back to Python for:
     # - Session-aware caching.
     # - C128 or other unsupported components.
@@ -2029,6 +2043,18 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Hopper (SM90) engines for Muse Spark (layers/muse_spark_hopper). Each flag is a kill
+    # switch; an engine also keeps the stock path for calls it does not cover.
+    SGLANG_MUSE_SPARK_HOPPER_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_HOPPER_ATTENTION = EnvBool(True)
+    SGLANG_MUSE_SPARK_HOPPER_FA3_DENSE = EnvBool(True)
+    SGLANG_MUSE_SPARK_HOPPER_PREFILL_SP2 = EnvBool(True)
+    # The symmetric-memory collectives of SP prefill (muse_spark_hopper/ers.py: the exact
+    # reduce-scatter and the routed-row pull); off: stock's all-reduce and all-gather.
+    SGLANG_MUSE_SPARK_HOPPER_ERS = EnvBool(True)
+    SGLANG_MUSE_SPARK_HOPPER_VP_TOPK = EnvBool(True)
+    # Adaptive expert placement of the Hopper MoE engine: "adaptive" or "off".
+    SGLANG_MUSE_SPARK_HOPPER_PLACEMENT = EnvStr("adaptive")
 
     # ===================================================================
     # MiniMax M3

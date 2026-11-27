@@ -154,6 +154,11 @@ class GraphPoolPrecarve:
         if self.minted:
             return
         self.minted = True
+        # The captured graphs do not use the pre-carved span (it is borrow space for
+        # the eager warmup), so a cap leaves the rest to the KV pool; 0: no cap.
+        cap = envs.SGLANG_GRAPH_POOL_PRECARVE_MAX_MB.get() << 20
+        if cap > 0:
+            self.nbytes = min(self.nbytes, cap)
         if self.nbytes <= 0:
             return
         span = torch.empty(self.nbytes, dtype=torch.uint8, device="cuda")

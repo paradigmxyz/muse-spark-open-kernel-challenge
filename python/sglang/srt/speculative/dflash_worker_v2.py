@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -614,6 +615,32 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._vp_topk = self._init_vp_topk()
+
+    def _init_vp_topk(self):
+        """Vocab-parallel top-k verify for Muse Spark on Hopper (muse_spark_hopper/vp_topk.py), or None."""
+        lp = self._target_logits_processor
+        if not envs.SGLANG_MUSE_SPARK_HOPPER_VP_TOPK.get() or lp is None:
+            return None
+        if not torch.cuda.is_available() or not lp.final_logit_softcapping:
+            return None
+        from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+        hf_config = self.target_worker.model_runner.model_config.hf_config
+        archs = getattr(hf_config, "architectures", None) or [None]
+        if not is_muse_spark_architecture(archs[0]) or torch.cuda.get_device_capability() != (9, 0):
+            return None
+        from sglang.srt.distributed import get_tp_group
+        from sglang.srt.layers.muse_spark_hopper import vp_topk
+
+        weight = getattr(getattr(self.target_worker.model_runner.model, "lm_head", None), "weight", None)
+        if weight is None:
+            return None
+        vp_topk.precompile(
+            torch.device("cuda", torch.cuda.current_device()), get_tp_group().world_size,
+            int(weight.shape[0]), float(lp.final_logit_softcapping), int(self.block_size),
+        )
+        return vp_topk.VPTopKVerify()
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -865,6 +892,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_logits=target_logits,
                 sampling_info=sampling_info,
             )
+        self._prewarm_request_kernels(target_logits.device)
 
         sampling_input_bytes = target_logits.numel() * target_logits.element_size()
         result = SamplingPrewarmResult(
@@ -880,6 +908,58 @@ class DFlashWorkerV2(BaseSpecWorker):
             result.sampling_headroom_bytes,
         )
         return result
+
+    def _prewarm_request_kernels(self, device: torch.device) -> None:
+        """Compile at startup the Triton variants the first requests would otherwise
+        compile on their path (the sampled accept, with block verification when on,
+        and the fused KV materialize); the RNG state is restored afterwards."""
+        rng = torch.cuda.get_rng_state(device)
+        tic, done = time.perf_counter(), []
+        try:
+            block = int(self.block_size)
+            if self._selector_sampling_enabled and self.selector is not None:
+                vocab = int(self.model_config.vocab_size)
+                one = dict(dtype=torch.float32, device=device)
+                accept_sampling(
+                    candidates=torch.zeros((1, block), dtype=torch.int64, device=device),
+                    target_logits=torch.zeros((block, vocab), **one),
+                    draft_probs=torch.zeros((1, block - 1, vocab), **one),
+                    sampling_info=SamplingBatchInfo(
+                        temperatures=torch.ones((1, 1), **one),
+                        top_ps=torch.ones((1,), **one),
+                        top_ks=torch.full((1,), vocab, dtype=torch.int32, device=device),
+                        min_ps=torch.zeros((1,), **one),
+                        is_all_greedy=False,
+                        is_any_greedy=False,
+                        need_top_p_sampling=False,
+                        need_top_k_sampling=False,
+                        need_min_p_sampling=False,
+                        vocab_size=vocab,
+                    ),
+                    draft_input=None,
+                    gamma=block - 1,
+                    verify_num_draft_tokens=block,
+                    block_verification=self._block_verification,
+                )
+                done.append("sampled accept")
+            helper = self._fused_kv_helper if self._use_fused_kv_materialize else None
+            if helper is not None:
+                w = helper.flat_kv_weight_t
+                for n in (1, 16):
+                    helper.materialize(
+                        ctx_hidden=torch.zeros((n, w.shape[0]), dtype=w.dtype, device=device),
+                        positions=torch.arange(n, dtype=torch.int64, device=device),
+                        write_layer_kv=lambda *_: None,
+                    )
+                done.append("fused KV materialize x2")
+            torch.cuda.synchronize(device)
+            logger.info(
+                "DFLASH request-kernel pre-warm: %s in %.2f s", ", ".join(done) or "nothing", time.perf_counter() - tic
+            )
+        except Exception as e:
+            logger.warning("DFLASH request-kernel pre-warm skipped (%s: %s)", type(e).__name__, e)
+        finally:
+            torch.cuda.set_rng_state(rng, device)
 
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
@@ -1526,11 +1606,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
+        target_probs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
         gamma = block - 1
-        vocab = int(next_token_logits.shape[-1])
+        vocab = int(
+            (target_probs if target_probs is not None else next_token_logits).shape[-1]
+        )
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
@@ -1552,6 +1635,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=None,
                 block_verification=self._block_verification,
+                target_probs=target_probs,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -2194,6 +2278,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        target_probs: Optional[torch.Tensor] = None,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
@@ -2205,10 +2290,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 q_rows=selector_q_rows,
                 sampling_info=sampling_info,
                 draft_input=draft_input,
+                target_probs=target_probs,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+            # VP drops the gathered logits; hand back its top-1 per position as the target argmax.
+            if target_predict is None and target_probs is not None:
+                target_predict = self._vp_topk.top1.view(bs, int(self.block_size))
         elif target_predict is None and (
             not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
         ):
@@ -2883,6 +2972,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
+        vp_target_probs = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
@@ -2893,9 +2983,24 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 logits_output.next_token_logits = None
             else:
-                logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                    logits_output.next_token_logits
-                )
+                if self._vp_topk is not None and self._selector_sample is not None:
+                    vp_target_probs = self._vp_topk(
+                        target_lp,
+                        logits_output.next_token_logits,
+                        batch,
+                        sampling_info,
+                        draft_input,
+                        int(self.block_size),
+                    )
+                if vp_target_probs is not None and not self.__dict__.get("_vp_logged"):
+                    self._vp_logged = True
+                    logger.info("Muse Spark Hopper: VP top-k verify in use")
+                if vp_target_probs is not None:
+                    logits_output.next_token_logits = None
+                else:
+                    logits_output.next_token_logits = target_lp.finish_deferred_gather(
+                        logits_output.next_token_logits
+                    )
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2907,7 +3012,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 barrier=grammar_barrier,
             )
 
-        if sampling_info is not None and target_predict is None:
+        if (
+            sampling_info is not None
+            and target_predict is None
+            and vp_target_probs is None
+        ):
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
@@ -2933,6 +3042,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            target_probs=vp_target_probs,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(

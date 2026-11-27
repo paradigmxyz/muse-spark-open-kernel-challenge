@@ -96,11 +96,8 @@ class OpenAIServingBase(ABC):
             if request_logger.log_requests and request_logger.log_requests_level >= 2:
                 request_logger.log_openai_received_request(request, request=raw_request)
 
-            # Convert off-loop: jinja render + full-prompt tokenization blocks
-            # the loop on long prompts, and the rust tokenizer releases the GIL.
-            loop = asyncio.get_running_loop()
-            adapted_request, processed_request = await loop.run_in_executor(
-                None, self._convert_to_internal_request, request, raw_request
+            adapted_request, processed_request = (
+                await self._convert_to_internal_request_async(request, raw_request)
             )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
@@ -165,6 +162,17 @@ class OpenAIServingBase(ABC):
     ) -> tuple[GenerateReqInput, OpenAIServingRequest]:
         """Convert OpenAI request to internal format"""
         pass
+
+    async def _convert_to_internal_request_async(
+        self,
+        request: OpenAIServingRequest,
+        raw_request: Request = None,
+    ) -> tuple[GenerateReqInput, OpenAIServingRequest]:
+        # Convert off-loop: jinja render + full-prompt tokenization blocks
+        # the loop on long prompts, and the rust tokenizer releases the GIL.
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self._convert_to_internal_request, request, raw_request
+        )
 
     async def _handle_streaming_request(
         self,

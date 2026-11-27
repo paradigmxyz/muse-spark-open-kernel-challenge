@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.layers.muse_spark_hopper import moe as hopper_moe
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -646,6 +647,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if hopper_moe.prepared(self):
+                # Repacked at load for the Hopper engine (layers/muse_spark_hopper/moe.py).
+                return hopper_moe.forward(
+                    self, hidden_states, topk_scores, topk_ids, pre_expert_norm
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,
