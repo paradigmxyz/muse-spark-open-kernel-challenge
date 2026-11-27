@@ -193,6 +193,36 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     return True
 
 
+SHARDED_PROJ_MIN_TOKENS = 4096
+
+
+def _sharded_output_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``y = x @ weight.T`` with the output dimension split across TP ranks.
+
+    Each rank computes one N-slice and the ranks exchange slices, so the per-rank
+    GEMM is ``1 / tp_size`` of the replicated work. Per-output-column values are the
+    same dot product over K; only the tile width changes. Small batches keep the
+    replicated path so decode and verify pay no gather.
+    """
+    if (
+        x.shape[0] < SHARDED_PROJ_MIN_TOKENS
+        or getattr(get_forward(), "sp_active", False)
+    ):
+        return bf16_gemm_dispatch(x, weight, None)
+    group = get_parallel().tp_group
+    world = group.world_size
+    n = int(weight.shape[0])
+    if world <= 1 or n % world:
+        return bf16_gemm_dispatch(x, weight, None)
+    per = n // world
+    lo = group.rank_in_group * per
+    part = bf16_gemm_dispatch(x, weight[lo : lo + per], None).contiguous()
+    m = part.shape[0]
+    out = torch.empty((m * world, per), dtype=part.dtype, device=part.device)
+    group.all_gather_into_tensor(out, part)
+    return out.view(world, m, per).movedim(0, 1).reshape(m, world * per)
+
+
 def _fused_norm_boundary(
     post_norm: nn.Module, residual_add: nn.Module, pre_norm: nn.Module
 ) -> FusedPostNormResidualPreNorm:
@@ -224,6 +254,9 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        # Per token-count verdict for the fused hi+lo router kernel: None until probed, then a bool.
+        # A probe runs only on an eager call; capture and any exception keep the stock two-matmul path.
+        self._fused_choice = {}
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -237,12 +270,38 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
-    def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        self._build_split2()
-        x = hidden_states.to(torch.bfloat16)
+    def _stock_split2(self, x: torch.Tensor) -> torch.Tensor:
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
+
+    def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._build_split2()
+        x = hidden_states.to(torch.bfloat16)
+        rows = x.shape[0]
+        if rows > 256 or not x.is_cuda:
+            return self._stock_split2(x)
+        choice = self._fused_choice.get(rows)
+        if choice is None:
+            if torch.cuda.is_current_stream_capturing():
+                self._fused_choice[rows] = False
+                return self._stock_split2(x)
+            try:
+                from sglang.srt.layers import muse_router_fused
+
+                choice = muse_router_fused.probe(x, self._split2_hi, self._split2_lo)
+            except Exception:
+                choice = False
+            self._fused_choice[rows] = choice
+        if not choice:
+            return self._stock_split2(x)
+        try:
+            from sglang.srt.layers import muse_router_fused
+
+            return muse_router_fused.fused_router_mm(x, self._split2_hi, self._split2_lo)
+        except Exception:
+            self._fused_choice[rows] = False
+            return self._stock_split2(x)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -367,6 +426,92 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+    def _fa3_fused_kv_store(
+        self, backend, pool, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """FA3 FP8 decode/verify store, folded into the QK norm kernel.
+
+        FA3's normal path writes the normalized K and raw V with a separate
+        set_kv_buffer kernel.  The QK norm kernel already has an exact fused
+        store used by the TRT-LLM backend; expose the same path for flat slot-major
+        FP8 FA3 pools.  Every layout that the kernel cannot serve falls back to
+        the stock FA3 writer.
+        """
+        try:
+            from sglang.srt.layers.attention.flashattention_backend import (
+                FlashAttentionBackend,
+            )
+            from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+
+            if not isinstance(backend, FlashAttentionBackend):
+                selector = getattr(backend, "_select_backend", None)
+                if selector is None:
+                    return None
+                backend = selector(forward_batch.forward_mode)
+            if not isinstance(backend, FlashAttentionBackend):
+                return None
+            # Stores address physical token slots, independent of attention read pages.
+            if (
+                backend.fa_impl_ver != 3
+                or backend.kv_cache_is_mxfp8
+                or backend.kv_cache_dtype != torch.float8_e4m3fn
+            ):
+                return None
+            if backend.use_mla or backend.fa_skip_kv_cache or backend._kv_shard_pool is not None:
+                return None
+            if self.attn.is_cross_attention or self.attn.tp_k_head_num != self.attn.tp_v_head_num:
+                return None
+            if self.attn.k_scale is not None or self.attn.v_scale is not None:
+                return None
+            if forward_batch.dcp_kv_mask is not None or is_cp_active(forward_batch):
+                return None
+            if not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            ):
+                return None
+            metadata = backend.forward_metadata
+            if metadata is None:
+                return None
+            write_loc = KVWriteLoc.for_layer(
+                forward_batch, self.attn, swa_loc=metadata.swa_out_cache_loc
+            )
+            if getattr(pool, "requires_physical_write_loc", False) and not write_loc.physical:
+                return None
+            locations = (
+                write_loc.swa_loc
+                if backend.use_sliding_window_kv_pool
+                and self.attn.sliding_window_size >= 0
+                else write_loc.loc
+            )
+            if locations is None:
+                return None
+            k_cache, v_cache = pool.get_kv_buffer(self.layer_idx)
+            if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != k_cache.dtype:
+                return None
+            k_row = self.attn.tp_k_head_num * self.attn.head_dim
+            v_row = self.attn.tp_v_head_num * self.attn.v_head_dim
+            if k_row != v_row:
+                return None
+            k_shape = (self.attn.tp_k_head_num, self.attn.head_dim)
+            v_shape = (self.attn.tp_v_head_num, self.attn.v_head_dim)
+            if k_cache.ndim != 3 or tuple(k_cache.shape[1:]) != k_shape:
+                return None
+            if v_cache.ndim != 3 or tuple(v_cache.shape[1:]) != v_shape:
+                return None
+            if not k_cache.is_contiguous() or not v_cache.is_contiguous():
+                return None
+            k_cache = k_cache.view(-1, k_row)
+            v_cache = v_cache.view(-1, v_row)
+            if not torch.cuda.is_current_stream_capturing() and not getattr(
+                type(self), "_fa3_kv_logged", False
+            ):
+                logger.info("muse fused KV store: FA3 FP8 slot-major decode/verify")
+                type(self)._fa3_kv_logged = True
+            return k_cache, v_cache, locations
+        except Exception:
+            return None
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -376,6 +521,9 @@ class MuseSpark1xAttention(nn.Module):
             return None
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
+        fa3_store = self._fa3_fused_kv_store(backend, pool, forward_batch)
+        if fa3_store is not None:
+            return fa3_store
         if not (
             isinstance(backend, TRTLLMHAAttnBackend)
             and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
@@ -735,7 +883,7 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = _sharded_output_linear(output, self.post_expert_proj.weight)
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -796,7 +944,20 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        # The Marlin pre-expert norm depends only on expert_input.  Apply it on the main stream
+        # after the router is enqueued on the side stream, so the norm overlaps the router GEMM
+        # and the fused routing instead of waiting for the join.  The expert call receives
+        # pre_expert_norm=None in that case, so the norm is applied exactly once.
+        pre_norm_for_experts = self.pre_expert_norm
+        overlap_pre_norm = (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and not prepare_early
+            and self.pre_expert_norm is not None
+            and getattr(self.experts, "use_marlin", False)
+        )
         use_side_stream = not _is_cpu and torch.cuda.is_available()
+        overlap_pre_norm = overlap_pre_norm and use_side_stream
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
@@ -816,8 +977,8 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = _sharded_output_linear(
+                    hidden_states, self.pre_expert_proj.weight
                 )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
@@ -836,6 +997,9 @@ class MuseSpark1xMoE(nn.Module):
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+        if overlap_pre_norm:
+            expert_input = self.pre_expert_norm(expert_input)
+            pre_norm_for_experts = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -867,7 +1031,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=pre_norm_for_experts,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
