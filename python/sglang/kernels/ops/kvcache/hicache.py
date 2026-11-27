@@ -421,6 +421,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
+    host_copy_span: tuple[int, int] = (0, 0),
 ) -> None:
     element_dim = staging_k[0, 0].numel()
     element_size = element_size or (element_dim * staging_k.element_size())
@@ -452,6 +453,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
             k_ptr_src,
             v_ptr_src,
             page_size,
+            *host_copy_span,
         )
 
 

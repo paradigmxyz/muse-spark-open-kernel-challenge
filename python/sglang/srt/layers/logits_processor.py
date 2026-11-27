@@ -627,6 +627,14 @@ class LogitsProcessor(nn.Module):
         last_hidden_states_to_store = self._get_last_hidden_states_to_store(
             hidden_states, aux_hidden_states, logits_metadata
         )
+        if n := getattr(self, "spec_mix_tails", 0):
+            lens = logits_metadata.extend_seq_lens_cpu
+            start = sum(lens[:-n])
+            logits = self._get_logits(hidden_states[start : start + n * lens[-1]], lm_head,
+                dataclasses.replace(logits_metadata, forward_mode=ForwardMode.TARGET_VERIFY), use_logits_buffer=False)
+            self.spec_mix_predict = (self.deferred_argmax(logits) if self.is_deferred_shard(logits)
+                else torch.argmax(logits, dim=-1))
+            del logits
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:

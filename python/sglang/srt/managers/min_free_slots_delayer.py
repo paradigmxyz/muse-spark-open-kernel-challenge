@@ -31,8 +31,18 @@ class MinFreeSlotsDelayer:
     with free slots does not wait for a congested peer.
     """
 
+    RATIO = 8
+    MAX_HOLD_STEPS = 4
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
-
-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        self._held_steps = 0
+    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int, num_waiting: int = 0) -> bool:
+        if running_bs > 0 and num_allocatable_reqs < self._min_free_slots:
+            return True
+        hold = should_hold_for_ratio(running_bs, num_waiting, self._held_steps, self.RATIO, self.MAX_HOLD_STEPS)
+        self._held_steps = self._held_steps + 1 if hold else 0
+        return hold
+def should_hold_for_ratio(running_bs: int, num_waiting: int, held_steps: int, ratio: int, max_hold_steps: int) -> bool:
+    if held_steps >= max_hold_steps:
+        return False
+    return 0 < num_waiting and num_waiting * ratio < running_bs

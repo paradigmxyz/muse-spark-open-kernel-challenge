@@ -543,7 +543,7 @@ class FutureMap:
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
         """Late-bind a spec mixed batch's decode tails (overlap): schedule-time
         lengths lag the in-flight step's accept count, so rebuild the tail rows
-        from the published committed lengths behind the publish fence."""
+        on device from the published committed lengths behind the publish event."""
         idx = batch.mix_running_indices
         n = int(idx.shape[0])
         if n == 0:
@@ -554,34 +554,27 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        w = batch.spec_mix_width
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + w
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        window = fresh.long()[:, None] + torch.arange(w, device=fresh.device)
+        out_cache_loc[-n * w :] = (
+            self.req_to_token[idx.long()[:, None], window]
+            .flatten()
+            .to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
 
-        if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
-            fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
-        else:
-            self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-            with torch.get_device_module(self.device).stream(
-                self.fwd_prepare_d2h_stream
-            ):
-                self.new_seq_lens_cpu_pinned.copy_(
-                    self.new_seq_lens_buf, non_blocking=True
-                )
-            self.fwd_prepare_d2h_stream.synchronize()
-            fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
+        b = int(get_spec().speculative_num_draft_tokens)
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] += b
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [
-            int(x) for x in fresh_cpu.tolist()
+            p + b for p in batch.prefix_lens[-n:]
         ]
 
     def resolve_seq_lens_cpu(

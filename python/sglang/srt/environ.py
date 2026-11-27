@@ -1676,6 +1676,7 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    SGLANG_PARALLEL_PROMPT_ENCODE_PREFIX_CACHE_MB = EnvInt(64)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2027,9 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SM90_EXPERTS_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_DECODE_ATTN = EnvBool(True)
+    SGLANG_MUSE_SPARK_C1H0 = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

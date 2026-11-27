@@ -258,6 +258,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "DP spec/prefill coordination requires single-layer EAGLE, EAGLE3 or DSPARK"
             )
 
+    if cfg.speculative_prompt_lookup != "off" and cfg.speculative_algorithm != "DFLASH":
+        raise ValueError("--speculative-prompt-lookup requires DFLASH.")
     if cfg.speculative_adaptive:
         _maybe_disable_adaptive(server_args)
         if cfg.speculative_adaptive:

@@ -790,6 +790,12 @@ def handle_eplb_and_dispatch(server_args: Any):
     if cfg.enable_eplb and cfg.ep_join_mode != "scale":
         assert resolved_view(server_args).ep_size > 1
 
+    if cfg.muse_spark_expert_rebalance == "on":
+        architectures = model_config_of(server_args).hf_config.architectures or []
+        if ("MuseSparkForConditionalGeneration" not in architectures or not 1 < resolved_view(server_args).ep_size
+                == cfg.tp_size):
+            raise ValueError(
+                "--muse-spark-expert-rebalance needs Muse Spark and --ep-size equal to --tp-size, above 1.")
 
 def handle_expert_distribution_metrics(server_args: Any):
     cfg = resolving_view(server_args)

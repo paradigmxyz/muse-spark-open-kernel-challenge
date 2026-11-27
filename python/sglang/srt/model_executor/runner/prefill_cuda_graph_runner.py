@@ -667,6 +667,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.attn_metadata_buffers: Optional[Dict[ShapeKey, object]] = (
             {} if self.use_captured_attn_metadata else None
         )
+        self._graph_attention, self._graph_attention_buckets = False, ()
+        if (isinstance(self.backend, BreakableCudaGraphBackend)
+                and not (self.enable_cp_bcg_capture or self.dllm_attention)
+                and not (self._capture_lora or self.max_context_size is not None)
+                and model_runner.attn_backend.enable_prefill_graph_attention()):
+            self._graph_attention_buckets = [
+                n
+                for n in self.capture_num_tokens
+                if n <= 2048 and not model_runner.attn_tp_sequence_sharded(n)
+            ]
+            self._capture_req_slots = min(max(get_schedule().chunked_prefill_size // 512, 1), self.max_bs)
+            self._full_cg_seq_lens_cpu = torch.zeros(self._capture_req_slots).long()
+        self._plain_skip_max = max(self._graph_attention_buckets, default=0)
 
         # BCG and Full CG capture only the transformer body (layer_model.forward),
         # not the LM head + logits_processor — the eager tail keeps the captured
@@ -1096,7 +1109,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
-        return ShapeKey(size=num_tokens, variant_label=variant)
+        return ShapeKey(size=num_tokens, variant_label=variant,
+            attention_variant="graph_attention" if self._graph_attention else None)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
         """Allocate the stable chunk-metadata tensors shared by all variants."""
@@ -1268,7 +1282,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         updated state at replay."""
         attn_backend = self.model_runner.attn_backend
         build_snapshot = False
-        if self._is_full_backend:
+        if self._is_full_backend or self._graph_attention:
             # Slot-padded shallow view: plan() must see exactly req_slots
             # entries (real values in [:bs], sentinels in [bs:req_slots]
             # already populated by replay_prepare).
@@ -1475,6 +1489,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_max_context_len=batch_max_context_len,
         ):
             return False
+        skip_max = getattr(self, "_plain_skip_max", 0)
+        if (skip_max and len(forward_batch.input_ids) <= skip_max
+                and not (forward_batch.batch_size <= self._capture_req_slots
+                and forward_batch.forward_mode.is_extend())):
+            return False
         if getattr(self, "enable_cp_bcg_capture", False):
             if not is_cp_active(forward_batch):
                 return False
@@ -1534,7 +1553,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             min(context_length, num_tokens - start)
             for start in range(0, num_tokens, context_length)
         ]
-        if self.prefill_backend_name == Backend.FULL:
+        if self.prefill_backend_name == Backend.FULL or self._graph_attention:
             # Full captures a fixed request-axis shape; unused slots are
             # zero-length sentinels after the context-bounded real requests.
             capture_seq_lens += [0] * (self._capture_req_slots - len(capture_seq_lens))
@@ -1733,7 +1752,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 capture_range.set_description(
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
-            self.capture_one_shape(num_tokens)
+            if not (self._plain_skip_max and num_tokens in self._graph_attention_buckets):
+                self.capture_one_shape(num_tokens)
+            if num_tokens in self._graph_attention_buckets:
+                self._graph_attention = True
+                self.capture_one_shape(num_tokens)
+                self._graph_attention = False
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
                     self.capture_one_shape(
@@ -1776,12 +1800,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if prefix_num_chunks
                 else None
             ),
+            attention_variant="graph_attention" if self._graph_attention else None,
         )
         if prefix_num_chunks:
             self._prepare_chunked_prefix_capture(
                 forward_batch, shape_key, prefix_num_chunks
             )
-        if self._is_full_backend:
+        if self._is_full_backend or self._graph_attention:
+            forward_batch.full_prefill_cuda_graph_capture = True
             if not prefix_num_chunks:
                 attn_backend.init_forward_metadata_out_graph(
                     forward_batch, in_capture=True
@@ -2089,7 +2115,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             s["req_pool_indices"][:bs].copy_(forward_batch.req_pool_indices)
             if forward_batch.orig_seq_lens is not None:
                 s["orig_seq_lens"][:bs].copy_(forward_batch.orig_seq_lens)
-            if self._is_full_backend and bs < self._capture_req_slots:
+            self._graph_attention = (static_num_tokens in self._graph_attention_buckets and bs
+                <= self._capture_req_slots and forward_batch.forward_mode.is_extend())
+            padded_slots = self._is_full_backend or self._graph_attention
+            if padded_slots and bs < self._capture_req_slots:
                 # Sentinel tail for slots [bs:req_slots]: the captured graph
                 # reads all req_slots entries (e.g. the logits-processor
                 # cumsum), so stale values from the previous replay must be
@@ -2337,8 +2366,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _wait_for_layer_loads(self) -> None:
         # Full replay skips the per-layer load waits in the pool accessors; breakable
-        # replay still runs them at its eager breaks.
-        if not self._is_full_backend:
+        if not (self._is_full_backend or self._graph_attention):
             return
         counter = self.model_runner.token_to_kv_pool.layer_transfer_counter
         if counter is not None and counter.consumer_index >= 0:

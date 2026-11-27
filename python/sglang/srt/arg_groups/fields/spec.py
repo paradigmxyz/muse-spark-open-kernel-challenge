@@ -71,6 +71,14 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_prompt_lookup: A[
+        Literal["off", "adaptive", "always", "shadow", "ranked"],
+        "DFLASH only. With greedy verification, draft from prompt lookup (continue an earlier match of the request's latest tokens in its own context) instead of the drafter; outputs unchanged. 'adaptive': only while it is accepted further than the drafter; 'always': every match; 'shadow': only track which would win; 'ranked': 'adaptive', ranking matches by agreement with the drafter.",
+    ] = "off"
+    speculative_ragged_verify_threshold: A[
+        float,
+        "DFLASH greedy with prompt lookup: drafted rows from where the product of the drafter's confidences falls below this skip the routed experts and are never accepted; outputs unchanged. Verify forwards of more than 256 rows keep every row. 0 = off.",
+    ] = 0.0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

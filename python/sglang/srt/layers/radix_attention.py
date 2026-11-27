@@ -151,7 +151,12 @@ class RadixAttention(nn.Module):
                 if return_lse
                 else None
             )
-            self._eager_attention(
+            attention = self._eager_attention
+            in_graph = breakable_cg and forward_batch.full_prefill_cuda_graph_capture
+            if in_graph:
+                attention = attention.run_eager
+                output.zero_()
+            attention(
                 q,
                 k,
                 v,
@@ -162,6 +167,9 @@ class RadixAttention(nn.Module):
                 lse,
                 **kwargs,
             )
+            if in_graph and lse is not None:
+                rows = torch.arange(lse.shape[0], device=lse.device)[:, None]
+                lse.masked_fill_(rows >= forward_batch.extend_seq_lens.sum(), 0)
             if is_sparse:
                 return idx_output, output
             if return_lse:

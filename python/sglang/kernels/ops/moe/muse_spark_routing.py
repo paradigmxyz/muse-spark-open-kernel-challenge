@@ -726,6 +726,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        self.live_rows: Optional[torch.Tensor] = None
+        self.gating_lo: Optional[torch.Tensor] = None
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -800,6 +802,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            live_rows=self.live_rows,
+            gating_lo=self.gating_lo,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -815,6 +819,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if self.gating_lo is not None:
+            gating_output = gating_output + self.gating_lo
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -890,6 +896,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if self.gating_lo is not None:
+            gating_output = gating_output + self.gating_lo
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -922,6 +930,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
+        if self.gating_lo is not None:
+            gating_output = gating_output + self.gating_lo
         topk_weights, topk_ids, packed = fused_muse_spark_routing(
             gating_output.float().contiguous(),
             self.expert_bias,

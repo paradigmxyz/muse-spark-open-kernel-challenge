@@ -552,5 +552,8 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "speculative_prompt_lookup",
+    "muse_spark_expert_rebalance",
+    "speculative_ragged_verify_threshold",
 )
 # fmt: on

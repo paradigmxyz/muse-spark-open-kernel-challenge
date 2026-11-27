@@ -157,6 +157,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+  PDLTriggerSecondary<kUsePDL>();
 
   // push to peer
   void* push_ptrs[kWorldSize];
@@ -169,6 +170,10 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     vec_t vec;
     vec.load(params.input, vid);
     Lamport::clear_pos_zero(vec.data());
+    if (params.ws.mc_workspace != nullptr) {
+      ptx::st_multimem_16B(vec, params.ws.mc_workspace + epoch.slot_offset(r), vid);
+      continue;
+    }
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -206,7 +211,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -382,6 +386,62 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+template <uint32_t kWorldSize>
+struct SpPullParams {
+  AllReducePullParams<kWorldSize> pull;
+  const void* in[2];
+  void* out[2];
+  uint32_t vecs[2];
+};
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL, bool kGather>
+ALL_REDUCE_KERNEL void sp_pull_kernel(const __grid_constant__ SpPullParams<kWorldSize> params) {
+  using namespace device;
+  using vec_t = AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
+  const auto& p = params.pull;
+  const uint32_t n0 = params.vecs[0], n1 = kGather ? params.vecs[1] : 0;
+  const auto at = [&](uint32_t vid, uint32_t r) {
+    return vid < n0 ? r * n0 + vid : kWorldSize * n0 + r * n1 + vid - n0;
+  };
+  const auto impl = Impl{p, kGather ? 0 : p.rank * n0};
+  const auto local = p.ws.workspaces[p.rank];
+  PDLWaitPrimary<kUsePDL>();
+  const auto barrier = distributed::Barrier<kWorldSize>{p.ws.semaphores.data(), p.rank, /*num_arrives=*/2};
+  const auto stride = blockDim.x * gridDim.x;
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (auto vid = tid; vid < n0 + n1; vid += stride) {
+    vec_t v;
+    if constexpr (kGather) {
+      v.load(vid < n0 ? params.in[0] : params.in[1], vid < n0 ? vid : vid - n0);
+      impl.store_multi(v, at(vid, p.rank));
+    } else if (params.in[0] != local) {
+      vec_t w[kWorldSize];
+#pragma unroll
+      for (uint32_t r = 0; r < kWorldSize; ++r) w[r].load(params.in[0], at(vid, r));
+#pragma unroll
+      for (uint32_t r = 0; r < kWorldSize; ++r) w[r].store(local, at(vid, r));
+    }
+  }
+  __syncthreads();
+  barrier.arrive_rel_acq(/*n=*/0);
+  __syncthreads();
+  for (auto vid = tid; vid < n0 + n1; vid += stride) {
+    vec_t v;
+    if constexpr (kGather) {
+      vec_t w[kWorldSize];
+#pragma unroll
+      for (uint32_t r = 0; r < kWorldSize; ++r) w[r].load(local, at(vid, r));
+#pragma unroll
+      for (uint32_t r = 0; r < kWorldSize; ++r)
+        w[r].store(vid < n0 ? params.out[0] : params.out[1], vid < n0 ? r * n0 + vid : r * n1 + vid - n0);
+    } else {
+      impl.load_reduce(v, vid);
+      v.store(params.out[0], vid);
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  barrier.arrive_relaxed(/*n=*/1);
+}
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -515,8 +575,7 @@ struct AllReduceKernel {
           .enable_pdl(kUsePDL)(kernel, params);
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
-      // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && in.data_ptr() != local_workspace) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -538,6 +597,33 @@ struct AllReduceKernel {
       if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
+  }
+  static void
+  sp(const CommunicatorRef comm_ref, const TensorView in0, const TensorView out0, const TensorView in1,
+      const TensorView out1, const bool use_multicast) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize && !use_multicast);
+    const auto vecs = [](const TensorView& t) {
+      const int64_t nbytes = t.numel() * ((t.dtype().bits + 7) / 8);
+      CHECK_HOST(t.IsContiguous() && nbytes % 16 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
+      return static_cast<uint32_t>(nbytes / 16);
+    };
+    const uint32_t i0 = vecs(in0), o0 = vecs(out0), i1 = vecs(in1), o1 = vecs(out1);
+    const bool gather = o0 == kWorldSize * i0;
+    CHECK_HOST(gather ? o1 == kWorldSize * i1 : i0 == kWorldSize * o0 && is_type<T>(in0.dtype()));
+    const uint32_t n0 = gather ? i0 : o0, n1 = gather ? i1 : 0;
+    const auto& pull = comm.get_pull_obj();
+    const auto params = SpPullParams<kWorldSize>{
+        .pull = {.rank = pull.rank, .ws = pull.get_workspace<kWorldSize>(int64_t{16} * kWorldSize * (n0 + n1))},
+        .in = {in0.data_ptr(), in1.data_ptr()},
+        .out = {out0.data_ptr(), out1.data_ptr()},
+        .vecs = {n0, n1},
+    };
+    using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    const auto kernel = gather ? sp_pull_kernel<LS, T, kWorldSize, kUsePDL, true>
+                               : sp_pull_kernel<LS, T, kWorldSize, kUsePDL, false>;
+    LaunchKernel(comm.get_pull_blocks(), choose_block_size(n0 + n1), in0.device()).enable_pdl(kUsePDL)(kernel, params);
   }
 };
 

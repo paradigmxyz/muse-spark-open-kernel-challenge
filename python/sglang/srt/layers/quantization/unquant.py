@@ -128,6 +128,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_bf16_skinny_gemm = None
+_use_hopper_bf16_skinny_gemm = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -321,9 +323,12 @@ def initialize_bf16_gemm_config() -> None:
             raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper) or SM12x")
 
         global _hopper_bf16_gemv, _use_hopper_bf16_gemv
+        global _hopper_bf16_skinny_gemm, _use_hopper_bf16_skinny_gemm
         from sglang.kernels.ops.gemm.hopper_bf16_gemv import (
             hopper_bf16_gemv,
+            hopper_bf16_skinny_gemm as _hopper_bf16_skinny_gemm,
             use_hopper_bf16_gemv,
+            use_hopper_bf16_skinny_gemm as _use_hopper_bf16_skinny_gemm,
         )
 
         _hopper_bf16_gemv = hopper_bf16_gemv
@@ -443,6 +448,10 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
+    elif (_use_hopper_bf16_skinny_gemm is not None and bias is None and x.is_contiguous() and weight.is_contiguous()
+            and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
+            and _use_hopper_bf16_skinny_gemm(m, weight.shape[0], weight.shape[1], x.device.index)):
+        output = _hopper_bf16_skinny_gemm(x.view(-1, x.shape[-1]), weight).view(*x.shape[:-1], -1)
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
         m, weight.shape[0], weight.shape[1]
     ):

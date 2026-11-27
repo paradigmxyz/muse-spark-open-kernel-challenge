@@ -52,6 +52,16 @@ def _jit_module(
     )
 
 
+@cache_once
+def _route_warp_module(topk: int, num_experts: int, warps_per_block: int) -> Module:
+    args = make_cpp_args(topk, num_experts, warps_per_block, is_arch_support_pdl())
+    return load_jit("muse_spark_route_warp", *args, cuda_files=["muse_spark/route_warp.cuh"],
+        cuda_wrappers=[("fused_muse_spark_route_warp", f"fused_muse_spark_route_warp<{args}>")])
+def _route_warp_eligible(num_experts: int, norm_mode: int, gating: torch.Tensor, bias: torch.Tensor,
+        lo: Optional[torch.Tensor] = None) -> bool:
+    return (norm_mode == 0 and num_experts % 32 == 0 and num_experts <= 512 and gating.stride(0) % 4 == 0
+        and gating.data_ptr() % 16 == 0 and bias.data_ptr() % 16 == 0
+        and (lo is None or (lo.stride(0) % 4 == 0 and lo.data_ptr() % 16 == 0)))
 def _experts_per_lane(num_experts: int) -> int:
     per_lane = max(4, -(-num_experts // 32))
     return -(-per_lane // 4) * 4
@@ -70,6 +80,8 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    live_rows: Optional[torch.Tensor] = None,
+    gating_lo: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
@@ -93,13 +105,16 @@ def fused_muse_spark_routing_jit(
         packed_topk_ids[:num_tokens, :topk] if packed_topk_ids is not None else None
     )
 
-    module = _jit_module(
-        topk,
-        _experts_per_lane(num_experts),
-        norm_mode,
-        _warps_per_block(num_tokens),
-    )
-    module.fused_muse_spark_routing(
+    extra = ()
+    if _route_warp_eligible(num_experts, norm_mode, gating_output, bias_f32, gating_lo):
+        kernel = _route_warp_module(topk, num_experts, _warps_per_block(num_tokens)).fused_muse_spark_route_warp
+        extra = (gating_lo,)
+    else:
+        if gating_lo is not None:
+            gating_output = gating_output + gating_lo
+        kernel = _jit_module(topk, _experts_per_lane(num_experts), norm_mode,
+            _warps_per_block(num_tokens)).fused_muse_spark_routing
+    kernel(
         gating_output,
         bias_f32,
         topk_weights_view,
@@ -107,6 +122,7 @@ def fused_muse_spark_routing_jit(
         packed_view,
         local_expert_mapping,
         num_valid_tokens,
+        None if live_rows is None else live_rows.view(torch.uint8),
         float(
             router_output_multiplier if router_output_multiplier is not None else 1.0
         ),
@@ -114,5 +130,6 @@ def fused_muse_spark_routing_jit(
         float(
             router_score_division_eps if router_score_division_eps is not None else 0.0
         ),
+        *extra,
     )
     return topk_weights_view, topk_ids_view, packed_view

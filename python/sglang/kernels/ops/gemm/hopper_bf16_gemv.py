@@ -86,6 +86,44 @@ def use_hopper_bf16_gemv(m: int, n: int, k: int) -> bool:
     return n < 12288 or n >= 32768
 
 
+_SKINNY_MAX_M = 8
+_SKINNY_MAX_N = 2048
+_SKINNY_MAX_WEIGHT_NUMEL = 1 << 23
+_SKINNY_SPLITS = (1, 2, 4, 8)
+_SKINNY_K_UNIT = 8 * 32
+_SKINNY_MAX_STEPS = 8
+@cache_once
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+def _skinny_config(m: int, n: int, k: int, sm_count: int) -> tuple[int, int] | None:
+    if (not 2 <= m <= _SKINNY_MAX_M or n > _SKINNY_MAX_N or n * k > _SKINNY_MAX_WEIGHT_NUMEL or n % 16 or k
+            % _SKINNY_K_UNIT):
+        return None
+    for split in _SKINNY_SPLITS:
+        if k % (split * _SKINNY_K_UNIT) == 0 and k // (split * _SKINNY_K_UNIT) <= _SKINNY_MAX_STEPS:
+            break
+    else:
+        return None
+    steps = k // (split * _SKINNY_K_UNIT)
+    while split < _SKINNY_SPLITS[-1] and n // 16 * split < 2 * sm_count and steps % 2 == 0 and steps >= 4:
+        split *= 2
+        steps //= 2
+    return steps, split
+@cache_once
+def _jit_hopper_bf16_skinny_gemm_module(steps: int, split: int) -> Module:
+    args = make_cpp_args(steps, split, is_arch_support_pdl())
+    return load_jit("hopper_bf16_skinny_gemm", *args, cuda_files=["gemm/hopper_bf16_skinny_gemm.cuh"],
+        cuda_wrappers=[("run", f"sglang::HopperBf16SkinnyGemmKernel<{args}>::run")], extra_cuda_cflags=["-O3"])
+def use_hopper_bf16_skinny_gemm(m: int, n: int, k: int, device_index: int) -> bool:
+    if _is_sm12x():
+        return False
+    return _skinny_config(m, n, k, _sm_count(device_index)) is not None
+def hopper_bf16_skinny_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.shape
+    config = _skinny_config(m, w.shape[0], k, _sm_count(x.device.index))
+    out = torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device)
+    _jit_hopper_bf16_skinny_gemm_module(*config).run(x, w, out)
+    return out
 def hopper_bf16_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """y[1, N] = x[1, K] @ w[N, K]^T, all bf16, fp32 accumulation.
 

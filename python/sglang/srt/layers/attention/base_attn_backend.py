@@ -4,6 +4,7 @@ from abc import ABC
 from enum import Enum
 from typing import TYPE_CHECKING, Iterable, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -35,6 +36,15 @@ class SharedReadEnds(Enum):
         return max(items, key=lambda x: x.value)
 
 
+class FusedDecodeAttentionInputs(msgspec.Struct, frozen=True):
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
+    page_table: torch.Tensor
+    cache_seqlens: torch.Tensor
+    q_len: int
+    page_size: int
+    window: int
 class AttentionBackend(ABC):
     """The base class of attention backends.
 
@@ -96,6 +106,11 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def fused_decode_attention_inputs(self, layer: RadixAttention, forward_batch: ForwardBatch) -> Optional[
+            FusedDecodeAttentionInputs]:
+        return None
+    def enable_prefill_graph_attention(self) -> bool:
+        return False
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

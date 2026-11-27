@@ -20,7 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (AttentionBackend, FusedDecodeAttentionInputs)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -51,7 +51,8 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.async_probe import maybe_detect_oob
+from sglang.srt.utils.common import get_device_capability, get_device_core_count
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -71,6 +72,8 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+def _extend_sm_margin(*, num_sms: int, head_rows: int) -> int:
+    return -3 * num_sms if 96 * num_sms < head_rows <= 512 * num_sms else 0
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -351,6 +354,8 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self.extend_split_sms = (get_device_core_count() if self.fa_impl_ver == 3 and self.num_splits == 0
+            and not self.is_draft_runner else 0)
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -371,6 +376,11 @@ class FlashAttentionBackend(AttentionBackend):
             and not self.use_mla
         )
 
+        self.supports_fused_fp8_decode = (self.fa_impl_ver == 3 and device_capability[0] == 9 and not self.use_mla
+            and self.kv_cache_dtype == torch.float8_e4m3fn and not self.kv_cache_is_mxfp8
+            and not self.is_encoder_decoder and not self.kv_index_translator.is_translating and self._kv_shard_pool
+            is None and not self.fa_skip_kv_cache and self.local_attn_builder is None and not self.is_prefill_aware_swa
+            and self.topk <= 1 and self.page_size & (self.page_size - 1) == 0)
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.
         # A stale precomputed buffer can lead to an OOB read in the split-KV
@@ -1442,10 +1452,15 @@ class FlashAttentionBackend(AttentionBackend):
         if (
             self.kv_cache_dtype != torch.bfloat16
             or self.use_mla
-            or layer.is_cross_attention
             or self.kv_index_translator.is_translating
             or self._kv_shard_pool is not None
             or self.fa_skip_kv_cache
+        ):
+            return None
+        return self._token_major_kv_write_target(layer, forward_batch)
+    def _token_major_kv_write_target(self, layer, forward_batch):
+        if (
+            layer.is_cross_attention
             or layer.tp_k_head_num != layer.tp_v_head_num
             or is_cp_active(forward_batch)
             or forward_batch.dcp_kv_mask is not None
@@ -1473,6 +1488,52 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def fused_decode_attention_inputs(self, layer: RadixAttention, forward_batch: ForwardBatch) -> Optional[
+            FusedDecodeAttentionInputs]:
+        if not self.supports_fused_fp8_decode:
+            return None
+        mode = forward_batch.forward_mode
+        spec_info = forward_batch.spec_info
+        if mode.is_target_verify():
+            if getattr(spec_info, "ragged_verify_layout", None) is not None:
+                return None
+        elif not (mode.is_decode() and spec_info is None):
+            return None
+        metadata = self.forward_metadata
+        if (
+            layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.logit_cap != 0.0
+            or layer.attn_type != AttentionType.DECODER
+            or layer.head_dim != layer.v_head_dim
+            or metadata.swa_spec_metadata is not None
+        ):
+            return None
+        is_swa_layer = layer.sliding_window_size > -1
+        page_table = metadata.page_table
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+        if page_table is None:
+            return None
+        target = self._token_major_kv_write_target(layer, forward_batch)
+        if target is None:
+            return None
+        k_cache, v_cache, locations = target
+        if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != k_cache.dtype:
+            return None
+        row_elements = layer.tp_k_head_num * layer.head_dim
+        if k_cache.stride(0) != row_elements or v_cache.stride(0) != row_elements:
+            return None
+        write_loc = KVWriteLoc.for_layer(forward_batch, layer, swa_loc=metadata.swa_out_cache_loc)
+        self.token_to_kv_pool._check_physical_write_loc(write_loc, "fused_decode_attention_inputs")
+        maybe_detect_oob(locations, 0, k_cache.shape[0], "fused_decode_attention_inputs")
+        return FusedDecodeAttentionInputs(k_cache=k_cache, v_cache=v_cache, cache_loc=locations, page_table=page_table,
+            cache_seqlens=metadata.cache_seqlens_int32, q_len=metadata.max_seq_len_q, page_size=self.page_size,
+            window=layer.sliding_window_size + 1 if is_swa_layer else 0)
+    def enable_prefill_graph_attention(self) -> bool:
+        return (self.fa_impl_ver == 3 and not (self.use_mla or self.is_encoder_decoder or self.fa_skip_kv_cache)
+            and not (self.is_prefill_aware_swa or self.kv_cache_is_mxfp8) and self.local_attn_builder is None
+            and self._kv_shard_pool is None)
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1786,25 +1847,45 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                read = layer.__dict__.pop("read_rows", None)
+                if read is not None and (read[1].shape != cu_seqlens_q.shape or cu_seqlens_q
+                        is not metadata.cu_seqlens_q or use_cascade_attn or return_lse or kwargs.keys()
+                        - {"k_descale", "v_descale"}):
+                    read = None
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q if read is None else q[read[0]],
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
                     cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_q=cu_seqlens_q if read is None else read[1],
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_q=max_seqlen_q if read is None else read[2],
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
-                    out=_fa_out,
+                    sm_margin=(
+                        _extend_sm_margin(
+                            num_sms=self.extend_split_sms,
+                            head_rows=q.shape[0] * layer.tp_q_head_num,
+                        )
+                        if read is None
+                        and not (is_swa_layer or use_cascade_attn or use_local_attn)
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                        else 0
+                    ),
+                    out=_fa_out if read is None else None,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+                if read is not None:
+                    part = result
+                    result = part.new_zeros((q.shape[0], *part.shape[1:])) if _fa_out is None else _fa_out.zero_()
+                    result[read[0]] = part
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

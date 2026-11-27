@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     host_memory_budget_bytes,
 )
 from sglang.srt.mem_cache.pool_host.common import (
+    _CUDA_HOST_REGISTERED_RANGES_ATTR,
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
     get_allocator_from_storage,
@@ -93,6 +94,13 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def staging_pages(page_size: int) -> int:
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, 4096 // page_size)
+def registered_copy_span(buffer: torch.Tensor) -> tuple[int, int]:
+    ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    if ranges:
+        return ranges[0]
+    return buffer.data_ptr(), buffer.numel() * buffer.element_size()
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
@@ -111,7 +119,7 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    token_capacity = min(page_capacity, staging_pages(page_size)) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +380,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(self.page_num, staging_pages(self.page_size))
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
@@ -626,6 +634,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        host_copy_span=registered_copy_span(self.kv_buffer),
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

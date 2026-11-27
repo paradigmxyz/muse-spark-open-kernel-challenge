@@ -1775,6 +1775,13 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
+        if (output_tensor is None and input_parallel.dim() == 2 and self.reduce_results and tp_size > 1
+                and not skip_all_reduce and not should_skip_mlp_all_reduce()
+                and (self.use_dp_attention_reduce or not get_exec().comm.enable_quant_communications)
+                and not torch.compiler.is_compiling() and hasattr(self.quant_method, "apply_into")):
+            group = get_parallel().attn_tp_group if self.use_dp_attention_reduce else get_parallel().tp_group
+            if group.ca_comm is not None:
+                output_tensor = group.ca_comm.staged_input(input_parallel.shape[0], self.output_size, input_parallel.dtype)
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:

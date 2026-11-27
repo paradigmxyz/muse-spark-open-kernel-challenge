@@ -68,6 +68,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import parallel_prompt_encode
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -1045,6 +1046,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.async_dynamic_batch_tokenizer is not None
             and input_format == InputFormat.SINGLE_STRING
         )
+        use_prompt_encoder = (input_format == InputFormat.SINGLE_STRING and not is_cross_encoder
+            and getattr(self.tokenizer, "is_fast", False) and len(texts)
+            >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get() and self._prompt_encoder_checks_left >= 0)
 
         if use_async_tokenizer:
             logger.debug("Using async dynamic batch tokenizer for single text")
@@ -1058,6 +1062,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if is_cross_encoder and result.get("token_type_ids")
                 else None
             )
+        elif use_prompt_encoder:
+            input_ids = [self._encode_long_prompt(texts)]
+            token_type_ids = None
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
@@ -1093,6 +1100,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids, token_type_ids, input_format, original_batch_size
         )
 
+    _prompt_encoder_checks_left = 8
+    def _encode_long_prompt(self, text: str) -> List[int]:
+        input_ids = list(parallel_prompt_encode(self.tokenizer, text))
+        if self._prompt_encoder_checks_left > 0:
+            self._prompt_encoder_checks_left -= 1
+            plain_ids = self.tokenizer([text])["input_ids"][0]
+            if input_ids != plain_ids:
+                logger.warning("Prompt encoder ids differ; using the tokenizer call.")
+                self._prompt_encoder_checks_left = -1
+                return plain_ids
+        return input_ids
     async def _tokenize_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],

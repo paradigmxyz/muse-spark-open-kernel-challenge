@@ -76,6 +76,7 @@ template <
     int kNumThreads,
     bool kUsePDL,
     bool kPrefetchWeights,
+    int kSlots,
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
@@ -126,6 +127,19 @@ __global__ void __launch_bounds__(kNumThreads)
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
+    BF16Vec part[kSlots];
+#pragma unroll
+    for (int s = 1; s < kSlots; ++s) part[s].load(branch, idx + s * params.num_rows * (kHidden / kVec));
+#pragma unroll
+    for (int q = 0; q < kPairs * (kSlots > 1); ++q) {
+      fp32x2_t a[4] = {};
+#pragma unroll
+      for (int s = 0; s < kSlots; ++s) {
+        const auto [x, y] = cast<fp32x2_t>((s ? part[s] : branch_v)[q]);
+        a[s % 4] = {a[s % 4].x + x, a[s % 4].y + y};
+      }
+      branch_v[q] = cast<bf16x2_t>(fp32x2_t{a[0].x + a[1].x + a[2].x + a[3].x, a[0].y + a[1].y + a[2].y + a[3].y});
+    }
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -399,6 +413,25 @@ SGL_DEVICE void dsmem_reduce(
   value3 += total3;
 }
 
+template <int kClusterSize, int kNumWarps>
+SGL_DEVICE float block_sum(float value, ReductionStorage4<kClusterSize, kNumWarps>& storage) {
+  using namespace device;
+  const int lane = threadIdx.x % kWarpThreads;
+  value = warp::reduce_sum(value);
+  if (lane == 0) storage.warp_sums[0][threadIdx.x / kWarpThreads] = value;
+  __syncthreads();
+  return warp::reduce_sum(lane < kNumWarps ? storage.warp_sums[0][lane] : 0.0f);
+}
+template <int kClusterSize, int kNumWarps>
+SGL_DEVICE float dsmem_sum(float value, ReductionStorage4<kClusterSize, kNumWarps>& storage, int cluster_rank) {
+  if (threadIdx.x < kClusterSize && threadIdx.x != cluster_rank) {
+    ptx::st_async_remote4(&storage.partials[cluster_rank][0], value, 0.0f, 0.0f, 0.0f, &storage.barrier, threadIdx.x);
+  }
+  ptx::mbar_wait_parity_acquire_cluster(&storage.barrier);
+  const int slot = threadIdx.x & (kClusterSize - 1);
+  const float partial = slot == cluster_rank ? value : storage.partials[slot][0];
+  return warp::reduce_sum<kClusterSize>(partial);
+}
 }  // namespace device::norm_residual_cluster
 
 // Multiple CTAs per row exchange partial RMS statistics through DSM.
@@ -406,6 +439,7 @@ template <
     int64_t kHidden,
     int kNumThreads,
     int kClusterSize,
+    bool kExactPreNorm,
     bool kUsePDL,
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
@@ -444,10 +478,13 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
 
-  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction[1 + kExactPreNorm];
   if (threadIdx.x == 0) {
-    ptx::mbar_init(&reduction.barrier, 1);
-    ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+#pragma unroll
+    for (int round = 0; round <= kExactPreNorm; ++round) {
+      ptx::mbar_init(&reduction[round].barrier, 1);
+      ptx::mbar_arrive_expect_tx(&reduction[round].barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -550,12 +587,42 @@ __global__ void __launch_bounds__(kNumThreads)
   // ---- PDL: Trigger next kernel here to increase overlap
   PDLTriggerSecondary<kUsePDL>();
 
-  local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
-  ptx::cluster_wait();
-  dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
-  const float post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
-  const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
+  float post_rstd;
+  float pre_rstd;
+  if constexpr (kExactPreNorm) {
+    branch_sum = block_sum(branch_sum, reduction[0]);
+    ptx::cluster_wait();
+    branch_sum = dsmem_sum(branch_sum, reduction[0], cluster_rank);
+    post_rstd = math::rsqrt(branch_sum / kHidden + params.post_eps);
+    float pre_sum = 0.0f;
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        auto normed = values[pack][pair];
+        normed.x *= post_rstd;
+        normed.y *= post_rstd;
+        if constexpr (!kPostNormIsInputScale && kPostWeight) {
+          normed.x *= post_w[pack][pair].x;
+          normed.y *= post_w[pack][pair].y;
+        }
+        normed = round_bf16(normed);
+        const float x = fmaf(beta_values[pack][pair].x, normed.x, residual_terms[pack][pair].x);
+        const float y = fmaf(beta_values[pack][pair].y, normed.y, residual_terms[pack][pair].y);
+        pre_sum = fmaf(x, x, pre_sum);
+        pre_sum = fmaf(y, y, pre_sum);
+      }
+    }
+    pre_sum = dsmem_sum(block_sum(pre_sum, reduction[1]), reduction[1], cluster_rank);
+    pre_rstd = math::rsqrt(pre_sum / kHidden + params.pre_eps);
+  } else {
+    local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0]);
+    ptx::cluster_wait();
+    dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0], cluster_rank);
+    post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
+    const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+    pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
+  }
 
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
@@ -615,6 +682,8 @@ template <
     bool kUsePDL,
     bool kPrefetchWeights,
     int kClusterSize,
+    bool kExactPreNorm,
+    int kSlots,
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
@@ -642,7 +711,9 @@ struct MuseSparkNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    static_assert(kClusterSize == 1 || kSlots == 1);
+    auto S = SymbolicSize{"slot_stride"};
+    TensorMatcher({kSlots, M, H}).with_strides({S, H, 1}).with_dtype<bf16_t>().with_device(device_).verify(branch);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -683,7 +754,7 @@ struct MuseSparkNormResidual {
         .beta = gate ? beta.value().data_ptr() : nullptr,
         .post_eps = static_cast<float>(post_eps),
         .pre_eps = static_cast<float>(pre_eps),
-        .num_rows = num_rows,
+        .num_rows = static_cast<int>(S.unwrap() / kHidden),
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
@@ -701,6 +772,7 @@ struct MuseSparkNormResidual {
                     kNumThreads,
                     kUsePDL,
                     kPrefetchWeights,
+                    kSlots,
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
@@ -711,6 +783,7 @@ struct MuseSparkNormResidual {
             kHidden,
             kNumThreads,
             kClusterSize,
+            kExactPreNorm,
             kUsePDL,
             kPrefetchWeights,
             kPostNormIsInputScale,

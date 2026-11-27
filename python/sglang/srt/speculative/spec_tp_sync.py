@@ -33,6 +33,7 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    DFLASH_PROMPT_LOOKUP = 18
 
     @property
     def slug(self) -> str:
@@ -134,9 +135,20 @@ class SpecTpSync:
 
     def sync(self, site: SpecTpSyncSite, values: torch.Tensor) -> torch.Tensor:
         if site in self._sites:
-            self._tp_group.broadcast(values, src=0)
+            comm = self._tp_group.pynccl_comm
+            if comm is None:
+                self._tp_group.broadcast(values, src=0)
+                return values
+            with comm.change_state():
+                self._tp_group.broadcast(values, src=0)
         return values
 
+    def all_ranks(self, flag: bool) -> bool:
+        if self._tp_group.world_size == 1:
+            return flag
+        value = torch.tensor([int(flag)], dtype=torch.int32)
+        torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MIN, group=self._tp_group.cpu_group)
+        return bool(value.item())
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
         distributed = self.enabled(site) and group.world_size > 1
