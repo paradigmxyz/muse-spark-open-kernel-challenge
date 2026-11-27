@@ -31,6 +31,11 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``encode_rendered_prompt`` gives a long prompt rendered as one string (a Jinja
+template) the same cache: the backend's added-token matches in the text are the
+cut points, found with the scan the parallel encode already uses. A match
+splits the text on both sides, so it stands on its own between its neighbors.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -56,6 +61,9 @@ _MAX_CHUNKS = 64
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# A key that encodes to few ids (whitespace runs, text a normalizer drops) is
+# charged for its length instead. Arbitrary ratio, well above text's ~4.
+_SEGMENT_CACHE_CHARS_PER_TOKEN = 16
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -147,13 +155,43 @@ def _intra_cut_safe(cfg):
     )
 
 
+# Each character of a token nests one group of the trie pattern, and both the
+# pattern builder and Python's regex parser recurse once per group.
+_TRIE_MAX_TOKEN_CHARS = 128
+_TOKEN_END = ""  # a trie key no character can equal
+
+
 def _alternation(tokens):
     if not tokens:
         return None
-    # Longest first: Python's leftmost-first alternation then equals the
-    # backend's leftmost-longest added-token match.
-    alts = sorted(set(tokens), key=len, reverse=True)
-    return re.compile("|".join(re.escape(t) for t in alts))
+    if max(map(len, tokens)) > _TRIE_MAX_TOKEN_CHARS:
+        # Longest first: Python's leftmost-first alternation then equals the
+        # backend's leftmost-longest added-token match.
+        alts = sorted(set(tokens), key=len, reverse=True)
+        return re.compile("|".join(re.escape(t) for t in alts))
+    # The same match from a trie whose nodes try their children before ending a
+    # token, so a scan position follows one path of shared prefixes instead of
+    # trying every token in turn.
+    trie = {}
+    for token in tokens:
+        node = trie
+        for char in token:
+            node = node.setdefault(char, {})
+        node[_TOKEN_END] = None
+    return re.compile(_trie_pattern(trie))
+
+
+def _trie_pattern(node):
+    branches = [
+        re.escape(char) + _trie_pattern(child)
+        for char, child in node.items()
+        if char != _TOKEN_END
+    ]
+    if _TOKEN_END in node:
+        branches.append("")
+    if len(branches) == 1:
+        return branches[0]
+    return "(?:" + "|".join(branches) + ")"
 
 
 def _build_plan(tokenizer):
@@ -403,15 +441,17 @@ class _SegmentEncoder:
 
         with self.lock:
             for text, ids in encoded.items():
-                if (
-                    text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
-                ):
+                cost = _cache_cost(text, ids)
+                if text not in self.cache and cost <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS:
                     self.cache[text] = ids
-                    self.cached_tokens += len(ids)
+                    self.cached_tokens += cost
             while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                self.cached_tokens -= _cache_cost(*self.cache.popitem(last=False))
         return encoded
+
+
+def _cache_cost(text, ids):
+    return max(len(ids), len(text) // _SEGMENT_CACHE_CHARS_PER_TOKEN, 1)
 
 
 def _segment_encoder_for(tokenizer):
@@ -427,15 +467,14 @@ def _segment_encoder_for(tokenizer):
     return encoder
 
 
-def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
-    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
-    encode_kwargs)``."""
-    encode_kwargs = encode_kwargs or {}
-    encoder = None
-    if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and not (
+def _exact_segment_encoder(tokenizer, encode_kwargs):
+    """The tokenizer's segment encoder, or None where its ids could differ from
+    ``tokenizer.encode(text, **encode_kwargs)``."""
+    if not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() or (
         set(encode_kwargs) - {"add_special_tokens"}
     ):
-        encoder = _segment_encoder_for(tokenizer)
+        return None
+    encoder = _segment_encoder_for(tokenizer)
     if (
         encoder is None
         or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
@@ -443,5 +482,46 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
+        return None
+    return encoder
+
+
+def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
+    encode_kwargs)``."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = _exact_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
+    return encoder.encode(segments)
+
+
+def _segments_at_added_tokens(text, pattern, npattern):
+    """The backend's added-token matches in text, each on its own, and the text
+    between them, in order."""
+    segments, pos = [], 0
+    for start, end in _added_spans(text, pattern, npattern):
+        segments.append(text[pos:start])
+        segments.append(text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return segments
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that encodes the text between added tokens through the segment cache."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _exact_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    segments = _segments_at_added_tokens(text, encoder.pattern, encoder.npattern)
+    # Without a cut the whole prompt would be one cache entry that never recurs.
+    if not any(encoder.cut_id(token) is not None for token in segments[1::2]):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
     return encoder.encode(segments)

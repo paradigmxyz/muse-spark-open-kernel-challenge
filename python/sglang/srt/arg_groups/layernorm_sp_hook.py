@@ -153,21 +153,30 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        # Marlin experts (e.g. Hopper) need no all-to-all: every rank gathers the
+        # sequence's expert input and reduce-scatters the expert sum.
+        gathered_experts = (
+            not enable_megamoe_for_layernorm_sp
+            and moe_a2a_backend == "none"
+            and moe_runner_backend == "marlin"
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and not gathered_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or --moe-a2a-backend none with "
+                "--moe-runner-backend marlin."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not gathered_experts:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or marlin with "
+                "--moe-a2a-backend none."
             )
     if attn_dp_enabled:
         raise ValueError(

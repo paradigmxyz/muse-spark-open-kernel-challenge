@@ -538,6 +538,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        wgs = getattr(self, "_wgs_experts", None)
+        if wgs is not None:
+            return self._forward_wgs(
+                wgs, hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -559,6 +564,59 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    @torch.no_grad()
+    def wgs_post_norm_supported(self, post_expert_norm: Optional[nn.Module]) -> bool:
+        """Whether the WGS kernels compute this layer's post-expert norm exactly: the weight-first form with eps 1e-8
+        (the released checkpoint's) and a multiplier they reproduce bit for bit. Checked before the repack, so any
+        other layer keeps the Marlin path."""
+        from sglang.srt.layers.muse_spark.muse_spark_wgs_moe import (
+            post_norm_weight_exact,
+        )
+
+        if post_expert_norm is None:
+            return False
+        self.set_post_expert_norm(post_expert_norm)
+        return (
+            self._post_expert_norm_weight_first
+            and abs(self._post_expert_norm_eps - 1e-8) <= 1e-12
+            and post_norm_weight_exact(self._post_expert_norm_weight)
+        )
+
+    @torch.no_grad()
+    def bind_wgs_post_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
+        """Hand the WGS kernel the post-expert norm multiplier. Called once, eagerly, at the end of the WGS repack."""
+        wgs = getattr(self, "_wgs_experts", None)
+        if wgs is None:
+            return
+        if post_expert_norm is None:
+            raise ValueError(
+                "WGS MoE needs the post-expert norm (moe_use_post_expert_norm=True)"
+            )
+        self.set_post_expert_norm(post_expert_norm)
+        if (
+            not self._post_expert_norm_weight_first
+            or abs(self._post_expert_norm_eps - 1e-8) > 1e-12
+        ):
+            raise ValueError(
+                "WGS MoE computes the weight-first post-expert norm with eps 1e-8 (the released "
+                "checkpoint's form); this model's norm differs. Set SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE=0."
+            )
+        wgs.set_post_norm_weight(self._post_expert_norm_weight)
+        self._wgs_norm_bound = True
+
+    def _forward_wgs(self, wgs, hidden_states, topk_scores, topk_ids, post_expert_norm):
+        """The WGS NVFP4 kernel (layers/muse_spark/muse_spark_wgs_moe.py): experts, post-expert norm and weighted sum in one
+        launch per 384 tokens, from the single repacked copy of the weights."""
+        if not getattr(self, "_wgs_norm_bound", False):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "WGS MoE: post-expert norm not bound before CUDA-graph capture"
+                )
+            self.bind_wgs_post_norm(post_expert_norm)
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        return wgs(hidden_states, topk_ids, topk_scores)
 
     def prepare_input(
         self,

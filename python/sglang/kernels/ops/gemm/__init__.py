@@ -530,7 +530,9 @@ register_kernel(
         op="gemm.muse_spark_router_gemv",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
-        capabilities=_SM10X,
+        # SM90 too: 2..8-row FP32 calls (router_gemv_cute_eligible(exact_rows=True))
+        capabilities=_SM10X
+        | {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))},
     )
 )
 register_kernel(

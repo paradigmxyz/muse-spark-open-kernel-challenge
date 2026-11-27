@@ -435,6 +435,18 @@ for _bk in ("torch", "triton", "helion"):
         )
     )
 del _bk
+# Muse Spark fused target-verify attention: QK-norm, RoPE, the FP8 KV store, paged attention and the gated output
+# norm in one kernel per layer (sm_90).
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:run",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),

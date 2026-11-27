@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +141,66 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_wgs(self, layer) -> bool:
+        """Hopper: repack the local experts into the WGS layout (muse_spark_wgs_moe) INSTEAD of Marlin's, so one copy of
+        the experts serves every token count. Falls back to Marlin (returns False) when the kernel can't take the
+        layer exactly: wrong shapes / device / top-k, a post-expert norm it doesn't compute, or
+        block scales outside the positive-normal E4M3 range."""
+        from sglang.srt.layers.muse_spark import muse_spark_wgs_moe as wgs_moe
+
+        w13, w2 = layer.gate_up_proj.data, layer.down_proj.data
+        post_norm_ok = getattr(layer, "wgs_post_norm_supported", None)
+        if post_norm_ok is None or not post_norm_ok(
+            getattr(layer, "post_expert_norm", None)
+        ):
+            return False
+        if not hasattr(layer, "local_expert_offset") or not wgs_moe.supported(
+            w13.device,
+            hidden=w13.shape[2] * 2,
+            intermediate=w13.shape[1] // 2,
+            num_local=w13.shape[0],
+            top_k=getattr(layer, "top_k", None),
+        ):
+            return False
+        gs13 = layer.gate_up_proj_weight_scale_2.data
+        # Marlin keeps one w13 global scale per expert: the gate column (the weight-first post-expert norm cancels
+        # the constant up/gate gain). Take the same value so the effective weights match stock's.
+        gs13 = gs13[:, 0] if gs13.dim() == 2 else gs13
+        experts = wgs_moe.MuseSparkWgsExperts.create(
+            w13,
+            layer.gate_up_proj_weight_scale.data,
+            gs13,
+            w2,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.data,
+            lo=layer.local_expert_offset,
+        )
+        if experts is None:
+            logger.warning(
+                "WGS MoE: block scales outside the exact range for %s; keeping Marlin for this layer",
+                getattr(layer, "prefix", type(layer).__name__),
+            )
+            return False
+        object.__setattr__(layer, "_wgs_experts", experts)
+        # load_weights already ran the model's post-load hook, so the post-expert norm's effective weight exists:
+        # bind it now, eagerly, before any CUDA-graph capture.
+        bind = getattr(layer, "bind_wgs_post_norm", None)
+        if bind is not None and getattr(layer, "post_expert_norm", None) is not None:
+            bind(layer.post_expert_norm)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+            elif hasattr(layer, native):
+                delattr(layer, native)
+        torch.cuda.empty_cache()
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._process_weights_for_wgs(layer):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
