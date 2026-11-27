@@ -1,3 +1,7 @@
+# Modified by EdDiboi, 2026-11-13: row-split draft fc at prefill sizes.
+# Modified by EdDiboi, 2026-11-13: the fc floor is the shared prefill split floor.
+# Modified by EdDiboi, 2026-11-19: below that floor, split the draft fc by output
+# features (sgl-project/sglang#45895).
 # Adapted from the DFlash reference implementation (HF) but implemented with
 # SGLang primitives (RadixAttention + SGLang KV cache). Most drafts borrow the
 # target embedding and LM head; Nemotron 3.5 drafts carry their own embedding.
@@ -17,7 +21,13 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.row_split import (
+    PREFILL_SPLIT_MIN_TOKENS,
+    record_decision,
+    row_split_linear,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -683,6 +693,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # A projection before the target's gather gives TP ranks different tokens.
+    supports_pre_gather_target_hidden_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -772,7 +784,27 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            # The CuTe-DSL GEMM exports weights via DLPack, which rejects requires_grad.
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        parallel = get_parallel()
+        # Both splits need the same tokens on every TP rank.
+        replicated_input = (
+            not self.quantizable
+            and parallel.tp_size > 1
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and not self.supports_pre_gather_target_hidden_projection
+        )
+        self.row_split_fc = (
+            replicated_input and envs.SGLANG_ENABLE_DFLASH_ROW_SPLIT_FC.get()
+        )
+        self.column_split_fc = (
+            replicated_input
+            and envs.SGLANG_ENABLE_DFLASH_COLUMN_SPLIT_FC.get()
+            and hidden_size % parallel.tp_size == 0
+        )
+        record_decision("DFLASH draft fc", enabled=self.row_split_fc)
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -839,10 +871,39 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._fc_forward(target_hidden))
+
+    def _fc_forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Shapes, dtypes and settings only, so every TP rank takes the same branch.
+        if self.row_split_fc and x.shape[0] > PREFILL_SPLIT_MIN_TOKENS:
+            return row_split_linear(x, linear=self.fc, tp_group=get_parallel().tp_group)
+        if self.column_split_fc and x.is_cuda and x.dtype == self.fc.weight.dtype:
+            return self._column_split_fc(x)
+        projected = self.fc(x)
+        return projected[0] if self.quantizable else projected
+
+    def _column_split_fc(self, x: torch.Tensor) -> torch.Tensor:
+        """``self.fc(x)`` from each TP rank's 1/TP block of output features.
+
+        At decode and verify sizes the replicated fc is bound by reading its whole
+        weight on every rank. Here each rank reads its contiguous block of weight rows
+        (a view), so every output element is still one full-K dot product of the same
+        rows, and the [M, N / TP] slices are all-gathered: by the multicast gather
+        where it fits, else by the TP group. Adapted from sgl-project/sglang#45895.
+        """
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+        tp_group = get_parallel().tp_group
+        weight = self.fc.weight
+        if gemm_ag_supported(tp_group.ca_comm, x, weight):
+            return gemm_ag(tp_group.ca_comm, x, weight)
+        rows = weight.shape[0] // tp_group.world_size
+        start = tp_group.rank_in_group * rows
+        local = F.linear(x, weight[start : start + rows])
+        return tp_group.all_gather(local, dim=-1)
 
     @torch.no_grad()
     def forward(
@@ -1098,10 +1159,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._fc_forward(fused))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: SM90 row limits from sgl-project/sglang#45015.
 """Multicast all-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
@@ -12,7 +13,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
@@ -22,6 +23,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -32,7 +34,37 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Row limits by output width N for 4096- and 8192-wide projections on the GPUs that
+# split them past SMALL_PROJECTION_MAX_TOKENS rows. The SM90 limits are measured on
+# 8x H200 in sgl-project/sglang#45015, where the 8192-wide slice loses
+# to the replicated GEMM at 128 rows.
+_LARGE_SPLIT_MAX_TOKENS = {
+    (10, 3): {4096: MAX_TOKENS, 8192: MAX_TOKENS},
+    (9, 0): {4096: MAX_TOKENS, 8192: 64},
+}
 _VEC = 8
+
+
+def projection_split_limits(
+    device: Optional[torch.device] = None,
+) -> Optional[Dict[int, int]]:
+    """Row limits by output width for column splitting 4096- and 8192-wide
+    projections past ``SMALL_PROJECTION_MAX_TOKENS`` rows on this GPU, or None."""
+    capability = torch.cuda.get_device_capability(device)
+    if (
+        capability == (9, 0)
+        and not envs.SGLANG_ENABLE_MUSE_SPARK_SM90_COLUMN_SPLIT_PROJECTIONS.get()
+    ):
+        return None
+    return _LARGE_SPLIT_MAX_TOKENS.get(capability)
+
+
+def projection_max_tokens(world_size: int, n: int, device: torch.device) -> int:
+    """Most rows of an ``[M, n]`` projection output that the column split takes."""
+    limits = projection_split_limits(device) if world_size in (4, 8) else None
+    if limits is None or n not in limits:
+        return SMALL_PROJECTION_MAX_TOKENS
+    return limits[n]
 
 
 @cache_once
@@ -69,11 +101,8 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
+            or m
+            <= projection_max_tokens(world_size=comm.world_size, n=n, device=x.device)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

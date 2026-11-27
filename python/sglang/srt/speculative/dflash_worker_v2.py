@@ -1,3 +1,5 @@
+# Modified by EdDiboi, 2026-11-09: retain upstream compact draft-cache allocation.
+# Modified by EdDiboi, 2026-11-05: graft request-local lookup drafts onto the chain.
 import logging
 import math
 import os
@@ -115,6 +117,7 @@ _is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dflash_request_lookup import DFlashRequestLookup
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +617,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._request_lookup: Optional["DFlashRequestLookup"] = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +685,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+
+        from sglang.srt.speculative.dflash_request_lookup import DFlashRequestLookup
+
+        self._request_lookup = DFlashRequestLookup.maybe_create(
+            req_to_token_pool=(
+                req_to_token_pool
+                if req_to_token_pool is not None
+                else self.model_runner.req_to_token_pool
+            ),
+            block_size=int(self.block_size),
+            vocab_size=int(self.model_runner.model_config.vocab_size),
+            device=self.device,
+            group=get_dp_tp_group(),
+        )
 
     def init_attention_backends(self):
         with (
@@ -2411,6 +2429,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=positions,
                 extend_lens=ctx_lens,
             )
+            if self._request_lookup is not None and batch.forward_mode.is_extend():
+                self._request_lookup.record_prefill(
+                    batch=batch, next_token_ids=next_token_ids
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2810,6 +2832,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        lookup_grafted = (
+            self._request_lookup is not None
+            and self._request_lookup.maybe_graft(
+                batch=batch,
+                draft_tokens=draft_tokens,
+                prefix_lens=prefix_lens,
+                selector_active=self._selector_sample is not None,
+            )
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2971,6 +3002,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
+        if self._request_lookup is not None:
+            self._request_lookup.record_decode(
+                batch=batch,
+                draft_tokens=draft_tokens,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+                grafted=lookup_grafted,
+            )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states

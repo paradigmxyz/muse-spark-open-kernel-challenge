@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: kv_store_eligible, the Triton KV store check.
 """Fused per-head RMS norm of the Q and K slices of a QKV projection.
 
 Fuses, per attention layer:
@@ -269,6 +270,24 @@ class FusedQKNorm(BaseFusedOp):
             out.append(rot.reshape(t.shape).to(t.dtype))
         return out[0], out[1]
 
+    def kv_store_eligible(
+        self,
+        *,
+        qkv: torch.Tensor,
+        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> bool:
+        """Whether the Triton kernel takes ``kv_store`` (None: no store) for ``qkv``.
+
+        If not, the op falls back to its eager store, which syncs the host."""
+        return kv_store is None or (
+            kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn)
+            and kv_store[0].dim() == 2
+            and kv_store[0].shape[1] == self._num_kv_heads * self._head_dim
+            and kv_store[1].shape == kv_store[0].shape
+            and kv_store[1].dtype == kv_store[0].dtype
+            and kv_store[2].shape[0] >= tokens_of(qkv)
+        )
+
     def backend_eligible(
         self,
         backend: KernelBackend,
@@ -285,14 +304,7 @@ class FusedQKNorm(BaseFusedOp):
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
             return False
-        if kv_store is not None and not (
-            kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn)
-            and kv_store[0].dim() == 2
-            and kv_store[0].shape[1] == self._num_kv_heads * self._head_dim
-            and kv_store[1].shape == kv_store[0].shape
-            and kv_store[1].dtype == kv_store[0].dtype
-            and kv_store[2].shape[0] >= tokens_of(qkv)
-        ):
+        if not self.kv_store_eligible(qkv=qkv, kv_store=kv_store):
             return False
         return positions is None or (
             cos_sin_cache.dtype == torch.float32

@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: Muse Spark SP with Marlin and no A2A backend.
 from __future__ import annotations
 
 import logging
@@ -98,6 +99,20 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_a2a_backend == "none":
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            # The body and the eager tail must apply the SP floor to one token
+            # count; breakable graphs run the tail on the captured bucket.
+            if cfg.cuda_graph_config.prefill.backend not in (
+                Backend.BREAKABLE,
+                Backend.DISABLED,
+            ):
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp without an A2A backend "
+                    "supports breakable or disabled prefill CUDA graphs only."
+                )
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -144,7 +159,7 @@ def validate_layernorm_sp(
                 f"got TP{tp_size}/EP{ep_size}."
             )
         # MegaMoE shares TRT-LLM expert weights for both BF16 and NVFP4.
-        # The standalone FlashInfer A2A path remains restricted to NVFP4.
+        # The FlashInfer A2A and all-gather paths remain restricted to NVFP4.
         if quantization != "modelopt_fp4" and not (
             quantization is None and enable_megamoe_for_layernorm_sp
         ):
@@ -159,12 +174,19 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend not in ("none", "flashinfer"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer or none."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not enable_megamoe_for_layernorm_sp and moe_a2a_backend == "none":
+            # The experts run on all-gathered rows, as in TP prefill.
+            if moe_runner_backend != "marlin":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp without an A2A backend "
+                    "requires --moe-runner-backend marlin."
+                )
+        elif moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

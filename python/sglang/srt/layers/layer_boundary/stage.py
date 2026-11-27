@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: pass the token count to the LayerNorm SP gate.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -395,7 +396,11 @@ class StageBoundary:
                 and plan.enters_stack
             ):
                 get_forward().set(
-                    "sp_active", layernorm_sp.runs_sp(forward_batch.forward_mode)
+                    "sp_active",
+                    layernorm_sp.runs_sp(
+                        forward_mode=forward_batch.forward_mode,
+                        num_tokens=hidden_states.shape[0],
+                    ),
                 )
                 if get_forward().sp_active:
                     hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
