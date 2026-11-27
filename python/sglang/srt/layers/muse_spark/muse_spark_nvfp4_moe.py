@@ -124,6 +124,26 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_hopper(self, layer):
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_hopper_moe import (
+            _ext,
+            pack_hopper_fp4_experts,
+        )
+
+        layer.hopper_fp4_packed = pack_hopper_fp4_experts(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.gate_up_proj_weight_scale_2.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.data,
+        )
+        # The packed copy replaces the checkpoint layout; free the originals.
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+        _ext()  # build the CUDA extension now, not inside CUDA-graph capture
+
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
@@ -142,6 +162,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "use_hopper_fp4_moe", False):
+                return self._process_weights_for_hopper(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

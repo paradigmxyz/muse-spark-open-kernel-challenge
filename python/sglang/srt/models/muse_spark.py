@@ -72,6 +72,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
+from sglang.srt.layers.muse_spark.muse_spark_attn_hopper import (
+    hopper_attn_available,
+    muse_spark_hopper_attention,
+)
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -366,6 +370,14 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # Hopper decode / verify: one fused qk-norm + RoPE + FP8 KV store + attention + norm-gate path
+        # (SGLANG_MUSE_SPARK_HOPPER_ATTN=0 disables it). Builds its extension now, before graph capture.
+        self._hopper_attn = (
+            self.use_qk_norm
+            and self.use_o_norm
+            and self.use_o_gate
+            and hopper_attn_available()
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +422,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._hopper_attn:
+            attn_out = muse_spark_hopper_attention(self, qkv, positions, forward_batch)
+            if attn_out is not None:
+                output, _ = self.o_proj(attn_out)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
