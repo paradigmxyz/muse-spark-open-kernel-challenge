@@ -29,6 +29,8 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
+    router_gemm,
+    router_gemm_supported,
 )
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
@@ -224,6 +226,8 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._gemm_w = None
+        self._gemm_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -237,6 +241,19 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
+    @torch.no_grad()
+    def _build_gemm_w(self) -> None:
+        # Router weight cached transposed for the skinny FP32 GEMM:
+        # router_gemm wants w [K, N] = [hidden, experts] while the
+        # checkpoint layout is [experts, hidden]. Keyed like
+        # _build_split2 so a weight reload is picked up.
+        w = self.weight.data
+        key = (w.data_ptr(), w.shape, w._version)
+        if self._gemm_key == key:
+            return
+        self._gemm_w = w.t().contiguous()
+        self._gemm_key = key
+
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
@@ -248,6 +265,14 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        # H200 (SM90) never takes the CuTe path, so small-token forwards
+        # fall to cuBLAS F.linear (split-K GEMV + a separate reduction).
+        # The in-tree router_gemm does the same FP32 math in one launch
+        # (split-K=32, deterministic fixed-order reduction); it only
+        # fires at T <= 8, i.e. exactly the c1/c4 decode rungs.
+        self._build_gemm_w()
+        if router_gemm_supported(hidden_states, self._gemm_w):
+            return router_gemm(hidden_states, self._gemm_w)
         return F.linear(hidden_states, self.weight)
 
 
