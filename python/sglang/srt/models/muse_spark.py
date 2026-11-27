@@ -73,6 +73,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProce
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+from sglang.srt.layers.okc import prefill_gemm as okc_prefill_gemm
+from sglang.srt.layers.okc import verify_attention as okc_verify_attention
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNorm,
@@ -410,6 +412,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if getattr(self, "_okc_attn_spec", None) is not None:
+            out = okc_verify_attention.try_forward(self, qkv, forward_batch)
+            if out is not None:
+                output, _ = self.o_proj(out)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -1215,6 +1222,7 @@ class MuseSpark1xModel(nn.Module):
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
         stream = hidden_states.to(self.residual_dtype)
+        okc_verify_attention.begin_forward(forward_batch)
         attn_input = self.layers[0].self_attn_input_norm(stream)
         aux_hidden_states = []
         for layer_idx, layer in enumerate(self.layers):
@@ -1635,6 +1643,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        # Build and self-test the fused verify attention before any CUDA graph capture.
+        okc_verify_attention.prepare(self)
+        # Pin cuBLASLt algorithms for the large-M dense projections, also before capture.
+        okc_prefill_gemm.prepare(self)
 
 
 __all__ = [
