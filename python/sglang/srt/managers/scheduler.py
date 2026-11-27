@@ -281,6 +281,9 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
+from sglang.srt.managers.scheduler_components.shm_request_broadcaster import (
+    ShmRequestBroadcaster,
+)
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
@@ -2482,6 +2485,7 @@ class Scheduler(
             get_last_batch=lambda: self.last_batch,
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            shm_broadcaster=ShmRequestBroadcaster.maybe_create(),
         )
 
     def init_dp_attn_adapter(self) -> None:

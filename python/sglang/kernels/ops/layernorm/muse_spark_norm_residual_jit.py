@@ -49,12 +49,13 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     )
 
 
-def cluster_size_for_num_tokens(num_tokens: int) -> int:
-    """Return the measured GB300 decode dispatch policy."""
+def cluster_size_for_num_tokens(num_tokens: int, sm90: bool = False) -> int:
     if num_tokens < 0:
         raise ValueError("num_tokens must be non-negative")
     if num_tokens == 0:
         return 1
+    if sm90:
+        return 8 if num_tokens <= 32 else 1
     if num_tokens <= 8:
         return 16
     if num_tokens <= 16:
@@ -76,8 +77,10 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, sm90: bool = False
+) -> int:
+    cluster_size = cluster_size_for_num_tokens(num_tokens, sm90=sm90)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,9 +187,10 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        capability = torch.cuda.get_device_capability(branch.device)
+        supports_clusters = capability[0] >= 9
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
+            _cluster_size_for_shape(hidden_size, m, sm90=capability[0] == 9)
             if supports_clusters and not pre_norm_bf16
             else 1
         )

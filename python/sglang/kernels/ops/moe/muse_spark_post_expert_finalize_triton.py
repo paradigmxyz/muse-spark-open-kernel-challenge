@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
+_MIN_TOKENS_FOR_FUSED = 0
 
 
 @triton.jit

@@ -205,6 +205,10 @@ class FusedQKNorm(BaseFusedOp):
         Rewrites ``normed[0]`` to FP8 for an FP8 pool, as the kernel does.
         """
         k_cache, v_cache, cache_loc = kv_store
+        if cache_loc.shape[0] < qkv.shape[0]:
+            padded = cache_loc.new_zeros(qkv.shape[0])
+            padded[: cache_loc.shape[0]].copy_(cache_loc)
+            cache_loc = padded
         slots = cache_loc[: qkv.shape[0]].long()
         if torch.any((slots < 0) | (slots >= k_cache.shape[0])):
             raise ValueError("KV cache slot out of bounds")

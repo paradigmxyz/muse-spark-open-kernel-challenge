@@ -205,6 +205,7 @@ class DedupedCudaGraph:
 class DedupedCudaGraphRegistry:
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
+        self._update_refused: set = set()
         self.sealed = False
 
     def instantiate(self, raw_graph: int) -> int:
@@ -228,19 +229,31 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
-
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            # A non-updatable same-signature segment keeps its own
+            # executable instead of failing the boot: the cost is one exec
+            # of memory, not the server. Logged once per signature.
+            if signature not in self._update_refused:
+                self._update_refused.add(signature)
+                logger.warning(
+                    "CUDA graph dedup update refused (%s); the segment keeps "
+                    "its own executable instead of sharing one",
+                    detail,
+                )
+        # Fall through: instantiate this segment as its own group. The dict
+        # keeps the first group for its signature so later segments still
+        # try the shared-exec update first.
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),
             current_raw_graph=graph.raw_graph,
             graphs=[graph],
         )
         graph.group = group
-        self.groups[signature] = group
+        self.groups.setdefault(signature, group)
         return graph
 
     def seal(self) -> None:

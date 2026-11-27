@@ -46,6 +46,9 @@ from sglang.srt.utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.scheduler_components.shm_request_broadcaster import (
+        ShmRequestBroadcaster,
+    )
     from sglang.srt.rust_server.server import RustServer
     from sglang.srt.server_args import ServerArgs
     from sglang.test.scripted_runtime.scheduler_hook import ScriptedSchedulerHook
@@ -70,6 +73,7 @@ class SchedulerRequestReceiver:
     get_last_batch: Callable[[], Any]
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    shm_broadcaster: Optional[ShmRequestBroadcaster] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
@@ -201,7 +205,9 @@ class SchedulerRequestReceiver:
         else:
             if recv_reqs is not None:
                 recv_reqs = [*recv_reqs, *local_reqs]
-            if get_parallel().tp_size != 1:
+            if self.shm_broadcaster is not None:
+                recv_reqs = self.shm_broadcaster.broadcast(recv_reqs)
+            elif get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,

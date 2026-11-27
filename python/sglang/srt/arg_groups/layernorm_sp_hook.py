@@ -10,6 +10,9 @@ from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
 from sglang.srt.runtime_context import attn_dp_enabled_of
 
 logger = logging.getLogger(__name__)
+def _moe_sp_ar_form() -> bool:
+    from sglang.srt.environ import envs
+    return bool(envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE.get())
 
 
 def handle_layernorm_sp(server_args: ServerArgs) -> None:
@@ -98,7 +101,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if envs.SGLANG_MOE_NVFP4_DISPATCH.get() and not _moe_sp_ar_form():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -159,12 +162,19 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif _moe_sp_ar_form():
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark AR-form layernorm SP requires "
+                    "--moe-a2a-backend none (the W4A16 runner all-reduces / "
+                    "reduce-scatters its own partials)."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not _moe_sp_ar_form():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

@@ -35,6 +35,18 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+def _bitwise_slice_mirror(x: torch.Tensor, weight: torch.Tensor, world_size: int) -> bool:
+    from sglang.kernels.ops.gemm.hopper_bf16_swapab_gemm import select_plan
+    n, k = weight.shape
+    n_local = n // world_size
+    p_slice = select_plan(x.shape[0], n_local, k)
+    p_full = select_plan(x.shape[0], n, k)
+    return (
+        p_slice is not None
+        and p_full is not None
+        and p_slice.bm == p_full.bm
+        and p_slice.splits == p_full.splits
+    )
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -57,7 +69,6 @@ def gemm_ag_supported(
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
         or comm.world_size < 2
     ):
         return False
@@ -72,7 +83,8 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) == (9, 0)
+                and _bitwise_slice_mirror(x, weight, comm.world_size)
             )
         )
         and weight.shape[1] == k
