@@ -4,9 +4,10 @@ import logging
 import os
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.hf_transformers_utils import get_config
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,15 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+)
+# H200-measured: set first on SM90 so they win over the table above.
+MUSE_SPARK_SM90_DEFAULTS = (
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    (envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP, True),
+    (envs.SGLANG_ENABLE_DFLASH_ROW_LOGPROBS, True),
+    (envs.SGLANG_ENABLE_SM90_BF16_SPLITK_GEMM, True),
+    (envs.SGLANG_LOGPROB_CHUNK_SIZE, 1024),
+    (envs.SGLANG_ENABLE_SERIAL_PROMPT_CONVERSION, True),
 )
 
 
@@ -50,8 +60,10 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     if arch is None:
         return
 
+    _resolve_chunk_slots(server_args, cfg, hf_config)
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS:
+    sm90 = MUSE_SPARK_SM90_DEFAULTS if get_platform().is_sm90 else ()
+    for field, value in sm90 + MUSE_SPARK_ENV_DEFAULTS:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
@@ -64,6 +76,34 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+
+
+def _resolve_chunk_slots(server_args, cfg, hf_config):
+    text_config = getattr(hf_config, "text_config", hf_config)
+    if (
+        cfg.prefill_chunks_per_pass not in (None, 2)
+        or not get_platform().is_sm90
+        or not cfg.enable_layernorm_sp
+        or cfg.pp_size != 1
+        or cfg.disaggregation_mode != "null"
+        or cfg.disable_radix_cache
+        or cfg.disable_hybrid_swa_memory
+        or cfg.enable_kv_cache_sharding
+        or cfg.model_impl == "transformers"
+        or not getattr(text_config, "is_hybrid_swa", False)
+    ):
+        return
+    chunk = cfg.chunked_prefill_size
+    slots = {"prefill_chunks_per_pass": 2}
+    if chunk and chunk > 0 and chunk % 2 == 0 and chunk == cfg.max_prefill_tokens:
+        if (chunk // 2) % (cfg.page_size or 1):
+            slots["prefill_chunks_per_pass"] = 1
+        else:
+            slots.update(
+                chunked_prefill_size=chunk // 2, prefill_request_chunk_size=chunk
+            )
+    declare_resolution(server_args, "apply_muse_spark_env_defaults", **slots)
+    logger.info("Muse Spark prefill slots: %s", slots)
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

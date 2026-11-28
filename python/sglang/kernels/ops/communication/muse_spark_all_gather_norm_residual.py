@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     norm_residual_launch_config,
 )
+from sglang.srt.utils.common import is_cuda
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -78,7 +79,11 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    # On H200 TP8 keep < 128 rows unfused up to the row-kernel sweep's first win
+    # (0.87 us saved per call at 128 rows).
+    if not _supports_clusters() and not (
+        num_tokens >= 128 and is_cuda() and torch.cuda.get_device_capability() == (9, 0)
+    ):
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(

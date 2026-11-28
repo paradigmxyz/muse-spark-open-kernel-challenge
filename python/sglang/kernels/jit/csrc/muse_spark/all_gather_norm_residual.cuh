@@ -49,10 +49,12 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
 }
 
 template <uint32_t kNLocal, int kNumThreads>
-SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
+SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off, uint32_t pushers = 0) {
+  const uint32_t first = pushers && pushers < gridDim.x ? gridDim.x - pushers : 0;
+  if (blockIdx.x < first) return;
   const uint32_t num_local = params.num_rows * kNLocal;
-  const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
-  const uint32_t stride = gridDim.x * kNumThreads * kVec;
+  const uint32_t worker = (blockIdx.x - first) * kNumThreads + threadIdx.x;
+  const uint32_t stride = (gridDim.x - first) * kNumThreads * kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
@@ -343,7 +345,9 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  // On Hopper, the last up to four CTAs push the local slice.
+  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(
+      params, half_off, SGL_ARCH_HOPPER_OR_GREATER && !SGL_ARCH_BLACKWELL_OR_GREATER ? 4 : 0);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);

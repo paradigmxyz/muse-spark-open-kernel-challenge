@@ -36,6 +36,12 @@ class OpenAIServingBase(ABC):
             and get_observability().tokenizer_metrics_allowed_custom_labels
             else None
         )
+        from contextlib import nullcontext
+
+        from sglang.srt.environ import envs
+
+        on = envs.SGLANG_ENABLE_SERIAL_PROMPT_CONVERSION.get()
+        self._convert_lock = asyncio.Lock() if on else nullcontext()
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
         """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
@@ -99,9 +105,10 @@ class OpenAIServingBase(ABC):
             # Convert off-loop: jinja render + full-prompt tokenization blocks
             # the loop on long prompts, and the rust tokenizer releases the GIL.
             loop = asyncio.get_running_loop()
-            adapted_request, processed_request = await loop.run_in_executor(
-                None, self._convert_to_internal_request, request, raw_request
-            )
+            async with self._convert_lock:
+                adapted_request, processed_request = await loop.run_in_executor(
+                    None, self._convert_to_internal_request, request, raw_request
+                )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
                 # Only set timing fields if adapted_request supports them

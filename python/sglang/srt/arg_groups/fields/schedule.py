@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from typing import (
     List,
     Optional,
@@ -52,6 +53,27 @@ class Schedule(msgspec.Struct):
     chunked_prefill_size: A[
         Optional[int],
         "The maximum number of tokens in a chunk for the chunked prefill. Setting this to -1 means disabling chunked prefill.",
+    ] = None
+    prefill_chunks_per_pass: A[
+        Optional[int],
+        Arg(help="Max request chunks per prefill pass.", resolvable=True, fallback=1),
+    ] = None
+    prefill_request_chunk_size: A[
+        Optional[int],
+        Arg(
+            help="Resolved, not a flag: the most tokens one request takes in a prefill pass of several chunk slots.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
+    followup_merge: A[
+        Optional[bool],
+        Arg(
+            help="Hold small waiting requests while decoding to merge extends.",
+            action=argparse.BooleanOptionalAction,
+            resolvable=True,
+            fallback=False,
+        ),
     ] = None
     prefill_decode_interval: A[
         Optional[int],

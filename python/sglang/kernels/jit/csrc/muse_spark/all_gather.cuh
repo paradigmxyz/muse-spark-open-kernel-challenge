@@ -24,7 +24,8 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+// SM90 uses 512 threads so each polls fewer vectors; other arches use 128.
+constexpr uint32_t kBlock = SGL_CUDA_ARCH == 900 ? 512 : 128;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>

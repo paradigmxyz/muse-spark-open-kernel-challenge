@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils.common import is_cuda
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -47,8 +48,20 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def large_m_capable(device=None, num_tokens=None, max_tokens=None) -> bool:
+    if not is_cuda():
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    lim = MAX_TOKENS if cap == (10, 3) or max_tokens is None else max_tokens
+    return cap in ((9, 0), (10, 3)) and (num_tokens is None or num_tokens <= lim)
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: Optional[int] = None,
+    any_n: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -69,10 +82,11 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
+            or any_n
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_m_capable(x.device, m, max_tokens)
             )
         )
         and weight.shape[1] == k

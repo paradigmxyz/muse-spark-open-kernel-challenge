@@ -328,6 +328,20 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
+@_register_for(
+    "MuseSparkForConditionalGeneration",
+)
+def _muse_spark_scheduler_overrides(server_args: Any, hf_config: Any) -> dict:
+    cfg = resolving_view(server_args)
+    if not (get_platform().is_sm90 and get_platform().is_cuda):
+        return {}
+    overrides: Dict[str, Any] = {}
+    if cfg.followup_merge is None and cfg.attn_dp_size == 1:
+        overrides["followup_merge"] = True
+        logger.info("Merge small follow-up prefills for Muse Spark")
+    return overrides
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch or "Step3p7ForConditionalGeneration" in arch

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import torch
@@ -76,11 +78,31 @@ def _jit_hicache_staged_module(
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged",
             ),
             (
+                "launch_all_lf_pf_staged_parts",
+                f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged_parts",
+            ),
+            (
                 "launch_all_mla_lf_pf_staged",
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_mla_lf_pf_staged",
             ),
         ],
     )
+
+
+_WB_SPLIT = ContextVar("hicache_write_back_split", default=None)
+_WB_STAGING_FREE: dict[tuple, torch.cuda.Event] = {}
+_WB_PART_PACK = 1
+_WB_PART_COPY = 2
+_WB_PART_COALESCE = 4
+
+
+@contextmanager
+def write_back_split(split):
+    token = _WB_SPLIT.set(split)
+    try:
+        yield
+    finally:
+        _WB_SPLIT.reset(token)
 
 
 # TMA staging ring per CTA: 32 KB stages x 6 keeps the host loads in flight
@@ -426,6 +448,47 @@ def transfer_hicache_all_layer_staged_lf_pf(
     element_size = element_size or (element_dim * staging_k.element_size())
     block_quota = block_quota or DEFAULT_BLOCK_QUOTA
     unroll = unroll or _default_unroll(element_size)
+    split = _WB_SPLIT.get()  # set: whole-chunk staging, coalesced copies
+    if (
+        split is not None
+        and src_indices.numel() <= staging_k.shape[0] // page_size * page_size
+    ):
+        s, ready = split
+        part = _jit_hicache_staged_module(
+            element_size=element_size, unroll=unroll, block_quota=block_quota
+        )
+        key = (
+            staging_k.device,
+            staging_k.data_ptr(),
+            staging_v.data_ptr(),
+            tuple(staging_k.shape),
+            tuple(staging_v.shape),
+            tuple(staging_k.stride()),
+            tuple(staging_v.stride()),
+            staging_k.dtype,
+            staging_v.dtype,
+        )
+        n = src_indices.numel()
+        v3 = lambda t: t.view(t.shape[0], t.shape[1], -1)  # noqa: E731
+        s.wait_event(ready)
+        for old_key, old_event in list(_WB_STAGING_FREE.items()):
+            if old_event.query():
+                del _WB_STAGING_FREE[old_key]
+        if previous := _WB_STAGING_FREE.get(key):
+            s.wait_event(previous)
+        with torch.cuda.stream(s):
+            sp = src_indices[::page_size].contiguous()
+            dk, dv, sk, sv = v3(dst_k), v3(dst_v), v3(staging_k)[:n], v3(staging_v)[:n]
+            args = (dk, dv, dst_indices, sk, sv, sp, k_ptr_src, v_ptr_src, page_size)
+            part.launch_all_lf_pf_staged_parts(*args, _WB_PART_PACK | _WB_PART_COALESCE)
+            done = s.record_event()
+        src_indices.record_stream(s)
+        cur = torch.cuda.current_stream()
+        cur.wait_event(done)
+        part.launch_all_lf_pf_staged_parts(*args, _WB_PART_COPY | _WB_PART_COALESCE)
+        sp.record_stream(cur)
+        _WB_STAGING_FREE[key] = cur.record_event()
+        return
     src_page_indices = src_indices[::page_size].contiguous()
     module = _jit_hicache_staged_module(
         element_size=element_size,
@@ -440,7 +503,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
         chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
         chunk_tokens = chunk_pages * page_size
-        module.launch_all_lf_pf_staged(
+        args = (
             dst_k,
             dst_v,
             dst_indices[
@@ -453,6 +516,12 @@ def transfer_hicache_all_layer_staged_lf_pf(
             v_ptr_src,
             page_size,
         )
+        if split is not None:
+            module.launch_all_lf_pf_staged_parts(
+                *args, _WB_PART_PACK | _WB_PART_COPY | _WB_PART_COALESCE
+            )
+        else:
+            module.launch_all_lf_pf_staged(*args)
 
 
 @debug_kernel_api

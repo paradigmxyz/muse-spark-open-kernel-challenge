@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import get_jit_cuda_arch, is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
@@ -126,15 +126,13 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
-def _triton_config(n_rows: int) -> tuple[int, int]:
-    """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
-
-    num_warps was flat at 4 across the sweep.
-    """
+def _triton_config(n_rows: int, d: int = 64) -> tuple[int, int]:
+    """``(block_m, num_warps)``; 1 warp on SM90 for 4K..8K rows (d <= 64)."""
     if n_rows < 1024:
         return 4, 4
     if n_rows < 8192:
-        return 8, 4
+        ok = d <= 64 and n_rows >= 4096 and is_arch_support_pdl()
+        return 8, 1 if ok and get_jit_cuda_arch().major == 9 else 4
     if n_rows < 65536:
         return 16, 4
     return 32, 4
@@ -315,12 +313,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        q_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        fp8_kv = fp8_kv or q_fp8
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
@@ -333,7 +333,10 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        block_m, num_warps = _triton_config(n_rows, d)
+        # H200, no K/V store: 1-warp CTAs take a 16K-token call 43 -> 33 us.
+        if n_rows >= 65536 and not has_kv and get_jit_cuda_arch().major == 9:
+            block_m, num_warps = 16, 1
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

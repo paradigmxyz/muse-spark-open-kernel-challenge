@@ -600,9 +600,18 @@ def build_hybrid_swa_stack(
     if memory.hicache_size > 0 and not _uses_unified_page_envelope_host(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
-        kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.hicache_auto_size import _draft_bytes
+
+        tgt = params.token_to_kv_pool_allocator.get_kvcache()
+        side = (
+            SimpleNamespace(host_capacity_bytes=_draft_bytes(tgt, d))
+            for d in params.sidecar_draft_device_pools
         )
+        kv_host_size, swa_host_size = _split_hicache_size(
+            memory.hicache_size, (full_kv_pool, swa_kv_pool, *side)
+        )[:2]
 
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,

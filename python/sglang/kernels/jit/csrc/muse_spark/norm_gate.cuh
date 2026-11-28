@@ -111,6 +111,7 @@ __global__ __launch_bounds__(
   }
   const auto gate_row = kHasGate ? (static_cast<const T*>(params.gate) + gate_head_offset) : 0;
 
+  PDLTriggerSecondary<kUsePDL && SGL_CUDA_ARCH == 900>();
   PDLWaitPrimary<kUsePDL>();
 
   Storage wv, gv, yv;

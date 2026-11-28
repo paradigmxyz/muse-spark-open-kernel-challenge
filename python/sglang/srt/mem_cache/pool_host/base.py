@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import cdiv, is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,40 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+def _staging() -> dict:
+    from sglang.srt.runtime_context import get_buffer
+
+    return get_buffer("hicache.staging", dict)
+
+
+def set_stage_whole_chunks(enabled: bool) -> None:
+    _staging()["on"] = enabled
+
+
+def stages_whole_chunks() -> bool:
+    return _staging().get("on", False)
+
+
+def write_back_staging_pages() -> int:
+    from sglang.srt.runtime_context import get_schedule
+
+    sched = get_schedule() if stages_whole_chunks() else None
+    chunk = sched.chunked_prefill_size if sched is not None else 0
+    if chunk and chunk > 0:  # one request's chunk may span the pass's slots
+        chunk = max(chunk, sched.prefill_request_chunk_size or 0)
+    return (
+        max(_WRITE_BACK_STAGING_PAGE_CHUNK, cdiv(chunk, sched.page_size or 1))
+        if chunk and chunk > 0
+        else _WRITE_BACK_STAGING_PAGE_CHUNK
+    )
+
+
+def bound_staging_pages(pages: int, device_size: int, page_size: int) -> int:
+    if not stages_whole_chunks():
+        return pages
+    return min(pages, max(1, cdiv(int(device_size), max(1, int(page_size)))))
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

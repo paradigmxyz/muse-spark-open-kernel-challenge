@@ -56,6 +56,13 @@ class L2TransferEngine:
         self.io_backend = io_backend
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+        from sglang.srt.mem_cache.pool_host.base import stages_whole_chunks
+
+        self.relayout_stream = (
+            device_module.Stream()
+            if stages_whole_chunks() and device_module is torch.cuda
+            else None
+        )
 
     @staticmethod
     def _resolve_device_indices(transfer: L2Transfer) -> torch.Tensor:
@@ -130,9 +137,12 @@ class L2TransferEngine:
                 )
 
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
-        with self._submission(
-            transfers, self.device_to_host_stream, "device_to_host"
-        ) as (transfers, completion):
+        with (
+            self._submission(
+                transfers, self.device_to_host_stream, "device_to_host"
+            ) as (transfers, completion),
+            self._write_back_split(),
+        ):
             for transfer in transfers:
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
@@ -141,6 +151,18 @@ class L2TransferEngine:
                     self.io_backend,
                 )
         return completion
+
+    @contextmanager
+    def _write_back_split(self):
+        if self.relayout_stream is None:
+            yield
+            return
+        from sglang.kernels.ops.kvcache import hicache
+
+        ev = device_module.Event()
+        ev.record(self.device_to_host_stream)
+        with hicache.write_back_split((self.relayout_stream, ev)):
+            yield
 
     def submit_host_to_device(
         self,

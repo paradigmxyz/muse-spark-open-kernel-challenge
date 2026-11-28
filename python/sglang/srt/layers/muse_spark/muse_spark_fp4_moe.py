@@ -31,6 +31,8 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.hopper import moe as hopper_moe
+from sglang.srt.layers.muse_spark.hopper import pg_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -96,8 +98,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        replica_plan: Optional[dict] = None,
+        defer_replica_allocation: bool = False,
     ) -> None:
         super().__init__()
+        if replica_plan is not None and not (
+            _resolve_moe_runner_backend().is_marlin()
+            and is_cuda()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and (num_experts, hidden_size, intermediate_size, top_k)
+            == (pg_moe.REP_EXPERTS, pg_moe.HIDDEN, pg_moe.HIDDEN, pg_moe.TOP_K)
+        ):
+            replica_plan = None
+        nh = self.num_home_experts = num_local_experts
+        local_expert_ids = list(range(local_expert_offset, local_expert_offset + nh))
+        if replica_plan is not None:
+            local_expert_ids += replica_plan["local"]
+            num_local_experts += len(replica_plan["local"])
+        self.replica_plan = replica_plan
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.
         self.num_experts = num_local_experts
@@ -167,14 +185,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
+        self.local_expert_ids = local_expert_ids if self.use_marlin else None
         expert_map = None
         if num_local_experts != num_experts:
             start = local_expert_offset
             expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
-            expert_map[start : start + num_local_experts] = torch.arange(
-                num_local_experts, dtype=torch.int32
-            )
+            expert_map[start : start + nh] = torch.arange(nh, dtype=torch.int32)
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        rep_table = (
+            pg_moe.rep_table(plan, self.local_expert_ids)
+            if (plan := self.replica_plan) is not None
+            else None
+        )
+        self.register_buffer("_hopper_rep_table", rep_table, persistent=False)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -186,15 +209,67 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.quant_method._moe_runner_backend = self.moe_runner_backend
         self.quant_method.create_weights(
             layer=self,
-            num_experts=num_local_experts,
+            num_experts=nh,
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size,
             params_dtype=self.params_dtype,
             extra_weight_attrs={},
         )
+        self._replica_storage = {}
+        self._replica_unloaded = set()
+        if not defer_replica_allocation:
+            self.allocate_replica_storage(True)
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._hopper_moe_state = None
+
+    def allocate_replica_storage(self, keep: bool) -> None:
+        if self.replica_plan is None:
+            return
+        nh = self.num_home_experts
+        if not keep:
+            self.replica_plan = self._hopper_rep_table = None
+            self.num_experts = self.num_local_experts = nh
+            self.moe_runner_config.num_local_experts = nh
+            self.local_expert_ids = self.local_expert_ids[:nh]
+            return
+        for name, param in self.named_parameters(recurse=False):
+            full = param.data.new_empty((self.num_local_experts, *param.shape[1:]))
+            param.data = full[:nh]
+            self._replica_storage[name] = full
+            torch.cuda.empty_cache()
+        self._replica_unloaded = set(self._replica_storage)
+
+    def capture_nvfp4_packs(self) -> bool:
+        return hopper_moe.maybe_capture_nvfp4_packs(self)
+
+    def load_replica_weight(self, name, param, loaded_weight) -> None:
+        exp = (self.num_local_experts, *param.shape[1:])
+        if tuple(loaded_weight.shape) != exp:
+            raise ValueError(
+                f"Replica weight {name}: expected {exp}, got {tuple(loaded_weight.shape)}"
+            )
+        self._replica_storage[name].copy_(loaded_weight)
+        self._replica_unloaded.discard(name)
+
+    @torch.no_grad()
+    def materialize_replica_weights(self, keep: bool = True) -> None:
+        unloaded, nh = self._replica_unloaded, self.num_home_experts
+        if unloaded and len(unloaded) < len(self._replica_storage):
+            raise ValueError(
+                "Replica weights require complete global checkpoint tensors"
+            )
+        for name, full in self._replica_storage.items():
+            if unloaded:  # --load-format dummy: copy home rows into replica slots
+                full[nh:].copy_(full[: self.num_local_experts - nh])
+            getattr(self, name).data = full if keep else full[:nh].clone()
+        if not keep and self._replica_storage:
+            self.replica_plan = self._hopper_rep_table = None
+            self.num_experts = self.num_local_experts = nh
+            self.moe_runner_config.num_local_experts = nh
+            self.local_expert_ids = self.local_expert_ids[:nh]
+        self._replica_storage, self._replica_unloaded = {}, set()
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -646,13 +721,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
-            return self._forward_marlin(
-                hidden_states,
-                topk_scores,
-                topk_ids,
-                post_expert_norm,
-                pre_expert_norm=pre_expert_norm,
-            )
+            args = (hidden_states, topk_scores, topk_ids, post_expert_norm)
+            if self._hopper_moe_state is not None:
+                return hopper_moe.maybe_forward(
+                    self, *args, pre_expert_norm=pre_expert_norm
+                )
+            return self._forward_marlin(*args, pre_expert_norm=pre_expert_norm)
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
