@@ -657,9 +657,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         raise NotImplementedError()
 
-    def check_hicache_events(self) -> Any:
+    def check_hicache_events(self, poll: bool = True) -> Any:
         """
         Check HiCache related activities to update radix tree and synchronize across TP workers if needed
+
+        poll=False lets the scheduler skip the drain on counter-gated steps
+        (rank-deterministic forward_ct gate). Implementations whose drain is
+        not the plain TP ready-count path ignore this and always poll.
         """
         raise NotImplementedError()
 

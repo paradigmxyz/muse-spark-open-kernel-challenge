@@ -477,6 +477,9 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        # guarded bit-exact multicast-push allreduce; built
+        # lazily on the first eligible CAR-sized decode AR, None until then.
+        self.multimem_push_ar_comm: Optional[Any] = None
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -751,6 +754,13 @@ class GroupCoordinator:
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
         )
+        if should_use_custom_allreduce:
+            # bit-exact multicast-push AR replaces the CAR pull
+            # when its gate hits (bf16, 64 KiB..5 MiB, W=8, multicast up on
+            # every rank). None keeps the original CAR routing below untouched.
+            _mm_out = self._try_multimem_push_all_reduce(input_)
+            if _mm_out is not None:
+                return _mm_out
         if (
             self.pynccl_comm is not None
             and self.is_symmetric_memory_enabled()
@@ -944,6 +954,36 @@ class GroupCoordinator:
                 transpose_scale=transpose_scale,
             )
         except Exception:
+            return None
+
+    def _try_multimem_push_all_reduce(self, input_: torch.Tensor) -> Optional[torch.Tensor]:
+        """guarded multicast-push allreduce. Returns the reduced
+        tensor when the gate hits, else None so the caller keeps the untouched
+        CAR routing. Only ever called when CAR was already selected, so the
+        emulation order (1stage absolute / 2stage rotated per chunk owner) is
+        the order the CAR kernel would have used for this size."""
+        if self.world_size != 8 or self.device is None or self.device.type != "cuda":
+            return None
+        comm = self.multimem_push_ar_comm
+        if comm is None:
+            from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+                MultimemPushAllReduce,
+            )
+
+            comm = MultimemPushAllReduce(
+                group=self.device_group,
+                cpu_group=self.cpu_group,
+                rank_in_group=self.rank_in_group,
+                world_size=self.world_size,
+                device=self.device,
+            )
+            self.multimem_push_ar_comm = comm
+        try:
+            return comm.try_all_reduce(input_)
+        except Exception as e:
+            # Deterministic build/compile failures happen on every rank alike
+            # (same shapes, same code); disable and keep CAR serving.
+            comm.disable(f"try_all_reduce raised {e!r}")
             return None
 
     def _resolve_outplace_all_reduce_method(

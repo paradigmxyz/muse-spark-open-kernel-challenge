@@ -523,6 +523,11 @@ class Scheduler(
         )
         self.max_recv_per_poll = envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get()
         self.max_new_tokens_limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
+        # A3 hicache poll skip: drain the async HiCache queues only every
+        # N-th forward step (1 = stock, poll every step). The skip gate is
+        # the rank-deterministic forward_ct, so all TP ranks skip or poll
+        # together; see _process_hicache_events.
+        self.hicache_poll_interval = max(1, envs.SGLANG_HICACHE_POLL_INTERVAL.get())
         self.enable_hisparse = get_memory().enable_hisparse
         self.attn_dp_enabled = get_parallel().attn_dp_enabled
         self.enable_unified_memory = get_memory().enable_unified_memory
@@ -3886,7 +3891,19 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
-            self.tree_cache.check_hicache_events()
+            # A3 hicache poll skip: the drain costs a TP-wide gloo
+            # all_reduce + queue scans every step. Skip it on K-1 of every
+            # K steps, gated ONLY on forward_ct — identical on every rank
+            # because run_batch advances it in TP lockstep — never on
+            # rank-local queue state (a per-rank skip would desync the
+            # poll's collective and deadlock; kill criterion). The
+            # cache side forces the poll back on for any configuration
+            # outside the plain TP drain path (linker/storage/buffer-
+            # pipeline/PP), and non-scheduler callers keep poll=True.
+            poll = True
+            if self.hicache_poll_interval > 1:
+                poll = self.forward_ct % self.hicache_poll_interval == 0
+            self.tree_cache.check_hicache_events(poll=poll)
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 

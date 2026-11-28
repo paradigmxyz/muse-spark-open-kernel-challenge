@@ -100,32 +100,53 @@ def _gathered_softcap_logits_kernel(
     vocab_size,
     output_row_stride,
     softcapping_value,
+    total_width,
     BLOCK_SIZE: tl.constexpr,
+    TOKEN_MAJOR: tl.constexpr,
 ):
     row = tl.program_id(1).to(tl.int64)
     cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < vocab_size
-    shard = cols // shard_width
-    x = tl.load(
-        gathered_ptr
-        + (shard * num_tokens + row) * shard_width
-        + cols
-        - shard * shard_width,
-        mask=mask,
-    )
+    if TOKEN_MAJOR:
+        # Token-major [tokens, world*shard] (the multimem gatherer's view):
+        # element (row, col) sits at row*total_width + col — a contiguous
+        # per-row read, no shard indirection.
+        src = gathered_ptr + row * total_width + cols
+    else:
+        shard = cols // shard_width
+        src = (
+            gathered_ptr + (shard * num_tokens + row) * shard_width + cols - shard * shard_width
+        )
+    x = tl.load(src, mask=mask)
     x = x / softcapping_value
     x = libdevice.tanh(x)
     x = x * softcapping_value
     tl.store(output_ptr + row * output_row_stride + cols, x, mask=mask)
 
 
-def gathered_softcap_logits(gathered, final_logit_softcapping, output):
-    """Softcap rank-major all-gathered logits ``[world, tokens, shard]`` into
-    vocab-major ``output[tokens, :vocab]`` in one pass."""
-    world, num_tokens, shard_width = gathered.shape
+def gathered_softcap_logits(
+    gathered, final_logit_softcapping, output, token_major=False, world_size=None
+):
+    """Softcap all-gathered logits into vocab-major ``output[tokens, :vocab]``
+    in one pass.
+
+    Default layout is rank-major ``[world, tokens, shard]`` (NCCL
+    ``all_gather_into_tensor``). With ``token_major=True``, ``gathered`` is the
+    token-major ``[tokens, world*shard]`` view produced by the multimem
+    all-gatherer; ``world_size`` is then required to derive the shard width.
+    Both layouts are consumed in place — no copy, no transpose.
+    """
+    if token_major:
+        assert world_size is not None and world_size > 0
+        num_tokens, total_width = gathered.shape
+        assert total_width % world_size == 0
+        shard_width = total_width // world_size
+    else:
+        world, num_tokens, shard_width = gathered.shape
+        total_width = world * shard_width
     vocab_size = output.shape[1]
     assert gathered.is_contiguous() and output.stride(1) == 1
-    assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
+    assert output.shape[0] == num_tokens and vocab_size <= total_width
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_tokens)
     _gathered_softcap_logits_kernel[grid](
@@ -136,6 +157,8 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
         vocab_size,
         output.stride(0),
         final_logit_softcapping,
+        total_width,
         BLOCK_SIZE=BLOCK_SIZE,
+        TOKEN_MAJOR=token_major,
     )
     return output
