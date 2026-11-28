@@ -72,6 +72,7 @@ def handle_gpu_memory_settings(server_args: Any):
         generate_cpu_graph_batch_sizes,
         generate_decode_cuda_graph_batch_sizes,
         generate_prefill_cuda_graph_batch_sizes,
+        muse_spark_prefill_cuda_graph_batch_sizes,
     )
 
     cfg = resolving_view(server_args)
@@ -265,6 +266,9 @@ def handle_gpu_memory_settings(server_args: Any):
     if prefill_cuda_graph_config.bs is None:
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
             prefill_cuda_graph_config.max_bs
+        )
+        prefill_cuda_graph_config.bs = muse_spark_prefill_cuda_graph_batch_sizes(
+            server_args, prefill_cuda_graph_config.bs
         )
 
     if cuda_graph_config != cfg.cuda_graph_config:

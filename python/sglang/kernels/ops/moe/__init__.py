@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+_SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
 
 register_kernel(
     KernelSpec(
@@ -126,6 +127,39 @@ register_kernel(
         op="moe.compute_cutlass_w4a8_moe_input_scale",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.ep_moe_kernels:compute_cutlass_w4a8_moe_input_scale",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_moe_decode_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_moe_decode:nvfp4_moe_decode_experts",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_moe_wgmma_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_moe_wgmma:nvfp4_moe_wgmma_experts",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_moe_wgmma_experts_to_owners",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_moe_wgmma:nvfp4_moe_wgmma_experts_to_owners",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.hot_expert_split",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.hot_expert_split:hot_expert_split",
         capabilities=CUDA_ONLY,
     )
 )

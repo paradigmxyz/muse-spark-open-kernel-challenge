@@ -1792,6 +1792,9 @@ class KVCacheConfigurator:
         )
         if mtp_pool is not None:
             return mtp_pool
+        if self.is_draft_worker and self.spec_algorithm.is_dflash():
+            if self.memory_pool_config.dflash_draft_in_swa_slots:
+                return self._build_dflash_swa_slot_kv_pool(sizes=sizes)
 
         # Page-granularity envelope layout for the MHA-shaped (full / SWA) pools,
         # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
@@ -2548,6 +2551,31 @@ class KVCacheConfigurator:
             **kwargs,
         )
         return token_to_kv_pool
+
+    def _build_dflash_swa_slot_kv_pool(self, *, sizes: _PoolSizes) -> KVCache:
+        size_swa = self.memory_pool_config.swa_max_total_num_tokens
+        logger.info(
+            "DFLASH draft KV follows the target's sliding-window slots: %d rows, not %d.",
+            size_swa,
+            sizes.max_total_num_tokens,
+        )
+        pool = SWAKVPool(
+            size=sizes.max_total_num_tokens,
+            size_swa=size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(get_parallel().attn_tp_size),
+            head_dim=self.model_config.head_dim,
+            v_head_dim=self.model_config.v_head_dim,
+            swa_attention_layer_ids=list(range(self.layer_info.end_layer)),
+            full_attention_layer_ids=[],
+            device=self.device,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+        )
+        pool.register_mapping(self.token_to_kv_pool_allocator.full_to_swa_index_mapping)
+        return pool
 
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
         from sglang.srt.configs.model_config import (

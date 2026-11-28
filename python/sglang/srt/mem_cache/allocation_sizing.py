@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
 )
+from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
 
 def get_mamba_tracking_slots(
@@ -23,6 +28,27 @@ def get_alloc_page_size() -> int:
     # Mirrors _build_token_to_kv_pool_allocator's DCP branch; the platform
     # allocators that skip it page smaller, so this is an upper bound for them.
     return get_schedule().page_size * get_parallel().attn_dcp_size
+
+
+def get_dflash_lookup_max_blocks() -> int:
+    """Verify blocks a request may write in a decode step: 4 (arbitrary) where prompt lookup may chain them, else 1."""
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    parallel = get_parallel()
+    chained = (
+        SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm).is_dflash()
+        and envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP.get()
+        and (is_cuda() or is_hip() or is_xpu())
+        and get_alloc_page_size() == 1
+        # A chained block is a verify row that is not a request.
+        and not get_lora().enable_lora
+        and not get_memory().enable_hisparse
+        and not parallel.attn_dp_enabled
+        and parallel.pp_size == 1
+        and not get_exec().overlap.enable_two_batch_overlap
+        and not get_memory().enable_unified_memory
+    )
+    return 4 if chained else 1
 
 
 def get_alloc_len_per_decode() -> int:
@@ -49,6 +75,8 @@ def get_alloc_len_per_decode() -> int:
             raise RuntimeError("UNO requires speculative_num_draft_tokens")
         # UNO retains an additional clean-root position beside Q/F draft slots.
         return spec_tokens + 1
+    if spec_algo.is_dflash():
+        spec_tokens *= get_dflash_lookup_max_blocks()
     if page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
         return max(spec_steps * spec_topk, spec_tokens)
     else:
@@ -109,7 +137,7 @@ def get_req_to_token_extra_context_len() -> int:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
-        if page_size > 1 or spec_algo.is_uno():
+        if page_size > 1 or spec_algo.is_uno() or get_dflash_lookup_max_blocks() > 1:
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)

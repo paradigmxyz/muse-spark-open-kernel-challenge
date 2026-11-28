@@ -33,6 +33,12 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Archs that take the sliced GEMM + gather up to MAX_TOKENS, not SMALL_PROJECTION_MAX_TOKENS.
+_LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def large_projection_supported(device: Optional[torch.device] = None) -> bool:
+    return torch.cuda.get_device_capability(device) in _LARGE_PROJECTION_CAPABILITIES
 
 
 @cache_once
@@ -47,12 +53,53 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def _rms_norm_threads(n: int) -> int:
+    return min(512, n // _VEC)
+
+
+@cache_once
+def _rms_norm_module(n: int, world_size: int) -> Module:
+    args = make_cpp_args(n, world_size, _rms_norm_threads(n), is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_all_gather_rms_norm",
+        *args,
+        cuda_files=["muse_spark/all_gather_rms_norm.cuh"],
+        cuda_wrappers=[("run", f"MuseSparkAllGatherRmsNorm<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def gemm_ag_rms_norm_supported(
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    norm_weight: Optional[torch.Tensor],
+) -> bool:
+    """Whether ``gemm_ag_rms_norm`` applies: ``gemm_ag``'s conditions plus a bf16 ``[N]`` norm weight."""
+    n = weight.shape[0]
+    threads = _rms_norm_threads(n)
+    return (
+        norm_weight is not None
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.shape == (n,)
+        and norm_weight.is_contiguous()
+        and threads % 32 == 0
+        and n % (threads * _VEC) == 0
+        and gemm_ag_supported(comm, x, weight)
+    )
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    draft: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.runtime_context import get_platform
 
     if (
         not isinstance(comm, CustomAllReduceV2)
@@ -71,8 +118,12 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                # 2,048: a DFlash draft's projections alone (a target keeps stock's bits);
+                # measured for its conv kernels, on Hopper only.
+                and (
+                    n in (4096, 8192) or draft and n == 2048 and get_platform().is_sm90
+                )
+                and large_projection_supported(x.device)
             )
         )
         and weight.shape[1] == k
@@ -93,5 +144,19 @@ def all_gather(
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
         comm.obj, local.contiguous(), b, c, out
+    )
+    return out
+
+
+def all_gather_rms_norm(
+    comm: CustomAllReduceV2,
+    local: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``F.rms_norm`` of every rank's gathered ``local`` column slice, up to the fp32 sum-of-squares order."""
+    _rms_norm_module(out.shape[1], comm.world_size).run(
+        comm.obj, local.contiguous(), norm_weight, out, eps
     )
     return out

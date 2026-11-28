@@ -175,7 +175,11 @@ class Schedule(msgspec.Struct):
                 "max_running_requests per attention-DP rank, multiplied by "
                 "num_layers // draft_layers under encoder SWA bounded replay with "
                 "DSpark (only draft layers are paged there); 0 when the radix "
-                "cache is disabled."
+                "cache is disabled. For other hybrid sliding-window models with the "
+                "radix cache on, giving this flag sizes the SWA pool from the request "
+                "cap (--max-running-requests, chunked prefill) plus these tails "
+                "instead of --swa-full-tokens-ratio, never above the ratio split; an "
+                "explicit ratio keeps ratio sizing."
             ),
         ),
     ] = None

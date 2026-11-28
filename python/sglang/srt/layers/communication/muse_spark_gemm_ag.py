@@ -17,6 +17,7 @@ import torch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
+    all_gather_rms_norm,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +55,19 @@ def gemm_local(
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+
+
+def gemm_ag_rms_norm(
+    comm: CustomAllReduceV2,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``F.rms_norm(x @ weight.T, (N,), norm_weight, eps)`` fused into the gather; ``weight`` is the FULL [N, K]."""
+    local = gemm_local(comm, x, weight)
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    return all_gather_rms_norm(comm, local, norm_weight, out, eps)
 
 
 def gemm_ag(

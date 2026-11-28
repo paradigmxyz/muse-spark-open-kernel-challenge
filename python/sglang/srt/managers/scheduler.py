@@ -1376,6 +1376,16 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # The MLP sync counts one sampled token per row, which a block tail is not.
+        self.mixed_tail_len = (
+            self.draft_worker.mixed_tail_len
+            if self.is_mixed_chunk
+            and not self.require_mlp_sync
+            and isinstance(self.draft_worker, BaseSpecWorker)
+            else 1
+        )
+        if self.is_mixed_chunk:
+            logger.info(f"Mixed chunk tail length: {self.mixed_tail_len}")
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4154,6 +4164,23 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        # Only the overlap loop settles rows that verified a block in a prefill forward.
+        tail_len = (
+            self.mixed_tail_len
+            if self.is_mixed_chunk and self.enable_skip_finishing_decode
+            else 1
+        )
+        num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
+        if tail_len > 1:
+            prefills = self.waiting_queue + (
+                [self.chunked_req] if self.chunked_req is not None else []
+            )
+            num_mixed_decode_tokens = (
+                0
+                if any(r.return_logprob for r in prefills)
+                else tail_len * sum(not r.return_logprob for r in running_batch.reqs)
+            )
+
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4189,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4372,15 +4399,27 @@ class Scheduler(
             ),
         )
 
+        held = None
+        if tail_len > 1 and running_batch.return_logprob:
+            held = running_batch
+            running_batch = self.draft_worker.mix_verify_rows(running_batch)
+
         # Mixed-style chunked prefill
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
-            and not (new_batch.return_logprob or running_batch.return_logprob)
+            and not running_batch.return_logprob
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and (
+                not new_batch.return_logprob
+                if tail_len == 1
+                else self.draft_worker.can_mix_verify(
+                    prefill_batch=new_batch, running_batch=running_batch
+                )
+            )
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
@@ -4392,7 +4431,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_len=tail_len)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -4411,6 +4450,10 @@ class Scheduler(
         else:
             new_batch.decoding_reqs = None
 
+        if held is not None:
+            if new_batch.decoding_reqs:
+                held.filter_batch(reqs_to_exclude=new_batch.decoding_reqs)
+            running_batch = held
         return new_batch, running_batch
 
     def can_schedule_lora_req(
@@ -5096,6 +5139,12 @@ class Scheduler(
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
+                if batch.mix_running_batch is not None:
+                    batch, result = (
+                        self.batch_result_processor.process_mixed_verify_rows(
+                            batch, result
+                        )
+                    )
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():
             self.batch_result_processor.process_batch_result_prebuilt(batch)

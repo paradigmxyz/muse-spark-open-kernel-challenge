@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,9 +27,25 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.hot_expert_split import hot_expert_split
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.moe.nvfp4_moe_decode import (
+    DecodeReplicas,
+    nvfp4_moe_decode_experts,
+    nvfp4_moe_decode_load,
+    nvfp4_moe_decode_supported,
+    nvfp4_moe_decode_workspace,
+)
+from sglang.kernels.ops.moe.nvfp4_moe_wgmma import (
+    nvfp4_moe_wgmma_block_m,
+    nvfp4_moe_wgmma_experts,
+    nvfp4_moe_wgmma_experts_to_owners,
+    nvfp4_moe_wgmma_load,
+    nvfp4_moe_wgmma_supported,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -38,9 +55,12 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
     )
+    from sglang.srt.layers.layernorm_sp import ExpertPushBuffer
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
         FlashinferCombineInput,
         FlashinferDispatchOutput,
@@ -51,6 +71,7 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_DECODE_MAX_TOKENS = 256
 
 
 def _resolve_moe_runner_backend():
@@ -84,6 +105,11 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    _decode_layout = False
+    # Whether decode batches run the fused decode kernel (it needs positive normal e4m3 block scales).
+    _decode_kernel = False
+    _decode_build_failed = False
 
     def __init__(
         self,
@@ -140,6 +166,48 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "--moe-runner-backend marlin, or with auto, which selects marlin "
                 "on SM80-SM90."
             )
+        self._use_decode_layout = (
+            self.use_marlin
+            and capability == (9, 0)
+            and envs.SGLANG_ENABLE_MUSE_SPARK_DECODE_MOE.get()
+            and nvfp4_moe_wgmma_supported(
+                hidden_size=hidden_size, intermediate_size=intermediate_size
+            )
+            and nvfp4_moe_decode_supported(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+                max_tokens=_DECODE_MAX_TOKENS,
+                num_local_experts=num_local_experts,
+                num_global_experts=num_experts,
+            )
+        )
+        self._decode_spares = 0
+        self._spare_storage: dict[int, torch.Tensor] = {}
+        self.register_buffer("_split_expert_map", None, persistent=False)
+        self._decode_replicas: Optional[DecodeReplicas] = None
+        # Why online weight updates must be rejected, if they must (see weight_updater).
+        self._derived_weight_cache_error: Optional[str] = None
+        self._weight_update_blockers: list[tuple[str, str]] = []
+        if self._use_decode_layout and not self._decode_build_failed:
+            try:
+                # Decode batches reach these kernels inside CUDA graphs, so they are loaded before capture.
+                nvfp4_moe_wgmma_load(
+                    hidden_size=hidden_size, intermediate_size=intermediate_size
+                )
+                nvfp4_moe_decode_load(
+                    hidden_size=hidden_size, intermediate_size=intermediate_size
+                )
+            except Exception as e:
+                if envs.SGLANG_CRASH_ON_JIT_COMPILE.get():
+                    raise
+                logging.getLogger(__name__).warning_once(
+                    f"Muse Spark's decode MoE kernels did not build, Marlin's run: {e!r}"
+                )
+                MuseSpark1xFp4Experts._decode_build_failed = True
+        if self._use_decode_layout and self._decode_build_failed:
+            # None, not False: the weight preparation tells the other EP ranks.
+            self._use_decode_layout = None
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
                 f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
@@ -175,8 +243,23 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        decode_expert_map = None
+        if self._use_decode_layout:
+            decode_expert_map = (
+                expert_map
+                if expert_map is not None
+                else torch.arange(num_experts, dtype=torch.int32)
+            )
+        self.register_buffer("_decode_expert_map", decode_expert_map, persistent=False)
+        self.register_buffer(
+            "_decode_workspace",
+            nvfp4_moe_decode_workspace(None) if self._use_decode_layout else None,
+            persistent=False,
+        )
 
-        self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
+        self.quant_method = MuseSparkNvFp4FusedMoEMethod(
+            quant_config, decode_layout=self._use_decode_layout
+        )
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
@@ -249,6 +332,95 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
+
+    @property
+    def uses_decode_layout(self) -> bool:
+        return self._use_decode_layout
+
+    def _takes_decode_kernel(self, num_tokens: int) -> bool:
+        return self._decode_kernel and num_tokens <= _DECODE_MAX_TOKENS
+
+    def set_decode_replicas(self, replicas: Optional[DecodeReplicas]) -> None:
+        self._decode_replicas = replicas
+
+    def reserve_decode_spares(self, spares: int) -> None:
+        # ``spares`` replica slots per EP rank, with the decode layout; before loading.
+        assert self._use_decode_layout or spares == 0
+        self._decode_spares = spares
+        if spares:
+            ranks = self.global_num_experts // self.num_local_experts
+            ids = self._expert_map.new_full((ranks, spares), -1)
+            ids[self.local_expert_offset // self.num_local_experts] = (
+                self.num_local_experts + torch.arange(spares, device=ids.device)
+            )
+            # The last -1 is what a dropped route's -1 indexes.
+            self._split_expert_map = torch.cat(
+                [self._expert_map, ids.flatten(), ids.new_full((1,), -1)]
+            )
+
+    def spare_tensors(self) -> list[torch.Tensor]:
+        return [self._spare_storage[t.data_ptr()] for t in self.expert_tensors()]
+
+    def use_decode_layout(self, *, decode_kernel: bool) -> None:
+        """Called by the quant method once it has repacked the experts into the decode layout."""
+        self._decode_layout = True
+        self._decode_kernel = decode_kernel
+        if self._decode_spares:
+            self._add_spare_slots()
+        self.reject_online_weight_updates(
+            "Muse Spark's NVFP4 experts are repacked into the decode layout, which "
+            "the weight loader cannot write",
+            opt_out="SGLANG_ENABLE_MUSE_SPARK_DECODE_MOE=0",
+        )
+
+    def _add_spare_slots(self) -> None:
+        # Parameters view the local slots: only the decode kernel and forward_to_owners see the spares.
+        self._spare_storage = self._rehome_with_spares()
+        # Else the freed, smaller local-slot storage stays cached and shrinks the KV cache.
+        torch.cuda.empty_cache()
+
+    def _rehome_with_spares(self) -> dict[int, torch.Tensor]:
+        num_local = self.num_local_experts
+        storage_of = {}
+        for tensor in self.expert_tensors():
+            storage = tensor.new_empty(
+                (num_local + self._decode_spares, *tensor.shape[1:])
+            )
+            storage[:num_local].copy_(tensor)
+            storage_of[tensor.data_ptr()] = storage
+        for _, param in self.named_parameters(recurse=False):
+            storage = storage_of.get(param.data_ptr())
+            if storage is not None and param.shape[0] == num_local:
+                param.data = storage[:num_local]
+        return {s.data_ptr(): s for s in storage_of.values()}
+
+    def _with_spares(self, tensor: torch.Tensor) -> torch.Tensor:
+        return self._spare_storage.get(tensor.data_ptr(), tensor)
+
+    def reject_online_weight_updates(self, reason: str, *, opt_out: str) -> None:
+        """``opt_out``: the env setting that lifts the rejection. Decided at startup, the same on every rank."""
+        if (reason, opt_out) not in self._weight_update_blockers:
+            self._weight_update_blockers.append((reason, opt_out))
+        reasons = "; ".join(reason for reason, _ in self._weight_update_blockers)
+        opt_outs = " ".join(opt_out for _, opt_out in self._weight_update_blockers)
+        self._derived_weight_cache_error = (
+            f"Online weight updates are not supported: {reasons}. Restart with "
+            f"{opt_outs} to use online weight updates."
+        )
+
+    def expert_tensors(self) -> list[torch.Tensor]:
+        """Per-expert tensors (leading dim = local slot) moved between EP ranks; aliased storage listed once."""
+        tensors, storages = [], set()
+        for _, param in sorted(
+            self.named_parameters(recurse=False), key=lambda kv: kv[0]
+        ):
+            if param.dim() == 0 or param.shape[0] != self.num_local_experts:
+                continue
+            if param.data_ptr() in storages:
+                continue
+            storages.add(param.data_ptr())
+            tensors.append(param.data)
+        return tensors
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -382,6 +554,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        hidden_states_stream: Optional[torch.cuda.Stream] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -397,14 +570,49 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
+        if num_tokens == 0:
+            return (
+                hidden_states.new_empty(0, topk, size_k),
+                topk_ids.new_empty(0, topk, dtype=torch.int32),
+            )
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
+        if self._takes_decode_kernel(num_tokens):
+            _wait_for(hidden_states_stream)
+            return nvfp4_moe_decode_experts(
+                hidden_states,
+                topk_ids,
+                self._decode_expert_map,
+                self._decode_workspace,
+                experts=tuple(self._with_spares(t) for t in self.wgmma_tensors()),
+                replicas=self._decode_replicas,
+            )
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        if self._decode_layout:
+            sorted_ids, expert_ids, num_padded = moe_align_block_size(
+                local_topk_ids,
+                nvfp4_moe_wgmma_block_m(num_tokens),
+                self.num_local_experts,
+                ignore_invalid_expert=True,
+            )
+            _wait_for(hidden_states_stream)
+            return (
+                nvfp4_moe_wgmma_experts(
+                    hidden_states,
+                    top_k=topk,
+                    sorted_ids=sorted_ids,
+                    expert_ids=expert_ids,
+                    num_padded=num_padded,
+                    experts=self.wgmma_tensors(),
+                    intermediate_size=size_n,
+                ),
+                local_topk_ids,
+            )
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -450,6 +658,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
+        _wait_for(hidden_states_stream)
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
@@ -517,6 +726,106 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    @property
+    def pushes_to_owners(self) -> bool:
+        return self._use_decode_layout and self._expert_map is not None
+
+    @property
+    def expert_map(self) -> Optional[torch.Tensor]:
+        return self._expert_map
+
+    def wgmma_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+        )
+
+    def split_routes(
+        self, topk_ids: torch.Tensor, replicas: Optional[DecodeReplicas]
+    ) -> torch.Tensor:
+        if replicas is None or self._split_expert_map is None:
+            return topk_ids
+        # Moving routes is numerically neutral; the split kernel reads the replica table at graph replay.
+        return hot_expert_split(
+            topk_ids,
+            num_experts=self.global_num_experts,
+            num_ranks=self.global_num_experts // self.num_local_experts,
+            block_m=nvfp4_moe_wgmma_block_m(topk_ids.shape[0]),
+            replicas=replicas,
+        )
+
+    def forward_to_owners(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        local_topk_scores: torch.Tensor,
+        post_expert_norm: nn.Module,
+        push_buffer: ExpertPushBuffer,
+        replicas: Optional[DecodeReplicas],
+        hidden_states_stream: Optional[torch.cuda.Stream],
+        landed: Optional[tuple[torch.cuda.Stream, int, int]] = None,
+        on_nvlink_idle: Optional[Callable[[], None]] = None,
+        split: bool = True,
+    ) -> torch.Tensor:
+        """The routed experts over all gathered rows; returns this rank's ``[rows, hidden]`` row shard."""
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens = hidden_states.shape[0]
+        rows_per_rank = local_topk_scores.shape[0]
+        topk_ids = topk_ids.to(torch.int32)
+        expert_map, num_slots = self._expert_map, self.num_local_experts
+        experts = self.wgmma_tensors()
+        if replicas is not None and self._split_expert_map is not None:
+            experts = tuple(self._with_spares(t) for t in experts)
+            if split:
+                topk_ids = self.split_routes(topk_ids, replicas)
+            expert_map, num_slots = self._split_expert_map, experts[0].shape[0]
+        # No route is negative here; the split map ends with a -1 all the same.
+        local_topk_ids = expert_map[topk_ids]
+        sorted_ids, expert_ids, num_padded = moe_align_block_size(
+            local_topk_ids,
+            nvfp4_moe_wgmma_block_m(num_tokens),
+            num_slots,
+            ignore_invalid_expert=True,
+        )
+
+        def wait_rows() -> None:
+            _wait_for(hidden_states_stream)
+            if on_nvlink_idle is not None:
+                # The gather has landed and gate/up sends nothing over NVLink.
+                on_nvlink_idle()
+
+        receive_rows = push_buffer.rows[: rows_per_rank * self.top_k]
+        nvfp4_moe_wgmma_experts_to_owners(
+            hidden_states,
+            owner_rows=push_buffer.peer_rows,
+            rows_per_owner=rows_per_rank,
+            receive_rows=receive_rows,
+            top_k=self.top_k,
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_padded=num_padded,
+            experts=experts,
+            intermediate_size=self.intermediate_size_per_partition,
+            landed=landed,
+            wait_rows=wait_rows,
+        )
+        push_buffer.barrier()
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(
+            receive_rows.view(rows_per_rank, self.top_k, -1),
+            local_topk_scores,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +833,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        hidden_states_stream: Optional[torch.cuda.Stream] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,10 +846,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_empty(0, self.hidden_size)
         if pre_expert_norm is not None:
+            _wait_for(hidden_states_stream)
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            hidden_states_stream=hidden_states_stream,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -551,6 +867,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                # Follows the decode kernel directly on this stream (SM90 only).
+                use_pdl=self._takes_decode_kernel(hidden_states.shape[0]),
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,7 +962,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        hidden_states_stream: Optional[torch.cuda.Stream] = None,
     ) -> torch.Tensor:
+        # ``hidden_states_stream``, if set, is still writing ``hidden_states``; the experts wait on it before reading.
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,7 +972,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                hidden_states_stream=hidden_states_stream,
             )
+        _wait_for(hidden_states_stream)
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
@@ -726,6 +1048,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+def _wait_for(stream: Optional[torch.cuda.Stream]) -> None:
+    if stream is not None:
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 def finalize_with_post_expert_norm(

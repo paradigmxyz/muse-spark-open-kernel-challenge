@@ -23,23 +23,32 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
+    # Everything this kernel reads may come from the previous kernel.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-
+    # A token's rows and scores are loaded together: the arithmetic below waits for none of them.
+    lives, xs, scs = (), (), ()
     for k in tl.static_range(TOPK):
         base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
-        if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+        lives += (live,)
+        xs += (tl.load(x_ptr + base + offs, mask=mask & live, other=0.0),)
+        scs += (tl.load(s_ptr + tok * TOPK + k).to(tl.float32),)
+    for k in tl.static_range(TOPK):
+        if lives[k]:
+            x = xs[k].to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -55,8 +64,7 @@ def _post_expert_norm_weighted_sum_kernel(
             else:
                 y = x
 
-            s = tl.load(s_ptr + tok * TOPK + k).to(tl.float32)
-            product = y * s
+            product = y * scs[k]
             if ROUND_PRODUCT:
                 product = product.to(x_ptr.dtype.element_ty).to(tl.float32)
             acc += product
@@ -73,11 +81,13 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+    use_pdl launches the fused kernel as a programmatic dependent of the previous kernel on the stream.
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
@@ -118,8 +128,10 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        USE_PDL=use_pdl,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
     return out
 

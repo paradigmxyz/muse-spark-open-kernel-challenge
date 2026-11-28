@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe.nvfp4_moe_decode import (
+    nvfp4_moe_decode_repack,
+    nvfp4_moe_decode_scales_supported,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_parallel
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,8 +89,61 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _repack_marlin_experts_for_decode(layer) -> None:
+    # Lossless, and on every rank: the expert balancer copies expert bytes between EP ranks.
+    decode_kernel = _decode_kernel_takes_scales(layer)
+    for prefix in ("w13", "w2"):
+        codes, scales = nvfp4_moe_decode_repack(
+            getattr(layer, f"{prefix}_weight").data,
+            getattr(layer, f"{prefix}_weight_scale").data,
+        )
+        setattr(
+            layer, f"{prefix}_weight", torch.nn.Parameter(codes, requires_grad=False)
+        )
+        setattr(
+            layer,
+            f"{prefix}_weight_scale",
+            torch.nn.Parameter(scales, requires_grad=False),
+        )
+    layer.use_decode_layout(decode_kernel=decode_kernel)
+
+
+def _decode_kernel_takes_scales(layer) -> bool:
+    supported = nvfp4_moe_decode_scales_supported(
+        layer.w13_weight_scale
+    ) and nvfp4_moe_decode_scales_supported(layer.w2_weight_scale)
+    if layer.num_local_experts != layer.global_num_experts:
+        # A rank whose kernels did not build sends -1, and one whose did stops: none falls back alone.
+        built = layer.uses_decode_layout
+        flag = torch.tensor([int(supported) if built else -1], dtype=torch.int32)
+        torch.distributed.all_reduce(
+            flag,
+            op=torch.distributed.ReduceOp.MIN,
+            group=get_parallel().moe_ep_group.cpu_group,
+        )
+        if not built:
+            return False
+        if flag.item() < 0:
+            raise RuntimeError("the decode MoE kernels built on some EP ranks only")
+        supported = bool(flag.item())
+    if supported:
+        logger.info_once(
+            "Muse Spark's decode MoE kernel is on: all EP ranks' block scales suit it."
+        )
+    else:
+        logger.warning_once(
+            "Muse Spark's decode MoE kernel is off: a block scale is not a positive "
+            "normal e4m3 value, which it needs. Decode batches use the wgmma kernel."
+        )
+    return supported
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
+
+    def __init__(self, quant_config, *, decode_layout: bool = False):
+        super().__init__(quant_config)
+        self.decode_layout = decode_layout
 
     def create_weights(
         self,
@@ -136,6 +197,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if self.decode_layout:
+            _repack_marlin_experts_for_decode(layer)
+        elif self.decode_layout is None:
+            _decode_kernel_takes_scales(layer)
         return result
 
     def process_weights_after_loading(self, layer):

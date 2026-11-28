@@ -244,6 +244,51 @@ __global__ void reduce_scatter_pull_kernel(const __grid_constant__ Params params
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+template <uint32_t kWorldSize>
+__global__ void push_columns_kernel(
+    const uint8_t* __restrict__ input,
+    const uint64_t* __restrict__ buffers,
+    uint32_t rank,
+    uint32_t rows,
+    uint32_t row_vecs,
+    const void* __restrict__ gate,
+    uint32_t gate_rows,
+    uint32_t gate_vecs,
+    float eps) {
+  const uint32_t warps = gridDim.x * blockDim.x / 32;
+  for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < kWorldSize * rows; i += warps) {
+    const uint32_t owner = i % kWorldSize, row = i / kWorldSize;
+    auto* buffer = reinterpret_cast<uint8_t*>(buffers[owner]);
+    for (uint32_t vid = threadIdx.x % 32; vid < row_vecs; vid += 32) {
+      device::AlignedVector<bf16x2_t, 4> vec;  // 16 B
+      device::ptx::ld_global_16B(vec, input, (int64_t{owner} * rows + row) * row_vecs + vid);
+      if (owner * rows + row < gate_rows) {
+        // norm_gate.cuh's bits at 16 B vectors: 8 lanes hold a head of 64.
+        device::AlignedVector<bf16x2_t, 4> g;
+        device::ptx::ld_global_16B(g, gate, (int64_t{owner} * rows + row) * gate_vecs + vid);
+        float sum = 0.0f;
+        for (int p = 0; p < 4; ++p) {
+          const auto v = device::cast<fp32x2_t>(vec[p]);
+          sum = fmaf(v.y, v.y, fmaf(v.x, v.x, sum));
+        }
+        for (uint32_t lanes = 4; lanes; lanes /= 2)
+          sum += __shfl_xor_sync(0xffffffffu, sum, lanes, 8);
+        const float rstd = rsqrtf(sum / 64.0f + eps);
+        for (int p = 0; p < 4; ++p) {
+          auto v = device::cast<fp32x2_t>(vec[p]);
+          const auto s = device::cast<fp32x2_t>(g[p]);
+          v.x = v.x * rstd * __fdividef(1.0f, 1.0f + __expf(-s.x));
+          v.y = v.y * rstd * __fdividef(1.0f, 1.0f + __expf(-s.y));
+          vec[p] = device::cast<bf16x2_t>(v);
+        }
+      }
+      device::ptx::st_global_16B(vec, buffer, (int64_t{row} * kWorldSize + rank) * row_vecs + vid);
+    }
+  }
+  // The owners read after a cross-GPU barrier that follows this kernel.
+  __threadfence_system();
+}
+
 }  // namespace sp_collective
 using host::distributed::CommunicatorRef;
 
@@ -376,6 +421,43 @@ struct SPCollectiveKernel {
     params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));
     host::LaunchKernel(num_blocks, block_size, input.device())
         .enable_pdl(kUsePDL)(sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL>, params);
+  }
+
+  /// \brief Rank `rank`'s `[world * rows, width]` columns into the row owners' `[rows, world * width]`; then a fence.
+  /// \param gate `[tokens, width]`, any row stride: its rows go out normed per head of 64 and gated.
+  static void push_columns(
+      TensorView input,
+      TensorView buffers,
+      int64_t rank,
+      int64_t num_blocks,
+      std::optional<TensorView> gate,
+      double eps) {
+    using namespace host;
+    TensorMatcher({-1, -1}).with_dtype<bf16_t, fp16_t>().with_device<kDLCUDA>().ensure_alignment(16).verify(input);
+    TensorMatcher({int64_t{kWorldSize}}).with_dtype<int64_t>().with_device<kDLCUDA>().verify(buffers);
+    const auto rows = static_cast<uint32_t>(input.size(0) / kWorldSize);
+    const auto row_vecs = static_cast<uint32_t>(input.size(1) / 8);
+    CHECK_HOST(input.size(0) % kWorldSize == 0 && input.size(1) % 8 == 0) << "push_columns: shape";
+    if (gate) {
+      CHECK_HOST(row_vecs % 32 == 0 && gate->size(0) <= input.size(0)) << "push_columns: gate";
+      TensorMatcher({-1, input.size(1)})
+          .with_strides({-1, 1})
+          .with_dtype<bf16_t>()
+          .with_device<kDLCUDA>()
+          .ensure_alignment(16)
+          .verify(*gate);
+    }
+    host::LaunchKernel(num_blocks, 512, input.device())(
+        sp_collective::push_columns_kernel<kWorldSize>,
+        static_cast<const uint8_t*>(input.data_ptr()),
+        static_cast<const uint64_t*>(buffers.data_ptr()),
+        static_cast<uint32_t>(rank),
+        rows,
+        row_vecs,
+        gate ? gate->data_ptr() : nullptr,
+        gate ? gate->size(0) : 0,
+        gate ? gate->stride(0) / 8 : 0,
+        eps);
   }
 
   static void reduce_scatter_pull(

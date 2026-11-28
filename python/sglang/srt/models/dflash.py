@@ -104,6 +104,28 @@ def _project_candidate_logits(
     return logits
 
 
+def _column_parallel_comm():
+    if get_parallel().tp_size <= 1:
+        return None
+    return get_parallel().tp_group.ca_comm
+
+
+def _replicated_projection(
+    x: torch.Tensor, weight: torch.Tensor, *, comm
+) -> torch.Tensor:
+    from sglang.kernels.ops.communication.muse_spark_all_gather import (
+        MAX_TOKENS,
+        gemm_ag_supported,
+    )
+    from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+    if comm is not None and gemm_ag_supported(comm, x, weight, draft=True):
+        # Only with reserve_projection_workspace's room: MAX_TOKENS rows of this width.
+        if gemm_ag_supported(comm, x[:1].expand(MAX_TOKENS, -1), weight, draft=True):
+            return gemm_ag(comm, x, weight)
+    return F.linear(x, weight)
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -144,6 +166,21 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    if isinstance(lm_head, VocabParallelEmbedding) and lm_head.org_vocab_size <= 2**24:
+        # One all-gather of [vals | ids (| lse)]; ids ride as fp32 (exact to 2^24), keeping the rank order.
+        tp_size = get_parallel().tp_size
+        parts = [vals.float(), global_ids.float()]
+        if lse is not None:
+            parts.append(lse.float().unsqueeze(-1))
+        width = sum(t.shape[-1] for t in parts)
+        gathered = tensor_model_parallel_all_gather(torch.cat(parts, dim=-1), dim=-1)
+        gathered = gathered.view(*gathered.shape[:-1], tp_size, width)
+        gathered_vals = gathered[..., :k].flatten(-2)
+        gathered_ids = gathered[..., k : 2 * k].flatten(-2).long()
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        if lse is not None:
+            lse = torch.logsumexp(gathered[..., 2 * k], dim=-1)
+        return torch.gather(gathered_ids, -1, sel), top_vals, lse
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
@@ -561,6 +598,7 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = nn.Linear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
+        self.proj = partial(_replicated_projection, comm=_column_parallel_comm())
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -579,7 +617,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self.proj(hidden_states, self.kernel_projection.weight).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -705,6 +743,9 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        self._fc_column_parallel_comm = (
+            None if self.quantizable else _column_parallel_comm()
+        )
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -773,6 +814,7 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self._accepts_projected_context = False
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -829,6 +871,13 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self._accepts_projected_context
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # The target already ran context_row_projector() on these rows.
+            return target_hidden
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +888,27 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
         if self.quantizable:
-            projected = projected[0]
+            projected = self.fc(target_hidden)[0]
+        else:
+            projected = _replicated_projection(
+                target_hidden, self.fc.weight, comm=self._fc_column_parallel_comm
+            )
         return self.hidden_norm(projected)
+
+    def context_row_projector(self):
+        """``project_target_hidden`` as a row-local callable, or None when it must stay here."""
+        fc = self.fc
+        if (
+            self.quantizable
+            or fc.in_features == fc.out_features
+            # A subclass with its own projection does not pass projected rows through.
+            or type(self).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+        ):
+            return None
+        self._accepts_projected_context = True
+        return lambda rows: self.hidden_norm(F.linear(rows, fc.weight))
 
     @torch.no_grad()
     def forward(
