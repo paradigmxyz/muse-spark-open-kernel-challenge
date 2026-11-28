@@ -20,7 +20,7 @@ from sglang.srt.layers.sampler import (
 )
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_memory, get_spec
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_npu
 
@@ -415,6 +415,33 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
 
     # HF sliding windows include the current token; SGLang stores window_left.
     return int(sliding_window) - 1
+
+
+# FlashAttentionBackend reads an SWAKVPool's window layers through its swa page table.
+_SWA_HOSTED_DRAFT_BACKENDS = frozenset({"fa3", "fa4"})
+
+
+def dflash_draft_kv_in_swa(*, draft_hf_config: Any, target_model_config: Any) -> bool:
+    """Whether the DFLASH draft keeps its KV in the target's swa sub-pool rather
+    than on every full token: each draft layer slides within the target's window,
+    so the swa retention keeps every token the draft reads. A unified pool places
+    the draft itself, and the compact draft cache keeps its own windowed view."""
+    from sglang.srt.speculative.draft_worker_common import (
+        resolve_draft_worker_attention_backend,
+    )
+
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    return (
+        resolve_draft_worker_attention_backend() in _SWA_HOSTED_DRAFT_BACKENDS
+        and target_model_config.is_hybrid_swa
+        and not target_model_config.is_deepseek_v4_arch
+        and not get_memory().enable_unified_memory
+        and get_spec().speculative_draft_window_size is None
+        and bool(layer_types)
+        and set(layer_types) == {"sliding_attention"}
+        and get_dflash_attention_sliding_window_size(draft_hf_config)
+        < target_model_config.sliding_window_size
+    )
 
 
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:

@@ -63,6 +63,10 @@ except ImportError:
     _flashinfer_top_k = None
 
 
+# Largest n such that every integer in [0, n] is exact in FP32.
+_FP32_EXACT_INT = 1 << 24
+
+
 def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
     # The selector's largest single cost: it reads the whole logits tensor.
     if _flashinfer_top_k is not None:
@@ -144,8 +148,17 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if lm_head.org_vocab_size <= _FP32_EXACT_INT:
+        # One collective: ids ride as exact FP32 beside the values; rank-major tie order kept.
+        n, local_k = vals.shape
+        packed = torch.cat([vals.float(), global_ids.float()], dim=-1)
+        gathered = tensor_model_parallel_all_gather(packed, dim=-1)
+        gathered = gathered.view(n, -1, 2, local_k)
+        gathered_vals = gathered[:, :, 0].reshape(n, -1)
+        gathered_ids = gathered[:, :, 1].reshape(n, -1).long()
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -683,6 +696,7 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    column_parallel_fc = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -768,6 +782,11 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif self.column_parallel_fc and get_parallel().tp_size > 1:
+            # Each rank reads 1/tp of the weight; output columns are all-gathered.
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size, hidden_size, bias=False
+            )
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -829,7 +848,12 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        column_parallel = isinstance(self.fc, ColumnParallelLinear)
+        expected = int(
+            self.fc.input_size
+            if self.quantizable or column_parallel
+            else self.fc.in_features
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,9 +863,15 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if column_parallel:
+            # Same plain BF16 GEMM as nn.Linear, on this rank's output columns.
+            projected = tensor_model_parallel_all_gather(
+                F.linear(target_hidden, self.fc.weight)
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +991,10 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = (
+                            int(self.config.hidden_size),
+                            int(self.num_context_features * self.config.hidden_size),
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1059,6 +1092,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    column_parallel_fc = False  # its own project_target_hidden reads fc directly
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

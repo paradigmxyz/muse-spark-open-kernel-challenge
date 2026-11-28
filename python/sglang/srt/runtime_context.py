@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Experts run on all-gathered tokens, no A2A (``enable_for_marlin_experts``).
+    gathered_experts: bool = False
 
 
 class Flags(_FlagGroupBase):

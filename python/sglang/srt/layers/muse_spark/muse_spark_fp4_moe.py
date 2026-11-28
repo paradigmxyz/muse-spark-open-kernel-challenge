@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_expert_placement as expert_placement
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -91,6 +92,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         num_experts: int,
         num_local_experts: int,
         local_expert_offset: int,
+        local_expert_ids: Optional[list[int]] = None,
         hidden_size: int,
         intermediate_size: int,
         top_k: int,
@@ -131,6 +133,8 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # Set by nvfp4_w4a16_sm90.prepare, which repacks the weights for its kernels.
+        self.sm90_repacked = False
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -167,8 +171,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
+        # Static placement needs _expert_map on every routing path (Marlin / SM90).
+        self.local_expert_ids = None
         expert_map = None
-        if num_local_experts != num_experts:
+        if local_expert_ids is not None and self.use_marlin:
+            assert len(local_expert_ids) == num_local_experts
+            self.local_expert_ids = torch.tensor(local_expert_ids, dtype=torch.long)
+            expert_map = expert_placement.expert_map(num_experts, local_expert_ids)
+        elif num_local_experts != num_experts:
             start = local_expert_offset
             expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
             expert_map[start : start + num_local_experts] = torch.arange(
@@ -517,6 +527,16 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def route_small_batch(
+        self, router_logits: torch.Tensor, routing_op
+    ) -> Optional[tuple]:
+        """SM90: routing fused with the experts' align, or None."""
+        if not self.sm90_repacked:
+            return None
+        from sglang.srt.layers.moe import nvfp4_w4a16_sm90
+
+        return nvfp4_w4a16_sm90.route_and_align(self, router_logits, routing_op)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +544,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        expert_routes: Optional[tuple] = None,
+        expert_x_sorted: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,11 +558,41 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if self.sm90_repacked:
+            # SM90 path; it also applies the pre-expert norm.
+            from sglang.srt.layers.moe import nvfp4_w4a16_sm90
+
+            expert_outputs, local_topk_ids = nvfp4_w4a16_sm90.expert_outputs(
+                self,
+                hidden_states,
+                topk_ids,
+                pre_expert_norm,
+                routes=expert_routes,
+                x_sorted=expert_x_sorted,
+            )
+            pdl = nvfp4_w4a16_sm90.post_norm_is_dependent(topk_ids.shape[0])
+            return self.post_norm_weighted_sum(
+                expert_outputs, topk_scores, post_expert_norm, local_topk_ids, pdl
+            )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
+        return self.post_norm_weighted_sum(
+            expert_outputs, topk_scores, post_expert_norm, local_topk_ids
+        )
+
+    def post_norm_weighted_sum(
+        self,
+        expert_outputs: torch.Tensor,
+        topk_scores: torch.Tensor,
+        post_expert_norm: nn.Module,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        pdl: bool = False,
+        all_routes: bool = False,
+    ) -> torch.Tensor:
+        """Score-weighted sum of normed routes; local_topk_ids < 0: route left out (other rank's)."""
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -551,12 +603,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                pdl=pdl,
+                prefetch_rows=all_routes,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
             post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
+            out_dtype=expert_outputs.dtype,
             slot_expert_ids=local_topk_ids,
         )
 
@@ -644,6 +698,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        expert_routes: Optional[tuple] = None,
+        expert_x_sorted: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +708,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                expert_routes=expert_routes,
+                expert_x_sorted=expert_x_sorted,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

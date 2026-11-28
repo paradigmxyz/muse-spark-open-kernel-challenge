@@ -552,5 +552,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "prefill_decode_interval_finish_rounds",
 )
 # fmt: on

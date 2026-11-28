@@ -1,7 +1,8 @@
 /**
  * \brief Fused post-norm + gated residual + pre-norm for the MuseSpark v1.2 layer boundary.
  *
- * branch: [M, H] bf16, the sublayer output.
+ * branch: [M, H] bf16, the sublayer output; or [S, M, H] bf16 partial sums (S = kNumSlots > 1)
+ *   whose sum is the sublayer output, summed exactly as torch's ``branch.sum(dim=0)``.
  * stream: [M, H] fp32, the residual stream.
  * output: [M, H] bf16, pre-norm of the new stream (next sublayer input).
  * new_stream: [M, H] fp32, gate_a * stream + gate_b * post_norm(branch).
@@ -39,6 +40,7 @@ struct NormResidualParams {
   const void* __restrict__ pre_weight;
   const void* __restrict__ alpha;
   const void* __restrict__ beta;
+  int64_t slot_stride;
   float post_eps;
   float pre_eps;
   int num_rows;
@@ -65,6 +67,36 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
 
+// Parity with torch's CUDA ``sum(dim=0)`` over S bf16 slots (vt0 = 4): slot s adds into accumulator s % 4,
+// each starting at 0, and the accumulators combine left to right before one bf16 rounding.
+inline constexpr int kTorchSumAccumulators = 4;
+
+template <int kNumSlots, typename BF16Vec>
+SGL_DEVICE BF16Vec load_slot_sum(const bf16_t* slots, int64_t slot_stride, int idx) {
+  BF16Vec parts[kNumSlots];
+#pragma unroll
+  for (int s = 0; s < kNumSlots; ++s)
+    parts[s].load(slots + s * slot_stride, idx);
+  BF16Vec sum;
+#pragma unroll
+  for (int q = 0; q < kPairs; ++q) {
+    fp32x2_t acc[kTorchSumAccumulators] = {};
+#pragma unroll
+    for (int s = 0; s < kNumSlots; ++s) {
+      const auto v = cast<fp32x2_t>(parts[s][q]);
+      acc[s % kTorchSumAccumulators].x += v.x;
+      acc[s % kTorchSumAccumulators].y += v.y;
+    }
+#pragma unroll
+    for (int a = 1; a < kTorchSumAccumulators; ++a) {
+      acc[0].x += acc[a].x;
+      acc[0].y += acc[a].y;
+    }
+    sum[q] = cast<bf16x2_t>(acc[0]);
+  }
+  return sum;
+}
+
 }  // namespace device::norm_residual
 
 // One CTA per row; the row stays in registers across both RMS reductions.
@@ -79,7 +111,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    int kNumSlots>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -125,7 +158,11 @@ __global__ void __launch_bounds__(kNumThreads)
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
-    branch_v.load(branch, idx);
+    if constexpr (kNumSlots == 1) {
+      branch_v.load(branch, idx);
+    } else {
+      branch_v = load_slot_sum<kNumSlots, BF16Vec>(branch, params.slot_stride, idx);
+    }
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -616,9 +653,11 @@ template <
     bool kPrefetchWeights,
     int kClusterSize,
     bool kPostNormIsInputScale,
-    bool kHasRouter>
+    bool kHasRouter,
+    int kNumSlots = 1>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(kNumSlots >= 1 && (kNumSlots == 1 || kClusterSize == 1), "slot sums run on the one-CTA kernel");
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -642,7 +681,11 @@ struct MuseSparkNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    if constexpr (kNumSlots == 1) {
+      TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    } else {
+      TensorMatcher({kNumSlots, M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
+    }
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -681,6 +724,7 @@ struct MuseSparkNormResidual {
         .pre_weight = pre_weight.has_value() ? pre_weight.value().data_ptr() : nullptr,
         .alpha = gate ? alpha.value().data_ptr() : nullptr,
         .beta = gate ? beta.value().data_ptr() : nullptr,
+        .slot_stride = static_cast<int64_t>(num_rows) * kHidden,
         .post_eps = static_cast<float>(post_eps),
         .pre_eps = static_cast<float>(pre_eps),
         .num_rows = num_rows,
@@ -704,7 +748,8 @@ struct MuseSparkNormResidual {
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
-                    kHasGate>,
+                    kHasGate,
+                    kNumSlots>,
                 params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<

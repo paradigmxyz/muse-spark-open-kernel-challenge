@@ -629,6 +629,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        draft_context_rows: Optional[List[int]] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -658,6 +659,7 @@ class TpModelWorker(BaseTpWorker):
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
+            forward_batch.draft_context_rows = draft_context_rows
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None

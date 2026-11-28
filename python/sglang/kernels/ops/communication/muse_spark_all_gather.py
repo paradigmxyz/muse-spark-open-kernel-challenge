@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+_SLICED_PROJECTION_ARCHS = ((9, 0), (10, 3))
+
+
+def sliced_projection_arch(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device) in _SLICED_PROJECTION_ARCHS
 
 
 @cache_once
@@ -72,7 +77,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and sliced_projection_arch(x.device)
             )
         )
         and weight.shape[1] == k

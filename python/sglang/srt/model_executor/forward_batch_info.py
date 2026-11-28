@@ -730,6 +730,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
+    logits_select_index: Optional[torch.Tensor] = None
+    logits_select_index_cpu: Optional[List[int]] = None
+    # Ascending rows whose DFLASH draft context is read; None keeps all.
+    draft_context_rows: Optional[List[int]] = None
     temperature: torch.Tensor = None
     top_p: torch.Tensor = None
 

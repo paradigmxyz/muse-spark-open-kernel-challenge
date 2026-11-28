@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["target_top1_ptr"])
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,
@@ -142,7 +142,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["bonus_tokens_ptr", "req_pool_indices_ptr"])
 def _prepare_dflash_draft_block_contig_kernel(
     bonus_tokens_ptr,
     prefix_lens_ptr,
@@ -399,3 +399,160 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _ngram_child_score(score, prob, cands, token, m, ks):
+    hit = tl.max(tl.where(cands == token, ks, -1), 0)
+    q = tl.sum(tl.where(ks == hit, prob, 0.0), 0)
+    return hit, score * (1.0 - (1.0 - q) / m)
+
+
+@triton.jit
+def _dflash_tree_build_kernel(
+    tokens_ptr,  # [bs, N] anchor + greedy block -> node tokens
+    cand_ptr,  # [bs, N - 1, K] candidate ids per slot
+    scores_ptr,  # [bs, N - 1, K, K] per previous candidate (slot 0: row 0)
+    ngram_ptr,  # [bs, N - 1] n-gram continuation of the anchor (USE_NGRAM)
+    match_lens_ptr,  # [bs] its match length; 0: no continuation
+    positions_ptr,  # [bs, N] -> prefix + node depth
+    mask_ptr,  # [bs * N] uint8: bit j of node i set iff j is i or its ancestor
+    N: tl.constexpr,
+    K: tl.constexpr,
+    USE_NGRAM: tl.constexpr,
+):
+    """Select N-1 best-first nodes under the anchor: lattice path probabilities or
+    products of 1-(1-q)/m for n-grams; shared nodes take the larger score. Off-lattice
+    nodes continue only the n-gram. Scores never exceed parents, preserving ancestor closure."""
+    row = tl.program_id(0).to(tl.int64)
+    nodes = tl.arange(0, N)
+    ks = tl.arange(0, K)
+    flat = nodes[:, None] * K + ks[None, :]
+    block = tl.load(tokens_ptr + row * N + nodes)
+    x = tl.load(scores_ptr + row * (N - 1) * K * K + ks)
+    x = tl.exp(x - tl.max(x, 0))
+    prob = x / tl.sum(x, 0)
+    front = tl.where(nodes[:, None] == 0, prob[None, :], -1.0)
+    tok, depth, lineage = block, nodes * 0, (nodes == 0).to(tl.int32)
+    if USE_NGRAM:
+        m = tl.load(match_lens_ptr + row).to(tl.float32)
+        ngram = tl.load(ngram_ptr + row * (N - 1) + nodes, mask=nodes < N - 1, other=0)
+    else:
+        m = tl.zeros((), tl.float32)
+        ngram = nodes * 0
+    ng_parent = tl.where(m > 0, 0, -1)
+    ng_tok = tl.sum(tl.where(nodes == 0, ngram, 0), 0)
+    cands = tl.load(cand_ptr + row * (N - 1) * K + ks)
+    ng_hit, ng_score = _ngram_child_score(
+        1.0, prob, cands, ng_tok, tl.maximum(m, 1.0), ks
+    )
+    for i in tl.static_range(1, N):
+        merged = (ng_parent >= 0) & (ng_hit >= 0)
+        ng_flat = tl.where(merged, ng_parent * K + ng_hit, -1)
+        score = tl.where(flat == ng_flat, tl.maximum(front, ng_score), front)
+        p = tl.max(tl.max(score, 1), 0)
+        best = tl.min(tl.min(tl.where(score == p, flat, N * K), 1), 0)
+        # A lattice node, unless the off-lattice n-gram node scores higher.
+        on_lattice = (ng_parent < 0) | (ng_hit >= 0) | (ng_score <= p)
+        on_ngram = (best == ng_flat) | (on_lattice == 0)
+        r = tl.where(on_lattice, best // K, ng_parent)
+        c = best % K
+        d = tl.sum(tl.where(nodes == r, depth, 0), 0) + 1
+        a = tl.sum(tl.where(nodes == r, lineage, 0), 0) | (1 << i)
+        t = tl.load(cand_ptr + (row * (N - 1) + d - 1) * K + c)
+        live = d < N - 1
+        lattice = live & on_lattice
+        x = tl.load(scores_ptr + ((row * (N - 1) + d) * K + c) * K + ks, lattice, 0)
+        x = tl.exp(x - tl.max(x, 0))
+        prob = x / tl.sum(x, 0)
+        path = tl.max(tl.max(tl.where(flat == best, front, -1.0), 1), 0)
+        front = tl.where((flat == best) & on_lattice, -1.0, front)
+        front = tl.where((nodes[:, None] == i) & lattice, path * prob, front)
+        tok = tl.where(nodes == i, tl.where(on_lattice, t, ng_tok), tok)
+        depth = tl.where(nodes == i, d, depth)
+        lineage = tl.where(nodes == i, a, lineage)
+        if on_ngram:
+            ng_tok = tl.sum(tl.where(nodes == d, ngram, 0), 0)
+            cands = tl.load(cand_ptr + (row * (N - 1) + d) * K + ks, lattice, -1)
+            ng_hit, ng_score = _ngram_child_score(ng_score, prob, cands, ng_tok, m, ks)
+            ng_parent = tl.where(live, i, -1)
+    pos = tl.load(positions_ptr + row * N)
+    tl.store(tokens_ptr + row * N + nodes, tok)
+    tl.store(positions_ptr + row * N + nodes, pos + depth)
+    tl.store(mask_ptr + row * N + nodes, lineage.to(tl.uint8))
+
+
+@triton.jit
+def _dflash_tree_accept_kernel(
+    tokens_ptr,
+    target_top1_ptr,
+    mask_ptr,
+    loc_ptr,
+    req_pool_indices_ptr,
+    req_to_token_ptr,
+    req_to_token_stride,
+    prefix_lens_ptr,
+    accept_lens_ptr,
+    commit_lens_ptr,
+    bonus_ids_ptr,
+    out_tokens_ptr,
+    new_seq_lens_ptr,
+    order_ptr,
+    N: tl.constexpr,
+):
+    """A node is correct iff its token is the target's argmax after its parent and
+    the parent is correct. Commits the deepest correct node's path plus the bonus and
+    moves the path's KV slots to its positions in req_to_token."""
+    row = tl.program_id(0).to(tl.int64)
+    nodes = tl.arange(0, N)
+    tok = tl.load(tokens_ptr + row * N + nodes)
+    lineage = tl.load(mask_ptr + row * N + nodes).to(tl.int32)
+    bits = (lineage[:, None] >> nodes[None, :]) & 1
+    parent = tl.max(
+        tl.where((bits != 0) & (nodes[None, :] < nodes[:, None]), nodes, 0), 1
+    )
+    ok = (tok == tl.load(target_top1_ptr + row * N + parent)) | (nodes == 0)
+    correct = (lineage & ~tl.sum(ok.to(tl.int32) << nodes, 0)) == 0
+    depth = tl.sum(bits, 1) - 1
+    accept = tl.max(tl.where(correct, depth, 0), 0)
+    deepest = tl.sum(tl.where(correct & (depth == accept), nodes, 0), 0)
+    path = tl.sum(tl.where(nodes == deepest, lineage, 0), 0)
+    before = tl.sum(tl.where(nodes[None, :] < nodes[:, None], path >> nodes & 1, 0), 1)
+    rank = tl.where((path >> nodes) & 1 != 0, before, accept + 1 + nodes - before)
+    bonus = tl.load(target_top1_ptr + row * N + deepest)
+    out = tl.sum(tl.where(rank[None, :] == nodes[:, None] + 1, tok[None, :], 0), 1)
+    tl.store(out_tokens_ptr + row * N + nodes, tl.where(nodes == accept, bonus, out))
+    tl.store(order_ptr + row * N + rank, row * N + nodes)
+    prefix = tl.load(prefix_lens_ptr + row)
+    req = tl.load(req_pool_indices_ptr + row).to(tl.int64)
+    loc = tl.load(loc_ptr + row * N + nodes).to(req_to_token_ptr.dtype.element_ty)
+    dst = req * req_to_token_stride + prefix + rank
+    tl.store(req_to_token_ptr + dst, loc, prefix + rank < req_to_token_stride)
+    tl.store(accept_lens_ptr + row, accept)
+    tl.store(commit_lens_ptr + row, accept + 1)
+    tl.store(bonus_ids_ptr + row, bonus)
+    tl.store(new_seq_lens_ptr + row, prefix + accept + 1)
+    tl.debug_barrier()  # every thread has read the mask: make it causal again
+    tl.store(mask_ptr + row * N + nodes, ((2 << nodes) - 1).to(tl.uint8))
+
+
+def build_dflash_tree(tokens, candidates, scores, positions, mask, ngram=None):
+    """Rewrite draft tokens/positions as ancestor-masked trees; n-gram continuations
+    and match lengths supply an additional verified branch."""
+    bs, n = tokens.shape
+    # Without ``ngram`` the kernel does not read its continuation arguments.
+    cont, match_lens = ngram if ngram is not None else (tokens, tokens)
+    args = (tokens, candidates, scores, cont, match_lens, positions, mask)
+    _dflash_tree_build_kernel[(bs,)](*args, n, scores.shape[-1], ngram is not None)
+
+
+def dflash_tree_accept(
+    tokens, top1, mask, loc, req_pool_indices, req_to_token, prefix_lens, outs
+):
+    """Greedy tree accept into ``outs`` (accept / commit lengths, bonus ids, committed
+    tokens, new seq lens); returns the node rows in committed order."""
+    bs, n = tokens.shape
+    order = torch.empty_like(tokens).view(-1)
+    pool = (req_pool_indices, req_to_token, req_to_token.stride(0), prefix_lens)
+    _dflash_tree_accept_kernel[(bs,)](tokens, top1, mask, loc, *pool, *outs, order, n)
+    return order

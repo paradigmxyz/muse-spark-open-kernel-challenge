@@ -456,6 +456,8 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    # Finish-aware prefill hold rounds; 0 (off) until init_chunked_prefill sets it.
+    prefill_decode_interval_finish_rounds: int = 0
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -613,6 +615,8 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        if self.draft_worker is not None:
+            self.draft_worker.bind_draft_context(self.tree_cache)
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -1355,6 +1359,10 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_finish_rounds = (
+            get_schedule().prefill_decode_interval_finish_rounds
+        )
+        self._prefill_held_rounds = 0
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1376,6 +1384,21 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # DFLASH: new prefills share their forward with running verify blocks; --enable-mixed-chunk wins.
+        self.mixed_verify_len = 0
+        if (
+            self.chunked_prefill_size is not None
+            and not self.is_mixed_chunk
+            and self.enable_overlap
+            and not self.require_mlp_sync
+            and get_parallel().pp_size == 1
+            and get_disagg().disaggregation_mode == "null"
+            and self.draft_worker is not None
+            and self.draft_worker.supports_mixed_verify()
+        ):
+            self.mixed_verify_len = int(get_spec().speculative_num_draft_tokens)
+            self.is_mixed_chunk = True
+            logger.info("DFLASH prefill batches carry the running verify blocks.")
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1398,6 +1421,9 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self.prefill_decode_interval_finish_rounds > 0:
+            return self._should_hold_prefill(running_batch)
+
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1409,6 +1435,30 @@ class Scheduler(
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _should_hold_prefill(self, running_batch: ScheduleBatch) -> bool:
+        # Near completion, hold prefills at most prefill_decode_interval rounds to batch arrivals.
+        rounds = self.prefill_decode_interval_finish_rounds
+        hold = (
+            self._prefill_held_rounds < self.prefill_decode_interval
+            and self.chunked_req is None
+            and len(self.waiting_queue) > 0
+            and running_batch.batch_size() >= self.prefill_decode_interval_min_bs
+            and any(self._finishes_within(r, rounds) for r in running_batch.reqs)
+        )
+        self._prefill_held_rounds = self._prefill_held_rounds + 1 if hold else 0
+        return hold
+
+    @staticmethod
+    def _finishes_within(req: Req, rounds: int) -> bool:
+        max_new_tokens = req.sampling_params.max_new_tokens
+        if max_new_tokens is None:
+            return False
+        num_output = len(req.output_ids)
+        per_round = 1.0
+        if req.spec_verify_ct > 0:
+            per_round = max(per_round, (num_output - 1) / req.spec_verify_ct)
+        return max_new_tokens - num_output <= rounds * per_round
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
@@ -4024,6 +4074,27 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    @staticmethod
+    def _can_mix_verify(new_batch: ScheduleBatch, running_batch: ScheduleBatch) -> bool:
+        """Mixed verify blocks are accepted greedily, so every row must be plain greedy decoding."""
+        for b in (new_batch, running_batch):
+            info = b.sampling_info
+            if (
+                b.has_grammar
+                or b.return_hidden_states
+                or b.is_prefill_only
+                or info is None
+                or not info.is_all_greedy
+                or info.has_custom_logit_processor
+                or info.penalizer_orchestrator.is_required
+                or info.logit_bias is not None
+                or info.has_watermark_candidates
+            ):
+                return False
+        return not any(
+            r.return_sampling_mask for r in new_batch.reqs + running_batch.reqs
+        )
+
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
@@ -4162,7 +4233,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * max(1, self.mixed_verify_len) if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4381,6 +4452,10 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and (
+                not self.mixed_verify_len
+                or self._can_mix_verify(new_batch, running_batch)
+            )
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
@@ -4392,6 +4467,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
+                new_batch.mixed_verify_len = self.mixed_verify_len
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():

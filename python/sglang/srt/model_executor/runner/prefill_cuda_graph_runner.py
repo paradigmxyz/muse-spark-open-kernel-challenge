@@ -300,6 +300,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
+    # A captured body may serve only some batches (e.g. a trimmed last layer).
+    _model_can_replay_prefill_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
     dllm_attention = None
 
@@ -327,6 +329,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self._backend_vote_prefill_cuda_graph = getattr(
             model_runner.attn_backend, "vote_prefill_cuda_graph", None
+        )
+        self._model_can_replay_prefill_graph = getattr(
+            model_runner.model, "can_replay_prefill_graph", None
         )
         prefill_attn_backend = getattr(
             model_runner.attn_backend, "prefill_backend", model_runner.attn_backend
@@ -1492,6 +1497,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend_can_run = self._backend_can_run_prefill_cuda_graph
         if backend_can_run is not None and not backend_can_run(forward_batch):
             return False
+        model_can_replay = self._model_can_replay_prefill_graph
+        if model_can_replay is not None and not model_can_replay(forward_batch):
+            return False
         # Multi-req replay is supported by body-capture backends via the
         # layer_model.forward monkey-patch in replay(): the captured graph runs
         # the transformer stack, then the outer model.forward runs
@@ -1984,6 +1992,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             next_token_logits_buffer=self._next_token_logits_buffer(
                 self._prefill_logits_buffer_rows(forward_batch)
             ),
+            logits_select_index=forward_batch.logits_select_index,
+            logits_select_index_cpu=forward_batch.logits_select_index_cpu,
+            draft_context_rows=forward_batch.draft_context_rows,
             orig_seq_lens=forward_batch.orig_seq_lens,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             out_cache_loc=out_cache_loc,

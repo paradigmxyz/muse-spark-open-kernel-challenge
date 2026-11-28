@@ -61,10 +61,18 @@ if TYPE_CHECKING:
 
 from sgl_kernel import merge_state_v2
 
+from sglang.kernels.ops.attention import fa3_dense_kv
+
 from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+from sglang.kernels.ops.attention.fp8_split_kv_attention import (
+    _num_sms,
+    fp8_split_kv_attention,
+    supports_fp8_split_kv,
+)
+from sglang.srt.environ import envs
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -112,6 +120,7 @@ class FlashAttentionMetadata:
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
     rel_bias_prep_cache: Optional[dict] = None
+    dense_kv_spans: Optional[dict] = None
 
     # Encoder metadata
     # Cumulative sequence lengths for encoder key
@@ -355,6 +364,34 @@ class FlashAttentionBackend(AttentionBackend):
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
         self.full_cg_prefill_metadata = None
+        # SM90 page-size-1 FP8: verify may use the split-KV kernel (else FA3); also gates the
+        # fused K/V store (fused_kv_store_target).
+        self._use_fp8_split_kv = (
+            fa_impl_ver == 3
+            and device_capability == (9, 0)
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and not self.use_mla
+            and self.topk <= 1
+            and self.attn_cp_size == 1
+            and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating
+            and not deterministic
+        )
+        self._dense_kv_scratch = None
+        if self._use_fp8_split_kv and self.head_dim == 64 and not self.is_draft_runner:
+            self._dense_kv_scratch = torch.empty(
+                (2, fa3_dense_kv.SCRATCH_BYTES), dtype=self.kv_cache_dtype, device=self.device
+            )
+        # Tree ancestor masks require split-KV on every verify layer; FA3 cannot consume them. Chains stay causal.
+        n = self.speculative_num_draft_tokens
+        self.tree_mask = None
+        tree = envs.SGLANG_ENABLE_DFLASH_TREE_VERIFY.get() and not self.is_draft_runner
+        if self._use_fp8_split_kv and n and n <= 8 and tree:
+            slots = model_runner.req_to_token_pool.size * n
+            pos = torch.arange(slots, device=self.device) % n
+            self.tree_mask = ((2 << pos) - 1).to(torch.uint8)
 
         # In embedding mode with no chunked prefill and radix cache disabled,
         # skip KV cache write and use flash_attn_varlen_func with raw K/V
@@ -1473,6 +1510,250 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def fused_kv_store_target(
+        self, layer: RadixAttention, forward_batch: ForwardBatch, extend: bool = False
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """[slots, heads * dim] K/V pool views and rows for a kernel that stores K/V itself, or None."""
+        if not (
+            self._use_fp8_split_kv
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and not self.fa_skip_kv_cache
+            and (
+                extend
+                or forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        loc = forward_batch.out_cache_loc
+        if (
+            self.use_sliding_window_kv_pool
+            and self.token_to_kv_pool.layers_mapping[layer.layer_id][1]
+        ):
+            swa_loc = self.forward_metadata.swa_out_cache_loc
+            if swa_loc is None or swa_loc.shape[0] < loc.shape[0]:
+                return None
+            loc = swa_loc[: loc.shape[0]]
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        width = layer.tp_k_head_num * layer.head_dim
+        if not (
+            k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+            and k_cache.numel() == k_cache.shape[0] * width
+            and v_cache.shape == k_cache.shape
+        ):
+            return None
+        return k_cache.view(-1, width), v_cache.view(-1, width), loc
+
+    def _fp8_split_kv_attention(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_q: int,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        window_size: tuple,
+        causal: bool,
+        extra_kwargs: dict,
+        out: Optional[torch.Tensor],
+        want_lse: bool,
+    ) -> Optional[torch.Tensor]:
+        """Verify attention on the split-KV FP8 kernel, or None (use FA3)."""
+        tree = self.tree_mask
+        if tree is not None and q.shape[0] > tree.numel():
+            tree = None
+        if not (
+            self._use_fp8_split_kv
+            and causal
+            and not want_lse
+            and not extra_kwargs
+            and not layer.logit_cap
+            and layer.v_head_dim == layer.head_dim
+            and q.dtype == torch.float8_e4m3fn
+            and key_cache.dtype == torch.float8_e4m3fn
+            and forward_batch.forward_mode.is_target_verify()
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and q.shape[0] == cache_seqlens.shape[0] * max_seqlen_q
+            and supports_fp8_split_kv(
+                cache_seqlens.shape[0],
+                max_seqlen_q,
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+                layer.head_dim,
+                window_size[0],
+                tree=tree is not None,
+            )
+        ):
+            return None
+        return fp8_split_kv_attention(
+            q.view(-1, layer.tp_q_head_num, layer.head_dim),
+            key_cache,
+            value_cache,
+            page_table,
+            cache_seqlens,
+            max_seqlen_q,
+            layer.scaling,
+            window=window_size[0],
+            out=out,
+            tree_mask=tree,
+        )
+
+    def _fa3_extend_splits(self, forward_batch, causal, window_size):
+        """SM90 FP8 full-attention extends: if prefix >= new tokens per request, apply
+        FA3's >=85%-of-best wave-fill rule to exact tile counts. Only FP32 merge order changes."""
+        md, kw = self.forward_metadata, dict(num_splits=self.num_splits)
+        lens = forward_batch.extend_seq_lens_cpu
+        if not (
+            causal
+            and window_size[0] < 0
+            and self._use_fp8_split_kv
+            and self.head_dim == 64
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and lens
+            and all(
+                2 * n <= k for n, k in zip(lens, forward_batch.seq_lens_cpu.tolist())
+            )
+        ):
+            return kw
+        # FA3's SM90 FP8 head_dim-64 tile: 192 packed query rows x 160 keys.
+        g = self.num_attention_heads // self.num_kv_heads
+        tiles = self.num_kv_heads * sum(-(-n * g // 192) for n in lens)
+        sms, keys = _num_sms(self.device), md.page_table.shape[1] * self.page_size
+        # 1..128 splits: FA3's num_splits heuristic never goes above 128.
+        eff = [t / -(-t // sms) for t in range(tiles, 129 * tiles, tiles)]
+        splits = next(s for s, e in enumerate(eff, 1) if e >= 0.85 * max(eff))
+        if splits == 1 or tiles * splits <= sms:
+            return kw
+        return dict(
+            num_splits=splits,
+            scheduler_metadata=self._get_scheduler_metadata(
+                batch_size=md.cu_seqlens_q.shape[0] - 1,
+                max_seqlen_q=md.max_seq_len_q,
+                max_seqlen_k=keys,
+                num_heads=self.num_attention_heads,
+                num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim,
+                cache_seqlens=md.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=md.cu_seqlens_q,
+                page_size=self.page_size,
+                causal=True,
+                has_softcap=self.has_softcap,
+                num_splits=splits,
+                sm_margin=-2 * tiles * -(-keys // 160),
+            ),
+        )
+
+    def _stage_dense_extend(self, k, v, page_table, seq_lens, cu_q, batch, window):
+        """Keep the paged call unless cold-copy cost is below the dense TMA saving."""
+        if not (
+            self._dense_kv_scratch is not None
+            and batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and batch.extend_seq_lens_cpu
+            and batch.seq_lens_cpu is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and k.shape == v.shape
+            and k.stride(-1) == v.stride(-1) == 1
+            and k.stride(-2) == v.stride(-2) == k.shape[-1]
+        ):
+            return k, v, page_table
+        md = self.forward_metadata
+        if md.dense_kv_spans is None:
+            md.dense_kv_spans = {}
+        width, row_bytes = page_table.shape[1], k[0].numel()
+        key = (window[0], width, row_bytes)
+        if key not in md.dense_kv_spans:
+            md.dense_kv_spans[key] = fa3_dense_kv.dense_kv_span(
+                batch.extend_seq_lens_cpu, batch.seq_lens_cpu.tolist(),
+                window[0], width, row_bytes, self.num_attention_heads,
+            )
+        span = md.dense_kv_spans[key]
+        if not span:
+            return k, v, page_table
+        k, v = fa3_dense_kv.stage_dense_kv(
+            k, v, page_table, seq_lens, cu_q, self._dense_kv_scratch, window[0], span
+        )
+        return k, v, None
+
+    def supports_trailing_query_extend(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> bool:
+        """forward_extend_trailing_queries covers causal full-attention MHA on FA3."""
+        return (
+            self.fa_impl_ver == 3
+            and not self.use_mla
+            and not self.fa_skip_kv_cache
+            and not self.kv_cache_is_mxfp8
+            and self.local_attn_builder is None
+            and not (
+                layer.sliding_window_size is not None and layer.sliding_window_size > -1
+            )
+            and not layer.is_cross_attention
+            and layer.attn_type == AttentionType.DECODER
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+        )
+
+    def forward_extend_trailing_queries(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+    ) -> torch.Tensor:
+        """Stores all k / v; attends each request's trailing q to its last keys (bottom-right causal)."""
+        metadata = self.forward_metadata
+        self.token_to_kv_pool.set_kv_buffer(
+            layer,
+            KVWriteLoc.for_layer(
+                forward_batch, layer, swa_loc=metadata.swa_out_cache_loc
+            ),
+            k.view(-1, layer.tp_k_head_num, layer.head_dim),
+            v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            layer.k_scale,
+            layer.v_scale,
+        )
+        q, _, _, k_descale, v_descale = self.prepare_paged_mha_query(
+            q,
+            None,
+            None,
+            layer,
+            logical_batch_size=forward_batch.batch_size,
+            kv_head_num=layer.tp_k_head_num,
+            is_prefill=True,
+        )
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        output = flash_attn_with_kvcache(
+            q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            k_cache=key_cache,
+            v_cache=value_cache,
+            page_table=metadata.page_table,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=metadata.cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            softmax_scale=layer.scaling,
+            causal=True,
+            window_size=(-1, -1),
+            softcap=layer.logit_cap,
+            num_splits=self.num_splits,
+            ver=self.fa_impl_ver,
+        )
+        return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1785,7 +2066,37 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                not (use_local_attn or use_cascade_attn or layer.is_cross_attention)
+                and (
+                    split_kv_result := self._fp8_split_kv_attention(
+                        q.contiguous(),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        max_seqlen_q,
+                        layer,
+                        forward_batch,
+                        window_size,
+                        causal,
+                        kwargs,
+                        _fa_out,
+                        return_lse,
+                    )
+                )
+                is not None
+            ):
+                result = split_kv_result
             else:
+                if (
+                    causal and not (use_local_attn or use_cascade_attn or layer.is_cross_attention)
+                    and q.dtype == torch.float8_e4m3fn
+                ):
+                    key_cache, value_cache, page_table = self._stage_dense_extend(
+                        key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q,
+                        forward_batch, window_size,
+                    )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,7 +2111,11 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    **self._fa3_extend_splits(
+                        forward_batch,
+                        causal and not (use_local_attn or use_cascade_attn),
+                        window_size,
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

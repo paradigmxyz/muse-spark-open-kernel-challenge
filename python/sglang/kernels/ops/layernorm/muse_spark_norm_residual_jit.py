@@ -137,6 +137,26 @@ def _jit_module(
     )
 
 
+@cache_once
+def _jit_slots_module(
+    hidden_size: int, num_threads: int, prefetch_weights: bool, num_slots: int
+) -> Module:
+    # One CTA per row, branch summed from num_slots partials; standard post-norm only.
+    args = make_cpp_args(
+        hidden_size, num_threads, is_arch_support_pdl(), prefetch_weights, 1
+    )
+    return load_jit(
+        "muse_spark_norm_residual_slots",
+        *args,
+        f"slots{num_slots}",
+        cuda_files=["muse_spark/norm_residual.cuh"],
+        cuda_wrappers=[
+            (name, f"MuseSparkNormResidual<{args}, false, {router}, {num_slots}>::run")
+            for name, router in (("run_std", "false"), ("run_std_router", "true"))
+        ],
+    )
+
+
 def fused_norm_residual(
     branch: torch.Tensor,
     stream: torch.Tensor,
@@ -163,15 +183,22 @@ def fused_norm_residual(
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
     ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    A ``[S, M, H]`` ``branch`` is S partials, summed bit-exactly as ``sum(dim=0)``.
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
-    assert branch.dim() == 2 and stream.shape == branch.shape
+    assert branch.dim() in (2, 3) and stream.shape == branch.shape[-2:]
     assert branch.is_contiguous() and stream.is_contiguous()
 
-    m, hidden_size = branch.shape
+    num_slots = branch.shape[0] if branch.dim() == 3 else 1
+    m, hidden_size = stream.shape
+    if num_slots > 1:
+        assert not post_norm_is_input_scale and cluster_size in (None, 1)
+        cluster_size = 1
+    elif branch.dim() == 3:
+        branch = branch[0]
 
     if output is None:
-        output = torch.empty_like(branch)
+        output = torch.empty_like(stream, dtype=torch.bfloat16)
     if new_stream_out is None:
         new_stream_out = torch.empty_like(stream)
     if want_router and router_out is None:
@@ -203,7 +230,11 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    module = (
+        _jit_slots_module(hidden_size, num_threads, prefetch_weights, num_slots)
+        if num_slots > 1
+        else _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    )
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")

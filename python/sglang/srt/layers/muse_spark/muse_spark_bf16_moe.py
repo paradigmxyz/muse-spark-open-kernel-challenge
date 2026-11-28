@@ -24,6 +24,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_expert_placement as expert_placement
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
@@ -52,6 +53,8 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+# Gathered tokens for the SM90 DeepGEMM grouped path, measured on 8xH200; re-tune when either kernel changes.
+_GROUPED_GEMM_MIN_TOKENS = 1536
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -88,6 +91,16 @@ def _triton_bf16_moe_supported(device: torch.device) -> bool:
     return True
 
 
+def _grouped_gemm_supported(weight: torch.Tensor) -> bool:
+    if torch.cuda.get_device_capability(weight.device)[0] != 9:
+        return False
+    try:
+        import deep_gemm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 class MuseSpark1xBf16Experts(nn.Module):
     """Local BF16 expert weights, run by TRT-LLM or by the PyTorch loop."""
 
@@ -100,6 +113,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         expert_hidden_size: int,
         intermediate_size: int,
         top_k: int,
+        local_expert_ids: Optional[list[int]] = None,
     ):
         super().__init__()
         self.num_experts = num_experts
@@ -125,7 +139,22 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self.use_grouped_gemm = False
         self._triton_runner_config = None
+        # Static placement: these global experts, ascending, in slots 0..n-1; only Triton maps via _expert_map.
+        self.local_expert_ids = None
+        self._local_slots = None
+        expert_map = None
+        cuda = torch.device("cuda")
+        if (
+            local_expert_ids is not None
+            and _triton_bf16_moe_supported(cuda)
+            and not _trtllm_bf16_moe_supported(cuda)
+        ):
+            self.local_expert_ids = torch.tensor(local_expert_ids, dtype=torch.long)
+            self._local_slots = {e: i for i, e in enumerate(local_expert_ids)}
+            expert_map = expert_placement.expert_map(num_experts, local_expert_ids)
+        self.register_buffer("_expert_map", expert_map, persistent=False)
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -163,6 +192,8 @@ class MuseSpark1xBf16Experts(nn.Module):
                 "checkpoint layout"
             )
         local_id = expert_id - self.local_expert_offset
+        if self._local_slots is not None:
+            local_id = self._local_slots.get(expert_id, -1)
         if not 0 <= local_id < self.num_local_experts:
             return
         target = param.data[local_id]
@@ -192,6 +223,10 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.use_grouped_gemm = (
+                    self.intermediate_size == self.expert_hidden_size
+                    and _grouped_gemm_supported(self.gate_up_proj)
+                )
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -513,13 +548,36 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
+        if self._expert_map is not None:
+            local_topk_ids = self._expert_map[topk_ids.long()]
+        else:
+            offset = self.local_expert_offset
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        if self.use_grouped_gemm and hidden_states.shape[0] >= _GROUPED_GEMM_MIN_TOKENS:
+            from sglang.kernels.ops.moe.bf16_grouped_experts import grouped_experts
+
+            expert_output = grouped_experts(
+                hidden_states.contiguous(),
+                local_topk_ids,
+                self.gate_up_proj,
+                self.down_proj,
+            )
+            return fused_post_expert_norm_weighted_sum(
+                expert_output,
+                topk_scores,
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=local_topk_ids,
+            ).to(hidden_states.dtype)
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -533,7 +591,6 @@ class MuseSpark1xBf16Experts(nn.Module):
             moe_runner_config=self._triton_runner_config,
         )
 
-        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
