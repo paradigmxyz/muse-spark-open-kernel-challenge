@@ -190,6 +190,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             return
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
+                from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import _apply_ep_placement
+
+                _apply_ep_placement(self, ("gate_up_proj", "down_proj"))
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
             return

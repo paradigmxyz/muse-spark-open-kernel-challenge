@@ -611,6 +611,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None and getattr(layer, "muse_skinny_gemm", False):
+            from sglang.kernels.ops.gemm.muse_spark_skinny_gemm import maybe_skinny_gemm
+
+            if (output := maybe_skinny_gemm(x, layer.weight)) is not None:
+                return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

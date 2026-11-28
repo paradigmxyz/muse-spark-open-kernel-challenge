@@ -4,7 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
+# The BF16 layers' decode sizes too: one launch instead of 11 eager kernels
+_MIN_TOKENS_FOR_FUSED = 1
 
 
 @triton.jit

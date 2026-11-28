@@ -320,7 +320,9 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._local_pull_workspace = None
         if self.pull_enabled:
+            self._local_pull_workspace = slice_all([pull_bytes], pull_offset)[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -452,6 +454,31 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_workspace_view(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as a ``shape`` tensor for a producer to write its partial sum into, or None when
+        an all-reduce of that size would not take the multicast 2-shot pull path (the only path that stages through
+        it). :meth:`all_reduce_in_workspace` then reduces in place and returns the view holding the sum, valid until the
+        next all-reduce staging through the workspace. Only inside CUDA graph capture."""
+        if self.disabled or self._local_pull_workspace is None:
+            return None
+        if self.override_algo is not None or not self._can_use_graph():
+            return None
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if nbytes <= 0 or nbytes % 16 or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, True)
+        if config is None or config.algo != AllReduceAlgo.TWO_SHOT_PULL or not config.use_multicast:
+            return None
+        return self._local_pull_workspace[:nbytes].view(dtype).view(shape)
+
+    def all_reduce_in_workspace(self, input: torch.Tensor) -> torch.Tensor:
+        """Multicast 2-shot all-reduce of a tensor from :meth:`pull_workspace_view`, in place: no staging copies;
+        returns ``input`` holding the sum."""
+        assert input.data_ptr() == self._local_pull_workspace.data_ptr()
+        module = get_all_reduce_module(input.dtype, self.world_size)
+        module.all_reduce(self.obj, input, "2shot_pull_ws", None, True)
+        return input
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -1735,6 +1735,14 @@ class Scheduler(
 
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
+        # Verify tokens per running request a prefill can carry (get_next_batch_to_run).
+        self._mixv = (get_spec().speculative_num_draft_tokens or 0) * bool(
+            hasattr(self.model_worker, "mixv_ok")
+            and not (self.require_mlp_sync or self.enable_hisparse or self.is_mixed_chunk)
+            and get_parallel().pp_size == 1
+            and (self.chunked_prefill_size or 0) > 0
+            and os.environ.get("SGLANG_DFLASH_MIX_EXTEND", "1") != "0"
+        )
 
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
@@ -2106,7 +2114,17 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if (mixv := batch.__dict__.pop("mixv_decode", None)) is not None:
+                    # Mixed step: the decode runs first; its forward carries the prefill.
+                    with self.forward_stream_ctx:
+                        self.forward_stream.wait_stream(self.schedule_stream)
+                        resolve_forward_inputs(batch, self.future_map)
+                    self.model_worker._mixv_pending = batch
+                    result = self.run_batch(mixv)
+                    mixv = (mixv.copy(), result)
                 batch_result = self.run_batch(batch)
+                # Both batch records stay pinned until the step is processed (the ring holds two records).
+                batch_result.mixv = mixv and (*mixv, self.batch_record_buf[:])
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
@@ -3992,6 +4010,15 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            # The running batch's verify rides in this prefill's forward. Replicated state only.
+            blk, bs = getattr(self, "_mixv", 0), running_batch.batch_size()
+            if (
+                blk * bs and new_batch.extend_num_tokens + blk * bs <= self.chunked_prefill_size
+                and not (new_batch.is_prefill_only or running_batch.is_prefill_only)
+                and self.model_worker.mixv_ok(new_batch, running_batch) and running_batch.check_decode_mem()
+            ):
+                if (d := self.update_running_batch(running_batch)) is not None and not d.is_empty():
+                    new_batch.mixv_decode = d
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -4162,7 +4189,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs if self.is_mixed_chunk else running_bs * getattr(self, "_mixv", 0),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4447,7 +4474,8 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued, result = self.result_queue[0]
+        queued_reqs = set(queued.reqs + (result.mixv[0].reqs if getattr(result, "mixv", None) else []))
         return [
             req
             for req in batch.reqs
@@ -5078,6 +5106,8 @@ class Scheduler(
     ):
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
+        if getattr(result, "mixv", None):
+            self.process_batch_result(*result.mixv[:2])
         flush_trace_batch(batch.reqs)
         snapshot = self.publish_load_snapshot(force=batch.forward_mode.is_extend())
         # Router-facing gauge on the dedicated PUB socket, reusing the

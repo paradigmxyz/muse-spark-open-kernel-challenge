@@ -93,12 +93,22 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+# Tokens the staged write-back moves per relayout + copy round. With page_size 1 the 64-page chunk is only
+# 64 tokens, and the queued host copies of a long prefill back-pressure the scheduler thread.
+_WRITE_BACK_STAGING_MIN_TOKENS = 2048
+
+
+def mha_write_back_staging_pages(page_size: int) -> int:
+    """Staging capacity in pages: the generic 64-page chunk, or more for small pages."""
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_MIN_TOKENS // max(page_size, 1))
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +121,8 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    max_pages = mha_write_back_staging_pages(page_size)
+    token_capacity = min(page_capacity or max_pages, max_pages) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +383,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(self.page_num, mha_write_back_staging_pages(self.page_size))
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

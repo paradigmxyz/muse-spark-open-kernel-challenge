@@ -426,7 +426,11 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
+    // "2shot_pull_ws": input already in this rank's pull workspace (no staging copies); output aliases input
+    const bool in_workspace = algo == "2shot_pull_ws";
+    CHECK_HOST(
+        algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push" || in_workspace)
+        << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
     const auto num_elems_int64 = in.numel();
@@ -467,7 +471,8 @@ struct AllReduceKernel {
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
     // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    CHECK_HOST(!in_workspace || !use_graph) << "2shot_pull_ws reduces in the workspace, not in registered buffers";
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || in_workspace;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -513,10 +518,13 @@ struct AllReduceKernel {
       // then launch kernel to reduce and write to output
       LaunchKernel(num_blocks, choose_block_size(num_vecs), stream)  //
           .enable_pdl(kUsePDL)(kernel, params);
-    } else /* algo == "2shot_pull" */ {
+    } else /* algo == "2shot_pull" or "2shot_pull_ws" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
+      if (in_workspace) {
+        CHECK_HOST(in.data_ptr() == local_workspace) << "2shot_pull_ws input must start at the local pull workspace";
+      }
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !in_workspace) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +543,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !in_workspace) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }
