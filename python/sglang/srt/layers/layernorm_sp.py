@@ -40,9 +40,11 @@ from typing import Optional
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
+    get_schedule,
 )
 from sglang.srt.utils.common import ceil_align
 
@@ -56,6 +58,13 @@ SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalL
 
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
+
+
+def marlin_sp_min_tokens() -> int:
+    """Token floor of the automatic Muse Marlin SP path (--layernorm-sp-min-tokens + 1), 0 when off."""
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_MUSE_SPARK_MARLIN_SP_MIN_TOKENS.get()
 
 
 def initialize_layernorm_sp(*, model_config) -> None:
@@ -73,8 +82,13 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+
+    ``num_tokens`` is the pass's token count, before the entry scatter; every caller
+    of an extend pass must give it, so entry and exit take the same decision (the
+    threshold is a captured bucket, checked in ``handle_layernorm_sp``).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +96,15 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None:
+        raise ValueError(
+            "runs_sp needs num_tokens (the pass's token count) for an extend pass: "
+            "without it the caller skips --layernorm-sp-min-tokens and, on a pass "
+            "at or under the threshold, disagrees with the entry and exit gathers."
+        )
+    return num_tokens > get_parallel().layernorm_sp_min_tokens
 
 
 class _SPForwardState:
@@ -143,6 +165,24 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_exit_gather_packed(
+    tensors: tuple[torch.Tensor, ...], num_tokens: int
+) -> tuple[torch.Tensor, ...]:
+    """``sp_exit_gather`` of several 2-D shards with 4-byte elements, as one all-gather"""
+    if get_parallel().tp_group.world_size == 1 or any(
+        t.dim() != 2 or t.element_size() != 4 or t.shape[0] != tensors[0].shape[0]
+        for t in tensors
+    ):
+        return tuple(sp_exit_gather(t, num_tokens=num_tokens) for t in tensors)
+    packed = torch.cat([t.contiguous().view(torch.int32) for t in tensors], dim=1)
+    gathered = sp_exit_gather(packed, num_tokens=num_tokens)
+    out, col = [], 0
+    for t in tensors:
+        out.append(gathered[:, col : col + t.shape[1]].contiguous().view(t.dtype))
+        col += t.shape[1]
+    return tuple(out)
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +196,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -190,9 +230,11 @@ def sp_fused_matmul_eligible(linear) -> bool:
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
+    A linear marked ``_sp_unfused`` keeps the plain gather and reduce-scatter.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_unfused", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
@@ -235,10 +277,161 @@ def column_parallel_g_matmul(
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=False,
         )
         return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
+
+
+def reduced_shard(full: torch.Tensor, group) -> torch.Tensor:
+    """This rank's padded token shard of the sum of ``full`` over ``group``, by one reduce-scatter."""
+    tp_size = group.world_size
+    num_rows = full.shape[0]
+    padded = ceil_align(num_rows, tp_size)
+    if padded != num_rows:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_rows))
+    out = full.new_empty((padded // tp_size,) + tuple(full.shape[1:]))
+    group.reduce_scatter_tensor(out, full.contiguous())
+    return out
+
+
+_nvls = None
+
+
+def nvls_ok(rows: int, dtype) -> bool:
+    # MoE x all-gather / output reduce-scatter by NVLS multicast (stock K3 all_gather_direct /
+    global _nvls
+    if _nvls is None:
+        _nvls = False
+        try:
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2
+
+            c = get_parallel().tp_group.ca_comm
+            if (isinstance(c, CustomAllReduceV2)
+                    and c.world_size == 8 and not c.disabled and c.has_multicast and c.pull_enabled):
+                from sglang.kernels.ops.communication import sp_collective as sc
+
+                sc.register_comm(c.obj)
+                for n in ("muse_sp_x", "muse_sp_rs"):
+                    _nvls_buf(n, 8, 4096, torch.bfloat16)
+                _nvls = (sc, sc.Tuning(c.config.num_pull_blocks, 1024))
+        except Exception:  # same on every rank: NCCL serves
+            _nvls = False
+    if not _nvls or dtype != torch.bfloat16 or torch.cuda.is_current_stream_capturing():
+        return False
+    from sglang.srt.layers.communication import k3_ar_fusion as kf
+
+    return rows <= kf._max_buffer_rows()
+
+
+def _nvls_buf(name: str, rows: int, width: int, dtype):
+    from sglang.srt.layers.communication import k3_ar_fusion as kf
+
+    return kf.symm_buffer(name, rows, width, dtype)
+
+
+def sp_exit_gather_nvls(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    # sp_exit_gather by multicast stores into a persistent symmetric buffer (same bits).
+    from sglang.srt.layers.communication import k3_ar_fusion as kf
+
+    h = hidden_states.contiguous()
+    out = _nvls_buf("muse_sp_x", h.shape[0] * 8, h.shape[1], h.dtype)
+    _nvls[0].all_gather_direct(8, h, out, output_mc_ptr=kf.get_mc_ptr(out), tuning=_nvls[1])
+    return out[:num_tokens]
+
+
+def nvls_rs_rows(num_tokens: int, width: int, dtype) -> torch.Tensor:
+    # Symmetric storage for the experts' [num_tokens, width] output; padding rows zeroed.
+    buf = _nvls_buf("muse_sp_rs", ceil_align(num_tokens, 8), width, dtype)
+    buf[num_tokens:].zero_()
+    return buf
+
+
+def reduced_shard_nvls(buf: torch.Tensor, full: torch.Tensor, group) -> torch.Tensor:
+    # reduced_shard by multicast ld_reduce (FP32 accumulate, one BF16 rounding) if full is buf.
+    if full.data_ptr() != buf.data_ptr() or full.dtype != buf.dtype:
+        return reduced_shard(full, group)
+    from sglang.srt.layers.communication import k3_ar_fusion as kf
+
+    out = buf.new_empty((buf.shape[0] // 8, buf.shape[1]))
+    _nvls[0].reduce_scatter_pull(8, buf, out, input_mc_ptr=kf.get_mc_ptr(buf), tuning=_nvls[1])
+    return out
+
+
+# o_proj above this many rows without its reduce-scatter (Ulysses): an all-to-all gives each rank its token
+_UL_MIN_ROWS = 8192
+_ul = None
+
+
+def _ul_ok(linear, x: torch.Tensor) -> bool:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    w = linear.weight
+    return (x.dtype == torch.bfloat16 and w.dtype == x.dtype and tuple(w.shape) == (8192, 1024)
+            and isinstance(linear.quant_method, UnquantizedLinearMethod)
+            and not torch.cuda.is_current_stream_capturing())
+
+
+def _ul_state(x: torch.Tensor):
+    """Two symmetric [8192 in, 8192 out] full-weight buffers (alternating per call), the peers' views of"""
+    global _ul
+    if _ul is None:
+        import types
+
+        import torch.distributed._symmetric_memory as symm_mem
+
+        group = get_parallel().tp_group
+        bufs = [symm_mem.empty((8192 * 8192,), dtype=torch.bfloat16, device=x.device) for _ in range(2)]
+        hs = [symm_mem.rendezvous(b, group.device_group.group_name) for b in bufs]
+        _ul = types.SimpleNamespace(
+            me=group.rank_in_group, group=group.device_group, w=[b.view(8192, 8192) for b in bufs],
+            peers=[[h.get_buffer(p, (8192, 8192), torch.bfloat16) for p in range(8)] for h in hs],
+            owner=[None, None], done=[None, None], seq=[], k=0,
+            copy=[torch.cuda.Stream() for _ in range(8)], join=torch.cuda.Stream())
+    return _ul
+
+
+def _ul_push(st, linear, k: int) -> None:
+    """Copy this rank's transposed shard into rows me * 1024.. of buffer k on every rank (copy engines;"""
+    wt = getattr(linear, "_ul_wt", None)
+    if wt is None:
+        wt = linear._ul_wt = linear.weight.t().contiguous()  # [1024 in, 8192 out], once per layer
+    me = st.me
+    ready = torch.cuda.Event()
+    ready.record(torch.cuda.current_stream())
+    for p in range(8):
+        s = st.copy[p]
+        s.wait_event(ready)
+        with torch.cuda.stream(s):
+            (st.peers[k][p] if p != me else st.w[k])[me * 1024 : (me + 1) * 1024].copy_(wt, non_blocking=True)
+        st.join.wait_stream(s)
+    done = torch.cuda.Event()
+    done.record(st.join)
+    st.owner[k], st.done[k] = linear, done
+
+
+def matmul_ulysses(x: torch.Tensor, linear) -> torch.Tensor:
+    """reduce_scatter(x @ weight.T) over 8 ranks as all_to_all(x) @ full_weight.T (one FP32-accumulated GEMM"""
+    st = _ul_state(x)
+    if linear not in st.seq:
+        st.seq.append(linear)
+    k = st.k
+    if st.owner[k] is not linear:
+        _ul_push(st, linear, k)
+    main = torch.cuda.current_stream()
+    main.wait_event(st.done[k])
+    rows = x.shape[0]
+    s_rows = rows // 8
+    recv = torch.empty((8, s_rows, x.shape[1]), dtype=x.dtype, device=x.device)
+    torch.distributed.all_to_all_single(recv, x.view(8, s_rows, x.shape[1]), group=st.group)
+    x_full = recv.permute(1, 0, 2).reshape(s_rows, 8 * x.shape[1])  # token shard, heads in rank order
+    out = torch.mm(x_full, st.w[k])
+    st.k = k ^ 1
+    nxt = st.seq[(st.seq.index(linear) + 1) % len(st.seq)]
+    if nxt is not linear and len(st.seq) > 1:
+        _ul_push(st, nxt, k ^ 1)  # beside the MoE that follows
+    return out
 
 
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
@@ -250,12 +443,22 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
     multicast reduce-scatter epilogue; other models retain their existing path.
     """
+    if getattr(linear, "_sp_unfused", False):
+        parallel = get_parallel()
+        group = (
+            parallel.attn_tp_group if linear.use_dp_attention_reduce else parallel.tp_group
+        )
+        return reduced_shard(
+            linear.quant_method.apply(linear, input_.contiguous(), bias), group
+        )
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
     num_tokens = x.shape[0]
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    if bias is None and tp_size == 8 and padded >= _UL_MIN_ROWS and _ul_ok(linear, x):
+        return matmul_ulysses(x, linear)
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (

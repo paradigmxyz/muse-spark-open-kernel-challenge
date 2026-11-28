@@ -40,10 +40,12 @@ struct Params {
   const bf16_t* c;      // [M, N] or null
   bf16_t* out;          // [M, N]
   uint32_t num_rows;
+  const bf16_t* norm_w;
+  float norm_eps;
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
-template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
+template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL, bool kNorm = false>
 __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
@@ -82,6 +84,62 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
   }
   PDLTriggerSecondary<kUsePDL>();
+
+  if constexpr (kNorm) {
+    // One block per row: FP32 sum of squares, then (x * rstd) * w with one BF16 rounding (F.rms_norm).
+    constexpr uint32_t kPer = N / (kBlock * kVec);
+    static_assert(!kHasB && !kHasC && N % (kBlock * kVec) == 0, "norm rows: whole vectors per thread");
+    __shared__ float warp_sums[kBlock / 32];
+    const auto base = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+    for (uint32_t row = bx; row < params.num_rows; row += gridDim.x - 1) {
+      uint4 raw[kPer];
+      float ss = 0.f;
+#pragma unroll
+      for (uint32_t i = 0; i < kPer; ++i) {
+        const uint32_t col = (i * kBlock + tx) * kVec;
+        const auto src = base + ((col / kNLocal) * params.num_rows + row) * kNLocal + col % kNLocal;
+        do {
+          ptx::ld_relaxed_16B(raw[i], src, 0);
+        } while ((raw[i].x & 0xffffu) == 0 || (raw[i].x >> 16) == 0 || (raw[i].y & 0xffffu) == 0 ||
+                 (raw[i].y >> 16) == 0 || (raw[i].z & 0xffffu) == 0 || (raw[i].z >> 16) == 0 ||
+                 (raw[i].w & 0xffffu) == 0 || (raw[i].w >> 16) == 0);
+        const auto& g = *reinterpret_cast<const vec_t*>(&raw[i]);
+#pragma unroll
+        for (uint32_t j = 0; j < kVec / 2; ++j) {
+          const float2 f = __bfloat1622float2(g[j]);
+          ss += f.x * f.x + f.y * f.y;
+        }
+        AlignedVector<uint32_t, 4> zero;
+        zero.fill(0);
+        zero.store(src);
+      }
+#pragma unroll
+      for (uint32_t o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      if (tx % 32 == 0) warp_sums[tx / 32] = ss;
+      __syncthreads();
+      float total = 0.f;
+#pragma unroll
+      for (uint32_t w = 0; w < kBlock / 32; ++w) total += warp_sums[w];
+      __syncthreads();
+      const float rstd = rsqrtf(total / static_cast<float>(N) + params.norm_eps);
+#pragma unroll
+      for (uint32_t i = 0; i < kPer; ++i) {
+        const uint32_t col = (i * kBlock + tx) * kVec;
+        const auto& g = *reinterpret_cast<const vec_t*>(&raw[i]);
+        vec_t w_vec, out_vec;
+        w_vec.load(params.norm_w + col);
+#pragma unroll
+        for (uint32_t j = 0; j < kVec / 2; ++j) {
+          const float2 f = __bfloat1622float2(g[j]), wf = __bfloat1622float2(w_vec[j]);
+          out_vec[j] = __floats2bfloat162_rn(f.x * rstd * wf.x, f.y * rstd * wf.y);
+        }
+        out_vec.store(params.out + static_cast<size_t>(row) * N + col);
+      }
+    }
+    __syncthreads();
+    if (tx == 0) params.counter[bx].set(phase ^ 1);
+    return;
+  }
 
   // Every producer finishes its local pushes before polling output vectors.
   for (uint32_t elem = tid * kVec; elem < params.num_rows * N; elem += stride) {
@@ -158,12 +216,51 @@ struct MuseSparkAllGather {
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .num_rows = num_tokens,
+        .norm_w = nullptr,
+        .norm_eps = 0.f,
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
     const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
+    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+  }
+
+  // The gather with the receiving side's RMSNorm: out = rms_norm(gathered row, eps) * norm_w.
+  static void run_norm(CommunicatorRef ref, TensorView local, TensorView norm_w, double eps, TensorView out) {
+    using namespace host;
+    const auto& push = ref.get()->get_push_obj();
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
+    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).verify(norm_w);
+    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
+    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    CHECK_HOST(num_tokens >= 1);
+    CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
+        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
+    CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
+    muse_all_gather::Params<kWorld> params{
+        .ws_local = push.workspaces[push.rank],
+        .ws_mc = push.mc_workspace,
+        .counter = push.counter,
+        .num_counters = push.num_blocks,
+        .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
+        .rank = push.rank,
+        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .b = nullptr,
+        .c = nullptr,
+        .out = static_cast<bf16_t*>(out.data_ptr()),
+        .num_rows = num_tokens,
+        .norm_w = static_cast<const bf16_t*>(norm_w.data_ptr()),
+        .norm_eps = static_cast<float>(eps),
+    };
+    const auto num_work_blocks = std::min(num_tokens, push.num_blocks - 1);
+    constexpr auto fn = muse_all_gather::all_gather_kernel<N, kWorld, false, false, kUsePDL, true>;
     host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };

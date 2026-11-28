@@ -519,6 +519,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.muse_skinny_bf16_gemm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.muse_skinny_bf16_gemm:skinny_gemm",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.muse_spark_router_gemm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.muse_spark_router_gemm:router_gemm",

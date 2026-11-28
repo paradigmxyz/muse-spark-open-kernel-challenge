@@ -128,6 +128,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self.wgmma_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -524,7 +525,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        ar_workspace=None,
     ) -> torch.Tensor:
+        # Only the fused kernel takes the all-reduce (HopperMoeAllReduce).
+        assert ar_workspace is None or self.wgmma_moe is not None
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -538,6 +543,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.wgmma_moe is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return self.wgmma_moe(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                ar=ar_workspace,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -652,6 +668,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

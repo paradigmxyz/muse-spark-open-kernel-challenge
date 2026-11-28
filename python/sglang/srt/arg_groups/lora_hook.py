@@ -265,6 +265,12 @@ def check_lora_speculative_compatibility(server_args: Any):
 
     ragged_mode = envs.SGLANG_RAGGED_VERIFY_MODE.get()
 
+    if (
+        cfg.speculative_algorithm == "DFLASH"
+        and not envs.SGLANG_DFLASH_OVERLAP_PLAN_STREAM.is_set()
+    ):
+        # DFLASH defaults to the plan stream; LoRA needs its prep on the caller's stream.
+        envs.SGLANG_DFLASH_OVERLAP_PLAN_STREAM.set(False)
     # Each entry: (is unsupported, why). Reasons are appended to a shared
     # prefix so the message names the combination, not just the flag.
     unsupported = [
@@ -290,6 +296,13 @@ def check_lora_speculative_compatibility(server_args: Any):
         (
             envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get(),
             "does not support SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1: LoRA "
+            "batch preparation would run on the plan stream, unordered "
+            "against in-flight forwards",
+        ),
+        (
+            cfg.speculative_algorithm == "DFLASH"
+            and envs.SGLANG_DFLASH_OVERLAP_PLAN_STREAM.get(),
+            "does not support SGLANG_DFLASH_OVERLAP_PLAN_STREAM=1: LoRA "
             "batch preparation would run on the plan stream, unordered "
             "against in-flight forwards",
         ),

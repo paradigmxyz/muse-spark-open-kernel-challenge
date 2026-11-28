@@ -20,7 +20,10 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -473,6 +476,23 @@ class FlashAttentionBackend(AttentionBackend):
             and self.topk <= 1
             and forward_batch.encoder_lens is None
             and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        )
+
+    def _snapshot_prefill_shared_reads(
+        self, forward_batch: ForwardBatch, *, num_qo_tokens: int
+    ) -> SharedReadEnds:
+        # The eager init_forward_metadata copies every scheduler-shared table an EXTEND
+        if (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and type(self).forward_extend is FlashAttentionBackend.forward_extend
+            and not self.kv_index_translator.is_translating
+            and self._kv_shard_pool is None
+            and forward_batch.encoder_lens is None
+            and not is_cp_active(forward_batch)
+        ):
+            return SharedReadEnds.PRE_REPLAY
+        return super()._snapshot_prefill_shared_reads(
+            forward_batch, num_qo_tokens=num_qo_tokens
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:

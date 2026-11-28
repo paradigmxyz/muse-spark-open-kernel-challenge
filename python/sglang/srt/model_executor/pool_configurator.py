@@ -970,7 +970,11 @@ def compute_swa_request_cap(
 
 class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     """Hybrid SWA with the SWA pool sized from the explicit max_running_requests
-    worst case instead of swa_full_tokens_ratio; the rest goes to the full pool."""
+    worst case instead of swa_full_tokens_ratio; the rest goes to the full pool.
+
+    A radix cache only ever resumes from the last window of a cached prefix, so
+    with one enabled the cap also keeps ``swa_prefix_tails`` such windows. The
+    older SWA rows of the tree are evicted first under pressure."""
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -981,15 +985,18 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             page_size=kvc.page_size,
             window=kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
+        ) + (get_schedule().swa_prefix_tails or 0) * (
+            kvc.sliding_window_size + kvc.page_size
         )
 
     @staticmethod
     def is_applicable(kvc: KVCacheConfigurator) -> bool:
-        """True when a radix-disabled hybrid SWA cache can be sized from
-        explicit max requests."""
+        """True when the SWA pool can be sized from explicit max requests."""
         if get_schedule().max_running_requests is None:
             return False
-        if not get_memory().disable_radix_cache:
+        if _operator_swa_full_tokens_ratio() is not None:
+            return False
+        if not (get_memory().disable_radix_cache or get_schedule().swa_prefix_tails):
             return False
         # The cap holds at most one prefill chunk per batch in flight; an
         # unchunked prefill writes the whole prompt into the SWA pool.

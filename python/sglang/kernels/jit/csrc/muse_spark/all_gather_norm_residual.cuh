@@ -11,12 +11,34 @@
 namespace sglang {
 
 namespace muse_ag_norm {
+// A thread's 32 B at 16 B index 2 i, 2 i + 1, consecutive i on consecutive lanes: lane pairs swap one half, so
+template <typename V, typename P>
+SGL_DEVICE void store_sectors(P* ptr, int i, const V& h0, const V& h1) {
+  static_assert(sizeof(V) == 16);
+  const bool odd = threadIdx.x & 1;
+  const uint4 a = *reinterpret_cast<const uint4*>(&h0), b = *reinterpret_cast<const uint4*>(&h1);
+  uint4 g = odd ? a : b;
+  g.x = __shfl_xor_sync(0xffffffffu, g.x, 1);
+  g.y = __shfl_xor_sync(0xffffffffu, g.y, 1);
+  g.z = __shfl_xor_sync(0xffffffffu, g.z, 1);
+  g.w = __shfl_xor_sync(0xffffffffu, g.w, 1);
+  const V& got = *reinterpret_cast<const V*>(&g);
+  if (odd) {
+    got.store(ptr, 2 * i - 1);
+    h1.store(ptr, 2 * i + 1);
+  } else {
+    h0.store(ptr, 2 * i);
+    got.store(ptr, 2 * i + 2);
+  }
+}
+
 
 using device::distributed::Counter;
 
 struct Params {
   uint8_t* ws_local;      // LOCAL VA of the push workspace base (poll + reset)
   uint8_t* ws_mc;         // multicast VA of the push workspace base (push)
+  uint8_t* ws_peer[8];
   Counter* counter;       // per-block phase counters
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
@@ -87,6 +109,75 @@ SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row
   return raw;
 }
 
+// All-reduce form: rank s pushed its whole partial row to region s. Waits for the vector at
+template <uint32_t kHidden, uint32_t kWorld>
+SGL_DEVICE uint4 take_sum(bf16_t* pushed, uint32_t num_rows, uint32_t row, uint32_t col) {
+  fp32x2_t acc[4];
+#pragma unroll 1
+  for (uint32_t s = 0; s < kWorld; ++s) {
+    bf16_t* src = pushed + (static_cast<size_t>(s) * num_rows + row) * kHidden + col;
+    uint4 raw;
+    do {
+      device::ptx::ld_relaxed_16B(raw, src, 0);
+    } while (vector_pending(raw));
+    device::AlignedVector<uint32_t, 4> zero;
+    zero.fill(0);
+    zero.store(src);
+    const auto* pairs = reinterpret_cast<const bf16x2_t*>(&raw);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const auto v = device::cast<fp32x2_t>(pairs[q]);
+      acc[q] = s == 0 ? v : fp32x2_t{acc[q].x + v.x, acc[q].y + v.y};
+    }
+  }
+  uint4 out;
+  auto* out_pairs = reinterpret_cast<bf16x2_t*>(&out);
+#pragma unroll
+  for (int q = 0; q < 4; ++q) out_pairs[q] = device::cast<bf16x2_t>(acc[q]);
+  return out;
+}
+
+// +0.0 halves become -0.0 (numerically equal), so a remaining +0.0 word means "not arrived".
+SGL_DEVICE uint4 mark_sent(uint4 raw) {
+  uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
+    if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
+  }
+  return raw;
+}
+
+// Two-shot all-reduce, reduce-scatter half: column chunk j of every partial row goes to rank j,
+template <uint32_t kHidden, uint32_t kWorld, int kNumThreads>
+SGL_DEVICE void push_chunks(const Params& params, uint32_t half_off) {
+  constexpr uint32_t kChunk = kHidden / kWorld;
+  const uint32_t total = params.num_rows * kHidden;
+  const uint32_t stride = gridDim.x * kNumThreads * kVec;
+  for (uint32_t elem = (blockIdx.x * kNumThreads + threadIdx.x) * kVec; elem < total; elem += stride) {
+    const uint4 raw = mark_sent(*reinterpret_cast<const uint4*>(params.local + elem));
+    const uint32_t row = elem / kHidden, col = elem % kHidden;
+    const uint32_t off = half_off + ((params.rank * params.num_rows + row) * kChunk + col % kChunk) * sizeof(bf16_t);
+    device::ptx::st_relaxed_16B(raw, params.ws_peer[col / kChunk] + off, 0);
+  }
+}
+
+// Two-shot, all-gather half: this rank sums its chunk of every row over the ranks (rank order,
+template <uint32_t kHidden, uint32_t kWorld, int kNumThreads>
+SGL_DEVICE void reduce_chunks(const Params& params, uint32_t half_off) {
+  constexpr uint32_t kChunk = kHidden / kWorld;
+  const uint32_t total = params.num_rows * kChunk;
+  const uint32_t stride = gridDim.x * kNumThreads * kVec;
+  auto* pushed = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  const uint32_t gather_off = half_off + params.num_rows * kHidden * sizeof(bf16_t);
+  for (uint32_t elem = (blockIdx.x * kNumThreads + threadIdx.x) * kVec; elem < total; elem += stride) {
+    const uint32_t row = elem / kChunk, col = elem % kChunk;
+    const uint4 sum = mark_sent(take_sum<kChunk, kWorld>(pushed, params.num_rows, row, col));
+    const uint32_t off = gather_off + ((params.rank * params.num_rows + row) * kChunk + col) * sizeof(bf16_t);
+    device::ptx::st_multimem_16B(sum, params.ws_mc + off, 0);
+  }
+}
+
 template <int kPacks, int kVectorStride, uint32_t kNLocal>
 SGL_DEVICE uint4
 receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2]) {
@@ -123,7 +214,10 @@ template <
     bool kUsePDL,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kSum = false,
+    bool kRouter = false,
+    bool kTwoShot = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_cluster_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -149,6 +243,7 @@ __global__ void __launch_bounds__(kNumThreads)
   const auto stream = static_cast<const fp32_t*>(norm.stream) + base;
   const auto out = static_cast<bf16_t*>(norm.output) + base;
   const auto new_stream = static_cast<fp32_t*>(norm.new_stream) + base;
+  const auto router = static_cast<fp32_t*>(norm.router_out) + (kRouter ? base : 0);
   const auto post_weight = static_cast<const bf16_t*>(norm.post_weight);
   const auto pre_weight = static_cast<const bf16_t*>(norm.pre_weight);
   const auto alpha_ptr = static_cast<const fp32_t*>(norm.alpha);
@@ -167,10 +262,18 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  // The all-reduce form pushes the whole partial row: region `rank` holds it on every peer.
+  if constexpr (kTwoShot) {
+    muse_ag_norm::push_chunks<static_cast<uint32_t>(kHidden), kWorld, kNumThreads>(params, half_off);
+    muse_ag_norm::reduce_chunks<static_cast<uint32_t>(kHidden), kWorld, kNumThreads>(params, half_off);
+  } else {
+    muse_ag_norm::push_local_slice<kSum ? static_cast<uint32_t>(kHidden) : kNLocal, kNumThreads>(params, half_off);
+  }
   PDLTriggerSecondary<kUsePDL>();
 
-  const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  // Two-shot: the reduced rows arrive in the gather form's layout, after the reduce-scatter region.
+  const auto gathered = reinterpret_cast<bf16_t*>(
+      params.ws_local + half_off + (kTwoShot ? params.num_rows * kHidden * sizeof(bf16_t) : 0));
   fp32x2_t values[kPacks][kPairs];
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
   fp32x2_t residual_terms[kPacks][kPairs];
@@ -210,8 +313,10 @@ __global__ void __launch_bounds__(kNumThreads)
         }
       }
     }
-    const uint4 raw = muse_ag_norm::take_gathered<kNLocal>(
-        gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+    const uint4 raw = kSum && !kTwoShot ? muse_ag_norm::take_sum<static_cast<uint32_t>(kHidden), kWorld>(
+                                 gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec)
+                           : muse_ag_norm::take_gathered<kNLocal>(
+                                 gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
     const auto& branch_values = *reinterpret_cast<const BF16Vec*>(&raw);
 
 #pragma unroll
@@ -269,6 +374,7 @@ __global__ void __launch_bounds__(kNumThreads)
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
     BF16Vec output_values;
     F32Vec new_stream_values[kFParts];
+    F32Vec router_values[kRouter ? kFParts : 1];
 #pragma unroll
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
@@ -290,12 +396,12 @@ __global__ void __launch_bounds__(kNumThreads)
         normalized = muse_ag_norm::mul_pair(normalized, weight);
       }
       output_values[pair] = cast<bf16x2_t>(normalized);
+      if constexpr (kRouter) router_values[part][lane] = normalized;
     }
     output_values.store(out, index);
-#pragma unroll
-    for (int part = 0; part < kFParts; ++part) {
-      new_stream_values[part].store(new_stream, index * kFParts + part);
-    }
+    static_assert(kFParts == 2 && kNumThreads % 2 == 0);
+    muse_ag_norm::store_sectors(new_stream, index, new_stream_values[0], new_stream_values[1]);
+    if constexpr (kRouter) muse_ag_norm::store_sectors(router, index, router_values[0], router_values[1]);
   }
 
   // Every slot this block consumed was reset above; publish the next phase.
@@ -312,7 +418,10 @@ template <
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kSum = false,
+    bool kRouter = false,
+    bool kTwoShot = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -343,15 +452,24 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  // The all-reduce form pushes the whole partial row: region `rank` holds it on every peer.
+  if constexpr (kTwoShot) {
+    muse_ag_norm::push_chunks<static_cast<uint32_t>(kHidden), kWorld, kNumThreads>(params, half_off);
+    muse_ag_norm::reduce_chunks<static_cast<uint32_t>(kHidden), kWorld, kNumThreads>(params, half_off);
+  } else {
+    muse_ag_norm::push_local_slice<kSum ? static_cast<uint32_t>(kHidden) : kNLocal, kNumThreads>(params, half_off);
+  }
   PDLTriggerSecondary<kUsePDL>();
 
-  const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  // Two-shot: the reduced rows arrive in the gather form's layout, after the reduce-scatter region.
+  const auto gathered = reinterpret_cast<bf16_t*>(
+      params.ws_local + half_off + (kTwoShot ? params.num_rows * kHidden * sizeof(bf16_t) : 0));
   for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
     const int64_t base = static_cast<int64_t>(row) * kHidden;
     const auto stream = static_cast<const fp32_t*>(norm.stream) + base;
     const auto out = static_cast<bf16_t*>(norm.output) + base;
     const auto new_stream = static_cast<fp32_t*>(norm.new_stream) + base;
+    const auto router = static_cast<fp32_t*>(norm.router_out) + (kRouter ? base : 0);
 
     fp32x2_t vals[kPacks][kPairs];
     fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
@@ -386,8 +504,10 @@ __global__ void __launch_bounds__(kNumThreads)
         for (int q = 0; q < kPairs; ++q)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
-      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+      const uint4 raw = kSum && !kTwoShot ? muse_ag_norm::take_sum<static_cast<uint32_t>(kHidden), kWorld>(
+                                   gathered, params.num_rows, row, idx * kVec)
+                             : muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+                                   gathered, params.num_rows, row, idx * kVec, p, receive_cache);
       const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
@@ -461,9 +581,8 @@ __global__ void __launch_bounds__(kNumThreads)
         pre_sum_sq = fmaf(pre_v.x, pre_v.x, pre_sum_sq);
         pre_sum_sq = fmaf(pre_v.y, pre_v.y, pre_sum_sq);
       }
-#pragma unroll
-      for (int j = 0; j < kFParts; ++j)
-        new_stream_v[j].store(new_stream, idx * kFParts + j);
+      static_assert(kFParts == 2 && kNumThreads % 2 == 0);
+      muse_ag_norm::store_sectors(new_stream, idx, new_stream_v[0], new_stream_v[1]);
     }
 
     pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
@@ -481,6 +600,7 @@ __global__ void __launch_bounds__(kNumThreads)
         }
       }
       BF16Vec out_v;
+      F32Vec router_v[kRouter ? kFParts : 1];
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
         fp32x2_t v = vals[p][q];
@@ -491,8 +611,12 @@ __global__ void __launch_bounds__(kNumThreads)
         }
         if (pre_bf16) v = round_bf16(v);
         out_v[q] = cast<bf16x2_t>(v);
+        if constexpr (kRouter) router_v[q / kFPairs][q % kFPairs] = v;
       }
       out_v.store(out, idx);
+      if constexpr (kRouter) {
+        muse_ag_norm::store_sectors(router, idx, router_v[0], router_v[1]);
+      }
     }
   }
 
@@ -528,6 +652,51 @@ struct MuseSparkAllGatherNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps) {
+    launch<false, false>(
+        ref, local, stream, output, new_stream, tvm::ffi::Optional<tvm::ffi::TensorView>{}, post_weight, pre_weight,
+        alpha, beta, post_eps, pre_eps);
+  }
+
+  // All-reduce form: `local` is this rank's whole [M, H] partial (a row-parallel GEMM's output
+  static void run_sum(
+      CommunicatorRef ref,
+      const tvm::ffi::TensorView local,
+      const tvm::ffi::TensorView stream,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView new_stream,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> router_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> post_weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> pre_weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
+      double post_eps,
+      double pre_eps,
+      bool two_shot) {
+    const bool r = router_out.has_value();
+#define MUSE_AG_SUM(R, T) \
+  launch<true, R, T>(ref, local, stream, output, new_stream, router_out, post_weight, pre_weight, alpha, beta, post_eps, pre_eps)
+    if (two_shot) {
+      r ? MUSE_AG_SUM(true, true) : MUSE_AG_SUM(false, true);
+    } else {
+      r ? MUSE_AG_SUM(true, false) : MUSE_AG_SUM(false, false);
+    }
+#undef MUSE_AG_SUM
+  }
+
+  template <bool kSum, bool kRouter, bool kTwoShot = false>
+  static void launch(
+      CommunicatorRef ref,
+      const tvm::ffi::TensorView local,
+      const tvm::ffi::TensorView stream,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView new_stream,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> router_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> post_weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> pre_weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
+      double post_eps,
+      double pre_eps) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -538,7 +707,7 @@ struct MuseSparkAllGatherNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    TensorMatcher({M, kSum ? kHidden : kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -568,6 +737,11 @@ struct MuseSparkAllGatherNormResidual {
     RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
         int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+    RuntimeCheck(!kTwoShot || kWorld <= 8, "two-shot keeps at most 8 peer bases");
+    RuntimeCheck(router_out.has_value() == kRouter, "router_out presence must match kRouter");
+    if constexpr (kRouter) {
+      TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(router_out.value());
+    }
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);
@@ -580,6 +754,7 @@ struct MuseSparkAllGatherNormResidual {
     const auto params = muse_ag_norm::Params{
         .ws_local = push.workspaces[push.rank],
         .ws_mc = push.mc_workspace,
+        .ws_peer = {},
         .counter = push.counter,
         .num_counters = push.num_blocks,
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
@@ -592,7 +767,7 @@ struct MuseSparkAllGatherNormResidual {
                 .stream = stream.data_ptr(),
                 .output = output.data_ptr(),
                 .new_stream = new_stream.data_ptr(),
-                .router_out = nullptr,
+                .router_out = kRouter ? router_out.value().data_ptr() : nullptr,
                 .post_weight = post_weight.has_value() ? post_weight.value().data_ptr() : nullptr,
                 .pre_weight = pre_weight.has_value() ? pre_weight.value().data_ptr() : nullptr,
                 .alpha = gate ? alpha.value().data_ptr() : nullptr,
@@ -605,6 +780,8 @@ struct MuseSparkAllGatherNormResidual {
                 .pre_norm_bf16 = false,
             },
     };
+    auto launch_params = params;
+    for (uint32_t r = 0; r < kWorld && r < 8; ++r) launch_params.ws_peer[r] = push.workspaces[r];
     const auto device = device_.unwrap();
     if constexpr (kClusterSize == 1) {
       LaunchKernel(grid, kNumThreads, device)
@@ -617,8 +794,11 @@ struct MuseSparkAllGatherNormResidual {
                   kPrefetchWeights,
                   kPostNormIsInputScale,
                   kHasPostWeight,
-                  kHasGate>,
-              params);
+                  kHasGate,
+                  kSum,
+                  kRouter,
+                  kTwoShot>,
+              launch_params);
     } else {
       constexpr auto kernel = muse_spark_all_gather_norm_residual_cluster_kernel<
           kHidden,
@@ -628,7 +808,10 @@ struct MuseSparkAllGatherNormResidual {
           kUsePDL,
           kPostNormIsInputScale,
           kHasPostWeight,
-          kHasGate>;
+          kHasGate,
+          kSum,
+          kRouter,
+          kTwoShot>;
       [[maybe_unused]] static const bool cluster_configured = [kernel] {
         if constexpr (kClusterSize > 8) {
           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -650,7 +833,7 @@ struct MuseSparkAllGatherNormResidual {
           .config({
               .use_pdl = kUsePDL,
               .cluster_dim = dim3(kClusterSize, 1, 1),
-          })(kernel, params);
+          })(kernel, launch_params);
     }
   }
 };

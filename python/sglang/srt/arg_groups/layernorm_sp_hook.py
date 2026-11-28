@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, Optional
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
-from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    model_config_of,
+    resolving_view,
+)
 from sglang.srt.runtime_context import attn_dp_enabled_of
 
 logger = logging.getLogger(__name__)
@@ -19,11 +23,17 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     does not use layer boundaries rejects the flag instead of ignoring it.
     """
     cfg = resolving_view(server_args)
+    if _enable_marlin_sp(cfg, server_args):
+        cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
             raise ValueError(
                 "--enable-megamoe-for-layernorm-sp requires --enable-layernorm-sp."
+            )
+        if cfg.layernorm_sp_min_tokens:
+            raise ValueError(
+                "--layernorm-sp-min-tokens requires --enable-layernorm-sp."
             )
         return
     architectures = model_config_of(server_args).hf_config.architectures
@@ -84,6 +94,11 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                         "a larger eager prefill could replace captured SP workspaces."
                     )
                 prefill_backend = Backend.BREAKABLE
+            validate_layernorm_sp_min_tokens(
+                min_tokens=cfg.layernorm_sp_min_tokens,
+                prefill_backend=prefill_backend,
+                prefill_bs=cfg.cuda_graph_config.prefill.bs,
+            )
             declare_resolution(
                 server_args,
                 "handle_layernorm_sp",
@@ -98,12 +113,81 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_runner_backend != "marlin" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
                 "BF16 activations and sizes its workspace for the BF16 payload."
             )
+    validate_layernorm_sp_min_tokens(
+        min_tokens=cfg.layernorm_sp_min_tokens,
+        prefill_backend=cfg.cuda_graph_config.prefill.backend,
+        prefill_bs=cfg.cuda_graph_config.prefill.bs,
+    )
+
+
+def validate_layernorm_sp_min_tokens(
+    *, min_tokens: int, prefill_backend, prefill_bs
+) -> None:
+    """--layernorm-sp-min-tokens must be a captured prefill bucket, or at or above the largest:"""
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    if min_tokens < 0:
+        raise ValueError(f"--layernorm-sp-min-tokens must be >= 0; got {min_tokens}.")
+    if min_tokens == 0 or prefill_backend == Backend.DISABLED:
+        return
+    buckets = sorted(int(b) for b in prefill_bs or ())
+    if buckets and min_tokens < buckets[-1] and min_tokens not in buckets:
+        raise ValueError(
+            f"--layernorm-sp-min-tokens {min_tokens} must be one of the captured "
+            f"prefill CUDA graph buckets {buckets}, or at or above the largest: a "
+            "replayed graph would otherwise take a path its exit gather does not."
+        )
+
+
+def _enable_marlin_sp(cfg, server_args: ServerArgs) -> bool:
+    """Turn SP on for long Muse prefill on Marlin and report whether it did."""
+    from sglang.srt.layers.layernorm_sp import (
+        is_muse_spark_architecture,
+        marlin_sp_min_tokens,
+    )
+    from sglang.srt.model_executor.cuda_graph_config import Phase, with_phase
+
+    architectures = model_config_of(server_args).hf_config.architectures
+    min_tokens = marlin_sp_min_tokens()
+    if (
+        cfg.enable_layernorm_sp
+        or min_tokens <= 0
+        or not architectures
+        or not is_muse_spark_architecture(architectures[0])
+        or (cfg.tp_size, cfg.ep_size) not in ((4, 4), (8, 8))
+        or cfg.nnodes != 1
+        or cfg.quantization != "modelopt_fp4"
+        or cfg.moe_runner_backend != "marlin"
+        or cfg.moe_a2a_backend != "none"
+        or attn_dp_enabled_of(cfg)
+        or cfg.speculative_algorithm not in (None, "DFLASH")
+    ):
+        return False
+    threshold = cfg.layernorm_sp_min_tokens or min_tokens - 1
+    prefill = cfg.cuda_graph_config.prefill
+    capture_bs = [bs for bs in prefill.bs or [] if bs <= threshold]
+    declare_resolution(
+        server_args,
+        "handle_layernorm_sp",
+        enable_layernorm_sp=True,
+        layernorm_sp_min_tokens=threshold,
+        cuda_graph_config=with_phase(
+            cfg.cuda_graph_config,
+            Phase.PREFILL,
+            bs=capture_bs,
+            max_bs=min(prefill.max_bs or threshold, threshold),
+        ),
+    )
+    logger.info(
+        "Muse LayerNorm SP on Marlin for prefill of more than %d tokens.", threshold
+    )
+    return True
 
 
 def validate_layernorm_sp(
@@ -159,15 +243,21 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif moe_runner_backend == "marlin":
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp on Marlin requires "
+                    "--moe-a2a-backend none: it gathers tokens around the experts."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend not in ("flashinfer_trtllm", "marlin"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
             )
     if attn_dp_enabled:
         raise ValueError(

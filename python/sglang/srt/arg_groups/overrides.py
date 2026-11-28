@@ -318,6 +318,15 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if (
+        cfg.swa_prefix_tails is None
+        and cfg.max_running_requests is not None
+        and not cfg.disable_radix_cache
+    ):
+        # Prefix hits read one window of sliding KV, so the 46 sliding layers
+        overrides["swa_prefix_tails"] = (
+            4 * cfg.max_running_requests // max(cfg.attn_dp_size, 1)
+        )
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
