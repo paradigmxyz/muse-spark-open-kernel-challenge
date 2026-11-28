@@ -482,8 +482,7 @@ class SWAComponent(TreeComponent):
             return prefix_len
 
         window_start = params.get_evicted_seqlen(self.component_type)
-        if self._independent:
-            window_start = max(window_start, params.prev_prefix_len)
+        window_start = max(window_start, params.prev_prefix_len)
         consumed_from = prefix_len
         for fragment, start, end in self._segments(
             node=node, start=total_prefix_len, end=total_prefix_len + prefix_len
@@ -1030,6 +1029,17 @@ class SWAComponent(TreeComponent):
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
         if self.sliding_window_size is None:
             return
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.runtime_context import get_schedule
+        if (get_schedule().chunked_prefill_size or 0) > 0:
+            reserve = compute_swa_request_cap(
+                page_size=self.cache.page_size,
+                window=self.sliding_window_size,
+                attn_dp_size=1,
+                max_running_requests=self.cache.req_to_token_pool.size,
+            )
+            if self.cache.token_to_kv_pool_allocator.swa_available_size() >= reserve:
+                return
         free_swa_out_of_window_slots(
             req,
             pre_len,

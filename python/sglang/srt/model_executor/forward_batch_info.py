@@ -625,6 +625,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     sampling_info: SamplingBatchInfo = None
     # Speculative decoding
     spec_info: Optional[SpecInput] = None
+    # A verify forward that also carries new prompts: the rows the logits processor reads (every verify row, then
+    # each prompt's last row) and their host copy, the (part batch, attention metadata) pair of each part, and its
+    # leading verify rows.
+    logits_row_index: Optional[torch.Tensor] = None
+    logits_row_index_cpu: Optional[List[int]] = None
+    attention_parts: Optional[list] = None
+    verify_rows: int = 0
 
     # === Derived from ScheduleBatch.reqs ===
     # True for synthetic capture batches; init_new snapshots real request ranges.
@@ -743,6 +750,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For multimodal
     mm_input_embeds: Optional[torch.Tensor] = None
+    # Prefill graph replay: the captured body's input_embeds buffer; a model may write its embeddings into it directly
+    input_embeds_slot: Optional[torch.Tensor] = None
 
     # Encoder-decoder cross-attention mask
     cross_attention_custom_mask: Optional[torch.Tensor] = None

@@ -142,6 +142,34 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            import torch.distributed as dist
+            from sglang.kernels.ops.moe.nvfp4_swizzled import (
+                prepare_layer,
+                supported_layout,
+                supported_scales,
+                whole_world,
+            )
+            from sglang.srt.runtime_context import get_exec, get_parallel
+            device = layer.gate_up_proj.device
+            can_prepare = (
+                layer.params_dtype == torch.bfloat16
+                and layer.gate_up_proj.is_cuda
+                and torch.cuda.get_device_capability(device) == (9, 0)
+                and layer.hidden_size % 1024 == 0
+                and layer.intermediate_size_per_partition % 1024 == 0
+                and supported_layout(layer)
+                and supported_scales(
+                    layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+                )
+                and not get_exec().deterministic.enable_deterministic_inference
+            )
+            if dist.is_available() and dist.is_initialized():
+                eligible = torch.tensor(int(can_prepare), device=device)
+                group = None if whole_world() else get_parallel().tp_group.device_group
+                dist.all_reduce(eligible, op=dist.ReduceOp.MIN, group=group)
+                can_prepare = bool(eligible.item())
+            if can_prepare:
+                return prepare_layer(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

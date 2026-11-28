@@ -40,6 +40,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     PullPlane,
     PushPlane,
     custom_all_reduce,
+    custom_reduce_scatter,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
@@ -136,6 +137,8 @@ class CustomAllReduceV2:
         priority and override all of the size parameters above.
         """
         self.disabled = True
+        # Set by reserve_pull_capacity: the FP32 reduce-scatter is on, and the extra pull bytes it reserved.
+        self.custom_rs, self._return_extra = False, 0
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
@@ -262,6 +265,91 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_pull_capacity(self, nbytes: int) -> None:
+        """Grow the pull plane before capture; AR crossovers stay the tuned ones."""
+        if self.disabled or not self.pull_enabled:
+            return
+        self.custom_rs = True
+        self._rs_seen = set()
+        if _FORCE_PULL_SIZE_KB is not None:
+            return
+        if nbytes <= self.max_pull_size and self._return_extra >= nbytes:
+            return
+        self._return_extra = nbytes
+        if self._capture_started or self._graph_counter or self._graph_inputs:
+            raise RuntimeError("Reserve pull capacity before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = max(self.max_pull_size, _ceil_align(nbytes, _ALIGN_BYTES))
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        self._init_workspace()
+
+    def should_custom_rs(self, inp: torch.Tensor) -> bool:
+        """Whether ``reduce_scatter`` takes ``inp``: BF16, contiguous, fits the plane."""
+        nbytes = inp.numel() * inp.element_size()
+        return (
+            not self.disabled
+            and self.pull_enabled
+            and self.custom_rs
+            and self.override_algo is None
+            and inp.dtype == torch.bfloat16
+            and inp.is_contiguous()
+            and nbytes % (16 * self.world_size) == 0
+            and 0 < nbytes <= self.max_pull_size
+        )
+
+    def pull_plane_view(self, rows: int, width: int) -> Optional[torch.Tensor]:
+        """A BF16 [rows, width] view of this rank's pull plane for a producer whose
+        result ``reduce_scatter`` then reduces in place (multicast), or None."""
+        nbytes = rows * width * 2
+        if (
+            not self.custom_rs
+            or self.config.num_mc_blocks is None
+            or nbytes % (16 * self.world_size)
+            or not 0 < nbytes <= self.max_pull_size
+        ):
+            return None
+        offset = 2 * self.world_size * self.max_push_size
+        plane = self._symm_tensor[offset : offset + nbytes]
+        return plane.view(torch.bfloat16).view(rows, width)
+
+    def return_panels(self, rows, width):
+        size = rows * width * 2
+        if (self.disabled or not self.pull_enabled or self.override_algo is not None
+            or self.config.num_mc_blocks is None or not self.has_multicast
+            or not self._return_extra or size * 4 <= self.max_pull_size
+            or size % (16 * self.world_size)):
+            return None
+        slots = min(2, (self.max_pull_size + self._return_extra) // size)
+        if not slots:
+            return None
+        offset = 2 * self.world_size * self.max_push_size
+        return self._symm_tensor[offset:offset + slots * size].view(torch.bfloat16).view(slots, rows, width)
+
+    def reduce_return_panel(self, dest, panel):
+        custom_reduce_scatter(self.obj, panel.view(-1), dest.view(-1), use_multicast=True)
+
+    def reduce_scatter(self, output: torch.Tensor, inp: torch.Tensor) -> None:
+        """One-shot reduce-scatter along dim 0, accumulated in FP32 and rounded once
+        (the ring rounds every hop): each rank reduces its own slice of all inputs."""
+        offset = 2 * self.world_size * self.max_push_size
+        in_plane = inp.data_ptr() == self._symm_tensor.data_ptr() + offset
+        use_graph = self._can_use_graph() and not in_plane
+        use_multicast = not use_graph and self.config.num_mc_blocks is not None
+        key = (tuple(inp.shape), in_plane, use_multicast)
+        if self.rank == 0 and key not in self._rs_seen:
+            self._rs_seen.add(key)
+            logger.info("FP32 one-shot reduce-scatter %s: in_plane=%s multicast=%s", *key)
+        nbytes = inp.numel() * inp.element_size()
+        graph_params = self._allocate_graph_row(inp, nbytes) if use_graph else None
+        custom_reduce_scatter(
+            self.obj,
+            inp.view(-1),
+            output.view(-1),
+            graph_params=graph_params,
+            use_multicast=use_multicast,
+        )
+
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
@@ -273,7 +361,7 @@ class CustomAllReduceV2:
         cfg = self.config
         push_num_slots = 2 * self.world_size  # 2 phases x world_size peers
         push_bytes = push_num_slots * self.max_push_size
-        pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
+        pull_bytes = self.max_pull_size + self._return_extra
         sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
         total_bytes = push_bytes + pull_bytes + sem_bytes
         pull_offset = push_bytes
@@ -452,6 +540,28 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def borrow_mc_buffer(self, x, width, *, allow_eager=False):
+        if self.disabled or self.override_algo is not None:
+            return None
+        graph = self._can_use_graph()
+        if not graph and not allow_eager:
+            return None
+        if (
+            x.device != self.device
+            or x.dtype != torch.bfloat16
+            or x.ndim != 2
+            or width <= 0
+        ):
+            return None
+        nbytes = x.shape[0] * width * x.element_size()
+        if nbytes <= 0 or nbytes % 16 or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, graph)
+        if config is None or not config.use_multicast:
+            return None
+        offset = 2 * self.world_size * self.max_push_size
+        return self._symm_tensor[offset : offset + nbytes].view(x.dtype).view(-1, width)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -5,7 +5,11 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "req_pool_indices", "pre_lens", "seq_lens", "extend_lens", "out_cache_loc"
+    ]
+)
 def write_req_to_token_pool_triton(
     req_to_token_ptr,  # [max_batch, max_context_len]
     req_pool_indices,
@@ -117,7 +121,10 @@ def get_last_loc_triton_safe(
     return result_i32.to(prefix_lens_tensor.dtype)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_tokens"],
+    do_not_specialize_on_alignment=["req_pool_indices_tensor", "prefix_lens_tensor"],
+)
 def get_last_loc_kernel(
     req_to_token,
     req_pool_indices_tensor,

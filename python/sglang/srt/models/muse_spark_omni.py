@@ -11,12 +11,19 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.layernorm_sp import chunk_rows, runs_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.muse_spark.muse_spark_audio import AudioEncoder
-from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+from sglang.srt.layers.muse_spark.muse_spark_layers import (
+    MuseSpark1xRMSNorm,
+    _can_use_triton_rms_norm as _tri_ok,
+    _triton_rms_norm,
+)
 from sglang.srt.layers.muse_spark.muse_spark_navit import (
     NaViT,
     NaViTAdapter,
@@ -29,7 +36,7 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -39,6 +46,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
 from sglang.srt.utils import add_prefix, is_cpu
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 
 def _run_dp_sharded_encode(
@@ -125,8 +133,32 @@ class _NormalizedEmbedding(nn.Module):
         object.__setattr__(self, "_embedding", embedding)
         object.__setattr__(self, "_norm", norm)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self._norm(self._embedding(input_ids))
+    def forward(self, input_ids: torch.Tensor, rows: int = 0) -> torch.Tensor:
+        norm = self._norm
+        if not rows or type(norm) is not MuseSpark1xRMSNorm:
+            return norm(self._embedding(input_ids))
+        x, w = self._embedding(input_ids, rows), norm._get_effective_weight()
+        if x.numel() and _tri_ok(x, w, norm.hidden_size):
+            return _triton_rms_norm(x, w, norm.eps, input_scale=False, out=x)
+        return norm(x)
+
+    def fill_sp_slot(self, ids, rows, slot):
+        emb, norm, group = self._embedding, self._norm, get_parallel().tp_group
+        tp, rank = group.world_size, group.rank_in_group
+        if (slot is None or ids.numel() != slot.shape[0] or ids.numel() % tp or emb.tp_size != tp or tp <= 1
+                or emb.use_attn_tp_group or is_dp_attention_enabled() or get_attn_tp_context().input_scattered
+                or type(norm) is not MuseSpark1xRMSNorm or emb.output_dtype not in (None, slot.dtype)
+                or emb.weight.dtype != slot.dtype or slot.dtype != torch.bfloat16):
+            return None
+        w = norm._get_effective_weight()
+        shard = slot.tensor_split(tp)[rank]
+        if not _tri_ok(shard, w, norm.hidden_size):
+            return None
+        maybe_detect_oob(ids, 0, emb.num_embeddings, "VocabParallelEmbedding input id")
+        partial = emb._embed_local_shard(ids, rows)
+        group.reduce_scatter_tensor(shard, partial)
+        _triton_rms_norm(shard, w, norm.eps, input_scale=False, out=shard)
+        return slot
 
     @property
     def weight(self):
@@ -269,7 +301,18 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            embed, rows = self.get_input_embeddings(), 0
+            if (
+                embed is self._normalized_embedding
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and input_ids.is_cuda
+                and input_ids.dim() == 1
+            ):
+                rows = chunk_rows(input_ids.shape[0])
+            if rows and runs_sp(forward_batch.forward_mode, input_ids.numel()):
+                input_embeds = embed.fill_sp_slot(input_ids, rows, forward_batch.input_embeds_slot)
+            if input_embeds is None:
+                input_embeds = embed(input_ids, rows) if rows else embed(input_ids)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )

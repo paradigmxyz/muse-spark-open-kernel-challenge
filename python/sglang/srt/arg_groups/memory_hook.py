@@ -44,6 +44,11 @@ def handle_offload_compatibility(server_args: Any) -> None:
         )
 
 
+def coarse_prefill_graphs(prefill, chunk, sp) -> bool:
+    """Generated breakable SP prefill buckets whose chunk and maximum both exceed 32,768 rows."""
+    return bool(sp and prefill.bs) and prefill.bs[-1] > 32768 and (chunk or 0) > 32768 and prefill.backend == Backend.BREAKABLE
+
+
 def handle_gpu_memory_settings(server_args: Any):
     """
     Configure GPU memory-dependent settings including
@@ -266,6 +271,10 @@ def handle_gpu_memory_settings(server_args: Any):
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
             prefill_cuda_graph_config.max_bs
         )
+        # Above 32,768 rows capture only the maximum: a rare mid-size chunk pads to it (masked rows) for graph memory.
+        if coarse_prefill_graphs(prefill_cuda_graph_config, cfg.chunked_prefill_size, cfg.enable_layernorm_sp):
+            sizes = prefill_cuda_graph_config.bs
+            prefill_cuda_graph_config.bs = [n for n in sizes if n <= 32768 or n == sizes[-1]]
 
     if cuda_graph_config != cfg.cuda_graph_config:
         declare_resolution(

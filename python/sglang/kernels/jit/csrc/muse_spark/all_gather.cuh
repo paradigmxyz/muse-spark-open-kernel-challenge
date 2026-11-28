@@ -40,7 +40,22 @@ struct Params {
   const bf16_t* c;      // [M, N] or null
   bf16_t* out;          // [M, N]
   uint32_t num_rows;
+  bool signed_zero;
 };
+
+
+
+SGL_DEVICE void lamport_code(uint4& raw, bool push, bool signed_zero) {
+  uint16_t* h = reinterpret_cast<uint16_t*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (push) {
+      h[i] = h[i] == 0 ? 0x8000 : !signed_zero ? h[i] : h[i] == 0x8000 ? 0xffff : h[i] == 0xffff ? 0xfffe : h[i];
+    } else if (signed_zero) {
+      h[i] = h[i] == 0x8000 ? 0 : h[i] == 0xffff ? 0x8000 : h[i];
+    }
+  }
+}
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
 template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
@@ -71,13 +86,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
-    // +0.0 is the "not arrived" marker; -0.0 is numerically identical
-    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
-      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
-    }
+    lamport_code(raw, true, params.signed_zero);
     const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
     ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
   }
@@ -97,6 +106,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
       ptx::ld_relaxed_16B(raw, src, 0);
     } while ((raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
              (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0);
+    lamport_code(raw, false, params.signed_zero);
     const auto& gathered = *reinterpret_cast<const vec_t*>(&raw);
     vec_t out_vec;
 #pragma unroll
@@ -128,7 +138,12 @@ struct MuseSparkAllGather {
   static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
 
   static void
-  run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
+  run(CommunicatorRef ref,
+      TensorView local,
+      std::optional<TensorView> b,
+      std::optional<TensorView> c,
+      TensorView out,
+      bool signed_zero) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -142,8 +157,8 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes) * kWorld)
+        << "gathered rows exceed the push phase size " << int64_t(push.slot_bytes) * kWorld;
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
@@ -158,6 +173,7 @@ struct MuseSparkAllGather {
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .num_rows = num_tokens,
+        .signed_zero = signed_zero,
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";

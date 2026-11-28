@@ -61,6 +61,7 @@ def vocab_parallel_embedding(
     num_org_vocab_padding: int,
     added_vocab_start_index: int,
     added_vocab_end_index: int,
+    rows: int = 0,
 ) -> torch.Tensor:
     assert input_.is_cuda
     assert input_.is_contiguous()
@@ -70,9 +71,14 @@ def vocab_parallel_embedding(
     assert weight.stride(1) == 1
 
     hidden_dim = weight.shape[1]
-    output = torch.empty(
-        (*input_.shape, hidden_dim), dtype=weight.dtype, device=weight.device
-    )
+    if rows and input_.dim() == 1:
+        output = torch.empty(
+            (max(rows, input_.shape[0]), hidden_dim), dtype=weight.dtype, device=weight.device
+        )[: input_.shape[0]]
+    else:
+        output = torch.empty(
+            (*input_.shape, hidden_dim), dtype=weight.dtype, device=weight.device
+        )
     n_tokens = input_.numel()
     if n_tokens == 0:
         return output

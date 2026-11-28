@@ -281,6 +281,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
     input_embeds: Optional[torch.Tensor]
     mrope_positions: Optional[torch.Tensor]
     pp_proxy_tensors: Optional[Dict[str, torch.Tensor]]
+    aux_hidden_states: Optional[torch.Tensor] = None
 
     @classmethod
     def create(
@@ -301,6 +302,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        aux_hidden_states_width: int = 0,
+        aux_hidden_states_rows: Optional[int] = None,
     ) -> PrefillInputBuffers:
         with torch.device(device):
             input_ids = torch.zeros((max_num_tokens,), dtype=torch.int64)
@@ -348,6 +351,14 @@ class PrefillInputBuffers(ForwardInputBuffers):
                 if pp_size > 1 and not is_first_pp_rank
                 else None
             )
+            aux_hidden_states = (
+                torch.zeros(
+                    (aux_hidden_states_rows or max_num_tokens, aux_hidden_states_width),
+                    dtype=dtype,
+                )
+                if aux_hidden_states_width
+                else None
+            )
 
         return cls(
             input_ids=input_ids,
@@ -360,4 +371,5 @@ class PrefillInputBuffers(ForwardInputBuffers):
             input_embeds=input_embeds,
             mrope_positions=mrope_positions,
             pp_proxy_tensors=pp_proxy_tensors,
+            aux_hidden_states=aux_hidden_states,
         )

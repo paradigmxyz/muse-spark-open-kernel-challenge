@@ -99,21 +99,21 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+template <typename Trait, bool kUsePDL, bool kHiLo = false, int kPlanes = kHiLo ? 2 : 1>
+SGL_DEVICE void route_row(const RoutingParams& params, int token, int norm = Trait::kNormMode) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
   constexpr int kTopK = Trait::kTopK;
   constexpr int kGroupExperts = 4 * kWarpThreads;
 
   const int lane = threadIdx.x % kWarpThreads;
-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
   if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
+      params.topk_weights[token * params.stride_wm + lane] = 0.f;
       // The Triton op emits the id sentinel with a zero weight half.
       if (params.packed_topk_ids != nullptr) {
         params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
@@ -132,7 +132,19 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) g = __ldcg(reinterpret_cast<const float4*>(row + base));
+    if constexpr (kPlanes > 1) {
+      if (base < params.num_experts) {
+#pragma unroll
+        for (int p = 1; p < kPlanes; ++p) {
+          const float4 lo = __ldcg(reinterpret_cast<const float4*>(row + p * params.num_experts + base));
+          g.x = __fadd_rn(g.x, lo.x);
+          g.y = __fadd_rn(g.y, lo.y);
+          g.z = __fadd_rn(g.z, lo.z);
+          g.w = __fadd_rn(g.w, lo.w);
+        }
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -146,7 +158,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int s = 0; s < kEPL; ++s)
     score[s] *= params.router_output_multiplier;
 
-  if constexpr (Trait::kNormMode == 0) {
+  if (norm == 0) {
 #pragma unroll
     for (int s = 0; s < kEPL; ++s)
       score[s] = triton_sigmoid(score[s]);
@@ -272,6 +284,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   }
 }
 
+template <typename Trait, bool kUsePDL>
+__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+  route_row<Trait, kUsePDL>(params, blockIdx.x * Trait::kWarpsPerBlock + threadIdx.x / 32);
+}
 }  // namespace muse_spark
 
 template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
@@ -357,3 +373,49 @@ void fused_muse_spark_routing(
 }
 
 }  // namespace sglang
+namespace sglang::muse_spark {
+template <int kPlanes = 2, bool kPDL = false>
+__global__ __launch_bounds__(128) void logits_hilo_router(RoutingParams params, int norm) {
+  const int token = blockIdx.x * 4 + threadIdx.x / 32;
+  route_row<RoutingTrait<8, 8, 0, 4>, kPDL, true, kPlanes>(params, token, norm);
+}
+using Tensor = tvm::ffi::TensorView;
+template <class T>
+T* data(Tensor tensor) {
+  return static_cast<T*>(tensor.data_ptr());
+}
+template <int kPlanes = 2, bool kPDL = false>
+void muse_router_project(
+    Tensor partial,
+    Tensor bias,
+    Tensor weights,
+    Tensor ids,
+    Tensor packed,
+    double multiplier,
+    double scale,
+    double eps,
+    int64_t norm,
+    tvm::ffi::Optional<Tensor> map) {
+  const int tokens = weights.size(0), experts = bias.size(0);
+  RoutingParams params{
+      data<float>(partial),
+      data<float>(bias),
+      data<float>(weights),
+      data<int>(ids),
+      data<int>(packed),
+      map ? data<int>(*map) : nullptr,
+      nullptr,
+      tokens,
+      experts,
+      kPlanes * experts,
+      8,
+      8,
+      8,
+      float(multiplier),
+      float(scale),
+      float(eps)};
+  if (tokens)
+    host::LaunchKernel((tokens + 3) / 4, 128, weights.device())
+        .enable_pdl(kPDL)(logits_hilo_router<kPlanes, kPDL>, params, int(norm));
+}
+}

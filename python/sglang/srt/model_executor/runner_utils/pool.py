@@ -312,12 +312,18 @@ def graph_pool_borrow_can_fit(nbytes: int) -> bool:
 
 def _precarve_run_segments(runs: list[tuple[int, int]]) -> None:
     """Seed coalescible segments on the stream that will allocate borrows."""
+    seeds = []
+    carved = 0
     for _, run_bytes in runs:
         seed = (
             (run_bytes - _PRECARVE_SMALL_RESERVE_BYTES) // _PRECARVE_GRANULARITY
         ) * _PRECARVE_GRANULARITY
         if seed >= _PRECARVE_MIN_RUN_BYTES:
-            torch.empty(seed, dtype=torch.uint8, device="cuda")
+            seeds.append(torch.empty(seed, dtype=torch.uint8, device="cuda"))
+            carved += seed
+            if carved >= (1 << 30):
+                break
+    seeds.clear()
 
 
 @contextmanager

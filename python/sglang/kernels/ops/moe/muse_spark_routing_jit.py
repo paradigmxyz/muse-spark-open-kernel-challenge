@@ -47,7 +47,9 @@ def _jit_module(
         *args,
         cuda_files=["muse_spark/routing.cuh"],
         cuda_wrappers=[
-            ("fused_muse_spark_routing", f"fused_muse_spark_routing<{args}>")
+            ("fused_muse_spark_routing", f"fused_muse_spark_routing<{args}>"),
+            ("muse_router_project", "muse_spark::muse_router_project<>"),
+            ("muse_router_route", "muse_spark::muse_router_project<1>"),
         ],
     )
 
@@ -116,3 +118,53 @@ def fused_muse_spark_routing_jit(
         ),
     )
     return topk_weights_view, topk_ids_view, packed_view
+
+
+def router_eligible(x, w):
+    return (
+        x.is_cuda
+        and x.ndim == w.ndim == 2
+        and 0 < x.shape[1] == w.shape[1]
+        and x.shape[1] % 8 == 0
+        and 8 <= w.shape[0] <= 8 * 32
+        and w.shape[0] % 4 == 0
+        and max(x.numel(), 2 * w.numel()) <= torch.iinfo(torch.int32).max
+        and w.dtype == torch.float32
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.device == w.device
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and w.data_ptr() % 16 == 0
+        and (x.dtype == torch.bfloat16 or x.data_ptr() % 16 == 0)
+        and torch.cuda.get_device_capability(x.device)[0] == 9
+    )
+
+
+def cache_router_weight(w):
+    """Keep the FP32 router weight as BF16 hi + lo halves: two exact BF16 GEMMs."""
+    if router_eligible(w[:0], w):
+        hi = w.bfloat16()
+        w._router_hilo = torch.cat((hi, (w - hi.float()).bfloat16()))
+
+
+def _router_mm(x, w):
+    if getattr(w, "_router_hilo", None) is None:
+        cache_router_weight(w)
+    return torch.mm(x.bfloat16(), w._router_hilo.t(), out_dtype=torch.float32)
+
+
+def fused_muse_spark_router_topk(
+    x, w, bias, route_scale=1.0, multiplier=1.0, eps=0.0, id_map=None
+):
+    """``id_map`` renames the selected experts after top-k; selection is unchanged."""
+    assert router_eligible(x, w)
+    m, mod = x.shape[0], _jit_module(8, 8, 0, 4)
+    out = torch.empty((3, m, 8), dtype=torch.int32, device=x.device)
+    outputs = out[0].view(torch.float32), out[1], out[2]
+    mode = _NORMALIZATION_MODES["sigmoid"]
+    scalars = (float(multiplier), float(route_scale), float(eps), mode, id_map)
+    if m <= 8 and x.dtype == torch.float32:
+        mod.muse_router_route(torch.nn.functional.linear(x, w), bias, *outputs, *scalars)
+    else:
+        mod.muse_router_project(_router_mm(x, w), bias, *outputs, *scalars)
+    return outputs

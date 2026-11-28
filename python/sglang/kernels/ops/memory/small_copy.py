@@ -3,10 +3,13 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(
-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
-)
+@triton.jit
+def _copy_field(src, dst, src_offset, dst_offset, mask):
+    values = tl.load(src + src_offset, mask, other=0)
+    tl.store(dst + dst_offset, values, mask)
+
+
+@triton.jit
 def _small_copy_kernel(
     sources,
     destinations,
@@ -14,37 +17,56 @@ def _small_copy_kernel(
     cols,
     source_strides,
     dest_strides,
-    BIT_WIDTHS: tl.constexpr,
+    bit_widths,
     BLOCK: tl.constexpr,
 ):
     field = tl.program_id(0)
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    for i in tl.static_range(len(BIT_WIDTHS)):
+    for i in tl.static_range(len(bit_widths)):
         if field == i:
-            src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
-            )
-            dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
-            )
-            src = sources[i]
-            dst = destinations[i]
-            if BIT_WIDTHS[i] == 8:
-                src = src.to(tl.pointer_type(tl.uint8))
-                dst = dst.to(tl.pointer_type(tl.uint8))
-            elif BIT_WIDTHS[i] == 16:
-                src = src.to(tl.pointer_type(tl.uint16))
-                dst = dst.to(tl.pointer_type(tl.uint16))
-            elif BIT_WIDTHS[i] == 32:
-                src = src.to(tl.pointer_type(tl.uint32))
-                dst = dst.to(tl.pointer_type(tl.uint32))
-            elif BIT_WIDTHS[i] == 64:
-                src = src.to(tl.pointer_type(tl.uint64))
-                dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            row, col = offsets // (cols[i] >> 2), offsets % (cols[i] >> 2)
+            src_offset = row * (source_strides[i][0] >> 2) + col * (source_strides[i][1] >> 2)
+            dst_offset = row * (dest_strides[i][0] >> 2) + col * (dest_strides[i][1] >> 2)
+            mask = offsets < (sizes[i] >> 2)
+            src = (sources[i] >> 2) & ((1 << 60) - 1)
+            dst = (destinations[i] >> 2) & ((1 << 60) - 1)
+            bits = bit_widths[i] >> 2
+            if bits == -32:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.int32)),
+                    dst.to(tl.pointer_type(tl.int64)),
+                    src_offset, dst_offset, mask,
+                )
+            elif bits == -64:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.int64)),
+                    dst.to(tl.pointer_type(tl.int32)),
+                    src_offset, dst_offset, mask,
+                )
+            elif bits == 8:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.uint8)),
+                    dst.to(tl.pointer_type(tl.uint8)),
+                    src_offset, dst_offset, mask,
+                )
+            elif bits == 16:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.uint16)),
+                    dst.to(tl.pointer_type(tl.uint16)),
+                    src_offset, dst_offset, mask,
+                )
+            elif bits == 32:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.uint32)),
+                    dst.to(tl.pointer_type(tl.uint32)),
+                    src_offset, dst_offset, mask,
+                )
+            else:
+                _copy_field(
+                    src.to(tl.pointer_type(tl.uint64)),
+                    dst.to(tl.pointer_type(tl.uint64)),
+                    src_offset, dst_offset, mask,
+                )
 
 
 def try_small_copy(dsts, srcs):
@@ -98,7 +120,7 @@ def try_small_copy(dsts, srcs):
         cols.append(c)
         src_strides.append(ss)
         dst_strides.append(ds)
-        bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
+        bit_widths.append(dst.element_size() * 8 if same_dtype else -8 * src.element_size())
         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
             first = tensor.data_ptr()
             extent = (
@@ -123,14 +145,18 @@ def try_small_copy(dsts, srcs):
                 return False
     largest = max(sizes)
     if largest:
-        _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
-            tuple(srcs),
-            tuple(dsts),
-            tuple(sizes),
-            tuple(cols),
-            tuple(src_strides),
-            tuple(dst_strides),
-            tuple(bit_widths),
-            BLOCK=256,
-        )
+        addresses = [(4 * s.data_ptr() + 2 + (1 << 62), 4 * d.data_ptr() + 2 + (1 << 62)) for s, d in zip(srcs, dsts)]
+        fields = [
+            (a, b, 4 * n + 2, 4 * c + 2, (4 * ss[0] + 2, 4 * ss[1] + 2), (4 * ds[0] + 2, 4 * ds[1] + 2), 4 * w + 2)
+            for (a, b), n, c, ss, ds, w in zip(addresses, sizes, cols, src_strides, dst_strides, bit_widths)
+        ]
+        fields += [fields[0]] * (-len(fields) % 8)
+        _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](*zip(*fields), BLOCK=256)
     return True
+
+
+def prewarm_small_copy(device, max_fields=32):
+    """Build the copy kernel for every padded field count up to max_fields at start-up."""
+    for n in range(2, max_fields + 1, 8):
+        buf = torch.zeros(2 * n, dtype=torch.int32, device=device)
+        try_small_copy(list(buf[:n].split(1)), list(buf[n:].split(1)))

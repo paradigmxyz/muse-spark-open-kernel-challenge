@@ -465,7 +465,7 @@ class VocabParallelEmbedding(torch.nn.Module):
             and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
         )
 
-    def _embed_local_shard(self, input_: torch.Tensor) -> torch.Tensor:
+    def _embed_local_shard(self, input_: torch.Tensor, rows: int = 0) -> torch.Tensor:
         """Embed against the local vocab shard; out-of-shard rows are zero
         (identity when tp_size == 1).
 
@@ -492,6 +492,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.num_org_vocab_padding,
                     self.shard_indices.added_vocab_start_index,
                     self.shard_indices.added_vocab_end_index,
+                    rows,
                 )
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
@@ -512,13 +513,13 @@ class VocabParallelEmbedding(torch.nn.Module):
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return output_parallel
 
-    def forward(self, input_):
+    def forward(self, input_, rows: int = 0):
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
-        output_parallel = self._embed_local_shard(input_)
+        output_parallel = self._embed_local_shard(input_, rows)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.
         if (

@@ -4,6 +4,7 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
+#include "all_gather.cuh"
 #include "norm_residual.cuh"
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +23,7 @@ struct Params {
   uint32_t half_bytes;    // world_size * slot_bytes
   uint32_t rank;
   uint32_t num_rows;
+  bool signed_zero;
   const bf16_t* local;  // [M, H / world]
   NormResidualParams norm;
 };
@@ -55,12 +57,7 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t stride = gridDim.x * kNumThreads * kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
-    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
-      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
-    }
+    muse_all_gather::lamport_code(raw, true, params.signed_zero);
     const uint32_t byte_off = half_off + (params.rank * num_local + elem) * sizeof(bf16_t);
     device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
   }
@@ -73,7 +70,8 @@ SGL_DEVICE bool vector_pending(uint4 raw) {
 
 // Spins until every rank's copy of the vector at (row, col) arrived, then clears the slot.
 template <uint32_t kNLocal>
-SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col) {
+SGL_DEVICE uint4
+take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, bool signed_zero) {
   bf16_t* src = gathered + ((col / kNLocal) * num_rows + row) * kNLocal + col % kNLocal;
   uint4 raw;
   bool pending;
@@ -84,12 +82,14 @@ SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row
   device::AlignedVector<uint32_t, 4> zero;
   zero.fill(0);
   zero.store(src);
+  muse_all_gather::lamport_code(raw, false, signed_zero);
   return raw;
 }
 
 template <int kPacks, int kVectorStride, uint32_t kNLocal>
 SGL_DEVICE uint4
-receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2]) {
+receive_pack(
+    bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2], bool signed_zero) {
   if (pack % 2 == 0) {
     if (pack + 1 < kPacks) {
       const uint32_t next_col = col + kVectorStride * kVec;
@@ -105,8 +105,10 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
       zero.fill(0);
       zero.store(src0);
       zero.store(src1);
+      muse_all_gather::lamport_code(cache[0], false, signed_zero);
+      muse_all_gather::lamport_code(cache[1], false, signed_zero);
     } else {
-      cache[0] = take_gathered<kNLocal>(gathered, num_rows, row, col);
+      cache[0] = take_gathered<kNLocal>(gathered, num_rows, row, col, signed_zero);
     }
   }
   return cache[pack % 2];
@@ -211,7 +213,11 @@ __global__ void __launch_bounds__(kNumThreads)
       }
     }
     const uint4 raw = muse_ag_norm::take_gathered<kNLocal>(
-        gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+        gathered,
+        params.num_rows,
+        static_cast<uint32_t>(row),
+        static_cast<uint32_t>(index) * kVec,
+        params.signed_zero);
     const auto& branch_values = *reinterpret_cast<const BF16Vec*>(&raw);
 
 #pragma unroll
@@ -387,7 +393,7 @@ __global__ void __launch_bounds__(kNumThreads)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
       const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+          gathered, params.num_rows, row, idx * kVec, p, receive_cache, params.signed_zero);
       const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
@@ -527,7 +533,8 @@ struct MuseSparkAllGatherNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
-      double pre_eps) {
+      double pre_eps,
+      bool signed_zero) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -567,7 +574,8 @@ struct MuseSparkAllGatherNormResidual {
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
-        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes) * kWorld,
+        "gathered rows exceed the push phase size");
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);
@@ -585,6 +593,7 @@ struct MuseSparkAllGatherNormResidual {
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
         .num_rows = num_rows,
+        .signed_zero = signed_zero,
         .local = static_cast<const bf16_t*>(local.data_ptr()),
         .norm =
             NormResidualParams{

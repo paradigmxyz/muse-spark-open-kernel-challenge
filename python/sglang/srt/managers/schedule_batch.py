@@ -2493,6 +2493,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    riders: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0
@@ -2853,7 +2854,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [
+            r.full_untruncated_fill_ids[r.prefix_len : r.extend_end] for r in reqs
+        ]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
@@ -4077,6 +4080,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
             swa_evict_due = self._swa_eviction_trigger(retain_window, eviction_interval)
+            if self.forward_mode.is_decode() and not any(
+                (release_leaf_lock and req.decode_batch_idx >= retain_window)
+                or (
+                    req.decode_batch_idx >= 1
+                    and req.kv.holds_kv
+                    and (has_auxiliary_swa or swa_evict_due(req))
+                )
+                for req in self.reqs
+            ):
+                return
             self.token_to_kv_pool_allocator.free_group_begin()
             for idx, req in enumerate(self.reqs):
                 if self.forward_mode.is_decode():

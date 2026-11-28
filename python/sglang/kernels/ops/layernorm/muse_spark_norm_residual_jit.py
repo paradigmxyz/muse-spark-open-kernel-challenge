@@ -88,6 +88,8 @@ def norm_residual_launch_config(
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
     cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    if torch.cuda.get_device_capability()[0] < 10:
+        cluster_size = 1
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -108,6 +110,13 @@ def _cluster_launch_config(
             f"unsupported cluster shape: H={hidden_size}, cluster={cluster_size}"
         )
     return num_threads, num_tokens < _SMALL_M
+
+
+def _stock_rows(num_tokens: int) -> int:
+    """Rows the thread map is chosen from: under SP this rank holds a shard of them."""
+    from sglang.srt.layers import layernorm_sp
+    from sglang.srt.runtime_context import get_forward
+    return layernorm_sp.sp_num_tokens() if get_forward().sp_active else num_tokens
 
 
 @cache_once
@@ -192,7 +201,9 @@ def fused_norm_residual(
         )
 
     assert cluster_size is not None
-    num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
+    num_threads, prefetch_weights = _cluster_launch_config(
+        hidden_size, _stock_rows(m), cluster_size
+    )
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
             num_threads,

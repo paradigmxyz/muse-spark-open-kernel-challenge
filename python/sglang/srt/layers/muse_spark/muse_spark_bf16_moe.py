@@ -20,13 +20,18 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _MIN_TOKENS_FOR_FUSED,
+    filter_local_ids,
     fused_post_expert_norm_weighted_sum,
+    local_slot_rows,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
 
 logger = logging.getLogger(__name__)
@@ -42,6 +47,7 @@ if TYPE_CHECKING:
 
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
+_LOCAL_WINDOW_ELEMS = 128 << 20
 
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
@@ -52,6 +58,7 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+_bf16_triton_warmed: set[tuple] = set()
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -125,6 +132,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self._gate_up_interleaved = False
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -156,10 +164,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         shard_id: str,
         expert_id: int,
     ) -> None:
-        if self.use_trtllm:
+        if self.use_trtllm or self._gate_up_interleaved:
             raise RuntimeError(
                 f"Cannot load {weight_name}: BF16 expert weights are already "
-                "shuffled for TRT-LLM, and per-expert loading needs the "
+                "repacked, and per-expert loading needs the "
                 "checkpoint layout"
             )
         local_id = expert_id - self.local_expert_offset
@@ -190,8 +198,10 @@ class MuseSpark1xBf16Experts(nn.Module):
             return
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
+                self._interleave_gate_up_for_triton()
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self._prewarm_triton(post_expert_norm)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -208,6 +218,71 @@ class MuseSpark1xBf16Experts(nn.Module):
             bind_megamoe_shared_weights(self, "bf16xbf16")
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
+
+    def _prewarm_triton(self, post_expert_norm: Optional[nn.Module]) -> None:
+        self._finalize_norm_params(post_expert_norm)
+        device = self.gate_up_proj.device
+        key = (
+            device.index, self.num_local_experts, self.expert_hidden_size,
+            self.intermediate_size, self.top_k,
+        )
+        if key in _bf16_triton_warmed:
+            return
+        _bf16_triton_warmed.add(key)
+        dtype, off = self.gate_up_proj.dtype, self.local_expert_offset
+        h_dim = self.expert_hidden_size
+        from itertools import groupby
+        from sglang.kernels.ops.moe.moe_align_small_numel import SMALL_NUMEL_LIMIT
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import get_moe_configs
+        from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import small_align_limit
+
+        # GDC_EARLY counts input rows for each GEMM.
+        early = 512
+        down_early = max(1, early // self.top_k)
+        # Preserve the established full-forward probes with any tuning table.
+        warm = {1, 8, _MIN_TOKENS_FOR_FUSED, 64, 65, 128, down_early, down_early + 1, early, early + 1, 2048}
+        warm.add(max(1, SMALL_NUMEL_LIMIT // self.top_k))
+        experts = self.num_local_experts
+        warm.update(range(1, small_align_limit(experts) // self.top_k + 1))
+        for down in (False, True):
+            configs = get_moe_configs(experts, self.intermediate_size, None, down_moe=down)
+            if configs:
+                warm.update(next(rows) for _, rows in groupby(sorted(configs), key=configs.get))
+            else:
+                warm.update((experts, experts + 1))  # Default tile changes above one row per expert.
+        loc, tail = self._use_local_slots(dtype, device), 0
+        if loc:
+            warm.update(range(1, down_early + 2))  # Tile padding can end early launch sooner.
+            bm = configs[max(configs)]["BLOCK_SIZE_M"] if configs else 64
+            # Warm dynamic tail (n<=512, GDC_EARLY=True).
+            tail = max(1, -(-(32769 - (experts - 1) * (bm - 1)) // self.top_k))
+            warm.update((2561, tail, 4096))
+        for rows in sorted(r for r in warm if r <= (max(4096, tail) if loc else 2048)):
+            hidden = torch.zeros((rows, h_dim), dtype=dtype, device=device)
+            scores = torch.zeros((rows, self.top_k), dtype=torch.float32, device=device)
+            ids = torch.full((rows, self.top_k), off, dtype=torch.int32, device=device)
+            if loc and rows >= tail and experts <= ids.numel():
+                ids.view(-1)[:experts] += torch.arange(experts, dtype=ids.dtype, device=device)
+            (self._forward_local_slots(hidden, scores, ids, post_expert_norm, None)
+             if loc else self._forward_triton(hidden, scores, ids, post_expert_norm))
+
+    def _is_hopper(self, d):
+        return is_cuda() and d.type == "cuda" and torch.cuda.get_device_capability(d) == (9, 0)
+
+    def _use_local_slots(self, dtype, dev):
+        # Hopper CUDA-only for interleaved (8192, 4096) BF16.
+        return (self._gate_up_interleaved and dtype == torch.bfloat16 and self.num_local_experts > 0
+                and self.gate_up_proj.shape[1:] == (8192, 4096)
+                and self.down_proj.shape == (self.num_local_experts, 4096, 4096) and self._is_hopper(dev))
+
+    def _interleave_gate_up_for_triton(self):
+        # Hopper CUDA-only (PTX FUSE_SWIGLU).
+        w13, h = self.gate_up_proj, self.intermediate_size
+        if self._gate_up_interleaved or w13.dtype != torch.bfloat16 or not self._is_hopper(w13.device) or h <= 0:
+            return
+        for w in w13.data:
+            w.copy_(torch.stack((w[:h], w[h:]), dim=1).reshape_as(w))
+        self._gate_up_interleaved = True
 
     def _build_triton_runner_config(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -385,7 +460,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        assert out is None or (self.use_triton and not self.use_trtllm)
         if self.use_trtllm:
             return self._forward_trtllm(
                 hidden_states,
@@ -396,8 +473,10 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
+            if hidden_states.shape[0] >= 1 and self._use_local_slots(hidden_states.dtype, hidden_states.device):
+                return self._forward_local_slots(hidden_states.contiguous(), topk_scores, topk_ids, post_expert_norm, out)
             return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+                hidden_states, topk_scores, topk_ids, post_expert_norm, out=out
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
@@ -503,12 +582,98 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(hidden_states.dtype)
 
+    def _forward_local_slots(self, x, scores, ids, norm, out):
+        """Project local experts in bounded sorted windows and combine their outputs in token/slot order."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe as fm
+        w13, w2 = self.gate_up_proj, self.down_proj
+        tokens, topk = ids.shape
+        cfg, (down_cfg, _) = fm.try_get_optimal_moe_config(w13.shape, w2.shape, topk, None, tokens, return_down_config=True)
+        down_cfg = down_cfg or cfg
+        bm = cfg["BLOCK_SIZE_M"]
+        # Bound the extra down-projection rows from per-expert tile padding.
+        pad_elems = self.num_local_experts * (bm - 1) * w2.shape[1]
+        if ("USE_TMA" in cfg or "USE_TMA" in down_cfg or down_cfg["BLOCK_SIZE_M"] != bm
+                or max(bm * w13.shape[1], pad_elems) > _LOCAL_WINDOW_ELEMS):
+            return self._forward_triton(x, scores, ids, norm, out=out)
+        # The number of local sorted slots is only known after routing this forward.
+        if tokens * topk * w13.shape[1] > _LOCAL_WINDOW_ELEMS:
+            if out is None:
+                out = x.new_empty(x.shape)
+            self._local_windows_break(x, scores, ids, norm, out, cfg, down_cfg)
+            return out
+        return self._local_windows(x, scores, ids, norm, out, cfg, down_cfg)
+
+    @eager_on_graph
+    def _local_windows_break(self, x, scores, ids, norm, out, cfg, down_cfg):
+        self._local_windows(x, scores, ids, norm, out, cfg, down_cfg)
+
+    def _local_windows(self, x, scores, ids, norm, out, cfg, down_cfg):
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe as fm
+        w13, w2 = self.gate_up_proj, self.down_proj
+        tokens, topk = ids.shape
+        bm = cfg["BLOCK_SIZE_M"]
+        local = filter_local_ids(ids, self.local_expert_offset, self.num_local_experts)
+        # Mask padded bucket rows out of BF16 MoE alignment using stock's non-padded token bound.
+        from sglang.kernels.ops.moe.nvfp4_swizzled import _real_rows
+        from sglang.srt.arg_groups.memory_hook import coarse_prefill_graphs
+        from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+
+        coarse = coarse_prefill_graphs(get_exec().graph.cuda_graph_config.prefill, get_schedule().chunked_prefill_size, get_parallel().enable_layernorm_sp)
+        real = _real_rows() if coarse else None
+        if real is not None:
+            local = torch.where(torch.arange(tokens, device=ids.device, dtype=torch.int32)[:, None] < real, local, -1)
+        scores = scores.float().contiguous()
+        order, experts, padded = fm.moe_align_block_size(local, bm, self.num_local_experts, ignore_invalid_expert=True)
+        rows = order.numel()
+        use_tma = fm.support_tensor_descriptor() and w13.is_contiguous() and w2.is_contiguous()
+        size = min(_LOCAL_WINDOW_ELEMS // w2.shape[2] // bm * bm, -(-rows // bm) * bm)
+        dynamic = rows > size and not torch.cuda.is_current_stream_capturing()
+        if dynamic:
+            total = torch.empty(1, dtype=torch.int32, pin_memory=True)
+            total.copy_(padded, non_blocking=True)
+            copied = torch.cuda.current_stream().record_event()
+        if rows > size:
+            # 16 B stride aligns padded[i].
+            counts = x.new_empty((-(-rows // size), 4), dtype=torch.int32)
+            counts[:, 0] = (padded - torch.arange(0, rows, size, device=x.device, dtype=torch.int32)).clamp_(0, size)
+            padded = counts
+        act = x.new_empty(size, w2.shape[2])
+        down = None if dynamic else x.new_empty(tokens, topk, w2.shape[1])
+        reverse = local
+        quant = (fm.tl.bfloat16, False, False, False, False, False)
+        for i, start in enumerate(range(0, rows, size)):
+            if dynamic and i and start >= active:
+                break
+            sorted_ids, count = order[start:start + size], (padded[i] if rows > size else padded)
+            n = sorted_ids.numel()
+            blocks = experts[start // bm:start // bm + -(-n // bm)]
+            args = (None, None, None, scores, local, sorted_ids, blocks, count, False)
+            fm.invoke_fused_moe_kernel(x, w13, None, act[:n], *args, topk, cfg, *quant,
+                                       c_sorted=True, b_use_tma=use_tma, fuse_swiglu=True)
+            if dynamic and not i:
+                copied.synchronize()
+                active = min(int(total[0]), rows)
+                reverse = local_slot_rows(order, active, local)
+                down = x.new_empty(max(1, active), w2.shape[1])
+                if not active:
+                    break
+            target = down[start:start + n] if dynamic else down
+            fm.invoke_fused_moe_kernel(act[:n], w2, None, target, *args, 1, down_cfg, *quant,
+                                       a_sorted=True, c_sorted=dynamic,
+                                       a_use_tma=(use_tma and dynamic), b_use_tma=use_tma)
+        weight, eps, weight_first = self._finalize_norm_params(norm)
+        return fused_post_expert_norm_weighted_sum(
+            down, scores, norm_weight=weight, eps=eps, weight_first=weight_first,
+            apply_norm=norm is not None, slot_expert_ids=reverse, sorted_output=dynamic, out=out,
+        )
+
     def _forward_triton(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -531,6 +696,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=self._gate_up_interleaved,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +707,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            out=out,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

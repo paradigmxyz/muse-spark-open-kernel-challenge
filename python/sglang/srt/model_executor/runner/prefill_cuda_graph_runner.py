@@ -455,6 +455,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            aux_hidden_states_width=(
+                self.model_runner.get_aux_hidden_states_width()
+                if self.capture_hidden_mode.need_capture()
+                else 0
+            ),
+            aux_hidden_states_rows=self.cuda_graph_output_capacity_rows(None),
         )
         self.buffers.share_buffers()
         # Token-axis FB-shared slot registry adopting PrefillInputBuffers
@@ -1665,6 +1671,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 full_prefill_cuda_graph_capture=(
                     self.prefill_backend_name == Backend.FULL
                 ),
+                aux_hidden_states_buffer=(
+                    self.buffers.aux_hidden_states[:num_tokens]
+                    if self.buffers.aux_hidden_states is not None
+                    else None
+                ),
             )
             self.model_runner.kv_index_translator.bind_runner_slots(forward_batch)
             ngram_manager = self.model_runner.ngram_embedding_manager
@@ -1679,6 +1690,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
         return forward_batch, self.model_runner.attn_backend
+
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        rows = getattr(self.model_runner.model, "prefill_body_output_rows", None)
+        if rows is None:
+            return None
+        return max(rows(n) for n in self.capture_num_tokens)
 
     def capture(self) -> None:
         with self.model_context():
@@ -2023,6 +2040,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
+            verify_rows=forward_batch.verify_rows,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
             attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(
@@ -2043,6 +2061,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            aux_hidden_states_buffer=(
+                self.buffers.aux_hidden_states[:static_num_tokens]
+                if self.buffers.aux_hidden_states is not None
+                else None
+            ),
         )
         forward_batch.kv_loc_plan.bind_replay(
             static_forward_batch,
@@ -2051,6 +2074,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         # The n-gram hasher runs outside the graph and reads this at replay.
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
+        static_forward_batch.logits_row_index = forward_batch.logits_row_index
+        static_forward_batch.logits_row_index_cpu = forward_batch.logits_row_index_cpu
+        static_forward_batch.attention_parts = forward_batch.attention_parts
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.
         static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
@@ -2230,6 +2256,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # MTP consumes the target model's live multimodal embeddings in its
             # eager wrapper before the captured transformer body is replayed.
             tail_batch.mm_input_embeds = forward_batch.mm_input_embeds
+            if self.model_runner.pp_group.is_first_rank and self.buffer_registry.has_slot("input_embeds"):
+                slot = self.buffer_registry.get_slot("input_embeds")
+                tail_batch.input_embeds_slot = slot.slice_for(1, static_num_tokens)
         model_kwargs = kwargs
         if self._use_draft_input_embeds:
             # Draft forwards that accept `input_embeds` (all current EAGLE
@@ -2314,6 +2343,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Bounded SWA replay returns the late layers' tail rows plus the
             # extend indices they came from; the DSpark injector needs both.
             hidden_states_token_indices=output.hidden_states_token_indices,
+            hidden_states_projected=output.hidden_states_projected,
         )
 
     def _finalize_execute_output(

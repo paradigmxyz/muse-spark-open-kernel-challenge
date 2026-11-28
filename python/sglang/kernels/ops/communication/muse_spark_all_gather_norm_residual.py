@@ -12,6 +12,10 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS,
+    SMALL_PROJECTION_MAX_TOKENS,
+)
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     norm_residual_launch_config,
 )
@@ -28,7 +32,7 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -73,9 +77,9 @@ def all_gather_norm_residual_supported(
         or comm.disabled
         or not comm.has_multicast
         or comm.world_size < 2
-        or num_tokens <= 0
+        or not 0 < num_tokens <= MAX_TOKENS
         or hidden_size % (comm.world_size * _VEC)
-        or num_tokens * hidden_size * 2 > comm.max_push_size
+        or num_tokens * hidden_size * 2 > comm.max_push_size * comm.world_size
     ):
         return False
     if not _supports_clusters():
@@ -132,5 +136,7 @@ def all_gather_norm_residual(
         beta,
         post_eps,
         pre_eps,
+        # Match the standalone gather's stock zero encoding for small projections.
+        num_tokens > SMALL_PROJECTION_MAX_TOKENS,
     )
     return output, new_stream

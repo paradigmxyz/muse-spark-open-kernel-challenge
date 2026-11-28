@@ -815,7 +815,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 session_id=params.session_id,
                 mamba_value=params.mamba_value,
                 prev_prefix_len=params.prev_prefix_len,
-                swa_evicted_seqlen=params.get_evicted_seqlen(ComponentType.SWA),
+                swa_evicted_seqlen=max(
+                    params.get_evicted_seqlen(ComponentType.SWA), params.prev_prefix_len
+                ),
                 swa_branching_seqlen=params.swa_branching_seqlen,
                 inserted_len=params.inserted_len,
                 priority=0 if params.priority is None else params.priority,

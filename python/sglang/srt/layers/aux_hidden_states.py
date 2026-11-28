@@ -35,11 +35,15 @@ class AuxHiddenStatePacker:
 
     ``for_batch`` writes into a decode graph runner's buffer when the batch
     carries one, so every graph size aliases it instead of pinning its own.
+    An explicit ``dtype`` makes ``append`` convert directly into the buffer.
     """
 
-    def __init__(self, num_captures: int, out: Optional[torch.Tensor] = None) -> None:
+    def __init__(
+        self, num_captures: int, out: Optional[torch.Tensor] = None, *, dtype=None
+    ) -> None:
         self._num_captures = int(num_captures)
         self._buffer = out
+        self._dtype = dtype
         self._feature_size: Optional[int] = None
         self._idx = 0
 
@@ -53,15 +57,16 @@ class AuxHiddenStatePacker:
         """Take the next capture's view of the packed buffer, shaped like ``like``,
         for a producer that writes it in place."""
         feature_size = int(like.shape[-1])
+        dtype = self._dtype or like.dtype
         if self._feature_size is None:
             self._feature_size = feature_size
             shape = (*like.shape[:-1], feature_size * self._num_captures)
             if self._buffer is None:
-                self._buffer = like.new_empty(shape)
-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
+                self._buffer = like.new_empty(shape, dtype=dtype)
+            elif self._buffer.shape != shape or self._buffer.dtype != dtype:
                 raise ValueError(
                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
+                    f"{self._buffer.dtype}, captures need {shape} {dtype}"
                 )
         start = self._idx * self._feature_size
         self._idx += 1

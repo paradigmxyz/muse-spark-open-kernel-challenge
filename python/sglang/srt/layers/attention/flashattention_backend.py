@@ -5,6 +5,31 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.muse_spark_qkv_prep import fp8_kv_store
+from sglang.kernels.ops.attention.muse_verify_attn_sm90 import (
+    VerifyAttentionWorkspace,
+    muse_verify_attention,
+)
+# Long queries can amortize copying a long paged prefix into contiguous K/V for FA3.
+_FA3_GATHERED_KV_MIN_Q = 4096
+_FA3_GATHERED_KV_MIN_K = 16384
+def _fa3_extend_num_splits(q_lens, k_lens, qhead_per_khead, num_kv_heads, num_sms):
+    """FA3's static split count (flash_api.cpp get_num_splits, 192x160 FP8 d64 tiles, this device's SMs) where it exceeds
+    FA3's dynamic cap (flash_prepare_scheduler.cu), which ignores wave quantization; 0 keeps FA3's choice."""
+    if any(k <= q for q, k in zip(q_lens, k_lens)) or max(q_lens) * qhead_per_khead <= 64:
+        return 0
+    tiles = -(-sum(q_lens) * qhead_per_khead // 192) * num_kv_heads
+    n_blocks = [-(-k // 160) for k in k_lens]
+    most = min(128, num_sms, max(n_blocks) // 20)
+    if tiles >= 0.8 * num_sms or most < 2:
+        return 0
+    eff = [tiles * s / (num_sms * -(-tiles * s // num_sms)) for s in range(1, most + 1)]
+    splits = next(s for s, e in enumerate(eff, 1) if e >= 0.85 * max(eff))
+    total = num_kv_heads * sum(-(-q * qhead_per_khead // 192) * n for q, n in zip(q_lens, n_blocks))
+    per_sm = -(-total * 11 // (10 * num_sms))
+    return splits if splits > max(-(-n // per_sm) for n in n_blocks) else 0
+
+
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -85,6 +110,7 @@ class FlashAttentionMetadata:
     max_seq_len_q: int = 1
     # Maximum sequence length for key
     max_seq_len_k: int = 0
+    kv_gather: Optional[tuple] = None
     # Cumulative sequence lengths for query
     cu_seqlens_q: torch.Tensor = None
     # Cumulative sequence lengths for key
@@ -112,6 +138,7 @@ class FlashAttentionMetadata:
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
     rel_bias_prep_cache: Optional[dict] = None
+    extend_split_metadata: Optional[tuple] = None
 
     # Encoder metadata
     # Cumulative sequence lengths for encoder key
@@ -149,6 +176,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    supports_attention_parts: bool = True
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -370,6 +398,21 @@ class FlashAttentionBackend(AttentionBackend):
             and get_memory().disable_radix_cache
             and not self.use_mla
         )
+        self._verify_workspace = (
+            VerifyAttentionWorkspace(self.device)
+            if self.fa_impl_ver == 3
+            and device_capability == (9, 0)
+            and not self.use_mla
+            and self.page_size == 1
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == 8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and (self.num_attention_heads, self.num_kv_heads, self.head_dim)
+            == (16, 2, 64)
+            and self._kv_shard_pool is None
+            and self.num_splits == 0
+            else None
+        )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.
@@ -379,6 +422,29 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._extend_split_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self._get_scheduler_metadata is not None and self.fa_impl_ver == 3 and not self.use_mla
+            and self.num_splits == 0 and not self._disable_scheduler_metadata_precompute
+            and self.kv_cache_dtype == torch.float8_e4m3fn and self.head_dim == 64
+            else 0
+        )
+
+    def _plan_extend_splits(self, metadata, batch_size):
+        if not self._extend_split_sms or metadata.kv_gather is None:
+            return
+        h = self.num_kv_heads
+        splits = _fa3_extend_num_splits(*metadata.kv_gather, self.num_attention_heads // h, h, self._extend_split_sms)
+        if splits:
+            sched = self._get_scheduler_metadata(
+                batch_size=batch_size, max_seqlen_q=metadata.max_seq_len_q, max_seqlen_k=metadata.max_seq_len_k,
+                num_heads=self.num_attention_heads, num_heads_k=h, headdim=self.head_dim,
+                cache_seqlens=metadata.cache_seqlens_int32, qkv_dtype=self.kv_cache_dtype, cu_seqlens_q=metadata.cu_seqlens_q,
+                page_size=self.page_size, causal=True, has_softcap=self.has_softcap, num_splits=splits)
+            sched[:batch_size].fill_(splits)
+            metadata.extend_split_metadata = (sched, splits, metadata.cu_seqlens_q, metadata.cache_seqlens_int32, (
+                sum(metadata.kv_gather[0]), metadata.max_seq_len_q, metadata.max_seq_len_k, self.num_attention_heads, h,
+                self.head_dim, self.head_dim, self.page_size, self.has_softcap, self.kv_cache_dtype, self.kv_cache_dtype))
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1190,6 +1256,14 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.page_table = self.req_to_token_pool.req_to_token[
                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
             ]
+            ext_cpu, seq_cpu = forward_batch.extend_seq_lens_cpu, forward_batch.seq_lens_cpu
+            metadata.kv_gather = (
+                (list(ext_cpu), seq_cpu.tolist())
+                if ext_cpu is not None
+                and seq_cpu is not None
+                and len(ext_cpu) == len(seq_cpu) == batch_size
+                else None
+            )
 
             if forward_batch.forward_mode.is_draft_extend_v2():
                 # Fixed-q window (num_draft_tokens, widened by num_front_tokens
@@ -1217,6 +1291,8 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
 
+            if forward_batch.forward_mode == ForwardMode.EXTEND:
+                self._plan_extend_splits(metadata, batch_size)
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
@@ -1438,9 +1514,19 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
         if (
             self.kv_cache_dtype != torch.bfloat16
+            and not (
+                allow_fp8
+                and self.fa_impl_ver == 3
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+                and self.kv_cache_dtype_str != "auto"
+                and not self.kv_cache_is_mxfp8
+                and layer.head_dim <= 256
+                and layer.k_scale is None
+                and layer.v_scale is None
+            )
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1500,6 +1586,72 @@ class FlashAttentionBackend(AttentionBackend):
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
+        options = (q_rope, k_rope, sinks, q_descale, k_descale, v_descale)
+        options += (score_mod, aux_tensors, rel_bias, rel_bias_event)
+        if (
+            forward_batch.attention_parts
+            and not return_lse
+            and all(option is None for option in options)
+        ):
+            outer, out, end = self.forward_metadata, [], 0
+            whole = getattr(forward_batch, "_attn_output", None)
+            if whole is not None and not (
+                not self.use_mla
+                and whole.dim() == 2
+                and whole.is_contiguous()
+                and whole.shape[1] == layer.tp_q_head_num * layer.v_head_dim
+            ):
+                whole = None
+            parts = forward_batch.attention_parts
+            side = None
+            if (
+                whole is not None and not save_kv_cache and self.fa_impl_ver == 3
+                and len(parts) == 2 and parts[0][0].forward_mode.is_target_verify()
+                and parts[1][0].forward_mode == ForwardMode.EXTEND
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                main = torch.cuda.current_stream(q.device)
+                side = getattr(self, "_mixed_verify_stream", None)
+                if side is None:
+                    self._mixed_verify_stream = side = torch.cuda.Stream(device=q.device)
+                side.wait_stream(main)
+            def attend(part, r):
+                kr, vr = (None, None) if k is None else (k[r], v[r])
+                prev = getattr(part, "_attn_output", None)
+                part._attn_output = prev if whole is None else whole[r]
+                try:
+                    o = self.forward_extend(q[r], kr, vr, layer, part, save_kv_cache)
+                finally:
+                    part._attn_output = prev
+                if whole is not None and o.data_ptr() != whole[r].data_ptr():
+                    whole[r].copy_(o)
+                return o
+            try:
+                for part, self.forward_metadata in parts:
+                    r = slice(end, end + len(part.input_ids))
+                    if end == 0 and side is not None:
+                        with torch.cuda.stream(side):
+                            out.append(attend(part, r))
+                    else:
+                        out.append(attend(part, r))
+                    end = r.stop
+            finally:
+                self.forward_metadata = outer
+                if side is not None:
+                    main.wait_stream(side)
+            return torch.cat(out) if whole is None else whole[:end]
+        if (
+            k is not None
+            and save_kv_cache
+            and not self.fa_skip_kv_cache
+            and getattr(layer, "muse_fused_qkv_prep", False)
+            and fp8_kv_store(
+                k,
+                v,
+                self.get_fused_kv_write_buffers(layer, forward_batch, allow_fp8=True),
+            )
+        ):
+            save_kv_cache = False
 
         if k is not None:
             assert v is not None
@@ -1785,7 +1937,110 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                self._verify_workspace is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and causal
+                and not (kwargs or return_lse or use_cascade_attn or use_local_attn)
+                and not layer.is_cross_attention
+                and layer.logit_cap == 0.0
+                and metadata.swa_spec_metadata is None
+                and max_seqlen_q == 8
+                and q.shape[0] == 8 * cache_seqlens.shape[0]
+                and cache_seqlens.shape[0] > 0
+                and q.dtype == key_cache.dtype == torch.float8_e4m3fn
+                and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+                and (layer.tp_q_head_num, layer.tp_k_head_num, layer.tp_v_head_num)
+                == (16, 2, 2)
+                and layer.head_dim == layer.v_head_dim == 64
+                and value_cache.dtype == torch.float8_e4m3fn
+                and key_cache.stride(0) % 16 == value_cache.stride(0) % 16 == 0
+            ):
+                tp = self._tree_parents[: cache_seqlens.shape[0]] if getattr(self, "_tree_parents", None) is not None and torch.cuda.is_current_stream_capturing() else None
+                if tp is not None:
+                    self.tree_verify_layers.setdefault(tp.shape[0], set()).add(layer.layer_id)
+                result = muse_verify_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    layer.scaling,
+                    self._verify_workspace,
+                    out=_fa_out,
+                    window=window_size[0], parents=tp,
+                )
+            elif (
+                self.fa_impl_ver == 3
+                and self.page_size == 1
+                and causal
+                and window_size == (-1, -1)
+                and not (kwargs or return_lse or use_cascade_attn or use_local_attn)
+                and not layer.is_cross_attention
+                and layer.head_dim == layer.v_head_dim == 64
+                and layer.k_scale is None
+                and layer.v_scale is None
+                and metadata.kv_gather is not None
+                and len(metadata.kv_gather[0]) == len(metadata.kv_gather[1]) == page_table.shape[0]
+                and q.shape[0] == sum(metadata.kv_gather[0]) >= _FA3_GATHERED_KV_MIN_Q
+                and all(
+                    (m >= _FA3_GATHERED_KV_MIN_Q or n < _FA3_GATHERED_KV_MIN_K)
+                    and m * layer.tp_q_head_num > 64 * layer.tp_k_head_num
+                    and m <= n
+                    for m, n in zip(*metadata.kv_gather)
+                )
+                and (
+                    self.num_splits == 1
+                    or self.num_splits == 0
+                    and -(-q.shape[0] * layer.tp_q_head_num // (192 * layer.tp_k_head_num))
+                    * layer.tp_k_head_num
+                    >= 0.8 * torch.cuda.get_device_properties(q.device).multi_processor_count
+                )
+                and _FA3_GATHERED_KV_MIN_K <= metadata.max_seq_len_k < self.max_context_len
+                and q.dtype == key_cache.dtype == torch.float8_e4m3fn
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                q = q.contiguous().view(-1, layer.tp_q_head_num, 64)
+                result = (
+                    torch.empty_like(q, dtype=torch.bfloat16)
+                    if _fa_out is None
+                    else _fa_out
+                )
+                start = 0
+                for b, (m, n) in enumerate(zip(*metadata.kv_gather)):
+                    self.flash_attn_varlen_func(
+                        q[None, start : start + m],
+                        *(
+                            c.view(torch.uint8)
+                            .index_select(0, page_table[b, :n])
+                            .view(c.dtype)
+                            .view(1, n, -1, 64)
+                            for c in (key_cache, value_cache)
+                        ),
+                        None,
+                        None,
+                        max_seqlen_q=m,
+                        max_seqlen_k=n,
+                        softmax_scale=layer.scaling,
+                        causal=True,
+                        softcap=layer.logit_cap,
+                        out=result[None, start : start + m],
+                    )
+                    start += m
             else:
+                split = metadata.extend_split_metadata
+                sched, splits = (
+                    split[:2]
+                    if split is not None and split[2] is cu_seqlens_q and split[3] is cache_seqlens and split[4] == (
+                        q.numel() // (layer.tp_q_head_num * layer.head_dim), max_seqlen_q,
+                        page_table.shape[1] * key_cache.shape[1], layer.tp_q_head_num, layer.tp_k_head_num,
+                        layer.head_dim, layer.v_head_dim, key_cache.shape[1], layer.logit_cap > 0,
+                        q.dtype, key_cache.dtype)
+                    and causal and window_size == (-1, -1)
+                    and not (set(kwargs) - {"k_descale", "v_descale"} or return_lse or use_local_attn or use_cascade_attn)
+                    and not torch.cuda.is_current_stream_capturing()
+                    else (None, self.num_splits)
+                )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,7 +2055,8 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    scheduler_metadata=sched,
+                    num_splits=splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2570,6 +2826,10 @@ class FlashAttentionBackend(AttentionBackend):
                     0, self.max_context_len, self.page_size, device=self.device
                 ),
             }
+            if self._verify_workspace and not self.is_draft_runner:
+                draft = self.speculative_num_draft_tokens  # 8: _verify_workspace requires it
+                self._tree_parents = torch.arange(draft, dtype=torch.int32, device=self.device).repeat(max_bs, 1)
+                self.tree_verify_layers = {}
 
             # topk<=1 never extracts the mask; both metadata paths gate on topk > 1.
             self._verify_mask = maybe_create_verify_mask(

@@ -29,6 +29,11 @@ if _is_cuda:
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
 
 
+def small_align_limit(num_experts):
+    """Largest eligible route count, or -1 to use the native aligner."""
+    return SMALL_NUMEL_LIMIT if _is_cuda and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS else -1
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -144,9 +149,7 @@ def moe_align_block_size(
     # O(numel ** 2) pairwise, so leave that side to it. ignore_invalid_expert is
     # a different contract from the "+1 offset" convention this kernel implements.
     if (
-        _is_cuda
-        and topk_ids.numel() <= SMALL_NUMEL_LIMIT
-        and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS
+        topk_ids.numel() <= small_align_limit(num_experts)
         and not ignore_invalid_expert
         and not pad_expert_ids
     ):

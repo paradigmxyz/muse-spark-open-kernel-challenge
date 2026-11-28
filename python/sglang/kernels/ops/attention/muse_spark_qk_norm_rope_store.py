@@ -27,7 +27,10 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 FP8_E4M3_MAX = 448.0
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["n_rows", "kv_capacity"],
+    do_not_specialize_on_alignment=["POS", "CACHE_LOC"],
+)
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -107,7 +110,7 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            x = tl.where(x != x, x, tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX))
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
