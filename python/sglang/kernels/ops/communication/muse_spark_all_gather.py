@@ -32,6 +32,10 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Device capabilities whose TP4/TP8 wide projections run as per-rank column slices plus a gather.
+WIDE_SLICE_CAPABILITIES = ((10, 3), (9, 0))
+# Most rows Hopper slices, bounded by 16 push slots of rows * 16 KiB each.
+SM90_SLICE_MAX_TOKENS = 1024
 _VEC = 8
 
 
@@ -65,15 +69,14 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    wide = comm.world_size in (4, 8) and n in (4096, 8192)
+    cap = torch.cuda.get_device_capability(x.device)
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m <= (SM90_SLICE_MAX_TOKENS if wide and cap == (9, 0) else MAX_TOKENS)
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
+            # Above SMALL_PROJECTION_MAX_TOKENS gemm_local writes FP32: a split K stays FP32.
+            or (wide and cap in WIDE_SLICE_CAPABILITIES)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

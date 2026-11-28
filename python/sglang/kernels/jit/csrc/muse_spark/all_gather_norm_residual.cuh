@@ -22,8 +22,9 @@ struct Params {
   uint32_t half_bytes;    // world_size * slot_bytes
   uint32_t rank;
   uint32_t num_rows;
-  const bf16_t* local;  // [M, H / world]
+  const void* local;  // [M, H / world] bf16, or the slice GEMM's FP32 sums
   NormResidualParams norm;
+  bool local_f32;
 };
 
 inline constexpr uint32_t kVec = 8;  // bf16 per 16B
@@ -48,13 +49,28 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
   return phase;
 }
 
+// Multicast this rank's slice to every rank's workspace half; +0.0 goes as -0.0, as 0 marks "not arrived".
 template <uint32_t kNLocal, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
   const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
   const uint32_t stride = gridDim.x * kNumThreads * kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
-    uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
+    uint4 raw;
+    if (params.local_f32) {
+      // As in all_gather.cuh: round to bf16 once.
+      const auto* src = reinterpret_cast<const float4*>(static_cast<const fp32_t*>(params.local) + elem);
+      const float4 lo = src[0], hi = src[1];
+      const bf16x2_t rounded[4] = {
+          device::cast<bf16x2_t>(fp32x2_t{lo.x, lo.y}),
+          device::cast<bf16x2_t>(fp32x2_t{lo.z, lo.w}),
+          device::cast<bf16x2_t>(fp32x2_t{hi.x, hi.y}),
+          device::cast<bf16x2_t>(fp32x2_t{hi.z, hi.w}),
+      };
+      raw = *reinterpret_cast<const uint4*>(rounded);
+    } else {
+      raw = *reinterpret_cast<const uint4*>(static_cast<const bf16_t*>(params.local) + elem);
+    }
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
@@ -114,7 +130,7 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
 
 }  // namespace muse_ag_norm
 
-// C > 1: one cluster per row; muse_spark_norm_residual_cluster's arithmetic.
+// Gathered row -> post-norm -> gated residual (FP32) -> pre-norm (bf16 out). C > 1: a cluster per row.
 template <
     int64_t kHidden,
     uint32_t kWorld,
@@ -298,7 +314,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  // Every slot this block consumed was reset above; publish the next phase.
+  // Workspace halves alternate per launch; a block flips its counter after zeroing what it read.
   __syncthreads();
   if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
 }
@@ -538,7 +554,13 @@ struct MuseSparkAllGatherNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    const bool local_f32 = is_type<fp32_t>(local.dtype());
+    if (local_f32) {
+      TensorMatcher({M, kNLocal}).with_dtype<fp32_t>().with_device(device_).verify(local);
+    } else {
+      TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    }
+    RuntimeCheck(reinterpret_cast<intptr_t>(local.data_ptr()) % 16 == 0, "the slice must be 16B aligned");
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -585,7 +607,7 @@ struct MuseSparkAllGatherNormResidual {
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
         .rank = push.rank,
         .num_rows = num_rows,
-        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .local = local.data_ptr(),
         .norm =
             NormResidualParams{
                 .branch = nullptr,
@@ -604,6 +626,7 @@ struct MuseSparkAllGatherNormResidual {
                 .has_pre_weight = pre_weight.has_value(),
                 .pre_norm_bf16 = false,
             },
+        .local_f32 = local_f32,
     };
     const auto device = device_.unwrap();
     if constexpr (kClusterSize == 1) {

@@ -111,12 +111,17 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.layernorm_sp import is_muse_spark_on_sm90
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.arrival_batch_delayer import (
+    ArrivalBatchDelayer,
+    resolve_arrival_batch_horizon,
+)
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -1233,6 +1238,26 @@ class Scheduler(
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
                 min_free_slots=min_free_slots
+            )
+        self._muse_spark_on_sm90 = is_muse_spark_on_sm90(self.model_config.hf_config)
+        # Off under DP attention and PP: ranks or microbatches see different queues.
+        self.arrival_batch_delayer: Optional[ArrivalBatchDelayer] = None
+        arrival_batch_horizon = resolve_arrival_batch_horizon(
+            get_schedule().arrival_batch_delay,
+            is_dflash_family=self.spec_algorithm.is_dflash_family()
+            and self._muse_spark_on_sm90,
+        )
+        if (
+            arrival_batch_horizon is not None
+            and not self.require_mlp_sync
+            and get_parallel().pp_size == 1
+        ):
+            self.arrival_batch_delayer = ArrivalBatchDelayer(
+                horizon_passes=arrival_batch_horizon,
+                full_running_reqs=envs.SGLANG_ARRIVAL_BATCH_FULL_RUNNING.get(),
+                handover_passes=envs.SGLANG_ARRIVAL_BATCH_HANDOVER_PASSES.get(),
+                handover_stall_pct=envs.SGLANG_ARRIVAL_BATCH_HANDOVER_STALL_PCT.get(),
+                handover_blind=envs.SGLANG_ARRIVAL_BATCH_HANDOVER_BLIND.get(),
             )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -4076,6 +4101,26 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _next_finish_passes(self, running_batch: ScheduleBatch) -> Optional[int]:
+        """Fewest decode passes until a running request reaches max_new_tokens; None when hand-over holds are off.
+
+        Token counters and pass counts only, so every TP rank computes the same value without a collective.
+        """
+        if envs.SGLANG_ARRIVAL_BATCH_HANDOVER_PASSES.get() <= 0:
+            return None
+        best = None
+        for req in running_batch.reqs:
+            max_new_tokens = req.sampling_params.max_new_tokens
+            if max_new_tokens is None:
+                continue
+            generated = len(req.output_ids)
+            passes = ArrivalBatchDelayer.passes_to_finish(
+                max_new_tokens - generated, generated, req.spec_verify_ct
+            )
+            if best is None or passes < best:
+                best = passes
+        return best
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4095,6 +4140,20 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        hold_for_arrivals = (
+            self.arrival_batch_delayer is not None and self.chunked_req is None
+        )
+        next_finish_passes = None
+        if hold_for_arrivals:
+            next_finish_passes = self._next_finish_passes(running_batch)
+            self.arrival_batch_delayer.observe_pass(
+                queue_len=len(self.waiting_queue),
+                after_decode_pass=self.last_batch is not None
+                and not self.last_batch.forward_mode.is_extend(),
+                running_bs=len(running_batch.reqs),
+                next_finish_passes=next_finish_passes,
+            )
+
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -4111,6 +4170,13 @@ class Scheduler(
                     running_bs, running_batch=running_batch
                 ),
             )
+        ):
+            return None, running_batch
+
+        if hold_for_arrivals and self.arrival_batch_delayer.should_delay(
+            running_bs=running_bs,
+            queue_len=len(self.waiting_queue),
+            next_finish_passes=next_finish_passes,
         ):
             return None, running_batch
 
@@ -4320,6 +4386,11 @@ class Scheduler(
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+
+        if self.arrival_batch_delayer is not None:
+            self.arrival_batch_delayer.observe_admission(
+                queue_len=len(self.waiting_queue)
+            )
 
         if adder.new_chunked_req is not None:
             # Update chunked prefill
@@ -4659,7 +4730,7 @@ class Scheduler(
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
-                    _is_hip
+                    (_is_hip or (is_cuda() and self._muse_spark_on_sm90))
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )

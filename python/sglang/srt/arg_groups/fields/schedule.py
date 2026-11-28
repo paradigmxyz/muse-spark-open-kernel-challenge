@@ -283,3 +283,10 @@ class Schedule(msgspec.Struct):
             "pipeline parallelism."
         ),
     ] = None
+    arrival_batch_delay: A[
+        Optional[int],
+        (
+            "Hold new prefills for up to N decode passes so short prefills "
+            "share one forward. 0 disables. Unset: 12 with DFlash, else off."
+        ),
+    ] = None

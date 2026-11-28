@@ -10,6 +10,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -20,6 +26,41 @@ from sglang.srt.layers.linear import (
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
+
+
+@cache_once
+def _row_norm_module(hidden: int, form: int):
+    threads = next(t for t in (256, 512, 1024, 128, 64, 32) if hidden // 16 % t == 0)
+    # No quantization, normed output, no static scale.
+    args = make_cpp_args(
+        hidden, threads, is_arch_support_pdl(), False, True, False, form
+    )
+    return load_jit(
+        "muse_spark_row_rms_norm",
+        *args,
+        cuda_files=["muse_spark/norm_fp4_quant.cuh"],
+        cuda_wrappers=[("run", f"MuseSparkNormFp4Quant<{args}>::run")],
+    )
+
+
+def _row_rms_norm(x, weight, eps, form):
+    """Row RMS norm on bf16 rows; form 1 weights the rounded norm, 2 the input."""
+    if not (
+        torch.version.cuda
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.shape[1] % 512 == 0
+        and (weight is None or weight.dtype == torch.bfloat16)
+    ):
+        return None
+    out = torch.empty_like(x)
+    w = None if weight is None else weight.detach()
+    _row_norm_module(x.shape[1], form).run(
+        x, w, out, None, None, None, None, float(eps), 0.0
+    )
+    return out
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +155,8 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (y := _row_rms_norm(x, weight, self.eps, 1)) is not None:
+            return y
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 
@@ -123,6 +166,8 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if (y := _row_rms_norm(x, weight, self.eps, 2)) is not None:
+            return y
         if weight is not None:
             x = weight * x
         if _is_cpu and x.dtype in (torch.bfloat16, torch.float16):

@@ -5,6 +5,10 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention import (
+    muse_spark_prefill_attention_sm90 as sm90_prefill,
+)
+from sglang.kernels.ops.attention import muse_spark_verify_attention_sm90 as sm90_verify
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -1438,6 +1442,108 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def sm90_fp8_verify_attention(
+        self, layer, forward_batch, qkv, positions, rope, eps
+    ):
+        """The fused SM90 target-verify attention output, or None for the stock path."""
+        if not (
+            layer.k_scale is None
+            and layer.v_scale is None
+            and not get_memory().enable_unified_memory
+            and sm90_verify.is_supported(
+                layer.head_dim,
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+                self.page_size,
+                self.kv_cache_dtype,
+                qkv.device,
+            )
+        ):
+            return None
+        if not hasattr(layer, "verify_rope"):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            layer.verify_rope = sm90_verify.rope_args(rope)
+        metadata = self.forward_metadata
+        if not (
+            self.fa_impl_ver == 3
+            and self.topk <= 1
+            and not self.kv_cache_is_mxfp8
+            and not self.fa_skip_kv_cache
+            and not self.kv_index_translator.is_translating
+            and self._kv_shard_pool is None
+            and layer.scaling <= sm90_verify.MAX_SOFTMAX_SCALE
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and metadata.swa_spec_metadata is None
+            and metadata.image_token_ranges is None
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and not (
+                self.local_attn_builder is not None
+                and self.local_attn_builder.applies(layer, metadata)
+            )
+        ):
+            return None
+        is_swa_layer = layer.sliding_window_size > -1
+        page_table = metadata.page_table
+        cache_loc = forward_batch.out_cache_loc
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+            cache_loc = metadata.swa_out_cache_loc
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if (
+            page_table is None
+            or cache_loc is None
+            or (layer.use_irope and not is_swa_layer)
+            or k_cache.shape[0] > sm90_verify.MAX_KV_SLOTS
+            or (
+                not is_swa_layer
+                and page_table.shape[1] < sm90_verify.MIN_FULL_PAGE_TABLE_COLS
+            )
+        ):
+            return None
+        kv_bound = (
+            -1 if torch.cuda.is_current_stream_capturing() else page_table.shape[1]
+        )
+        return sm90_verify.muse_spark_verify_attention_sm90(
+            qkv,
+            positions,
+            cache_loc,
+            metadata.cache_seqlens_int32,
+            page_table,
+            k_cache,
+            v_cache,
+            *layer.verify_rope,
+            layer.sliding_window_size + 1 if is_swa_layer else 0,
+            layer.scaling,
+            kv_bound,
+            eps,
+        )
+
+    def _sm90_fp8_prefill_attention(
+        self, allowed, layer, mode, q, key_cache, value_cache, page_table, *rest
+    ):
+        if not (
+            allowed
+            and getattr(layer, "use_sm90_fp8_prefill_attention", False)
+            and mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and self.fa_impl_ver == 3
+            and not self.kv_cache_is_mxfp8
+            and not self.fa_skip_kv_cache
+            and self.forward_metadata.swa_spec_metadata is None
+            and q.dtype == self.kv_cache_dtype == torch.float8_e4m3fn
+            and page_table.dtype == torch.int32
+            and key_cache.stride(0) == value_cache.stride(0) == key_cache[0].numel()
+            and self.page_size == 1
+            and sm90_prefill.is_supported(
+                layer.head_dim, layer.tp_q_head_num, layer.tp_k_head_num, q.device
+            )
+        ):
+            return None
+        return sm90_prefill.muse_spark_prefill_attention_sm90(
+            q.contiguous(), key_cache, value_cache, page_table, *rest
+        )
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
@@ -1696,7 +1802,25 @@ class FlashAttentionBackend(AttentionBackend):
                 cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 window_size = (-1, -1)
 
-            if cp_active:
+            # FlashAttention's window -1 (none) becomes 0.
+            result = self._sm90_fp8_prefill_attention(
+                not (cp_active or use_local_attn or return_lse or kwargs),
+                layer,
+                forward_batch.forward_mode,
+                q,
+                key_cache,
+                value_cache,
+                page_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                max_seqlen_q,
+                window_size[0] + 1,
+                layer.scaling,
+                _fa_out,
+            )
+            if result is not None:
+                pass
+            elif cp_active:
 
                 def _fa_cp_attn(
                     q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp

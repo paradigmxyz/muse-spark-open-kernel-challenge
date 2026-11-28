@@ -664,6 +664,15 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Running requests at which --arrival-batch-delay holds its full horizon; nothing is held below 8.
+    SGLANG_ARRIVAL_BATCH_FULL_RUNNING = EnvInt(22)
+    # Hand-over holds: wait up to this many decode passes for the next turn of a request nearing
+    # max_new_tokens, so both extends share one prefill pass (0 = off).
+    SGLANG_ARRIVAL_BATCH_HANDOVER_PASSES = EnvInt(8)
+    # The queue may wait this percent of the stall a shared pass saves the running requests.
+    SGLANG_ARRIVAL_BATCH_HANDOVER_STALL_PCT = EnvInt(100)
+    # Also apply the arrival-rate hold with no hand-over in sight.
+    SGLANG_ARRIVAL_BATCH_HANDOVER_BLIND = EnvBool(True)
     # Charge the chunked-prefill compute budget in tokens, not page-ceiled
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
@@ -1567,6 +1576,11 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH prompt lookup (speculative/dflash_prompt_lookup.py): match lengths in tokens, 0 = off.
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MAX_MATCH = EnvInt(32)
+    SGLANG_DFLASH_PROMPT_LOOKUP_WEIGHTS = EnvStr("0,0,0,0,0,1e9,1e9,1e9")
+    SGLANG_DFLASH_PROMPT_LOOKUP_FLOORS = EnvStr("0,0,0,0,0,1,1,1")
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2040,14 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Expert re-placement across EP ranks from routing counts.
+    SGLANG_MUSE_EPLB = EnvBool(True)
+    # SM90 TP8: largest custom all-reduce (KB) that runs as one two-shot push launch (0 = off).
+    SGLANG_CUSTOM_ALL_REDUCE_V2_SM90_TWO_SHOT_PUSH_KB = EnvInt(4096)
+    # Most rows at which the attention boundary kernel also reduces o_proj's partials (0 = off).
+    SGLANG_MUSE_SPARK_AR_NORM_MAX_TOKENS = EnvInt(1024)
+    # MiB of full o_proj weights per GPU for SP prefill o_proj on row owners (from the KV pool; 0 = off).
+    SGLANG_MUSE_SPARK_PREFILL_ULYSSES_OPROJ_MB = EnvInt(7808)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

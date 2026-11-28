@@ -264,10 +264,17 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 # SM90 (Hopper, H100/H200). Tuned on H200.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+    from sglang.srt.environ import envs
+
+    # World 8: one two-shot push launch with no barrier; the pull variants take up to three launches
+    # and two semaphore barriers. Same FP32 sum, rounded once.
+    two_shot_push = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_SM90_TWO_SHOT_PUSH_KB.get() * KB
+
     def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+        push = two_shot_push if world_size == 8 else 0
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
-            eager=_pack_heuristic(*eager),
+            graph=_pack_heuristic(*graph)._replace(two_shot_push_threshold=push),
+            eager=_pack_heuristic(*eager)._replace(two_shot_push_threshold=push),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,

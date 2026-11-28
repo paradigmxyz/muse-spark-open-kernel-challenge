@@ -67,6 +67,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.mem_cache.draft_swa_slots import (
+    bind_draft_pool_to_swa_slots,
+    draft_swa_slots_decline,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -95,7 +99,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool, SWASlotKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -345,6 +349,8 @@ class KVCacheConfigurator:
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
+    # Target side: the DFLASH draft pool is budgeted and built per SWA slot.
+    dflash_draft_on_swa_slots: bool = field(init=False, default=False)
     draft_model_idx: Optional[int] = None
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
@@ -377,6 +383,7 @@ class KVCacheConfigurator:
                 draft_num_layers=aux.dflash_draft_num_layers,
                 attn_tp_size=self.draft_attn_tp_size,
             )
+            self._resolve_dflash_draft_on_swa_slots()
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
@@ -516,6 +523,63 @@ class KVCacheConfigurator:
     # 1. A replicated draft indexes the allocator's virtual locs raw, so its pools
     #    span and page that space; the sharded target translates and stays per-rank.
     # 2. A pool must page as its allocator does, or its last page falls short.
+    def _resolve_dflash_draft_on_swa_slots(self) -> None:
+        if self.dflash_draft_cell_size_per_token is None:
+            return
+        full_layers = self.layer_info.full_attention_layer_ids
+        decline = draft_swa_slots_decline(
+            spec_algorithm=self.spec_algorithm,
+            # The SWA request ring and NPU allocators keep no paged full -> swa map.
+            target_is_hybrid_swa=(
+                self.is_hybrid_swa
+                and bool(full_layers)
+                and not _is_npu
+                and not is_deepseek_v4(self.model_config.hf_config)
+            ),
+            target_window=self.sliding_window_size,
+            draft_hf_config=getattr(
+                self.spec_aux_config.draft_model_config, "hf_config", None
+            ),
+        )
+        self.dflash_draft_on_swa_slots = decline is None
+        if decline is not None:
+            logger.info("DFLASH draft KV keeps a full-length pool: %s", decline)
+
+    def _build_swa_slot_draft_kv_pool(self, *, mha_pool_class: type) -> KVCache:
+        layer_ids = list(range(self.layer_info.start_layer, self.layer_info.end_layer))
+        head_num = self.model_config.get_num_kv_heads(
+            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+        )
+        common = dict(
+            page_size=self.pool_page_size,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            device=self.device,
+            head_num=head_num,
+            head_dim=self.model_config.head_dim,
+            v_head_dim=self.model_config.v_head_dim,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+        )
+        return SWASlotKVPool(
+            # No full-attention layer: only the sliding-window side goes post-capture.
+            size=self.pool_page_size,
+            size_swa=self.token_to_kv_pool_allocator.size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            head_num=head_num,
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=layer_ids,
+            full_attention_layer_ids=[],
+            device=self.device,
+            token_to_kv_pool_class=mha_pool_class,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            full_kv_pool_kwargs={**common, "allocation_label": "Full"},
+            swa_kv_pool_kwargs={
+                **common,
+                "allocation_label": "SWA",
+                "post_capture_active": self.post_capture_kv_active,
+            },
+        )
+
     @property
     def loc_space_scale(self) -> int:
         dcp_size = get_parallel().attn_dcp_size
@@ -1881,7 +1945,15 @@ class KVCacheConfigurator:
                     mla_pool_class=mla_pool_class,
                 )
         else:
-            if self.is_hybrid_swa:
+            if (
+                self.is_draft_worker
+                and self.token_to_kv_pool_allocator is not None
+                and self.token_to_kv_pool_allocator.dflash_draft_on_swa_slots
+            ):
+                token_to_kv_pool = self._build_swa_slot_draft_kv_pool(
+                    mha_pool_class=mha_pool_class
+                )
+            elif self.is_hybrid_swa:
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2942,6 +3014,13 @@ class KVCacheConfigurator:
                     token_to_kv_pool_allocator
                 )
 
+            if self.dflash_draft_on_swa_slots:
+                assert (
+                    type(token_to_kv_pool_allocator) is SWATokenToKVPoolAllocator
+                    and not token_to_kv_pool_allocator.swa_req_ring
+                ), "the draft KV budget assumed the target's paged SWA allocator"
+                token_to_kv_pool_allocator.dflash_draft_on_swa_slots = True
+
             # DSV4-NPU: wire allocator back-ref into req_to_token_pool so its
             # free(req) can release c4/c128 pool pages alongside the slot.
             if hasattr(req_to_token_pool, "register_dsv4_allocator"):
@@ -2949,7 +3028,11 @@ class KVCacheConfigurator:
 
         else:
             assert self.is_draft_worker
-            if self.is_hybrid_swa and (
+            if token_to_kv_pool_allocator.dflash_draft_on_swa_slots:
+                bind_draft_pool_to_swa_slots(
+                    token_to_kv_pool, token_to_kv_pool_allocator
+                )
+            elif self.is_hybrid_swa and (
                 not isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
                 or token_to_kv_pool.needs_paged_swa_allocator
             ):

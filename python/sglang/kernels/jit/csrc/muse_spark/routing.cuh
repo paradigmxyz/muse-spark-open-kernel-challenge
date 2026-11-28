@@ -99,30 +99,13 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
+/// \brief Route one token row with one warp; fused kernels that make the logits row also call it.
 template <typename Trait, bool kUsePDL>
-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+SGL_DEVICE void route_token(const RoutingParams& params, const int token, const int lane) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
   constexpr int kTopK = Trait::kTopK;
   constexpr int kGroupExperts = 4 * kWarpThreads;
-
-  const int lane = threadIdx.x % kWarpThreads;
-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
-  if (token >= params.num_tokens) return;
-
-  // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
-    if (lane < kTopK) {
-      params.topk_ids[token * params.stride_im + lane] = -1;
-      // The Triton op emits the id sentinel with a zero weight half.
-      if (params.packed_topk_ids != nullptr) {
-        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
-      }
-    }
-    return;
-  }
-
-  PDLWaitPrimary<kUsePDL>();
 
   const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
   float score[kEPL];
@@ -270,6 +253,29 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
   }
+}
+
+template <typename Trait, bool kUsePDL>
+// One warp per token row; rows past num_valid_tokens (CUDA-graph padding) get id -1.
+__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int kTopK = Trait::kTopK;
+  const int lane = threadIdx.x % kWarpThreads;
+  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
+  if (token >= params.num_tokens) return;
+  // Read before the PDL wait: an earlier kernel wrote num_valid_tokens.
+  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+    if (lane < kTopK) {
+      params.topk_ids[token * params.stride_im + lane] = -1;
+      // The Triton op emits the id sentinel with a zero weight half.
+      if (params.packed_topk_ids != nullptr) {
+        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
+      }
+    }
+    return;
+  }
+  PDLWaitPrimary<kUsePDL>();
+  route_token<Trait, kUsePDL>(params, token, lane);
 }
 
 }  // namespace muse_spark

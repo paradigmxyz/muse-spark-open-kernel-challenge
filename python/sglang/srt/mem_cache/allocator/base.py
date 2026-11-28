@@ -39,6 +39,9 @@ class MambaFullCacheDonor(Protocol):
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
+    # A DFLASH draft keeps one KV row per SWA slot of this (target) allocator, via its full -> swa mapping.
+    dflash_draft_on_swa_slots: bool = False
+
     @abc.abstractmethod
     def __init__(
         self,

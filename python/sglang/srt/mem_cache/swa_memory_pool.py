@@ -422,3 +422,19 @@ class SWAKVPool(BaseSWAKVPool):
                 swa_kv_cpu=swa_kv_cpu, row_mask=row_mask
             )
             self.swa_kv_pool.load_cpu_copy(swa_kv_cpu, swa_indices)
+
+
+class SWASlotKVPool(SWAKVPool):
+    """A window-only pool: the full side holds no buffer."""
+
+    @property
+    def post_capture_active(self) -> bool:
+        return self.swa_kv_pool.post_capture_active
+
+    @property
+    def post_capture_backed_bytes(self) -> int:
+        return self.swa_kv_pool.post_capture_backed_bytes
+
+    def finalize_backing(self, config) -> None:
+        self.swa_kv_pool._finalize_backing_tokens(config.swa_max_total_num_tokens)
+        self.size_swa = int(config.swa_max_total_num_tokens)

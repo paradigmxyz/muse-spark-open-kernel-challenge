@@ -1849,6 +1849,9 @@ class ModelRunner:
             else contextlib.nullcontext()
         )
 
+        if (hook := getattr(self.model, "on_forward_pass_start", None)) is not None:
+            hook(forward_batch)
+
         with (
             canary_ctx,
             step_span_ctx,
