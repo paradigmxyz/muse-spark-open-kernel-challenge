@@ -305,6 +305,17 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        # --hicache-async-ack-sync needs a single sync group (see _all_reduce) and no PP.
+        groups = [
+            g
+            for g in (self.attn_cp_group, self.attn_tp_group)
+            if g is not None and torch.distributed.get_world_size(group=g) > 1
+        ] or ([self.tp_group] if self.tp_world_size > 1 else [])
+        use_async = get_memory().hicache_async_ack_sync and self.pp_size == 1
+        self._ack_sync_group = groups[0] if use_async and len(groups) == 1 else None
+        self._pending_ack_sync = None
+        if self._ack_sync_group is not None:
+            logger.info("HiCache ack agreement across ranks: non-blocking")
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -3413,6 +3424,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
+        if (
+            self._ack_sync_group is not None
+            and cc is not None
+            and not self.enable_storage
+        ):
+            return *self._async_ready_counts(), (), ()
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = tuple(extra_release_queues) if self.enable_storage else ()
         if cc is None or (self.pp_rank > 0 and self.host_memory_mode != "buffer_only"):
@@ -3468,6 +3485,41 @@ class UnifiedRadixCache(BasePrefixCache):
             tuple(count_values[2:-2]),
             extra_pool_names,
         )
+
+    def _async_ready_counts(self) -> tuple[int, int]:
+        """Apply the previous step's MIN all-reduce of ready acks and issue this step's without
+        waiting: all ranks apply the same counts, a step later."""
+        queues = (
+            self.cache_controller.ack_write_queue,
+            self.cache_controller.ack_load_queue,
+        )
+        counts = [0, 0]
+        if self._pending_ack_sync is not None:
+            work, synced, heads = self._pending_ack_sync
+            work.wait()
+            synced = synced.tolist()
+            assert synced[2] == -synced[3], (
+                "write_back duplicate-reclaim victims diverged across TP ranks"
+            )
+            for i, queue in enumerate(queues):
+                # The agreed acks headed the queue; a blocking drain may have taken some.
+                agreed = heads[i][: synced[i]]
+                for j, ack in enumerate(agreed):
+                    if queue and queue[0] is ack:
+                        counts[i] = len(agreed) - j
+                        break
+        ready = [self._count_ready_acks(queue) for queue in queues]
+        digest = self.tree_core.write_back_duplicate_reclaim_digest
+        synced = torch.tensor([*ready, digest, -digest], dtype=torch.int64)
+        work = torch.distributed.all_reduce(
+            synced,
+            op=torch.distributed.ReduceOp.MIN,
+            group=self._ack_sync_group,
+            async_op=True,
+        )
+        heads = [queue[:n] for queue, n in zip(queues, ready)]
+        self._pending_ack_sync = (work, synced, heads)
+        return counts[0], counts[1]
 
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None

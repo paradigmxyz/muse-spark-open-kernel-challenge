@@ -159,3 +159,100 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("token_ladder")
+async def token_ladder(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Load the eager serving paths' kernels and JIT builds (token-count-sized GEMMs,
+    prefix attention, decode/mixed batches) before serving; flushes empty the caches."""
+    import asyncio
+    import time
+
+    from sglang.srt.runtime_context import get_exec, get_schedule
+
+    t0, num_reqs, num_tokens = time.perf_counter(), 0, 0
+    sched = get_schedule()
+    chunk = sched.chunked_prefill_size or 8192
+    chunk = chunk if chunk > 0 else 8192
+    max_len = tokenizer_manager.context_len - 64
+    max_bs = (
+        sched.max_running_requests
+        or get_exec().graph.cuda_graph_config.decode.max_bs
+        or 1
+    )
+    tok = tokenizer_manager.tokenizer
+    vocab = (
+        getattr(tok, "vocab_size", None) or tokenizer_manager.model_config.vocab_size
+    )
+    skip = list(getattr(tok, "all_special_ids", None) or [])
+    if hasattr(tok, "get_added_vocab"):
+        skip += list(tok.get_added_vocab().values())
+    rng = np.random.default_rng(0)
+
+    def new_ids(n: int) -> List[int]:
+        ids = rng.integers(0, vocab, size=n)
+        ids[np.isin(ids, skip)] = 0 if 0 not in skip else vocab // 2
+        return ids.tolist()
+
+    async def run(ids: List[int], out: int = 1):
+        nonlocal num_reqs, num_tokens
+        req = GenerateReqInput(
+            input_ids=ids,
+            sampling_params={
+                "max_new_tokens": out,
+                "temperature": 0.0,
+                "ignore_eos": True,
+            },
+            log_metrics=False,
+        )
+        if disaggregation_mode != "null":
+            req.bootstrap_room = 0
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+        num_reqs, num_tokens = num_reqs + 1, num_tokens + len(ids)
+
+    async def flush():
+        for _ in range(5):
+            if (await tokenizer_manager.flush_cache(timeout_s=60)).success:
+                return
+            await asyncio.sleep(1)
+        raise RuntimeError("token_ladder warmup: cache flush failed")
+
+    # Every count up to max_bs, then ~6% steps to the chunk size with varied residues.
+    sizes, n = list(range(1, max_bs + 1)), max_bs
+    while n < chunk:
+        n = min(n + max(8, n // 16), chunk)
+        sizes.append(n - (len(sizes) % 4) * (n < chunk))
+    for n in reversed(sizes):
+        await run(new_ids(n))
+        if n >= 1024:
+            await flush()
+    # A chunked long context, then extends and decode on top of it.
+    for p in (min(3 * chunk + chunk // 3, max_len - 4096), 3 * chunk // 4 + 5):
+        base = new_ids(p)
+        await run(base, out=8)
+        for e in (1, 7, 300, 3001):
+            await run(base + new_ids(e), out=2)
+        await flush()
+    # Decode batches, then mixed batches: extends of odd and even size join decoding.
+    for bs in sorted({1, 2, 3, 4, 6, 8, 12, 16, 24, max_bs}):
+        await asyncio.gather(
+            *(run(new_ids(64 + i), out=4) for i in range(min(bs, max_bs)))
+        )
+    for bs in (2, max(2, max_bs // 2)):
+        decoding = asyncio.gather(*(run(new_ids(100 + i), out=80) for i in range(bs)))
+        await asyncio.sleep(0.05)
+        for e in (50, 51, 700, 5000, chunk // 2 + 3):
+            await run(new_ids(e), out=2)
+        await decoding
+        await flush()
+
+    await asyncio.sleep(1)  # last host-cache write-backs
+    await flush()
+    logger.info(
+        "token_ladder warmup: %d requests, %d prompt tokens, %.1f s",
+        num_reqs,
+        num_tokens,
+        time.perf_counter() - t0,
+    )

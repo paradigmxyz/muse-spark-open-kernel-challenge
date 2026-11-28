@@ -80,6 +80,10 @@ def try_small_copy(dsts, srcs):
             or src.requires_grad
             or src.is_neg()
             or dst.is_neg()
+            # Tuple pointers are specialized on 16-byte alignment: a misaligned slice
+            # takes the grouped copy instead of building another variant mid-serving.
+            or src.data_ptr() % 16
+            or dst.data_ptr() % 16
         ):
             return False
         same_dtype = dst.dtype == src.dtype

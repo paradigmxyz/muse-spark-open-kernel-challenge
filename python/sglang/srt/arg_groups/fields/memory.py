@@ -125,6 +125,11 @@ class Memory(msgspec.Struct):
             choices=["write_back", "write_through", "write_through_selective"],
         ),
     ] = "write_through"
+    hicache_async_ack_sync: A[
+        bool,
+        "Agree on finished HiCache transfers across TP ranks with a non-blocking all-reduce "
+        "that is applied one scheduler step later, instead of a blocking one every step.",
+    ] = False
     hicache_io_backend: A[
         str,
         Arg(

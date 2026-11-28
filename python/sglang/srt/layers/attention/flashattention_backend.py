@@ -65,6 +65,11 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+from sglang.kernels.ops.attention.fp8_verify_attention_sm90 import (
+    FP8_VERIFY_MAX_QUERY_LEN,
+    fp8_verify_attention_sm90,
+    fp8_verify_norm_gate_exact,
+)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -1438,9 +1443,17 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # An FP8 pool needs a writer that saturates to e4m3; scaled KV stays unfused.
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1784,6 +1797,58 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif (
+                not use_cascade_attn
+                and not use_local_attn
+                and not return_lse
+                and not kwargs
+                # Shapes the JIT kernel covers with FA3's FP8 numerics; not fixed splits.
+                and forward_batch.forward_mode.is_target_verify()
+                and get_exec().kernel.enable_fa3_fp8_verify_attention_kernel
+                and self.fa_impl_ver == 3
+                and tuple(get_device_capability()) == (9, 0)
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+                and not self.kv_cache_is_mxfp8
+                and self.page_size == 1
+                and self.topk <= 1
+                and self.num_splits == 0
+                and not self.kv_index_translator.is_translating
+                and self._kv_shard_pool is None
+                and self.attn_cp_size == 1
+                and q.dtype == torch.float8_e4m3fn
+                and causal
+                and window_size[1] in (-1, 0)
+                and not layer.logit_cap
+                and layer.head_dim == 64
+                and layer.v_head_dim == 64
+                and layer.tp_k_head_num % 2 == 0
+                and layer.tp_q_head_num == 8 * layer.tp_k_head_num
+                and max_seqlen_q <= FP8_VERIFY_MAX_QUERY_LEN
+                and self.forward_metadata.swa_spec_metadata is None
+                and (_fa_out is None or _fa_out.dtype == torch.bfloat16)
+            ):
+                # Consume the caller's (o_gate, eps) when the fused gate is bitwise.
+                gate = getattr(layer, "o_norm_gate", None)
+                if gate is not None and fp8_verify_norm_gate_exact(
+                    q.shape[0], layer.tp_q_head_num, q.device
+                ):
+                    layer.o_norm_gate = None
+                else:
+                    gate = (None, 0.0)
+                # Page size 1: drop the page axis to [num_slots, kv_heads, dim].
+                result = fp8_verify_attention_sm90(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache.squeeze(1),
+                    value_cache.squeeze(1),
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    softmax_scale=layer.scaling,
+                    window_left=window_size[0],
+                    out=_fa_out,
+                    gate=gate[0],
+                    gate_eps=gate[1],
                 )
             else:
                 result = flash_attn_with_kvcache(

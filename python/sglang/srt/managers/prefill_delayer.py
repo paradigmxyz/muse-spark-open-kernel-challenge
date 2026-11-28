@@ -351,6 +351,20 @@ class PrefillDelayer:
         else:
             raise NotImplementedError
 
+    def _idle_output(self) -> _NegotiateOutput:
+        # The "none" branch's output: every rank would gather local_prefillable=False.
+        prev, self._curr_state = self._curr_state, None
+        return _NegotiateOutput(
+            next_state=None,
+            input_estimation="none",
+            output_allow=True,
+            output_reason="",
+            num_prefillable=0,
+            num_token_watermark_force_allow=0,
+            wait_forward_passes=prev.delayed_count if prev else 0,
+            wait_seconds=(time.perf_counter() - prev.start_time) if prev else 0.0,
+        )
+
     def _gather_info(
         self,
         local_prefillable: bool,
@@ -372,6 +386,13 @@ class PrefillDelayer:
             device=self._gather_device,
             dtype=torch.int64,
         )
+        if not self.attn_dp_enabled:
+            # Only TP rank 0's row is read: its broadcast decides the same, and the
+            # other ranks wait for rank 0 alone instead of every peer.
+            torch.distributed.broadcast(
+                local_info, group_src=0, group=self._gather_group
+            )
+            return local_info.view(1, -1)
         all_gather_single(
             self._global_info_buffer.flatten(),
             local_info,
@@ -392,8 +413,11 @@ class PrefillDelayerSinglePassExecutor:
     def _called(self) -> bool:
         return self._result is not None
 
-    def finalize(self, *, actual_prefill_bs: int) -> int:
-        if not self._called:
+    def finalize(self, *, actual_prefill_bs: int, idle: bool = False) -> int:
+        if idle:
+            assert not self._called
+            self._result = self._prefill_delayer._idle_output()
+        elif not self._called:
             self.negotiate_should_allow_prefill(local_prefillable=False)
 
         _record_single_pass_result(

@@ -128,6 +128,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
+        if layer.relayouts_marlin_codes:
+            from sglang.srt.layers.muse_spark.nvfp4_code_relayout import (
+                relayout_words_r1_,
+            )
+
+            # Marlin's repack above wrote fresh words.
+            relayout_words_r1_(layer.w13_weight)
+            relayout_words_r1_(layer.w2_weight)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.

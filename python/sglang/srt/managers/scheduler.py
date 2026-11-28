@@ -1981,6 +1981,8 @@ class Scheduler(
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
         triton_load_watch.mark_serving_started()
+        # Model statistics start here; the request-driven warmups' flushes restore this state.
+        self._model_on_cache_flush(save=True)
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
@@ -4051,10 +4053,21 @@ class Scheduler(
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
+        # --prefill-delayer-skip-idle-negotiate: TP ranks share this state, so none negotiates.
+        delayer_idle = (
+            self.prefill_delayer is not None
+            and get_schedule().prefill_delayer_skip_idle_negotiate
+            and not self.prefill_delayer.attn_dp_enabled
+            and self.chunked_req is None
+            and not self.waiting_queue
+            and not self.grammar_manager.has_waiting_grammars()
+        )
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
             max_pool_usage = (
-                self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
+                0.0  # unused when idle
+                if delayer_idle
+                else self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
             )
             prefill_delayer_single_pass = PrefillDelayerSinglePassExecutor(
                 self.prefill_delayer, token_usage=max_pool_usage
@@ -4067,7 +4080,8 @@ class Scheduler(
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
-                actual_prefill_bs=ret.batch_size() if ret is not None else 0
+                actual_prefill_bs=ret.batch_size() if ret is not None else 0,
+                idle=delayer_idle,
             )
             if observed_prefill_bs > 0:
                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
@@ -4154,6 +4168,13 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        mixed_tail_len = (
+            self.draft_worker.mixed_chunk_tail_len(running_batch=running_batch)
+            if self.is_mixed_chunk
+            and self.draft_worker is not None
+            and not running_batch.is_empty()
+            else 1
+        )
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4183,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * mixed_tail_len if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4392,7 +4413,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_len=mixed_tail_len)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -5515,6 +5536,13 @@ class Scheduler(
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
 
+    def _model_on_cache_flush(self, save: bool = False) -> None:
+        """Save (serving start) or restore (cache flush) the model's statistics behind
+        one-time decisions, e.g. Muse Spark's EP placement route counts."""
+        model = getattr(getattr(self.tp_worker, "model_runner", None), "model", None)
+        if hasattr(model, "on_cache_flush"):
+            model.on_cache_flush(save)
+
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
@@ -5529,6 +5557,7 @@ class Scheduler(
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
+            self._model_on_cache_flush()
 
             if empty_cache:
                 current_platform.empty_cache()

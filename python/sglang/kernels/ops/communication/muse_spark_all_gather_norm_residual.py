@@ -62,8 +62,12 @@ def _jit_module(
 
 
 def all_gather_norm_residual_supported(
-    comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
+    comm: Optional[CustomAllReduceV2],
+    num_tokens: int,
+    hidden_size: int,
+    allow_sm90: bool = False,
 ) -> bool:
+    # allow_sm90: the one-CTA row kernel; rows span the phase half (as muse_spark_all_gather)
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -75,16 +79,19 @@ def all_gather_norm_residual_supported(
         or comm.world_size < 2
         or num_tokens <= 0
         or hidden_size % (comm.world_size * _VEC)
-        or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    sm90 = allow_sm90 and torch.cuda.get_device_capability()[0] == 9
+    span = comm.max_push_size * (comm.world_size if sm90 else 1)
+    if num_tokens * hidden_size * 2 > span or not (sm90 or _supports_clusters()):
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
         )
     except RuntimeError:
+        return False
+    if sm90 and cluster_size != 1:
         return False
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks

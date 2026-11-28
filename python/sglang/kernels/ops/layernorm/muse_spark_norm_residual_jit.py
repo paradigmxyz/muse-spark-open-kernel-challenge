@@ -83,6 +83,16 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     return cluster_size
 
 
+# SM90 opt-in; H200, hidden 8192: 8-CTA clusters 4.3 -> 2.4 us at 8 rows, 1 CTA from 64.
+def _hopper_cluster_size(hidden_size: int, num_tokens: int) -> int:
+    if not 0 < num_tokens <= 32:
+        return 1
+    cluster_size = 8
+    while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+        cluster_size //= 2
+    return cluster_size
+
+
 def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
@@ -154,6 +164,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    allow_sm90_clusters: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -163,6 +174,7 @@ def fused_norm_residual(
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
     ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    ``allow_sm90_clusters``: small SM90 batches may use clusters (other FP32 order).
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
     assert branch.dim() == 2 and stream.shape == branch.shape
@@ -184,12 +196,14 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            if major >= 10 and not pre_norm_bf16
             else 1
         )
+        if major == 9 and allow_sm90_clusters and not pre_norm_bf16:
+            cluster_size = _hopper_cluster_size(hidden_size, m)
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

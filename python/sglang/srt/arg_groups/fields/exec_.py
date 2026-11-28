@@ -296,6 +296,29 @@ class ExecKernel(msgspec.Struct):
             choices=["auto", "cutedsl", "gemv", "torch"],
         ),
     ] = "auto"
+    enable_muse_spark_router_skinny_gemm: A[
+        bool,
+        "Muse Spark, SM90: FP32 router GEMMs of 2-16 tokens on a split-K small-M "
+        "kernel (TF32 if allowed, as cuBLAS); only the FP32 summation order differs.",
+    ] = False
+    enable_muse_spark_small_batch_kernels: A[
+        bool,
+        "Muse Spark decode/verify kernels at stock precision, other reduction order: JIT "
+        "RMSNorm; SM90: sliced pooler/unpooler + all-gather, one [hi | lo] router GEMM, "
+        "cluster norm-residual for <= 32 rows.",
+    ] = False
+    enable_fa3_fp8_verify_attention_kernel: A[
+        bool,
+        "FA3, SM90: target-verify attention on an FP8 page-size-1 KV cache (head_dim "
+        "64, 8 q heads per KV head, <= 8 tokens per request) on a JIT split-KV kernel "
+        "with FA3's FP8 numerics; tiling and split order differ.",
+    ] = False
+    muse_spark_ag_norm_min_tokens: A[
+        int,
+        "Muse Spark, SM90 TP: batches of >= N tokens gather the unpooler slices "
+        "inside the FFN norm-residual boundary kernel (same arithmetic, bitwise "
+        "identical). 0: off.",
+    ] = 0
     dsa_prefill_backend: A[
         Optional[str],
         Arg(
@@ -729,6 +752,22 @@ class ExecComm(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    custom_all_reduce_graph_one_shot_push_max_kb: A[
+        Optional[int],
+        "Custom all-reduce v2 in CUDA graphs: largest one-shot push all-reduce in KiB "
+        "(default: tuned).",
+    ] = None
+    custom_all_reduce_graph_two_shot_push_max_kb: A[
+        Optional[int],
+        "Custom all-reduce v2 in CUDA graphs: largest barrier-free two-shot push "
+        "all-reduce in KiB (default: tuned); same fp32 rank-order sum.",
+    ] = None
+    enable_muse_spark_in_place_all_reduce: A[
+        bool,
+        "Muse Spark: o_proj and MoE outputs (DFlash drafts: o_proj/down_proj before a "
+        "conv) of multicast 2-shot sizes are written into the custom all-reduce pull "
+        "buffer and reduced there (stock NVLS pull, no copies).",
+    ] = False
     enable_mscclpp: A[
         bool,
         "Enable MSCCL++ for tuned AllReduce and AllGather messages, with NCCL fallback.",
@@ -889,6 +928,29 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    marlin_moe_wgmma_prefill_min_rows_per_expert: A[
+        int,
+        "Muse Spark NVFP4 experts, Marlin, SM90, with the decode-kernel flag: prefill "
+        "batches of >= this many rows per expert run a wgmma kernel (also "
+        "BF16-excluded layers), Marlin numerics, FP32 order. 0: off.",
+    ] = 0
+    marlin_moe_decode_kernel_max_rows_per_expert: A[
+        int,
+        "Muse Spark NVFP4 Marlin experts, SM90, with the wgmma flag, no DP attention: "
+        "codes re-laid out in place; <= this many rows per expert on a weight-streaming "
+        "kernel, more on its mid variant. Marlin numerics, FP32 order. 0: off.",
+    ] = 0
+    muse_spark_ep_placement_steps: A[
+        int,
+        "Muse Spark NVFP4 experts with the decode-kernel flag, EP: after this many "
+        "decode/verify forwards, swap experts between ranks once to balance each "
+        "layer's expected expert time. 0: off.",
+    ] = 0
+    muse_spark_ep_placement_min_tokens: A[
+        int,
+        "With --muse-spark-ep-placement-steps: also wait until the decode/verify forwards "
+        "counted have run at least this many tokens. 0: steps only.",
+    ] = 0
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

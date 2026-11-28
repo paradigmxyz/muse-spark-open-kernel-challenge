@@ -291,6 +291,16 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            # A mixed step's trailing verify rows commit a run each, prefill rows one.
+            first_verify_row = len(batch.reqs) - batch.num_mixed_verify_reqs
+            accept_runs = None
+            if batch.num_mixed_verify_reqs > 0:
+                stride = _get_speculative_output_stride(result)
+                accept_runs = [
+                    next_token_ids[i * stride : i * stride + n]
+                    for i, n in enumerate(result.accept_lens.tolist())
+                ]
+                next_token_ids = [run[0] for run in accept_runs]
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +370,8 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif i >= first_verify_row:
+                        self._commit_verify_run(req, accept_runs[i])
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -367,15 +379,16 @@ class SchedulerBatchResultProcessor:
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
                         req.update_finish_state()
-                    # A mixed spec tail committed its pending bonus token; advance
-                    # so the next spec prepare_for_decode reserves from the right base.
+                    # Verify rows advance even when finishing, as decode does.
                     if (
-                        not req.finished()
+                        (i >= first_verify_row or not req.finished())
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
                     ):
-                        req.kv.kv_committed_len += 1
+                        req.kv.kv_committed_len += (
+                            len(accept_runs[i]) if i >= first_verify_row else 1
+                        )
                     if req.finished():
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
@@ -513,6 +526,15 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _commit_verify_run(self, req: Req, accept_tokens: List[int]) -> None:
+        num_correct_drafts = len(accept_tokens) - 1
+        req.spec_verify_ct += 1
+        req.spec_num_correct_drafts += num_correct_drafts
+        req.update_spec_correct_drafts_histogram(num_correct_drafts)
+        req.output_ids.extend(accept_tokens)
+        self._maybe_update_reasoning_tokens(req, accept_tokens)
+        req.update_finish_state(len(accept_tokens))
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

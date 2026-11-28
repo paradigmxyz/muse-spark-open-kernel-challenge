@@ -69,6 +69,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import (
+    async_h2d,
     is_cpu,
     is_npu,
     is_pin_memory_available,
@@ -234,6 +235,9 @@ class LogitsProcessorOutput:
     # For in-process consumers of this output; not copied into the response path.
     last_hidden_states: Optional[torch.Tensor] = None
 
+    # MIXED: every token row of the trailing verify blocks, [#verify_tokens, vocab].
+    mixed_verify_logits: Optional[torch.Tensor] = None
+
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
     next_token_logprobs: Optional[torch.Tensor] = None
@@ -357,6 +361,9 @@ class LogitsMetadata:
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
 
+    # MIXED: the trailing requests take logits at every token, not the last one.
+    num_mixed_verify_reqs: int = 0
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -418,6 +425,7 @@ class LogitsMetadata:
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
+            num_mixed_verify_reqs=forward_batch.num_mixed_verify_reqs,
             draft_extend_select_index=draft_extend_select_index,
         )
 
@@ -642,6 +650,7 @@ class LogitsProcessor(nn.Module):
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
+                mixed_verify_logits=_mixed_verify_logits(logits, logits_metadata),
             )
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
@@ -720,6 +729,13 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            sample_indices = None
+            if logits_metadata.num_mixed_verify_reqs > 0:
+                last_index, sample_indices = _with_mixed_verify_rows(
+                    last_index=last_index,
+                    extend_seq_lens_cpu=logits_metadata.extend_seq_lens_cpu,
+                    num_verify_reqs=logits_metadata.num_mixed_verify_reqs,
+                )
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -729,7 +745,6 @@ class LogitsProcessor(nn.Module):
                     if isinstance(aux_hidden_states, torch.Tensor)
                     else [hidden[last_index] for hidden in aux_hidden_states]
                 )
-            sample_indices = None
             input_logprob_indices = None
         else:
             # Prefill with input logprobs.
@@ -1569,6 +1584,38 @@ class LogitsProcessor(nn.Module):
             input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
+
+
+def _mixed_verify_logits(
+    logits: torch.Tensor, metadata: LogitsMetadata
+) -> Optional[torch.Tensor]:
+    """A mixed batch's logits rows of its trailing verify blocks, else None."""
+    num_verify = metadata.num_mixed_verify_reqs
+    if num_verify == 0:
+        return None
+    return logits[len(metadata.extend_seq_lens_cpu) - num_verify :]
+
+
+def _with_mixed_verify_rows(
+    *, last_index: torch.Tensor, extend_seq_lens_cpu: List[int], num_verify_reqs: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Logits rows (leading requests' last tokens, then every verify-block token) and one
+    sample row per request (a verify block's first token)."""
+    num_leading = len(extend_seq_lens_cpu) - num_verify_reqs
+    verify_lens = extend_seq_lens_cpu[num_leading:]
+    num_tokens = sum(extend_seq_lens_cpu)
+    device = last_index.device
+    verify_rows = torch.arange(
+        num_tokens - sum(verify_lens), num_tokens, dtype=last_index.dtype, device=device
+    )
+    verify_starts = [sum(verify_lens[:i]) for i in range(len(verify_lens))]
+    sample_indices = async_h2d(
+        list(range(num_leading)) + [num_leading + start for start in verify_starts],
+        dtype=torch.int64,
+        device=device,
+    )
+    logits_index = torch.cat([last_index[:num_leading], verify_rows])
+    return logits_index, sample_indices
 
 
 def _reassemble_tp_lm_head_all_to_all_output(

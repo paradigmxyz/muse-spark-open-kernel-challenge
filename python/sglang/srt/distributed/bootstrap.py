@@ -252,6 +252,14 @@ def _set_all_reduce_flags() -> None:
     set_custom_all_reduce(not get_exec().comm.disable_custom_all_reduce)
     set_mscclpp(get_exec().comm.enable_mscclpp)
     set_torch_symm_mem_all_reduce(get_exec().comm.enable_torch_symm_mem)
+    push_max_kb = (
+        get_exec().comm.custom_all_reduce_graph_one_shot_push_max_kb,
+        get_exec().comm.custom_all_reduce_graph_two_shot_push_max_kb,
+    )
+    if push_max_kb != (None, None):
+        from sglang.srt.distributed.device_communicators import custom_all_reduce_v2
+
+        custom_all_reduce_v2.GRAPH_PUSH_MAX_KB = push_max_kb
     from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 
     set_flashinfer_allreduce_only(

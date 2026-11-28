@@ -144,8 +144,10 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    # One all-gather: [fp32 value bits, int32 ids] stacked.
+    stacked = torch.stack((vals.float().view(torch.int32), global_ids.int()))
+    gathered_vals, gathered_ids = tensor_model_parallel_all_gather(stacked, dim=-1)
+    gathered_vals = gathered_vals.view(torch.float32)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -418,8 +420,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return _row_parallel(self.o_proj, attn_output, self.reduce_in_place)
 
     def apply_attention_output(
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
@@ -512,8 +513,19 @@ class DFlashMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        return _row_parallel(self.down_proj, x, self.reduce_in_place)
+
+
+def _row_parallel(proj: RowParallelLinear, x, in_place: bool) -> torch.Tensor:
+    """``proj(x)``; if ``in_place``, it may live in the all-reduce buffer until the next one."""
+    from sglang.srt.models.muse_spark import _in_place_ar_buffer
+
+    group = get_parallel().tp_group
+    buf = _in_place_ar_buffer(group, len(x), proj.output_size) if in_place else None
+    if buf is None:
+        return proj(x)[0]
+    proj(x, skip_all_reduce=True, output_tensor=buf)
+    return group.ca_comm.all_reduce_in_place(buf)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -624,6 +636,9 @@ class DFlashDecoderLayer(nn.Module):
 
         self.attention_conv = attention_conv
         self.mlp_conv = mlp_conv
+        # A conv finish copies the sublayer output out of the all-reduce buffer.
+        self.self_attn.reduce_in_place = attention_conv is not None
+        self.mlp.reduce_in_place = mlp_conv is not None
 
     def forward(
         self,
@@ -668,6 +683,19 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+class _GatheredColumnParallelFc(ColumnParallelLinear):
+    """Column-parallel ``fc`` with a gathered output, called like ``nn.Linear``."""
+
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__(
+            in_features, out_features, bias=False, gather_output=True, quant_config=None
+        )
+        self.in_features = in_features
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x)[0]
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +711,22 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # DSpark: the target runs `fc` on its sequence-parallel rows (differ by TP rank).
+    supports_pre_gather_target_hidden_projection = False
+
+    @classmethod
+    def _column_parallel_fc(cls, *, hidden_size: int) -> bool:
+        """Whether the unquantized ``fc`` is column-sharded over the draft TP group."""
+        # Each output stays one full-K dot product; all ranks need the same rows.
+        tp_size = get_parallel().tp_size
+        return (
+            get_spec().speculative_dflash_column_parallel_fc
+            and not cls.supports_quantization
+            and cls.draft_parallel_spec.tp_execution is DraftTPExecution.SINGLE_GROUP
+            and not cls.supports_pre_gather_target_hidden_projection
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+        )
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -767,6 +811,10 @@ class DFlashDraftModel(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=fc_prefix,
+            )
+        elif self._column_parallel_fc(hidden_size=hidden_size):
+            self.fc = _GatheredColumnParallelFc(
+                self.num_context_features * hidden_size, hidden_size
             )
         else:
             self.fc = nn.Linear(
@@ -961,7 +1009,12 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        # A column-parallel fc's loader narrows the full tensor.
+                        expected_shape = (
+                            (int(self.fc.output_size), int(self.fc.input_size))
+                            if isinstance(self.fc, _GatheredColumnParallelFc)
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:

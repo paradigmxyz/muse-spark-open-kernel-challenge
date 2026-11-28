@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 from dataclasses import dataclass, field
@@ -90,6 +91,11 @@ def kernel_attrs(node) -> tuple[tuple[str, object], ...]:
     return tuple(attrs)
 
 
+@functools.cache
+def _has_preferred_clusters() -> bool:
+    return torch.cuda.get_device_capability()[0] >= 10
+
+
 def kernel_node_payload(node):
     assert cuda_drv is not None
     params = checkCudaErrors(cuda_drv.cuGraphKernelNodeGetParams(node))
@@ -103,9 +109,11 @@ def kernel_node_payload(node):
     # Verified on B300: driver 590.48.01 needs this fallback; user-space driver
     # 595.58.03 reads preferredClusterDim via the driver API and updates correctly,
     # so matching captures still share executables without a version check.
+    # Preferred clusters exist only on SM100+.
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and _has_preferred_clusters()
     )
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
@@ -228,11 +236,14 @@ class DedupedCudaGraphRegistry:
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            # Keep this capture on its own executable rather than abort startup.
+            logger.warning("CUDA graph dedup update rejected (%s); not shared", detail)
+            signature = (signature, graph.raw_graph)
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),

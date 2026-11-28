@@ -61,6 +61,16 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Pages from `page` on whose destination token indices stay consecutive: one contiguous span on both sides.
+inline int64_t contiguous_page_run(const int64_t* dst_indices, int64_t page, int64_t num_pages, int64_t page_size) {
+  int64_t run = 1;
+  while (page + run < num_pages &&
+         dst_indices[(page + run) * page_size] == dst_indices[page * page_size] + run * page_size) {
+    ++run;
+  }
+  return run;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,12 +91,13 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for (int64_t page_offset = 0, run = 1; page_offset < num_pages; page_offset += run) {
+      run = contiguous_page_run(dst_indices_ptr, page_offset, num_pages, page_size);
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run * src_page_bytes, cudaMemcpyDeviceToHost, stream));
     }
   }
 }
@@ -141,14 +152,15 @@ inline bool try_copy_page_first_pages_batch(
     if (tensor_id == 0) {
       first_page_bytes = src_page_bytes;
     }
-    for (const auto page_offset : host::irange(num_pages)) {
+    for (int64_t page_offset = 0, run = 1; page_offset < num_pages; page_offset += run) {
+      run = contiguous_page_run(dst_indices_ptr, page_offset, num_pages, page_size);
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
+      batch_sizes.push_back(run * src_page_bytes);
     }
   }
   if (first_page_bytes < kLargeCopyThresholdBytes) {
@@ -169,7 +181,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_dsts.data(),
       batch_srcs.data(),
       batch_sizes.data(),
-      num_copies,
+      batch_sizes.size(),
       &attrs,
       attrs_idxs.data(),
       1,

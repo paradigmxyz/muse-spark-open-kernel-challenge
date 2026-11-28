@@ -342,6 +342,25 @@ for _bk in ("torch", "jit", "triton"):
         )
     )
 del _bk
+for _mod, _fn in (
+    ("marlin_nvfp4_moe_wgmma", "marlin_nvfp4_moe_wgmma_gemm"),
+    ("marlin_nvfp4_moe_wgmma", "marlin_nvfp4_moe_wgmma_gather_rows"),
+    ("marlin_nvfp4_moe_wgmma", "moe_wgmma_bf16_gemm"),
+    ("nvfp4_marlin_moe_decode", "nvfp4_marlin_moe_decode"),
+    ("nvfp4_marlin_moe_decode", "nvfp4_marlin_moe_decode_plan"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _mod, _fn
+
 register_kernel(
     KernelSpec(
         op="moe.muse_spark_post_expert_finalize",

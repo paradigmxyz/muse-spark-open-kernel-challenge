@@ -32,7 +32,29 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# SM90 slices < 256 rows per rank (H200 TP8, 750 rows: 31 us sliced vs 157 replicated).
+HOPPER_PROJECTION_ROWS_PER_RANK = 256
 _VEC = 8
+
+
+def projection_max_tokens(
+    *, world_size: int, n: int, device: torch.device, allow_sm90: bool = False
+) -> int:
+    """Largest M at which a replicated ``[n, K]`` projection runs as slice + gather."""
+    if world_size in (4, 8) and n in (4096, 8192):
+        capability = torch.cuda.get_device_capability(device)
+        if capability == (10, 3):
+            return MAX_TOKENS
+        if allow_sm90 and capability == (9, 0):
+            return HOPPER_PROJECTION_ROWS_PER_RANK * world_size
+    return SMALL_PROJECTION_MAX_TOKENS
+
+
+def projection_slot_tokens(*, world_size: int, max_tokens: int) -> int:
+    """Rows of N per push slot (the gather spans a phase half; the AG-norm kernel one slot)."""
+    if max_tokens <= MAX_TOKENS:
+        return max_tokens
+    return -(-max_tokens // world_size)
 
 
 @cache_once
@@ -48,7 +70,11 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    allow_sm90: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -65,19 +91,15 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    max_tokens = projection_max_tokens(
+        world_size=comm.world_size, n=n, device=x.device, allow_sm90=allow_sm90
+    )
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= max_tokens
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        # [world][M][N / world] spans the world slots of a phase half.
+        and m * n * 2 <= comm.world_size * comm.max_push_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

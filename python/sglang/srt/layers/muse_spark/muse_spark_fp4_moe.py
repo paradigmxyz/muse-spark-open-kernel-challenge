@@ -14,8 +14,10 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import functools
+from typing import TYPE_CHECKING, Callable, Optional
 
+import msgspec
 import torch
 from torch import nn
 
@@ -26,6 +28,9 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import marlin_nvfp4_moe_wgmma as moe_wgmma
+from sglang.kernels.ops.moe import muse_spark_ep_rebalance as ep_rebalance
+from sglang.kernels.ops.moe import nvfp4_marlin_moe_decode as moe_decode
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -35,7 +40,8 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils.common import get_device_capability, is_cuda
+from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+from sglang.srt.utils.common import get_device_capability, is_cuda, print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
@@ -51,6 +57,142 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+class MarlinRoutePlan(msgspec.Struct, frozen=True):
+    """Expert schedule of one routed batch: block tables, or the decode kernel's plan."""
+
+    local_topk_ids: torch.Tensor
+    sorted_token_ids: Optional[torch.Tensor] = None
+    expert_ids: Optional[torch.Tensor] = None
+    num_tokens_post_padded: Optional[torch.Tensor] = None
+    block_size_m: int = 0
+    use_wgmma: bool = False
+    decode_plan: Optional[torch.Tensor] = None
+    decode_mid: bool = False
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            t for t in msgspec.structs.astuple(self) if isinstance(t, torch.Tensor)
+        )
+
+
+class MarlinRoutedOutputs(msgspec.Struct, frozen=True, kw_only=True):
+    """Per-route Marlin expert outputs before the post-expert norm and top-k sum."""
+
+    expert_outputs: torch.Tensor
+    topk_scores: torch.Tensor
+    local_topk_ids: torch.Tensor
+    post_expert_norm: nn.Module
+    norm_weight: Optional[torch.Tensor]
+    norm_eps: float
+    norm_weight_first: bool
+
+    def finalize(
+        self, rows: slice = slice(None), out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Finalized ``[tokens, hidden]`` rows, identical to finalizing all at once."""
+        if self.norm_weight is None:
+            output = finalize_identity_with_post_expert_norm(
+                expert_outputs=self.expert_outputs[rows],
+                topk_scores=self.topk_scores[rows],
+                post_expert_norm=self.post_expert_norm,
+                out_dtype=self.expert_outputs.dtype,
+                slot_expert_ids=self.local_topk_ids[rows],
+            )
+            return output if out is None else out.copy_(output)
+        return fused_post_expert_norm_weighted_sum(
+            self.expert_outputs[rows],
+            self.topk_scores[rows],
+            norm_weight=self.norm_weight,
+            eps=self.norm_eps,
+            weight_first=self.norm_weight_first,
+            slot_expert_ids=self.local_topk_ids[rows],
+            out=out,
+        )
+
+
+def align_wgmma_routes(
+    local_topk_ids: torch.Tensor, *, num_local_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Block tables of the SM90 wgmma expert GEMMs for local ids (-1 elsewhere)."""
+    from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+        local_topk_ids,
+        moe_wgmma.MARLIN_NVFP4_MOE_WGMMA_BLOCK_M,
+        num_local_experts,
+        ignore_invalid_expert=True,
+    )
+    num_tokens_post_padded = torch.cat(
+        (num_tokens_post_padded, num_tokens_post_padded.new_zeros(1))
+    )
+    return sorted_token_ids, expert_ids, num_tokens_post_padded
+
+
+def wgmma_buffer_rows(num_sorted: int) -> int:
+    """wgmma pass buffer rows: ``num_sorted`` plus an EP rebalance table's borrowed slots."""
+    block_m = moe_wgmma.MARLIN_NVFP4_MOE_WGMMA_BLOCK_M
+    return (
+        -(-(num_sorted + (ep_rebalance.MAX_SLOTS - 1) * (block_m - 1)) // block_m)
+        * block_m
+    )
+
+
+def wgmma_expert_outputs(
+    hidden_states: torch.Tensor,
+    *,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    intermediate_size: int,
+    gate_up_gemm: Callable[..., torch.Tensor],
+    down_gemm: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    """[tokens, top_k, hidden] local-route outputs of the SM90 wgmma GEMMs (others undefined)."""
+    hidden_states = hidden_states.contiguous()
+    num_tokens, size_k = hidden_states.shape
+    num_routes = num_tokens * top_k
+    num_sorted, rows = (
+        sorted_token_ids.numel(),
+        wgmma_buffer_rows(sorted_token_ids.numel()),
+    )
+    sorted_input = hidden_states.new_empty((rows, size_k))[:num_sorted]
+    intermediate = hidden_states.new_empty((rows, intermediate_size))[:num_sorted]
+    output = sorted_input.view(-1)[: num_routes * size_k].view(num_routes, size_k)
+    alignment = dict(
+        sorted_token_ids=sorted_token_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_padded=num_tokens_post_padded,
+        num_valid_tokens=num_routes,
+    )
+    moe_wgmma.marlin_nvfp4_moe_wgmma_gather_rows(
+        a=hidden_states,
+        a_sorted=sorted_input,
+        sorted_token_ids=sorted_token_ids,
+        num_tokens_post_padded=num_tokens_post_padded,
+        top_k=top_k,
+        num_valid_tokens=num_routes,
+    )
+    gate_up_gemm(
+        a_sorted=sorted_input,
+        c=intermediate,
+        c_rows_sorted=True,
+        silu_and_mul=True,
+        **alignment,
+    )
+    down_gemm(a_sorted=intermediate, c=output, c_rows_sorted=False, **alignment)
+    return output.view(num_tokens, top_k, size_k)
+
+
+def _nvfp4_gemm(codes: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor):
+    return functools.partial(
+        moe_wgmma.marlin_nvfp4_moe_wgmma_gemm,
+        b_q_weight=codes,
+        b_scales=scales,
+        global_scale=global_scale,
+    )
 
 
 def _resolve_moe_runner_backend():
@@ -195,6 +337,75 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self.ep_rebalance: Optional[EpRebalance] = None
+        self._resolve_sm90_kernels(
+            capability, hidden_size, intermediate_size, num_local_experts
+        )
+
+    def _resolve_sm90_kernels(
+        self,
+        capability: Optional[tuple[int, int]],
+        hidden_size: int,
+        intermediate_size: int,
+        num_local_experts: int,
+    ) -> None:
+        """Flag thresholds if this layer runs all SM90 decode/mid/wgmma kernels, else 0."""
+        moe = get_exec().moe
+        for name in ("_ep_perm", "_ep_local", "_ep_load"):
+            self.register_buffer(name, None, persistent=False)
+        min_rows = moe.marlin_moe_wgmma_prefill_min_rows_per_expert
+        max_rows = moe.marlin_moe_decode_kernel_max_rows_per_expert
+        self.wgmma_prefill_min_rows_per_expert = 0
+        self.decode_kernel_max_rows_per_expert = 0
+        self._decode_kernel_max_routes = self._mid_kernel_max_routes = 0
+        self.relayouts_marlin_codes = False
+        if min_rows == 0 and max_rows == 0:
+            return
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+        if not (
+            min_rows > 0
+            and max_rows > 0
+            and not is_dp_attention_enabled()
+            and self.use_marlin
+            and capability == (9, 0)
+            and self.params_dtype == torch.bfloat16
+            and moe_decode.nvfp4_marlin_moe_decode_supported(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_local_experts=num_local_experts,
+            )
+        ):
+            print_warning_once("NVFP4 experts: --marlin-moe-*-rows-per-expert ignored")
+            return
+        moe_wgmma.warmup_marlin_nvfp4_moe_wgmma()
+        moe_decode.build_nvfp4_marlin_moe_decode(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        )
+        self._decode_kernel_max_routes = moe_decode.nvfp4_marlin_moe_decode_max_routes(
+            num_local_experts
+        )
+        self._mid_kernel_max_routes = moe_decode.nvfp4_marlin_moe_decode_max_routes(
+            num_local_experts, mid=True
+        )
+        self.wgmma_prefill_min_rows_per_expert = min_rows
+        self.decode_kernel_max_rows_per_expert = max_rows
+        self.relayouts_marlin_codes = True
+        if moe.muse_spark_ep_placement_steps > 0 and self._expert_map is not None:
+            dev = self._expert_map.device
+            self._ep_perm = torch.arange(
+                self.global_num_experts, dtype=torch.int32, device=dev
+            )
+            self._ep_local = self._expert_map.clone()
+            self._ep_load = torch.zeros(
+                num_local_experts, dtype=torch.int32, device=dev
+            )
+
+    @property
+    def expert_map(self) -> Optional[torch.Tensor]:
+        """Global expert id to local slot (-1 off this rank); None if all are local."""
+        return self._expert_map
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -377,38 +588,44 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
-    def _marlin_expert_outputs(
+    def plan_marlin_routes(
         self,
-        hidden_states: torch.Tensor,
-        topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
-        from sgl_kernel.scalar_type import scalar_types
-
-        from sglang.kernels.ops.activation.activation import silu_and_mul
-        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        *,
+        ids_are_local: bool = False,
+        allow_wgmma: bool = False,
+    ) -> MarlinRoutePlan:
+        """Map routes to local experts and plan them (shape/config only, so graphs replay it)."""
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        hidden_states = hidden_states.contiguous()
-        num_tokens, size_k = hidden_states.shape
-        topk = topk_ids.shape[1]
-        size_n = self.intermediate_size_per_partition
-        gemm1_n = 2 * size_n
+        num_tokens, topk = topk_ids.shape
         expert_map = self._expert_map
+        if ids_are_local:
+            local_topk_ids = topk_ids
+        elif expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(topk_ids, expert_map)
+        else:
+            local_topk_ids = topk_ids.to(torch.int32).contiguous()
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
+        num_routes = num_tokens * topk
+        rows_per_expert = num_routes / self.global_num_experts
+        if self.relayouts_marlin_codes:
+            # Marlin can't read r1 codes: every batch size runs wgmma, mid or decode.
+            min_rows = self.wgmma_prefill_min_rows_per_expert
+            use_wgmma = allow_wgmma and rows_per_expert >= min_rows
+            if use_wgmma or num_routes > self._mid_kernel_max_routes:
+                return self._plan_wgmma_routes(local_topk_ids)
+            return self._plan_decode_kernel_routes(
+                local_topk_ids,
+                mid=rows_per_expert > self.decode_kernel_max_rows_per_expert
+                or num_routes > self._decode_kernel_max_routes,
+            )
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if rows_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -422,21 +639,136 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
+        return MarlinRoutePlan(
+            local_topk_ids=local_topk_ids,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            block_size_m=block_size_m,
+        )
+
+    def _plan_decode_kernel_routes(
+        self, local_topk_ids: torch.Tensor, *, mid: bool
+    ) -> MarlinRoutePlan:
+        return MarlinRoutePlan(
+            local_topk_ids=local_topk_ids,
+            decode_plan=moe_decode.nvfp4_marlin_moe_decode_plan(
+                local_topk_ids,
+                num_local_experts=self.num_local_experts,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+                mid=mid,
+                load=self._ep_load,
+            ),
+            decode_mid=mid,
+        )
+
+    def _plan_wgmma_routes(self, local_topk_ids: torch.Tensor) -> MarlinRoutePlan:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = align_wgmma_routes(
+            local_topk_ids, num_local_experts=self.num_local_experts
+        )
+
+        return MarlinRoutePlan(
+            local_topk_ids=local_topk_ids,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            block_size_m=moe_wgmma.MARLIN_NVFP4_MOE_WGMMA_BLOCK_M,
+            use_wgmma=True,
+        )
+
+    def _wgmma_expert_outputs(
+        self, hidden_states: torch.Tensor, route_plan: MarlinRoutePlan
+    ) -> torch.Tensor:
+        """Expert outputs from the SM90 wgmma GEMMs on Marlin's weights."""
+        return wgmma_expert_outputs(
+            hidden_states,
+            sorted_token_ids=route_plan.sorted_token_ids,
+            expert_ids=route_plan.expert_ids,
+            num_tokens_post_padded=route_plan.num_tokens_post_padded,
+            top_k=route_plan.local_topk_ids.shape[1],
+            intermediate_size=self.intermediate_size_per_partition,
+            gate_up_gemm=_nvfp4_gemm(
+                self.w13_weight, self.w13_weight_scale, self.w13_weight_scale_2
+            ),
+            down_gemm=_nvfp4_gemm(
+                self.w2_weight, self.w2_weight_scale, self.w2_weight_scale_2
+            ),
+        )
+
+    def _marlin_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        route_plan: Optional[MarlinRoutePlan] = None,
+        allow_wgmma: bool = False,
+        rebalance: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project local routes; finalization skips undefined inactive slots."""
+        if (
+            rebalance is not None
+            and route_plan is None
+            and self.ep_rebalance is not None
+            and topk_ids.numel()
+            >= self.wgmma_prefill_min_rows_per_expert * self.global_num_experts
+        ):
+            return self.ep_rebalance.expert_outputs(
+                self, hidden_states, topk_ids, rebalance
+            )
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+
+        if route_plan is None:
+            route_plan = self.plan_marlin_routes(topk_ids, allow_wgmma=allow_wgmma)
+        hidden_states = hidden_states.contiguous()
+        local_topk_ids = route_plan.local_topk_ids
+        if route_plan.use_wgmma:
+            return (
+                self._wgmma_expert_outputs(hidden_states, route_plan),
+                local_topk_ids,
+            )
+        if route_plan.decode_plan is not None:
+            return (
+                moe_decode.nvfp4_marlin_moe_decode(
+                    hidden_states,
+                    route_plan.decode_plan,
+                    local_topk_ids.shape[1],
+                    self.w13_weight,
+                    self.w13_weight_scale,
+                    self.w13_weight_scale_2,
+                    self.w2_weight,
+                    self.w2_weight_scale,
+                    self.w2_weight_scale_2,
+                    mid=route_plan.decode_mid,
+                ),
+                local_topk_ids,
+            )
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        expert_map = self._expert_map
+        sorted_token_ids = route_plan.sorted_token_ids
+        expert_ids = route_plan.expert_ids
+        num_tokens_post_padded = route_plan.num_tokens_post_padded
+        block_size_m = route_plan.block_size_m
+        topk_weights = topk_scores.to(torch.float32).contiguous()
+
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Zeroed at Marlin prep; each GEMM resets the locks it takes.
+        workspace = self.workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -524,7 +856,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
-    ) -> torch.Tensor:
+        route_plan: Optional[MarlinRoutePlan] = None,
+        allow_wgmma: bool = False,
+        rebalance: Optional[torch.Tensor] = None,
+        finalize: bool = True,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor | MarlinRoutedOutputs:
+        """Without ``finalize``: before the post-expert norm and top-k sum."""
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -539,26 +877,27 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            route_plan=route_plan,
+            allow_wgmma=allow_wgmma,
+            rebalance=rebalance,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
-        if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
-                expert_outputs,
-                topk_scores,
-                norm_weight=self._post_expert_norm_weight,
-                eps=self._post_expert_norm_eps,
-                weight_first=self._post_expert_norm_weight_first,
-                slot_expert_ids=local_topk_ids,
-            )
-        return finalize_identity_with_post_expert_norm(
+        routed = MarlinRoutedOutputs(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
+            local_topk_ids=local_topk_ids,
             post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
-            slot_expert_ids=local_topk_ids,
+            norm_weight=self._post_expert_norm_weight,
+            norm_eps=self._post_expert_norm_eps,
+            norm_weight_first=self._post_expert_norm_weight_first,
         )
+        return routed.finalize(out=out) if finalize else routed
+
+    marlin_routed_outputs = functools.partialmethod(_forward_marlin, finalize=False)
 
     def prepare_input(
         self,
@@ -644,7 +983,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        route_plan: Optional[MarlinRoutePlan] = None,
+        allow_wgmma: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``out`` (Marlin only): storage for the finalized output."""
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,6 +995,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                route_plan=route_plan,
+                allow_wgmma=allow_wgmma,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
@@ -726,6 +1072,333 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+class EpRebalance(msgspec.Struct, frozen=True, kw_only=True):
+    """One layer's view of --muse-spark-prefill-ep-rebalance-pull-blocks (see that flag's help)."""
+
+    rank: int
+    peers: torch.Tensor
+    gs_all: tuple
+    scratch: tuple
+    gs: tuple
+    stream: torch.cuda.Stream
+    pull_blocks: int
+
+    def expert_outputs(self, experts, x, topk_ids, real):
+        """Wgmma-path expert outputs with lent routes left out and borrowed ones computed here."""
+        ids, x = topk_ids.to(torch.int32).contiguous(), x.contiguous()
+        num_ranks, slots = self.peers.shape[1], self.scratch[0].shape[0]
+        real = real.view(1).to(torch.int32)
+        # H200-measured tuning, as is setup slots=4 (SM90 wgmma path). Costs in rows (~0.134 us each): first pull ~50 us, each slot ~6 us.
+        assign, slot, borrowed, _ = ep_rebalance.plan(
+            ids, real, num_experts=experts.global_num_experts, num_ranks=num_ranks,
+            slots=slots, min_move=256, first_cost=374, slot_cost=44,
+            cap=ids.numel() // (2 * num_ranks), max_lend=3,
+        )  # fmt: skip
+        main = torch.cuda.current_stream()
+        self.stream.wait_stream(main)
+        with torch.cuda.stream(self.stream):
+            ep_rebalance.pull(borrowed[self.rank], self.peers, self.scratch, self.gs_all,
+                              self.gs, num_ctas=self.pull_blocks)  # fmt: skip
+        own, bor, fin = ep_rebalance.map_routes(ids, real, assign, slot, rank=self.rank)
+        routes, bm = ids.numel(), moe_wgmma.MARLIN_NVFP4_MOE_WGMMA_BLOCK_M
+        rows = wgmma_buffer_rows(
+            (routes + (experts.num_local_experts + 1) * (bm - 1) + 3) // 4 * 4
+        )
+        sorted_ids, expert_ids, ntpp = ep_rebalance.route_tables(
+            own, bor, num_experts=experts.global_num_experts, num_ranks=num_ranks, slots=slots, rows=rows, block_m=bm
+        )  # fmt: skip
+        x_sorted = x.new_empty((rows, x.shape[1]))
+        mid = x.new_empty((rows, experts.intermediate_size_per_partition))
+        moe_wgmma.marlin_nvfp4_moe_wgmma_gather_rows(
+            a=x, a_sorted=x_sorted, sorted_token_ids=sorted_ids, num_tokens_post_padded=ntpp[0],
+            top_k=ids.shape[1], num_valid_tokens=routes,
+        )  # fmt: skip
+        codes13, scales13, codes2, scales2 = (
+            t.view(slots, *w.view(torch.uint8).shape[1:])
+            for t, w in zip(self.scratch, (experts.w13_weight, experts.w13_weight_scale,
+                                           experts.w2_weight, experts.w2_weight_scale))
+        )  # fmt: skip
+        gemms = (
+            (_nvfp4_gemm(experts.w13_weight, experts.w13_weight_scale, experts.w13_weight_scale_2),
+             _nvfp4_gemm(experts.w2_weight, experts.w2_weight_scale, experts.w2_weight_scale_2), ntpp[1]),
+            (_nvfp4_gemm(codes13, scales13, self.gs[0]), _nvfp4_gemm(codes2, scales2, self.gs[1]), ntpp[2]),
+        )  # fmt: skip
+        table = dict(
+            sorted_token_ids=sorted_ids, expert_ids=expert_ids, num_valid_tokens=routes
+        )
+        for i, (gate_up, _, padded) in enumerate(gemms):
+            if i:
+                main.wait_stream(self.stream)
+            gate_up(a_sorted=x_sorted, c=mid, c_rows_sorted=True, silu_and_mul=True,
+                    num_tokens_post_padded=padded, **table)  # fmt: skip
+        out = x_sorted.view(-1)[: routes * x.shape[1]].view(routes, x.shape[1])
+        for _, down, padded in gemms:
+            down(a_sorted=mid, c=out, c_rows_sorted=False, num_tokens_post_padded=padded, **table)  # fmt: skip
+        return out.view(ids.shape[0], ids.shape[1], x.shape[1]), fin
+
+
+def setup_ep_rebalance(
+    layers: list, *, pull_blocks: int, group, slots: int = 4
+) -> bool:
+    """Bind an ``EpRebalance`` to every layer if all ranks can IPC-map each other's experts."""
+    import torch.distributed as dist
+
+    from sglang.kernels.ops.communication.all_reduce import IPCManager
+    from sglang.srt.utils.cuda_vmm_utils import is_vmm_pointer
+
+    rank, size, cpu = group.rank_in_group, group.world_size, group.cpu_group
+    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+
+    def agree(value):
+        got = [None] * size
+        dist.all_gather_object(got, value, group=cpu)
+        return got if all(g is not None for g in got) else None
+
+    if not dist.is_initialized() or not all(
+        e.relayouts_marlin_codes and e.local_expert_offset == rank * e.num_local_experts
+        and e.global_num_experts == size * e.num_local_experts for e in layers
+    ):  # fmt: skip
+        return False
+    handles, mgr, tensors = None, None, [getattr(e, n) for e in layers for n in names]
+    try:
+        if not any(
+            is_vmm_pointer(t.data_ptr()) or not t.is_contiguous() for t in tensors
+        ):
+            mgr = IPCManager()
+            handles = [
+                (list(h), int(o))
+                for h, o in mgr.batch_get_handles([t.data_ptr() for t in tensors])
+            ]
+    except Exception:
+        pass
+    got = agree(handles)
+    ptrs = None
+    if got is not None:
+        try:
+            ptrs = [[t.data_ptr() for t in tensors] if r == rank else list(mgr.batch_open_handles(g))
+                    for r, g in enumerate(got)]  # fmt: skip
+        except Exception:
+            pass
+    if agree(ptrs is not None or None) is None:
+        print_warning_once(
+            "--muse-spark-prefill-ep-rebalance-pull-blocks: no peer mapping of the experts; off"
+        )
+        return False
+    dev = tensors[0].device
+    peers = (
+        torch.tensor(ptrs, dtype=torch.int64, device=dev)
+        .T.reshape(len(layers), 4, size)
+        .contiguous()
+    )
+    local = torch.stack(
+        [
+            torch.stack((e.w13_weight_scale_2, e.w2_weight_scale_2)).float().cpu()
+            for e in layers
+        ]
+    )
+    gs_all = torch.cat(agree(local), dim=2).to(dev, torch.bfloat16)
+    per_expert = [
+        t.numel() * t.element_size() // layers[0].num_local_experts for t in tensors[:4]
+    ]
+    scratch = tuple(
+        torch.empty((slots, b), dtype=torch.uint8, device=dev) for b in per_expert
+    )
+    gs = tuple(torch.empty(slots, dtype=torch.bfloat16, device=dev) for _ in range(2))
+    stream = torch.cuda.Stream()
+    ep_rebalance._module(layers[0].global_num_experts, size)
+    for i, e in enumerate(layers):
+        e.ep_rebalance = EpRebalance(rank=rank, peers=peers[i], gs_all=(gs_all[i, 0], gs_all[i, 1]),
+                                     scratch=scratch, gs=gs, stream=stream, pull_blocks=pull_blocks)  # fmt: skip
+    _IPC_KEEPALIVE.append(mgr)
+    print_warning_once(
+        f"EP rebalance on: {len(layers)} MoE layers, {slots} slots of {sum(per_expert)} B per rank"
+    )
+    return True
+
+
+_IPC_KEEPALIVE: list = []
+_EP_SCALARS = (
+    "w13_weight_scale_2",
+    "w2_weight_scale_2",
+    "gate_up_proj_input_scale",
+    "down_proj_input_scale",
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _ep_cost_table(tokens: int):
+    """Measured H200 (SM90-only) decode/mid-kernel us of an expert with m <= tokens routes, and log m!."""
+    import math
+
+    import numpy as np
+
+    def rows(m: int) -> float:
+        n = -(-m // 32)
+        return sum(
+            max(7.0, 6.0 + 1.27 * -(-(m // n + (i < m % n)) // 8)) for i in range(n)
+        )
+
+    return np.array([rows(m) if m else 0.0 for m in range(tokens + 1)]), np.array(
+        [math.lgamma(m + 1.0) for m in range(tokens + 1)]
+    )
+
+
+def ep_expected_cost(counts, top_k: int, tokens: int):
+    """Each expert's expected decode time at ``tokens`` per batch, given its routes ``counts``."""
+    import numpy as np
+
+    cost, lg = _ep_cost_table(tokens)
+    m = np.arange(tokens + 1)
+    p = np.clip(counts * top_k / max(counts.sum(), 1), 1e-9, 1 - 1e-9)[:, None]
+    logpmf = lg[-1] - lg - lg[::-1] + m * np.log(p) + (tokens - m) * np.log1p(-p)
+    return np.exp(logpmf) @ cost
+
+
+def ep_place(cost, perm, ranks: int, max_swaps: int = 8):
+    """Greedy swaps between the costliest and cheapest rank; ``perm``: logical -> physical."""
+    import numpy as np
+
+    perm, n = perm.copy(), len(perm) // ranks
+    for _ in range(max_swaps):
+        load = np.bincount(perm // n, weights=cost, minlength=ranks)
+        hi, lo = int(np.argmax(load)), int(np.argmin(load))
+        a, b = np.where(perm // n == hi)[0], np.where(perm // n == lo)[0]
+        d = cost[a][:, None] - cost[b][None, :]
+        gap = load[hi] - load[lo]
+        score = np.where(d > 0, np.abs(gap - 2 * d), np.inf)
+        i, j = np.unravel_index(np.argmin(score), score.shape)
+        if not score[i, j] < gap:
+            break
+        perm[a[i]], perm[b[j]] = perm[b[j]], perm[a[i]]
+    return perm
+
+
+def _ep_rounds(src, dst, n: int, slots: int):
+    """Movers in rounds of whole permutation cycles, <= ``slots`` arrivals per rank each."""
+    import collections
+
+    movers = [x for x in range(len(src)) if src[x] != dst[x]]
+    nxt, seen, rounds, cur = {int(src[x]): x for x in movers}, set(), [], []
+    wide = lambda ms: (
+        max(collections.Counter(int(dst[c] // n) for c in ms).values()) > slots
+    )
+    for x in movers:
+        cyc = []
+        while x not in seen:
+            seen.add(x), cyc.append(x)
+            x = nxt[int(dst[x])]
+        if not cyc:
+            continue
+        if wide(cyc):
+            return None
+        if cur and wide(cur + cyc):
+            rounds, cur = rounds + [cur], []
+        cur += cyc
+    return rounds + [cur] if cur else rounds
+
+
+def apply_ep_placement(layers: list, group) -> None:
+    """--muse-spark-ep-placement-steps: one expert swap pass evening each layer's expected
+    decode time; routing maps ids through ``_ep_perm`` (expert outputs unchanged)."""
+    import time
+
+    import numpy as np
+    import torch.distributed as dist
+
+    t0 = time.perf_counter()
+    rank, size, cpu = group.rank_in_group, group.world_size, group.cpu_group
+    n, L = layers[0].num_local_experts, len(layers)
+    # Tokens in a full decode/verify batch.
+    spec = get_spec()
+    reqs = (
+        get_schedule().max_running_requests
+        or get_exec().graph.cuda_graph_config.decode.max_bs
+        or 1
+    )
+    tokens = reqs * (
+        (spec.speculative_num_draft_tokens or 1) if spec.speculative_algorithm else 1
+    )
+
+    def gather(t):
+        b = t.detach().reshape(t.shape[0], -1).view(torch.uint8).cpu()
+        out = b.new_empty((size * b.shape[0], b.shape[1]))
+        dist.all_gather_into_tensor(out, b, group=cpu)
+        return out.view(t.dtype).view((-1,) + tuple(t.shape[1:]))
+
+    counts = (
+        gather(torch.stack([e._ep_load for e in layers], 1))
+        .view(size, n, L)
+        .permute(2, 0, 1)
+    )
+    counts = counts.reshape(L, -1).double().numpy()
+    old = torch.stack([e._ep_perm for e in layers]).cpu().numpy().astype(np.int64)
+    new, spread = old.copy(), []
+    for i, e in enumerate(layers):
+        if counts[i].sum() > 0 and e.ep_rebalance is not None:
+            cost = ep_expected_cost(counts[i][old[i]], e.top_k, tokens)
+            new[i] = ep_place(cost, old[i], size)
+            spread.append(
+                [
+                    np.bincount(q // n, weights=cost, minlength=size).max()
+                    / cost.sum()
+                    * size
+                    for q in (old[i], new[i])
+                ]
+            )
+    new_t = torch.from_numpy(new).to(torch.int32)
+    dist.broadcast(new_t, src=group.ranks[0], group=cpu)
+    new = new_t.numpy().astype(np.int64)
+    moved = 0
+    for i, e in enumerate(layers):
+        src, dst, rb = old[i], new[i], e.ep_rebalance
+        rounds = (
+            _ep_rounds(src, dst, n, rb.scratch[0].shape[0]) if rb is not None else []
+        )
+        if not rounds:
+            new[i] = src
+            continue
+        moved += int((src != dst).sum())
+        held = torch.from_numpy(src[np.argsort(dst)])
+        for name in _EP_SCALARS:
+            t = getattr(e, name, None)
+            if isinstance(t, torch.Tensor) and t.shape[:1] == (n,):
+                full = gather(t)[held]
+                t.copy_(full[rank * n : (rank + 1) * n])
+                if name.endswith("weight_scale_2"):
+                    rb.gs_all[name.startswith("w2")].copy_(full.reshape(-1))
+        big = [
+            t.view(n, -1).view(torch.uint8)
+            for t in (e.w13_weight, e.w13_weight_scale, e.w2_weight, e.w2_weight_scale)
+        ]
+        for movers in rounds:
+            mine = [x for x in movers if dst[x] // n == rank]
+            ids = torch.full((ep_rebalance.MAX_SLOTS,), -1, dtype=torch.int32)
+            ids[: len(mine)] = torch.tensor(
+                [int(src[x]) for x in mine], dtype=torch.int32
+            )
+            ep_rebalance.pull(
+                ids.to(big[0].device),
+                rb.peers,
+                rb.scratch,
+                rb.gs_all,
+                rb.gs,
+                num_ctas=rb.pull_blocks,
+            )
+            for k in range(2):  # pulls read all sources before any rank writes a slot
+                torch.cuda.synchronize()
+                dist.barrier(group=cpu)
+                for j, x in enumerate(mine if k == 0 else ()):
+                    for t, sc in zip(big, rb.scratch):
+                        t[int(dst[x]) % n].copy_(sc[j])
+        e._ep_perm.copy_(torch.from_numpy(dst).to(e._ep_perm))
+        e._ep_local.copy_(e._expert_map[e._ep_perm.long()])
+    sp = np.mean(spread, axis=0) if spread else (1.0, 1.0)
+    print_warning_once(f"EP placement: {moved} experts moved in {len(layers)} layers, "
+                       f"{(time.perf_counter() - t0) * 1e3:.0f} ms, {counts.sum() / L / layers[0].top_k:.0f} "
+                       f"tokens counted; expected max/mean rank "
+                       f"time {sp[0]:.3f} -> {sp[1]:.3f}")  # fmt: skip
 
 
 def finalize_with_post_expert_norm(
