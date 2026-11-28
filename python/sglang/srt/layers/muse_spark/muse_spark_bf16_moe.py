@@ -147,6 +147,22 @@ class MuseSpark1xBf16Experts(nn.Module):
 
         for param in (self.gate_up_proj, self.down_proj):
             set_weight_attrs(param, {"weight_loader": self.weight_loader})
+        # Global expert id -> local slot or -1 (Triton MoE), rewritten by MuseExpertBalancer; TRT-LLM: local range.
+        expert_map, device = None, self.gate_up_proj.device
+        if (
+            num_local_experts != num_experts
+            and not _trtllm_bf16_moe_supported(device)
+            and _triton_bf16_moe_supported(device)
+        ):
+            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+            expert_map[
+                local_expert_offset : local_expert_offset + num_local_experts
+            ] = torch.arange(num_local_experts, dtype=torch.int32)
+        self.register_buffer("_expert_map", expert_map, persistent=False)
+
+    def per_expert_tensors(self) -> list[torch.Tensor]:
+        """The expert weights, each indexed by local slot on dim 0."""
+        return [self.gate_up_proj.data, self.down_proj.data]
 
     def weight_loader(
         self,
@@ -513,15 +529,44 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
+        local_topk_ids = (
+            topk_ids if self._expert_map is None else self._expert_map[topk_ids]
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        # Prefill: 128 x 256 tiles, TMA down GEMM, no blocks for other ranks' routes; the same bits.
+        n = hidden_states.shape[0]
+        wide = n >= 2048
+        tile = dict(
+            BLOCK_SIZE_M=128,
+            BLOCK_SIZE_N=256,
+            BLOCK_SIZE_K=64,
+            GROUP_SIZE_M=8,
+            num_warps=8,
+            num_stages=3,
+        )
+        tile["down"] = dict(tile, USE_TMA=True)
+        tile["IGNORE_INVALID_EXPERT"] = True
+        if n <= 32:  # faster at 8..32 tokens (H200 EP8)
+            wide, tile = (
+                True,
+                dict(
+                    BLOCK_SIZE_M=16,
+                    BLOCK_SIZE_N=64 if n <= 16 else 128,
+                    BLOCK_SIZE_K=128,
+                    GROUP_SIZE_M=1,
+                    num_warps=4,
+                    num_stages=4,
+                ),
+            )
+            tile["down"] = dict(tile, BLOCK_SIZE_N=64, num_stages=3 if n <= 16 else 4)
 
-        expert_output = fused_experts(
+        from sglang.srt.layers.moe.moe_runner.triton_utils import override_config
+
+        def run(**kwargs):
+            with override_config(tile if wide else None):
+                return fused_experts(**kwargs)
+
+        expert_output = run(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
             w2=self.down_proj,
@@ -541,6 +586,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            # Other ranks' slots: zeros, or unwritten (wide tile); below 32 tokens the sum stays in torch.
+            slot_expert_ids=local_topk_ids if n >= 32 else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

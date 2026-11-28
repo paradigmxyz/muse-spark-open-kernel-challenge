@@ -190,6 +190,12 @@ def fused_norm_residual(
             if supports_clusters and not pre_norm_bf16
             else 1
         )
+        if m <= 256 and hidden_size == 8192 and launch_config is None and not pre_norm_bf16 and (
+                torch.cuda.get_device_capability(branch.device)[0] == 9):
+            # H200 decode rows, measured per layer (o_proj, all-reduce, this): 16-CTA clusters up to 32 rows, 8 up
+            # to 48, then one CTA of 1024 threads that loads the weights first.
+            cluster_size = 16 if m <= 32 else 8 if m <= 48 else 1
+            launch_config = (1024, True) if m >= 64 else None
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

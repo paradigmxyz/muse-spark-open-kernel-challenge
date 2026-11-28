@@ -278,7 +278,11 @@ def try_get_optimal_moe_config(
     max_block_m = None
     override_config = get_config()
     if override_config:
-        config = override_config
+        # An override may carry the down projection's config (e.g. its "USE_TMA") under "down".
+        config = {k: v for k, v in override_config.items() if k != "down"}
+        down_config = (
+            dict(override_config["down"]) if "down" in override_config else None
+        )
     else:
         # First try to load optimal config from the file
         E, _, N = w2_shape
