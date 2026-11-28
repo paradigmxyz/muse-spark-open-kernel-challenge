@@ -36,3 +36,22 @@ class MinFreeSlotsDelayer:
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
         return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+class ShortPrefillHold:
+	def __init__(self,chunk_tokens,short_hold_max=10,decoders_per_prompt=8):
+		self._chunk_tokens=chunk_tokens
+		self._short_hold_max=short_hold_max
+		self._decoders_per_prompt=decoders_per_prompt
+		self._work= {}
+		self._age= {}
+	def should_wait(self,running_bs,waiting_queue,prefill_work):
+		old=self._age
+		self._age= {r.rid:old.get(r.rid,-1)+1 for r in waiting_queue}
+		n=len(waiting_queue)
+		if not 0<n*self._decoders_per_prompt<running_bs: return False
+		self._work= {r.rid:self._work[r.rid] if r.rid in self._work else prefill_work(r) for r in waiting_queue}
+		return max(self._work.values())<self._chunk_tokens and max(self._age.values())<min(running_bs//n,self._short_hold_max)
+	def stalls_many(self,running_bs):
+		return self._decoders_per_prompt<running_bs
+	@staticmethod
+	def chunk_yields(chunk_left,budget,waiting_queue,prefill_work):
+		return any(prefill_work(r)<min(chunk_left,budget) for r in waiting_queue)

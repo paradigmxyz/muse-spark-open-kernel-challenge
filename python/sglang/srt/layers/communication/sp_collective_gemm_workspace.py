@@ -44,6 +44,7 @@ class SPCollectiveGemmWorkspace:
             )
             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
             self.copy_stream = torch.cuda.Stream(device=device)
+            self.copied= [torch.cuda.Event() for _ in range(self.world)]
         else:
             if not self.handle.multicast_ptr:
                 raise RuntimeError(

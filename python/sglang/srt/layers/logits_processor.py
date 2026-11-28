@@ -55,6 +55,7 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.muse_spark_kernels import lookup
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.model_executor.forward_batch_info import (
@@ -356,6 +357,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    defer_gather:bool=False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -401,7 +403,8 @@ class LogitsMetadata:
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
-            extend_seq_lens=forward_batch.extend_seq_lens,
+            extend_seq_lens=r[0] if (r:=getattr(forward_batch.sampling_info,"riders",None)) else forward_batch.extend_seq_lens,
+            defer_gather=forward_mode.is_target_verify() or r is not None,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
             extend_logprob_pruned_lens_cpu=extend_logprob_pruned_lens_cpu,
@@ -1013,7 +1016,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and logits_metadata.defer_gather
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1104,20 +1107,57 @@ class LogitsProcessor(nn.Module):
         """``argmax`` of the full softcapped logits from a target-verify vocab
         shard, gathering only each rank's row maxima. Ties resolve to the lowest
         vocab index, as ``torch.argmax`` over the gathered row does."""
+        return self.gather_row_max(self.shard_row_max(logits))
+
+    def shard_row_max(self,logits:torch.Tensor)->torch.Tensor:
         group = get_parallel().tp_group
-        num_tokens, shard_width = logits.shape
-        col_offset = group.rank_in_group * shard_width
-        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
-        local = softcap_row_argmax(
+        col_offset=group.rank_in_group*logits.shape[1]
+        valid_width=max(0,min(logits.shape[1],self.vocab_size-col_offset))
+        return softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
-        gathered = torch.empty(
-            (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
-        )
-        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+
+    def _tp_ag(self,gr,x):
+        from sglang.srt.layers import layernorm_sp as ls
+        s=ls._sp_state
+        st,ha,nb,w=s.early_storage,s.early_handle,x.nbytes,gr.world_size
+        if st is not None and ha and ha.multicast_ptr and len(ha.buffer_ptrs)==w and x.is_contiguous() and nb and not (nb&15 or x.data_ptr()&15) and nb*w<=st.nbytes:
+            o=st.view(-1).view(torch.uint8)[:nb*w]
+            torch.ops.symm_mem.multimem_all_gather_out(x.view(torch.uint8).view(-1),gr.device_group.group_name,o)
+            return o.view(x.dtype).view(w,*x.shape)
+        o=x.new_empty((w,*x.shape))
+        gr.all_gather_into_tensor(o.view(-1,x.shape[-1]),x)
+        return o
+
+    def gather_row_max(self,local:torch.Tensor)->torch.Tensor:
+        gathered=self._tp_ag(get_parallel().tp_group,local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
+    def deferred_logprobs(self,logits:torch.Tensor,k:int):
+      gr=get_parallel().tp_group
+      rows,sw=logits.shape
+      co=gr.rank_in_group*sw
+      x=logits[:,:max(0,min(sw,self.vocab_size-co))]
+      x=softcap_to_float32_logits(x,self.final_logit_softcapping,x.new_empty(x.shape,dtype=torch.float32))
+      lm=x.amax(-1,keepdim=True)
+      pa= [lm,torch.exp(x-lm).sum(-1,keepdim=True)]
+      if k:
+        va,ids=x.topk(k,dim=-1)
+        pa+= [va,(ids+co).float()]
+      lo=torch.cat(pa,-1)
+      gathered=self._tp_ag(gr,lo)
+      rm=gathered[...,0].amax(0)
+      ls= (gathered[...,1]*torch.exp(gathered[...,0]-rm)).sum(0).log()
+      fl=torch.finfo(torch.float32).min
+      top=None
+      if k:
+        va,ids= (gathered[...,c].permute(1,0,2).reshape(rows,-1) for c in (slice(2,2+k),slice(2+k,None)))
+        or2=ids.argsort(-1)
+        va,pos=va.gather(1,or2).sort(dim=-1,descending=True,stable=True)
+        ids=ids.gather(1,or2).gather(1,pos[:,:k]).long()
+        top= (va[:,:k]-rm[:,None]-ls[:,None]).clamp_(min=fl),ids
+      return (0.0-ls).clamp_(min=fl),top
     def _gather_softcap_fused(
         self,
         logits: torch.Tensor,
@@ -1126,12 +1166,7 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
-        gathered = torch.empty(
-            (group.world_size, num_tokens, shard_width),
-            dtype=logits.dtype,
-            device=logits.device,
-        )
-        group.all_gather_into_tensor(gathered.view(-1, shard_width), logits)
+        gathered=self._tp_ag(group,logits)
         width = min(self.vocab_size, group.world_size * shard_width)
         output = logits_metadata.next_token_logits_buffer if use_buffer else None
         if output is None or tuple(output.shape) != (num_tokens, width):
@@ -1172,7 +1207,8 @@ class LogitsProcessor(nn.Module):
             if use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
-                logits = torch.mm(
+                mm=lookup("lt_mm",hidden_states.shape[0]) or torch.mm
+                logits=mm(
                     hidden_states,
                     lm_head.weight.T,
                     out_dtype=torch.float32,

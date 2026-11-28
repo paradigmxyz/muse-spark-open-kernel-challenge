@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.distributed as dist
+import triton
+import triton.language as tl
 
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
@@ -80,7 +82,7 @@ def _tensor(x):
     )
 
 
-def _check_inputs(x, weight, group):
+def _check_inputs(x,weight,group,*,sm_majors=(10,)):
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -96,7 +98,7 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    if torch.cuda.get_device_capability(x.device)[0] not in sm_majors:
         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
@@ -111,23 +113,18 @@ def _all_gather_matmul_cublas(
     rank: int,
     rows: int,
     out: torch.Tensor,
+    padded:int=0,
 ) -> None:
-    """Overlap peer copies with per-shard GEMMs using cuStreamWaitValue32."""
     import cuda.bindings.driver as cuda
 
-    padded, k = local.shape
+    padded,k=padded or len(local),local.shape[1]
     gathered = ws.gathered[: padded * ws.world]
     main = torch.cuda.current_stream()
-    # Protect the previous invocation's peer reads, then publish the new shard.
-    ws.handle.barrier(channel=0)
-    ws.storage[:padded].copy_(local)
-    ws.flags.zero_()
+    if local.data_ptr()!=ws.storage.data_ptr(): ws.storage[:len(local)].copy_(local)
     ws.handle.barrier(channel=0)
     # Capture the staging dependency before GEMMs wait on the copy stream.
     ws.copy_stream.wait_stream(main)
     size = padded * k * local.element_size()
-    flag_base = ws.flags.data_ptr()
-    flag_bytes = ws.flags.element_size()
     with torch.cuda.stream(ws.copy_stream):
         stream = cuda.CUstream(ws.copy_stream.cuda_stream)
         for step in range(1, ws.world):
@@ -140,28 +137,16 @@ def _all_gather_matmul_cublas(
             )
             if status != cuda.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"SP cuBLAS peer copy failed: {status}")
-            # Default flags fence the peer copy's writes before publishing readiness.
-            (status,) = cuda.cuStreamWriteValue32(
-                stream, cuda.CUdeviceptr(flag_base + peer * flag_bytes), 1, 0
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"SP cuBLAS readiness flag set failed: {status}")
+            ws.copied[peer].record(ws.copy_stream)
+        ws.handle.barrier(channel=0)
     weight_t = weight.t()
-    main_stream = cuda.CUstream(main.cuda_stream)
     for step in range(ws.world):
         peer = (rank + step) % ws.world
         if step:
-            (status,) = cuda.cuStreamWaitValue32(
-                main_stream,
-                cuda.CUdeviceptr(flag_base + peer * flag_bytes),
-                1,
-                cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ,
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"SP cuBLAS readiness wait failed: {status}")
+            main.wait_event(ws.copied[peer])
         # Keep communication padded, but write valid rows directly to compact output.
         # The local shard is already staged; only remote shards need gathering.
-        torch.mm(
+        _mm_fp32_split(
             ws.storage[:rows]
             if step == 0
             else gathered[peer * padded : peer * padded + rows],
@@ -170,6 +155,120 @@ def _all_gather_matmul_cublas(
         )
     main.wait_stream(ws.copy_stream)
 
+_cublas_ag_workspaces= {}
+def _peer_groups(rank,world,max_g):
+    out= []
+    for a,b in ((rank+1,world),(0,rank)):
+        while a<b:
+            c=min(a+max_g,b)
+            out.append((a,c))
+            a=c
+    return out
+
+
+def all_gather_matmul_cublas(x,weight,group,*,capacity_rows=0,alt=None):
+    import cuda.bindings.driver as cuda
+    wo,ra=_check_inputs(x,weight,group,sm_majors=(9,10))
+    ro,k=x.shape
+    padded=-(-ro//_TILE_M)*_TILE_M
+    pool=_cublas_ag_workspaces.setdefault((group,k,x.dtype,x.device),[])
+    ws=next((w for w in pool if w.capacity>=padded),None)
+    if ws is None:
+        from sglang.srt.layers.communication.sp_collective_gemm_workspace import SPCollectiveGemmWorkspace
+        ws=SPCollectiveGemmWorkspace("ag",group,max(padded,capacity_rows),k,x.dtype,x.device)
+        ws.hp_stream=torch.cuda.Stream(device=x.device,priority=-1)
+        pool.append(ws)
+    buf,h,ch= (alt[0],alt[1],2) if alt is not None else (ws.storage[:ro],ws.handle,0)
+    if x.data_ptr()!=buf.data_ptr(): buf.copy_(x)
+    ma,css=torch.cuda.current_stream(),ws.hp_stream
+    sb=wo>1 and not torch.cuda.is_current_stream_capturing() and h.signal_pad_size>=1280
+    if sb:
+        from sglang.srt.layers.muse_spark_kernels import r6_moe
+        op,sm=r6_moe.build().memop,ws.__dict__.setdefault("_sb",{})
+        sd=sm.get(ch)
+        if sd is None or sd[0] is not h:
+            o=1024+ch*64
+            sm[ch]=sd= [h,0,[int(h.signal_pad_ptrs[p])+o+4*ra for p in range(wo) if p!=ra],int(h.signal_pad_ptrs[ra])+o]
+        sd[1]=ep=sd[1]+1&0xFFFFFFFF
+        for ad in sd[2]:op(ad,ep,False)
+    elif ro>1024: h.barrier(channel=ch)
+    css.wait_stream(ma)
+    sz=ro*k*x.element_size()
+    ga=ws.gathered[:ro*wo]
+    gb=ga.data_ptr()
+    gr=_peer_groups(ra,wo,1 if ro>=640 else 2)
+    with torch.cuda.stream(css):
+        if not sb and ro<=1024: h.barrier(channel=ch)
+        cs=cuda.CUstream(css.cuda_stream)
+        for lo,hi in gr:
+            for p in range(lo,hi):
+                if sb:op(sd[3]+4*p,ep,True)
+                (st,)=cuda.cuMemcpyDtoDAsync(gb+p*sz,h.buffer_ptrs[p],sz,cs)
+                if st!=cuda.CUresult.CUDA_SUCCESS: raise RuntimeError(f"SP cuBLAS peer copy failed: {st}")
+            ws.copied[lo].record(css)
+    out,wt=x.new_empty((ro*wo,weight.shape[0])),weight.t()
+    _mm_fp32_split(buf,wt,out=out[ra*ro: (ra+1)*ro])
+    for lo,hi in gr:
+        ma.wait_event(ws.copied[lo])
+        _mm_fp32_split(ga[lo*ro:hi*ro],wt,out=out[lo*ro:hi*ro])
+    ma.wait_stream(css)
+    return out
+class RowParallelWeightGather:
+	def __init__(self,weights,group,max_rows):
+		import torch.distributed._symmetric_memory as symm_mem
+		n,kl=weights[0].shape
+		dt,de=weights[0].dtype,weights[0].device
+		self.world=dist.get_world_size(group)
+		self.rank=dist.get_rank(group)
+		self.max_rows=max_rows
+		self.full=torch.empty((len(weights),self.world*kl,n),dtype=dt,device=de)
+		for la,we in enumerate(weights): dist.all_gather_into_tensor(self.full[la],we.t().contiguous(),group=group)
+		self.gathered=symm_mem.empty((max_rows,self.world*kl),dtype=dt,device=de)
+		self.gathered_handle=symm_mem.rendezvous(self.gathered,group)
+		pt= [int(ptr) for ptr in self.gathered_handle.buffer_ptrs]
+		self.owners=torch.tensor(pt+ [0]*(8-len(pt)),dtype=torch.int64)
+		self.push_offsets= ((self.owners[:self.world]-self.gathered.data_ptr())//self.gathered.element_size()+self.rank*kl).to(de)
+		self.rows_stored=0
+		self.rows_stored_dev=torch.zeros((1,),dtype=torch.int32,device=de)
+		self.defer=False
+		for ud in (False,True):
+			_push_rows_kernel[(1,)](self.gathered,self.gathered,self.push_offsets,self.rows_stored_dev,0,0,1,self.gathered.stride(0),0,K=kl,BLOCK=8,DEV=ud,num_warps=4)
+		self.gathered_handle.barrier(channel=0)
+@triton.jit(do_not_specialize=["row0","m","rows","n"])
+def _push_rows_kernel(x_ptr,dst_ptr,offsets_ptr,sto_ptr,row0,m,rows,ld,n,K:tl.constexpr,BLOCK:tl.constexpr,DEV:tl.constexpr):
+	pid=tl.program_id(0)
+	if DEV:
+		sto=tl.load(sto_ptr)
+		if (pid+1)*BLOCK<=sto: return
+		g=pid*BLOCK+tl.arange(0,BLOCK)[:,None]
+		mask= (g>=sto)& (g<m)
+	else:
+		g=row0+pid*BLOCK+tl.arange(0,BLOCK)[:,None]
+		mask=g<m
+	c=tl.arange(0,K)[None,:]
+	v=tl.load(x_ptr+g*K+c,mask=mask& (g<n),other=0.0)
+	tl.store(dst_ptr+tl.load(offsets_ptr+g//rows,mask=mask)+g%rows*ld+c,v,mask=mask)
+def matmul_reduce_scatter_weight_gather(x,state,layer,m=0):
+	n,kl=x.shape
+	m=m or n
+	ro=m//state.world
+	cap=torch.cuda.is_current_stream_capturing()
+	sto=0 if cap else state.rows_stored
+	state.rows_stored=0
+	if cap or sto<m:
+		_push_rows_kernel[(triton.cdiv(m-sto,8),)](x,state.gathered,state.push_offsets,state.rows_stored_dev,sto,m,ro,state.gathered.stride(0),n,K=kl,BLOCK=8,DEV=cap,num_warps=4)
+	state.gathered_handle.barrier(channel=0)
+	state.rows_stored_dev.zero_()
+	if state.defer: return state.gathered[:ro],state.full[layer]
+	return _mm_fp32_split(state.gathered[:ro],state.full[layer])
+def _mm_fp32_split(a,b,out=None):
+	fl=torch.backends.cuda.matmul
+	pr,fl.allow_bf16_reduced_precision_reduction=fl.allow_bf16_reduced_precision_reduction,False
+	try:
+		from sglang.srt.layers.muse_spark_kernels import lookup
+		return (lookup("lt_mm",a.shape[0]) or torch.mm)(a,b,out=out)
+	finally:
+		fl.allow_bf16_reduced_precision_reduction=pr
 
 def all_gather_matmul(
     x,
@@ -208,6 +307,7 @@ def all_gather_matmul(
     gathered = ws.gathered[: padded * world]
     if backend == "cublas":
         out = x.new_empty((rows * world, n))
+        ws.handle.barrier(channel=0)
         _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
         return out
 

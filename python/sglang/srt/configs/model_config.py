@@ -1210,12 +1210,19 @@ class ModelConfig:
             self.hf_config.architectures[0] = "HYV4ForCausalLMNextN"
             self.hf_config.num_nextn_predict_layers = 1
 
+    def _shares_target_swa_space(self)->bool:
+      if not (self.is_draft_model and str(self.speculative_algorithm).upper()=="DFLASH" and set(getattr(self.hf_text_config,"layer_types",None) or ())== {"sliding_attention"}):
+        return False
+      from sglang.srt.runtime_context import get_model
+      m=get_model()
+      ta=get_config(m.model_path,trust_remote_code=m.trust_remote_code,revision=m.revision)
+      return is_hybrid_swa_model(ta.architectures,get_hf_text_config(ta))
     def _derive_hybrid_model(self):
         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
-            and not self.disable_hybrid_swa_memory
-        )
+            or self._shares_target_swa_space()
+        ) and not self.disable_hybrid_swa_memory
         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
@@ -2820,6 +2827,9 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 0
         ]
+    elif getattr(hf_text_config,"layer_types",None) is not None:
+      swa_attention_layer_ids= [i for i,x in enumerate(hf_text_config.layer_types) if x=="sliding_attention"]
+      full_attention_layer_ids= [i for i,x in enumerate(hf_text_config.layer_types) if x=="full_attention"]
     else:
         swa_attention_layer_ids = None
         full_attention_layer_ids = None

@@ -96,6 +96,7 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
   const auto input_offset = token_id * (num_vecs * 2) + offset;
   const auto output_offset = kReuseInput ? input_offset : tid;
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto gate = device::load_as<vec_t>(params.input, input_offset);
   const auto up = device::load_as<vec_t>(params.input, input_offset + num_vecs);
   const float limit = device::cast<fp32_t>(device::cast<T>(params.clamp_limit));
@@ -121,7 +122,6 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
   } else {
     device::store_as<vec_t>(params.out, out, output_offset);
   }
-  PDLTriggerSecondary<kUsePDL>();
 }
 
 struct UnaryActivationParams {

@@ -34,6 +34,13 @@ SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
 
+SM90_MAX_TOKENS=1023
+
+def projection_max_tokens(device):
+	ca=torch.cuda.get_device_capability(device)
+	if ca== (10,3): return MAX_TOKENS
+	if ca== (9,0): return SM90_MAX_TOKENS
+	return 0
 
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
@@ -66,13 +73,13 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        m>=1
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+            and n in (2048,4096,8192)
+            and m<=projection_max_tokens(x.device)
             )
         )
         and weight.shape[1] == k

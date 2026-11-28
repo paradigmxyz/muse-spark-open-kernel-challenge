@@ -56,6 +56,8 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`KVLocPlan.write_ids`).
     kv_loc_plan: Optional[KVLocPlan] = None
     kv_loc_cols: Optional[Cols] = None
+    copy_entries:bool=False
+    read_rows:Optional[torch.Tensor]=None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
@@ -110,6 +112,8 @@ class DFlashVerifyInput(SpecInput):
             kv_loc_plan=self.kv_loc_plan,
             write_cols=self.kv_loc_cols,
         )
+        if self.read_rows is not None and verify_forward_batch.global_num_token_non_padded is not None:
+          verify_forward_batch.global_num_token_non_padded=self.read_rows
 
         can_run_cuda_graph = bool(
             target_worker.model_runner.decode_cuda_graph_runner

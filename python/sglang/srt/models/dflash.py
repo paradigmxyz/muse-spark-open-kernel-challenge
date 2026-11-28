@@ -39,7 +39,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_forward,get_parallel,get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -51,6 +51,10 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.srt.utils import is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
+from sglang.kernels.ops.communication.muse_spark_all_gather import all_gather,gemm_ag_supported
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+from sglang.srt.layers.muse_spark_kernels import lookup
+from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
 _is_npu = is_npu()
 if _is_npu:
@@ -94,6 +98,8 @@ def _project_candidate_logits(
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
         weight = lm_head.weight
+        mm=lookup("lt_mm",len(hidden))
+        if mm is not None and hidden.dim()==2: return mm(hidden.to(weight.dtype),weight[:num_org].T)
         return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
@@ -110,6 +116,8 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    after_projection=None,
+    unary=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -136,6 +144,11 @@ def candidate_topk(
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
     )
+    if after_projection is not None: after_projection()
+    comm,topk=getattr(get_parallel().tp_group,"ca_comm",None),lookup("dflash_topk",len(logits))
+    if not tp and topk and not with_partition and k==16 and getattr(comm,"has_multicast",False) and not comm.disabled and comm.world_size<=8:
+        x=topk(logits,int(lm_head.shard_indices.org_vocab_start_index))
+        if x is not None: return *topk(all_gather(comm,x,x.new_empty(len(x),64*comm.world_size)),None,*unary.pop() if unary else ()),None
     lse = None
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
@@ -196,6 +209,9 @@ _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
 )
 
 
+def _ar_stage(x:torch.Tensor,linear)->Optional[torch.Tensor]:
+	if not hasattr(linear.quant_method,"apply_into"): return None
+	return getattr(get_parallel().tp_group.ca_comm,"mc_staging",lambda *_: None)((x.shape[0],linear.output_size),x.dtype)
 class DFlashAttention(nn.Module):
     def __init__(
         self, config, layer_id: int, quant_config=None, prefix: str = ""
@@ -418,7 +434,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output,_ = self.o_proj(attn_output,output_tensor=_ar_stage(attn_output,self.o_proj))
         return output
 
     def apply_attention_output(
@@ -512,7 +528,7 @@ class DFlashMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x,_ = self.down_proj(x,output_tensor=_ar_stage(x,self.down_proj))
         return x
 
 
@@ -563,6 +579,9 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
+        conv=lookup("dflash_grouped_conv",hidden_states.shape[0])
+        out=None if conv is None else conv(hidden_states,delta,self.base_kernel[side],self.block_size)
+        if out is not None: return out
         # Marked here, not inside: by the time the compiled function traces, the dim
         # is symbolic and the group index costs an integer div and mod per element.
         torch._dynamo.mark_static(hidden_states, 1)
@@ -578,8 +597,13 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
+    def _project(self,hidden_states):
+      co=getattr(get_parallel().tp_group,"ca_comm",None)
+      we=self.kernel_projection.weight
+      if gemm_ag_supported(co,hidden_states,we): return gemm_ag(co,hidden_states,we)
+      return bf16_gemm_dispatch(hidden_states,we,None)
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients=self._project(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -587,8 +611,12 @@ class DFlashGroupedConv(nn.Module):
             coefficients[..., 1, :, :],
         )
 
-    def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
-        return self._convolve(hidden_states, coefficients, side=1)
+    def finish(self,hidden_states:torch.Tensor,coefficients,norm=None,residual=None):
+        co=norm and lookup("dflash_grouped_conv",len(hidden_states))
+        fu=co and co(hidden_states,coefficients,self.base_kernel[1],self.block_size,norm,residual)
+        if fu: return fu
+        hidden_states=self._convolve(hidden_states,coefficients,side=1)
+        return hidden_states if norm is None else norm(hidden_states,residual)
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -631,6 +659,7 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
+        next_norm=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
@@ -642,7 +671,7 @@ class DFlashDecoderLayer(nn.Module):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        else:
+        elif next_norm is None:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         attention_kernel = None
@@ -655,18 +684,41 @@ class DFlashDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
         if attention_kernel is not None:
-            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
-
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            hidden_states,residual=self.attention_conv.finish(attn_out,attention_kernel,self.post_attention_layernorm,residual)
+        else:
+            hidden_states,residual=self.post_attention_layernorm(attn_out,residual)
 
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
         hidden_states = self.mlp(hidden_states)
+        if next_norm is not None: return self.mlp_conv.finish(hidden_states,mlp_kernel,next_norm,residual)
         if mlp_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
 
+    def forward_fused(self,positions,hidden_states,forward_batch,residual,next_norm):
+        if residual is None:
+            residual=hidden_states
+            hidden_states=self.input_layernorm(hidden_states)
+        op=lookup("dflash_ar_conv_norm",len(hidden_states))
+        hidden_states,ke=self.attention_conv.prepare(hidden_states)
+        pa=self.self_attn(positions=positions,hidden_states=hidden_states,forward_batch=forward_batch)
+        hidden_states=op(pa,ke,self.attention_conv.base_kernel[1],residual,self.post_attention_layernorm)
+        hidden_states,ke=self.mlp_conv.prepare(hidden_states)
+        return op(self.mlp(hidden_states),ke,self.mlp_conv.base_kernel[1],residual,next_norm),residual
+class _OutputShardedLinear(nn.Linear):
+	def __init__(self,in_features,out_features,tp_size):
+		super().__init__(in_features,out_features,bias=False)
+		self.rows=out_features//tp_size
+		self.row0=get_parallel().tp_rank*self.rows
+		self.own_rows=False
+	def forward(self,x,local=None):
+		if self.own_rows: return F.linear(x,self.weight)
+		if local is None: local=F.linear(x,self.weight[self.row0:self.row0+self.rows])
+		co=getattr(get_parallel().tp_group,"ca_comm",None)
+		if gemm_ag_supported(co,x,self.weight): return all_gather(co,local,local.new_empty(x.shape[0],self.out_features))
+		return tensor_model_parallel_all_gather(local,dim=-1)
 
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
@@ -769,9 +821,7 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
-            )
+          self.fc=_OutputShardedLinear(self.num_context_features*hidden_size,hidden_size,int(get_parallel().tp_size))
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -827,7 +877,10 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def fc_local(self,x:torch.Tensor)->torch.Tensor:
+      fc=self.fc
+      return F.linear(x,fc.weight[fc.row0:fc.row0+fc.rows])
+    def project_target_hidden(self,target_hidden:torch.Tensor,local=None)->torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
@@ -839,7 +892,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        projected=self.fc(target_hidden) if local is None else self.fc(target_hidden,local)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -866,13 +919,22 @@ class DFlashDraftModel(nn.Module):
                 )
         hidden_states = input_embeds
         residual: Optional[torch.Tensor] = None
-
-        for layer in self.layers:
+        n,comm=len(hidden_states),getattr(get_parallel().tp_group,"ca_comm",None)
+        if (self.block_size==8 and hidden_states.shape[1]==8192 and type(self.norm) is RMSNorm
+            and self.layers[0].mlp_conv is not None and getattr(comm,"has_multicast",0)
+            and (comm.uses_two_shot_push(n*16384) or n<=128 and comm.mc_staging((n,8192),torch.bfloat16) is not None)
+            and lookup("dflash_ar_conv_norm",n) is not None):
+            norms= [layer.input_layernorm for layer in self.layers[1:]]+ [self.norm]
+            with get_forward().scoped(mlp_reduce_scatter=True):
+                for layer,norm in zip(self.layers,norms): hidden_states,residual=layer.forward_fused(positions,hidden_states,forward_batch,residual,norm)
+            return LogitsProcessorOutput(next_token_logits=None,hidden_states=hidden_states)
+        norms= [l.input_layernorm for l in self.layers[1:]]+ [self.norm] if self.layers[0].mlp_conv else [None]*len(self.layers)
+        for layer,norm in zip(self.layers,norms):
             hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
+                positions,hidden_states,forward_batch,residual,norm
             )
 
-        if hidden_states.numel() != 0:
+        if hidden_states.numel()!=0 and norms[-1] is None:
             if residual is None:
                 hidden_states = self.norm(hidden_states)
             else:
@@ -1076,7 +1138,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(self,target_hidden:torch.Tensor,local=None)->torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
@@ -1291,15 +1353,18 @@ class DFlash2DraftModel(DFlashDraftModel):
         return logits
 
     def compute_candidates(
-        self, hidden: torch.Tensor
+        self,hidden:torch.Tensor,*,after_projection=None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        dc=self.draft_config
+        sc=dc.final_logit_softcapping
+        u= [(float(dc.output_multiplier),float(sc or 0.0))] if (sc is None or sc>0) and type(self)._transform_unary_logits is DFlash2DraftModel._transform_unary_logits else None
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,self.lm_head,self.candidate_selector.top_k,after_projection=after_projection,unary=u
         )
-        return ids, self._transform_unary_logits(vals)
+        return ids,self._transform_unary_logits(vals) if u is None or u else vals
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):

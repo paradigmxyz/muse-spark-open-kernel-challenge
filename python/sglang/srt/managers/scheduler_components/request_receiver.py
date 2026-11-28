@@ -203,6 +203,9 @@ class SchedulerRequestReceiver:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
+                mq=tp_group.mq_broadcaster
+                if envs.SGLANG_SCHEDULER_SHM_RING_SYNC.get() and mq is not None and mq.handle.remote_subscribe_port is None:
+                  return tp_group.broadcast_object(recv_reqs)
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,
                     tp_group.rank,

@@ -686,6 +686,9 @@ class Envs:
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
+    SGLANG_SCHEDULER_SHM_RING_SYNC=EnvBool(False)
+    SGLANG_TOKENIZER_POLL_WHILE_SERVING=EnvBool(False)
+    SGLANG_SHORT_PREFILL_HOLD=EnvBool(False)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism

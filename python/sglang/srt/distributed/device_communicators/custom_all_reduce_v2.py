@@ -275,7 +275,8 @@ class CustomAllReduceV2:
         push_bytes = push_num_slots * self.max_push_size
         pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
         sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
-        total_bytes = push_bytes + pull_bytes + sem_bytes
+        row_bytes=pull_bytes
+        total_bytes=push_bytes+pull_bytes+sem_bytes+row_bytes
         pull_offset = push_bytes
         sem_offset = push_bytes + pull_bytes
 
@@ -320,6 +321,8 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._mc_stage=slabs[self.rank][pull_offset:pull_offset+pull_bytes] if self.pull_enabled else None
+        self.row_flags=slabs[self.rank][sem_offset+sem_bytes:total_bytes] if row_bytes else None
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -371,6 +374,15 @@ class CustomAllReduceV2:
             eager=uncap(self.config.eager),
         )
 
+    def mc_staging(self,shape,dtype,rows=False):
+      nb=shape[0]*shape[1]*dtype.itemsize
+      if self.disabled or self._mc_stage is None or nb>self._mc_stage.numel() or not self._graph_mode_allowed: return None
+      cfg=None if self.override_algo else self._pick_config(nb,self._can_use_graph())
+      return self._mc_stage[:nb].view(dtype).view(shape) if cfg and (cfg.use_multicast or rows and self.has_multicast) else None
+    def all_reduce_rows(self,input):
+      assert input.data_ptr()==self._mc_stage.data_ptr()
+      get_all_reduce_module(input.dtype,self.world_size).all_reduce(self.obj,input,"2shot_pull_rows",None,True)
+      return self.row_flags
     def _can_use_graph(self) -> bool:
         # `_graph_mode_allowed` is only set inside `capture()`, so the eager
         # hot path never reaches the cudart capture query. During capture,

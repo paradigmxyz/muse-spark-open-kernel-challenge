@@ -44,6 +44,7 @@ def get_alloc_len_per_decode() -> int:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     spec_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if (copy_width:=_dflash_copy_width(spec_algo))> (spec_tokens or 0): spec_tokens=copy_width
     if spec_algo.is_uno():
         if spec_tokens is None:
             raise RuntimeError("UNO requires speculative_num_draft_tokens")
@@ -113,4 +114,10 @@ def get_req_to_token_extra_context_len() -> int:
             # UNO's double-buffer reserve applies at every page size. Larger
             # pages may additionally round the allocation up by page_size - 1.
             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)
+        if _dflash_copy_width(spec_algo)> (max_speculative_num_draft_tokens() or 0):
+          extra=max(extra,get_alloc_reserve_per_decode()+get_alloc_len_per_decode()+page_size-1)
     return extra
+def _dflash_copy_width(spec_algo)->int:
+	if not spec_algo.is_dflash(): return 0
+	from sglang.srt.speculative.dflash_prompt_lookup import COPY_WIDTH
+	return COPY_WIDTH

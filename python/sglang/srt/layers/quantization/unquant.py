@@ -417,6 +417,14 @@ def _bf16_splitk_gemm(
     _bf16_splitk_gemm_out(x_2d, weight, bias, out)
     return out.view(*x.shape[:-1], weight.shape[0])
 
+def _stream_gemm(x,weight,bias,out=None):
+	if bias is not None or torch.compiler.is_compiling(): return None
+	from sglang.srt.layers.muse_spark_kernels import lookup
+	ke=lookup("bf16_stream_gemm",x.shape[0])
+	return None if ke is None else ke(x,weight,out=out)
+def _linear(x,weight,bias):
+	ou=_stream_gemm(x,weight,bias)
+	return F.linear(x,weight,bias) if ou is None else ou
 
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
@@ -455,7 +463,7 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+      return _linear(x,weight,bias)
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +619,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        return _linear(x,layer.weight,bias)
 
     def apply_with_addend(
         self,
@@ -685,6 +693,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
+        if _stream_gemm(x,layer.weight,bias,out=output) is not None: return output
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)

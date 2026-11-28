@@ -431,6 +431,7 @@ class FlashAttentionForwardCombine:
             # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
 
             # ===============================
             # Step 1: Load LSE_partial from gmem to shared memory

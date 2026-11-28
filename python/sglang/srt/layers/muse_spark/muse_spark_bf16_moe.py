@@ -28,6 +28,7 @@ from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
+from sglang.srt.layers.muse_spark_kernels import eplb,r6_moe
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self._r6=None
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -192,6 +194,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self._prepare_r6(post_expert_norm)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -209,6 +212,33 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
 
+    def _prepare_r6(self,post_expert_norm):
+      we,eps,wf=self._finalize_norm_params(post_expert_norm)
+      w13,w2=self.gate_up_proj.data,self.down_proj.data
+      if w13.shape!= (r6_moe.NLOC,2*r6_moe.D,r6_moe.D) or w2.shape!= (r6_moe.NLOC,r6_moe.D,r6_moe.D) or self.top_k!=r6_moe.TOPK or we is None or not wf or abs(eps-r6_moe.POST_EPS)>1e-12:
+        return
+      ext,rows=r6_moe.build_bf16(),r6_moe.w13_rows(w13.device)
+      pk=torch.stack([r6_moe.encode_b13(w,rows) for w in w13]),torch.stack([r6_moe.encode_b13(w) for w in w2])
+      self._r6=ext,*pk,torch.ones(r6_moe.NLOC,dtype=torch.float32,device=w13.device),we,r6_moe.moe_r6
+      self.gate_up_proj.data=w13.new_empty((0,*w13.shape[1:]))
+      self.down_proj.data=w2.new_empty((0,*w2.shape[1:]))
+    def plan_routes(self,topk_ids,stream):
+      if self._r6 is not None:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+          self._planned=topk_ids,self._route(topk_ids),stream
+    def _route(self,ids):
+      if not hasattr(self,"r6e_rep"): return r6_moe.route_r6(ids,self.local_expert_offset,r6_moe.NLOC,ext=self._r6[0])
+      sl,me=self.r6e_w13.shape[0],self.local_expert_offset//r6_moe.NLOC
+      return r6_moe.route_r6(ids,sl*me,sl,self.r6e_prim,self.r6e_rep,r6_moe.eplb_split(ids,self.r6e_load,me),self._r6[0])
+    def add_replica_slots(self,k):
+      ext,w13,w2,gs,we,mr=self._r6
+      rep= [w.new_zeros((k,*w.shape[1:])) for w in (w13,w2)]
+      self.__dict__.update(eplb.layout_tensors(eplb.Slots(w13,rep[0]),eplb.Slots(w2,rep[1]),gs,gs))
+      self._r6=ext,w13,w2,self.r6e_gs13,we,mr,*rep
+    def _forward_r6(self,hidden_states,topk_scores,topk_ids):
+      ext,w13,w2,gs,we,mr,*rep=self._r6
+      return mr(hidden_states,topk_ids,topk_scores,w13,w2,gs,gs,we,self.local_expert_offset,r6_moe.sp_partial_out(hidden_states),routes=r6_moe.take_routes(self,topk_ids) or self._route(topk_ids),ext=ext,rep=rep)
     def _build_triton_runner_config(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 
@@ -395,6 +425,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
+        if self._r6 is not None: return self._forward_r6(hidden_states,topk_scores,topk_ids)
         if self.use_triton:
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm

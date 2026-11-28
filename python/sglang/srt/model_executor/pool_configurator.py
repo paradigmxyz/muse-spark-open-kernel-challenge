@@ -759,6 +759,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        draft_config=kvc.spec_aux_config.draft_model_config
+        if draft_config is not None and draft_config.is_hybrid_swa and not draft_config.full_attention_layer_ids:
+          self._draft_cell_size*=self._swa_full_tokens_ratio
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
