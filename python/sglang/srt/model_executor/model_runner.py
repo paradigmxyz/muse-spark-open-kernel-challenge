@@ -1308,6 +1308,8 @@ class ModelRunner:
             load_format=draft_load_format,
         )
 
+        from sglang.srt.layers.muse_spark.heads.memory_workspace import protect_loading
+        protect_loading(self)
         with self._load_format_scope(draft_load_format):
             loaded = load_model_with_memory_saver(
                 model_config=self.model_config,

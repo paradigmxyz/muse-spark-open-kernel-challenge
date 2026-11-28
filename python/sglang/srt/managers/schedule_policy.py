@@ -205,6 +205,7 @@ class SchedulePolicy:
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self._shortest_prefill_calls = 0
+        self._chunk_yielded, self._chunk_yields = False, 0
         self._waiting_prefix_refresh_calls = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
@@ -433,7 +434,12 @@ class SchedulePolicy:
                 break
             reserved += charge
         if not reserved:
+            self._chunk_yielded = False
             return None
+        if not self._chunk_yielded:
+            self._chunk_yielded, self._chunk_yields = True, self._chunk_yields + 1
+            return max(page_size, reserved // page_size * page_size)
+        self._chunk_yielded = False
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 

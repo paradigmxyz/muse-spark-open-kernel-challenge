@@ -202,7 +202,8 @@ class RadixAttention(nn.Module):
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
         cache_n = n
-        n = attention_query_tokens(forward_batch, n)
+        query_rows = kwargs.get("query_rows") is not None
+        n = q.shape[0] if query_rows else attention_query_tokens(forward_batch, n)
         return_lse = bool(kwargs.get("return_lse") or forward_batch.mha_return_lse)
         if not return_lse:
             # A buffer from a capture that wanted an LSE keeps what it holds.
@@ -236,7 +237,8 @@ class RadixAttention(nn.Module):
                 output[:n].view(result.shape).copy_(result)
             raw = get_prefill_raw_num_tokens()
             raw = attention_output_tokens(forward_batch, raw)
-            _zero_padded_tokens(output, raw)
+            if not query_rows:
+                _zero_padded_tokens(output, raw)
             if idx_output is not None:
                 _zero_padded_tokens(idx_output, raw)
             if lse_output is not None:

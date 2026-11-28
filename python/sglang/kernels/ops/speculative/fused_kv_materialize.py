@@ -50,31 +50,56 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    DIRECT_POOL: tl.constexpr = False,
+    BLOCK_SIZE: tl.constexpr = 8,
+    HAS_COMMIT: tl.constexpr = False,
+    loc_ptr=None,
+    commit_ptr=None,
+    k1_ptr=None, k2_ptr=None, k3_ptr=None, k4_ptr=None,
+    v1_ptr=None, v2_ptr=None, v3_ptr=None, v4_ptr=None,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
-    ctx_id = tl.program_id(0)
+    ctx_id = tl.program_id(0).to(tl.int64)
     head_id = tl.program_id(1)
     layer_id = tl.program_id(2)
     if ctx_id >= total_ctx or layer_id >= n_layers:
         return
-
-    position = tl.load(positions_ptr + ctx_id)
+    if DIRECT_POOL:
+        if HAS_COMMIT and (ctx_id % BLOCK_SIZE) >= tl.load(commit_ptr + (ctx_id // BLOCK_SIZE)):
+            return
+        slot = tl.load(loc_ptr + ctx_id).to(tl.int64)
+        if slot < 0:
+            return
+        k_off = slot * k_out_stride_ctx + head_id * k_out_stride_head
+        v_off = slot * v_out_stride_ctx + head_id * v_out_stride_head
+        k_write = tl.where(
+            layer_id == 0, k_out_ptr, tl.where(
+                layer_id == 1, k1_ptr, tl.where(
+                    layer_id == 2, k2_ptr, tl.where(layer_id == 3, k3_ptr, k4_ptr)
+                )
+            )
+        ) + k_off
+        v_write = tl.where(
+            layer_id == 0, v_out_ptr, tl.where(
+                layer_id == 1, v1_ptr, tl.where(
+                    layer_id == 2, v2_ptr, tl.where(layer_id == 3, v3_ptr, v4_ptr)
+                )
+            )
+        ) + v_off
+    else:
+        k_write = (
+            k_out_ptr + layer_id * k_out_stride_layer
+            + ctx_id * k_out_stride_ctx + head_id * k_out_stride_head
+        )
+        v_write = (
+            v_out_ptr + layer_id * v_out_stride_layer
+            + ctx_id * v_out_stride_ctx + head_id * v_out_stride_head
+        )
+    position = tl.load(positions_ptr + ctx_id).to(tl.int64)
     eps = tl.load(eps_ptr + layer_id).to(tl.float32)
     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
     v_base = kv_base + kv_size + head_id * head_dim
-    k_write = (
-        k_out_ptr
-        + layer_id * k_out_stride_layer
-        + ctx_id * k_out_stride_ctx
-        + head_id * k_out_stride_head
-    )
-    v_write = (
-        v_out_ptr
-        + layer_id * v_out_stride_layer
-        + ctx_id * v_out_stride_ctx
-        + head_id * v_out_stride_head
-    )
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
@@ -455,3 +480,163 @@ class FusedKVMaterializeHelper:
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+ROW_PARALLEL_MIN_ROWS = 128
+class FastKVMaterializer:
+    def __init__(self, *, draft_model, fused_kv_helper, token_to_kv_pool, block_size: int, device: torch.device):
+        import bisect as _b
+        from sglang.srt.layers.linear import RowParallelLinear
+        from sglang.srt.runtime_context import get_parallel
+        self._bisect, self.draft_model, self.helper = _b, draft_model, fused_kv_helper
+        self.block_size, self.device = int(block_size), device
+        h, p = fused_kv_helper, get_parallel()
+        self.block_hd = triton.next_power_of_2(int(h.head_dim))
+        self.fc_is_row_parallel = isinstance(draft_model.fc, RowParallelLinear)
+        self.tp_rank, self.tp_size = int(p.tp_rank), int(p.tp_size)
+        full_in = int(draft_model.fc.input_size if hasattr(draft_model.fc, "input_size") else draft_model.fc.in_features)
+        self.shard_in = int(draft_model.fc.input_size_per_partition) if self.fc_is_row_parallel else full_in
+        self.k_buffers, self.v_buffers = [], []
+        for idx in range(5):
+            kb, vb = (
+                (token_to_kv_pool._get_key_buffer(idx), token_to_kv_pool._get_value_buffer(idx))
+                if hasattr(token_to_kv_pool, "_get_key_buffer") else token_to_kv_pool.get_kv_buffer(idx)
+            )
+            self.k_buffers.append(kb)
+            self.v_buffers.append(vb)
+        self.cos_sin_cache = h._ensure_rope_cache(h.max_position_hint or 0)
+        self.capture_bs, self.graphs = [], {}
+        self.max_graph_bs = self.graph_replays = self.eager_calls = self.row_sharded_calls = 0
+        self.ag_comm, w = None, getattr(draft_model.fc, "weight", None)
+        if not self.fc_is_row_parallel and self.tp_size > 1 and isinstance(w, torch.Tensor):
+            from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+            comm = p.tp_group.ca_comm
+            if gemm_ag_supported(comm, w.new_empty((1, w.shape[1])), w):
+                self.ag_comm = comm
+    def _project_shard(self, s_in: torch.Tensor, same_rows: bool = False) -> torch.Tensor:
+        comm, fc = self.ag_comm, self.draft_model.fc
+        if same_rows and comm is not None and 0 < s_in.shape[0] * fc.weight.shape[0] * 2 <= comm.max_push_size:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+            return self.draft_model.hidden_norm(gemm_ag(comm, s_in, fc.weight))
+        proj = fc(s_in)
+        return self.draft_model.hidden_norm(proj[0] if (self.fc_is_row_parallel or self.draft_model.quantizable) else proj)
+    def _project_own_rows(self, th: torch.Tensor, rows: int, nt: int) -> torch.Tensor:
+        from sglang.srt.runtime_context import get_parallel
+        g = get_parallel().tp_group
+        r = g.rank_in_group
+        matmul = torch.backends.cuda.matmul
+        previous = matmul.allow_bf16_reduced_precision_reduction
+        matmul.allow_bf16_reduced_precision_reduction = False
+        try:
+            local = self._project_shard(th[min(r * rows, nt) : min((r + 1) * rows, nt)])
+        finally:
+            matmul.allow_bf16_reduced_precision_reduction = previous
+        if local.shape[0] < rows:
+            local = torch.cat([local, local.new_zeros(rows - local.shape[0], local.shape[1])])
+        out = local.new_empty((rows * g.world_size, local.shape[1]))
+        g.all_gather_into_tensor(out, local.contiguous())
+        self.row_sharded_calls += 1
+        return out[:nt]
+    def _slice_input(self, x: torch.Tensor) -> torch.Tensor:
+        return x.narrow(-1, self.tp_rank * self.shard_in, self.shard_in) if (self.fc_is_row_parallel and self.tp_size > 1) else x
+    def _run_direct_kernel(self, *, proj_out_2d, positions, cache_loc_flat, commit_lens) -> None:
+        h, kb, vb, n = self.helper, self.k_buffers, self.v_buffers, int(proj_out_2d.shape[0])
+        p3, hc = proj_out_2d.view(n, 5, h.layer_out_dim), commit_lens is not None
+        _fused_norm_rope_kernel_stacked[(n, h.num_kv_heads, 5)](
+            p3, h.k_norm_weights, h.eps_values, self.cos_sin_cache, positions, kb[0], vb[0],
+            p3.stride(0), p3.stride(1), h.k_norm_weights.stride(0), self.cos_sin_cache.stride(0),
+            0, kb[0].stride(0), kb[0].stride(1), 0, vb[0].stride(0), vb[0].stride(1), n,
+            n_layers=5, num_kv_heads=h.num_kv_heads, head_dim=h.head_dim, kv_size=h.kv_size,
+            rotary_dim=h.rotary_dim, half_rotary_dim=h.rotary_dim // 2, BLOCK_HD=self.block_hd,
+            DIRECT_POOL=True, BLOCK_SIZE=self.block_size, HAS_COMMIT=hc,
+            loc_ptr=cache_loc_flat, commit_ptr=commit_lens if hc else positions,
+            k1_ptr=kb[1], k2_ptr=kb[2], k3_ptr=kb[3], k4_ptr=kb[4],
+            v1_ptr=vb[1], v2_ptr=vb[2], v3_ptr=vb[3], v4_ptr=vb[4], num_warps=4,
+        )
+    def capture_decode_graphs(self, capture_bs) -> None:
+        s_bs = sorted(int(b) for b in (capture_bs or ()) if int(b) > 0)
+        if not s_bs:
+            return
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
+        from sglang.srt.distributed.parallel_state import graph_capture
+        from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_or_create_global_graph_capture_stream, get_or_create_global_graph_memory_pool, graph_pool_capture_scope,
+        )
+        from sglang.srt.runtime_context import get_parallel
+        h, max_bs = self.helper, max(s_bs)
+        max_tok, dt = max_bs * self.block_size, h.flat_kv_weight_t.dtype
+        self.static_target_shard = torch.zeros((max_tok, self.shard_in), dtype=dt, device=self.device)
+        self.static_positions = torch.zeros((max_tok,), dtype=torch.int64, device=self.device)
+        self.static_cache_loc = torch.full((max_tok,), -1, dtype=torch.int64, device=self.device)
+        self.static_commit_lens = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
+        self.static_proj_out = torch.empty((max_tok, 5 * h.layer_out_dim), dtype=dt, device=self.device)
+        pool = get_or_create_global_graph_memory_pool(torch.cuda)
+        set_graph_pool_id(pool)
+        tp_grp = get_parallel().tp_group
+        with model_capture_mode(), graph_capture(stream=get_or_create_global_graph_capture_stream()) as gc_ctx:
+            for bs in reversed(s_bs):
+                nt = bs * self.block_size
+                si, pi, li = self.static_target_shard[:nt], self.static_positions[:nt], self.static_cache_loc[:nt]
+                ci, po = self.static_commit_lens[:bs], self.static_proj_out[:nt]
+                for _ in range(2):
+                    torch.cuda.synchronize(self.device)
+                    if self.tp_size > 1:
+                        tp_grp.barrier()
+                    torch.mm(self._project_shard(si, same_rows=True), h.flat_kv_weight_t, out=po)
+                    self._run_direct_kernel(proj_out_2d=po, positions=pi, cache_loc_flat=li, commit_lens=ci)
+                torch.cuda.synchronize(self.device)
+                if self.tp_size > 1:
+                    tp_grp.barrier()
+                g = torch.cuda.CUDAGraph()
+                with graph_pool_capture_scope(), torch.cuda.graph(g, pool=pool, stream=gc_ctx.stream):
+                    torch.mm(self._project_shard(si, same_rows=True), h.flat_kv_weight_t, out=po)
+                    self._run_direct_kernel(proj_out_2d=po, positions=pi, cache_loc_flat=li, commit_lens=ci)
+                self.graphs[bs] = g
+        torch.cuda.synchronize(self.device)
+        self.capture_bs, self.max_graph_bs = s_bs, max_bs
+    def append(self, *, target_hidden, cache_loc, positions, cache_loc_2d=None, commit_lens=None) -> bool:
+        if cache_loc_2d is not None and (commit_lens is None or int(cache_loc_2d.shape[0]) != int(commit_lens.shape[0])):
+            raise ValueError("DFLASH cache_loc_2d batch size mismatch.")
+        from sglang.srt.layers.aux_hidden_states import RowShardedTaps
+        rows = RowShardedTaps.take()
+        nt = int(cache_loc.numel())
+        if nt == 0 or target_hidden.numel() == 0:
+            return True
+        if RowShardedTaps.enabled and nt >= ROW_PARALLEL_MIN_ROWS * self.tp_size \
+                and not torch.cuda.is_current_stream_capturing():
+            if rows is not None and rows * self.tp_size < nt:
+                raise RuntimeError(f"DFLASH row-sharded taps of {rows} rows per rank for a fill of {nt} rows.")
+            rows = rows if rows is not None else -(-nt // self.tp_size)
+        elif rows is not None:
+            raise RuntimeError(f"DFLASH row-sharded taps reached a fill of {nt} rows that cannot read them.")
+        if int(target_hidden.shape[0]) > nt:
+            target_hidden = target_hidden[:nt]
+        if rows is None and cache_loc_2d is not None and commit_lens is not None and self.graphs and int(cache_loc_2d.shape[1]) == self.block_size:
+            raw_bs = int(commit_lens.shape[0])
+            if 0 < raw_bs <= self.max_graph_bs:
+                from sglang.srt.model_executor.runner_utils.pool import graph_pool_replay_scope
+                b_bs = self.capture_bs[self._bisect.bisect_left(self.capture_bs, raw_bs)]
+                rt = raw_bs * self.block_size
+                self.static_target_shard[:rt].copy_(self._slice_input(target_hidden))
+                self.static_positions[:rt].copy_(positions.view(-1))
+                self.static_cache_loc[:rt].copy_(cache_loc_2d.reshape(-1))
+                self.static_commit_lens[:raw_bs].copy_(commit_lens)
+                if raw_bs < b_bs:
+                    self.static_commit_lens[raw_bs:b_bs].zero_()
+                with graph_pool_replay_scope():
+                    self.graphs[b_bs].replay()
+                self.graph_replays += 1
+                return True
+        h, dt = self.helper, self.helper.flat_kv_weight_t.dtype
+        th = target_hidden.to(device=self.device, dtype=dt, non_blocking=True)
+        pos = positions.to(device=self.device, dtype=torch.int64, non_blocking=True).reshape(-1)
+        loc = (cache_loc_2d.reshape(-1) if cache_loc_2d is not None else cache_loc).to(device=self.device, dtype=torch.int64, non_blocking=True)
+        cl = commit_lens.to(device=self.device, dtype=torch.int32, non_blocking=True) if commit_lens is not None else None
+        self.cos_sin_cache = h._ensure_rope_cache(h.max_position_hint or int(pos.max().item()))
+        h._ensure_workspace(nt, dt)
+        po = h._proj_workspace[:nt]
+        proj = self._project_own_rows(th, rows, nt) if rows is not None else self._project_shard(self._slice_input(th), same_rows=True)
+        torch.mm(proj, h.flat_kv_weight_t, out=po)
+        self._run_direct_kernel(proj_out_2d=po, positions=pos, cache_loc_flat=loc, commit_lens=cl)
+        self.eager_calls += 1
+        return True

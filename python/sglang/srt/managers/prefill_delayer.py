@@ -18,6 +18,7 @@ from sglang.srt.utils import get_bool_env_var
 if TYPE_CHECKING:
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
+_WARM_COALESCE = get_bool_env_var("SGLANG_WARM_PREFILL_COALESCE", default="true")
 _DEBUG_LOG = get_bool_env_var("SGLANG_PREFILL_DELAYER_DEBUG_LOG")
 
 logger = logging.getLogger(__name__)
@@ -124,12 +125,22 @@ class PrefillDelayer:
 
         # Fields packed per rank into the all-gather tensor: prefillable,
         # token_watermark_force_allow, running_batch, max_prefill_bs,
-        # waiting_queue_len, queue_timeout_expired. The gather spans the TP
         # group, whose ranks are laid out DP-major over attn_cp_size * attn_tp_size.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 7),
             dtype=torch.int64,
             device=self._gather_device,
+        )
+        self._tp_info_src = (
+            tp_group.ranks[0]
+            if not self.attn_dp_enabled and self._gather_device == "cpu"
+            else None
+        )
+        self._tp_info_broadcast_seen = False
+        self._warm_hold_count = 0
+        self._warm_authority = (
+            _WARM_COALESCE and self._tp_info_src is not None
+            and torch.distributed.get_rank() == self._tp_info_src
         )
 
         self._metrics_collector = metrics_collector
@@ -149,6 +160,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        cached_queue: bool = False,
     ) -> _NegotiateOutput:
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
@@ -158,6 +170,7 @@ class PrefillDelayer:
             max_prefill_bs=max_prefill_bs,
             max_running_requests=max_running_requests,
             waiting_queue_len=waiting_queue_len,
+            cached_queue=cached_queue,
         )
         self._curr_state = out.next_state
         return out
@@ -172,6 +185,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        cached_queue: bool = False,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -187,6 +201,7 @@ class PrefillDelayer:
             running_batch=running_batch,
             max_prefill_bs=max_prefill_bs,
             waiting_queue_len=waiting_queue_len,
+            cached_queue=cached_queue,
             queue_timeout_expired=(
                 self._queue_trigger_enabled
                 and prev_state is not None
@@ -276,7 +291,21 @@ class PrefillDelayer:
                 < global_max_prefill_bs_max
             )
 
-            if slot_condition or queue_condition:
+            warm_hold = (
+                _WARM_COALESCE
+                and self._queue_trigger_enabled
+                and self._tp_info_src is not None
+                and bool(tp0_info[0, 6].item())
+                and not bool(tp0_info[0, 5].item())
+                and (prev_state is None or prev_state.delayed_count < 8)
+                and global_running_batch_max >= 2
+                and global_waiting_queue_max < min(
+                    (global_running_batch_max + 2) // 3,
+                    max_running_requests - global_running_batch_max,
+                    self._prefill_max_requests or max_running_requests,
+                )
+            )
+            if slot_condition or queue_condition or warm_hold:
                 # When the "max_decode_bs - running_bs < max_prefill_bs" condition is met,
                 # the first merge_batch causes the decoding to fail to reach the maximum batch size.
                 if self.skip_first_delayer:
@@ -288,6 +317,13 @@ class PrefillDelayer:
                     # delay by max_delay_passes.
                     prev_delayed_count = prev_state.delayed_count if prev_state else 0
                     if prev_delayed_count < self._max_delay_passes - 1:
+                        if warm_hold and not (slot_condition or queue_condition):
+                            self._warm_hold_count += 1
+                            if self._warm_hold_count == 1 or self._warm_hold_count % 16 == 0:
+                                logger.info(
+                                    "Warm prefill coalescing held cached queue: holds=%d waiting=%d running=%d",
+                                    self._warm_hold_count, global_waiting_queue_max, global_running_batch_max,
+                                )
                         next_state = prev_state or _State()
                         next_state = next_state.bump_delayed_count()
                         return _NegotiateOutput(
@@ -359,6 +395,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
+        cached_queue: bool = False,
     ):
         local_info = torch.tensor(
             [
@@ -368,10 +405,18 @@ class PrefillDelayer:
                 max_prefill_bs,
                 waiting_queue_len,
                 int(queue_timeout_expired),
+                int(cached_queue),
             ],
             device=self._gather_device,
             dtype=torch.int64,
         )
+        if self._tp_info_src is not None:
+            torch.distributed.broadcast(
+                local_info, src=self._tp_info_src, group=self._gather_group
+            )
+            if not self._tp_info_broadcast_seen:
+                self._tp_info_broadcast_seen = True
+            return local_info.view(1, 7)
         all_gather_single(
             self._global_info_buffer.flatten(),
             local_info,
@@ -387,6 +432,20 @@ class PrefillDelayerSinglePassExecutor:
         self._token_usage = token_usage
         self._result: Optional[_NegotiateOutput] = None
         self._attempted_prefill_bs = 0
+        self.cached_queue = False
+    def classify_cached_queue(self, waiting_queue, chunk_size):
+        if not (self._prefill_delayer._warm_authority and self._prefill_delayer._queue_trigger_enabled and waiting_queue and chunk_size):
+            return
+        arrival_cutoff = time.perf_counter() - self._prefill_delayer._max_delay_ms / 1000.0
+        total = 0
+        for request in waiting_queue:
+            cached = request.num_matched_prefix_tokens
+            uncached = max(1, len(request.origin_input_ids) + len(request.output_ids) - cached)
+            if (cached <= 0 or uncached > chunk_size // 4
+                    or request.time_stats.wait_queue_entry_time <= arrival_cutoff):
+                return
+            total += uncached
+        self.cached_queue = total <= chunk_size // 2
 
     @property
     def _called(self) -> bool:
@@ -451,6 +510,7 @@ class PrefillDelayerSinglePassExecutor:
                 max_prefill_bs=max_prefill_bs,
                 max_running_requests=max_running_requests,
                 waiting_queue_len=waiting_queue_len,
+                cached_queue=self.cached_queue,
             )
         return self._result.output_allow
 

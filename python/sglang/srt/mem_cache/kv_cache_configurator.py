@@ -2997,6 +2997,8 @@ class KVCacheConfigurator:
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        from sglang.srt.layers.muse_spark.heads.memory_workspace import prepare
+        prepare(self)
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,

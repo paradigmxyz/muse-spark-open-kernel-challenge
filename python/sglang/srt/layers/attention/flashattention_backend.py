@@ -208,6 +208,7 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self._dflash_static_verify = model_runner.spec_algorithm.is_dflash()
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
@@ -463,20 +464,27 @@ class FlashAttentionBackend(AttentionBackend):
         k_sf, v_sf = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
         return {"sfq": q_descale, "sfk": k_sf, "sfv": v_sf}
 
-    def _capture_unified_verify_metadata(self, forward_batch: ForwardBatch) -> bool:
-        # Fixed-width verify uses only capture-stable request/length buffers.
+    def _capture_static_verify_metadata(self, forward_batch: ForwardBatch) -> bool:
         # Ragged layouts and encoder offsets still use their eager builders.
         return (
             forward_batch.forward_mode.is_target_verify()
             and self.fa_impl_ver == 4
-            and self.kv_index_translator.reads_are_translated
+            and (
+                self.kv_index_translator.reads_are_translated
+                or (
+                    self._dflash_static_verify
+                    and not self.kv_index_translator.is_translating
+                    and self._kv_shard_pool is None
+                    and self.local_attn_builder is None
+                )
+            )
             and self.topk <= 1
             and forward_batch.encoder_lens is None
             and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
-        if self._capture_unified_verify_metadata(forward_batch):
+        if self._capture_static_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
             swa = translator.space(IdSpaceKind.SLIDING_WINDOW)
@@ -493,7 +501,13 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.swa_page_table,
                 full_v2p=translator.space(IdSpaceKind.FULL).read_v2p,
                 swa_v2p=None if swa is None else swa.read_v2p,
-                zero_tail=True,
+                full_to_swa_index_mapping=(
+                    self.token_to_kv_pool.full_to_swa_index_mapping
+                    if self.use_sliding_window_kv_pool
+                    and not translator.reads_are_translated
+                    else None
+                ),
+                zero_tail=translator.reads_are_translated,
             )
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
@@ -626,7 +640,7 @@ class FlashAttentionBackend(AttentionBackend):
             else:
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
 
-        if self._capture_unified_verify_metadata(forward_batch):
+        if self._capture_static_verify_metadata(forward_batch):
             if in_capture:
                 self._bind_metadata_buffers(
                     bs,
@@ -1493,6 +1507,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        query_rows: Optional[int] = None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1683,6 +1698,16 @@ class FlashAttentionBackend(AttentionBackend):
             cache_seqlens = metadata.cache_seqlens_int32
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
+        num_splits = self.num_splits
+        if query_rows is not None:
+            assert not (use_local_attn or cp_active or self.use_mla or self.fa_skip_kv_cache)
+            live_rows = cache_seqlens.shape[0] * query_rows
+            cu_seqlens_q = torch.arange(0, live_rows + 1, query_rows, dtype=torch.int32, device=cache_seqlens.device)
+            max_seqlen_q = query_rows
+            num_splits = 1
+            q = q[:live_rows]
+            if _fa_out is not None:
+                _fa_out = _fa_out[:live_rows]
 
         # Use Flash Attention for prefill
         if not self.use_mla:
@@ -1800,7 +1825,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

@@ -321,10 +321,12 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +454,14 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+    def pull_buffer(self, shape: Tuple[int, int], dtype: torch.dtype) -> Optional[torch.Tensor]:
+        nbytes = shape[0] * shape[1] * dtype.itemsize
+        if self.disabled or self.override_algo is not None or not self.pull_enabled or nbytes % 16:
+            return None
+        config = None if nbytes > self.max_pull_size else self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.algo != AllReduceAlgo.TWO_SHOT_PULL or config.use_graph:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

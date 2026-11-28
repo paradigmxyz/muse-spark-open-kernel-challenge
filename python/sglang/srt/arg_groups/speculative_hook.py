@@ -434,6 +434,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             )
 
     _resolve_dflash_draft_attention_backend(server_args)
+    _resolve_dflash_draft_kv_on_swa(server_args)
 
     if cfg.max_running_requests is None:
         declare_resolution(
@@ -987,6 +988,56 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
     )
 
 
+def _resolve_dflash_draft_kv_on_swa(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    target = model_config_of(server_args)
+    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size, get_dflash_layer_types,
+        parse_dflash_draft_config,
+    )
+    from sglang.srt.utils.hf_transformers_utils import get_config
+    plain = ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2")
+    supported = (
+        get_platform().is_cuda and not current_platform.is_out_of_tree()
+        and cfg.speculative_draft_attention_backend == "fa4"
+        and target.is_hybrid_swa and not target.is_hybrid_swa_compress
+        and target.attention_arch == AttentionArch.MHA
+        and bool(target.full_attention_layer_ids)
+        and not any(a.startswith("DeepseekV4") for a in target.hf_config.architectures)
+        and not cfg.disable_hybrid_swa_memory and not cfg.enable_unified_memory
+        and cfg.speculative_draft_window_size is None
+        and cfg.disaggregation_mode == "null" and cfg.pp_size == 1
+        and not attn_dp_enabled_of(cfg)
+        and (cfg.attn_cp_size or 1) == 1 and (cfg.dcp_size or 1) == 1
+        and cfg.kv_cache_dtype in plain
+        and cfg.speculative_draft_kv_cache_dtype in (None, *plain)
+    )
+    if supported:
+        try:
+            draft = get_config(
+                cfg.speculative_draft_model_path, trust_remote_code=cfg.trust_remote_code,
+                revision=cfg.speculative_draft_model_revision,
+                model_override_args=json.loads(cfg.json_model_override_args),
+            )
+            geometry = parse_dflash_draft_config(draft_hf_config=draft)
+            kinds = get_dflash_layer_types(draft)
+            window = get_dflash_attention_sliding_window_size(draft)
+            supported = (
+                getattr(draft, "kv_lora_rank", None) is None
+                and (getattr(draft, "dflash_config", {}) or {}).get("attention_mode", "gqa") != "mla"
+                and kinds is not None
+                and len(kinds) == geometry.num_hidden_layers > 0
+                and set(kinds) == {"sliding_attention"}
+                and window is not None and window > 0
+                and target.sliding_window_size is not None
+                and window + 1 <= target.sliding_window_size
+            )
+        except Exception as exc:
+            supported = False
+    if supported:
+        declare_resolution(server_args, "_resolve_dflash_draft_kv_on_swa",
+                           speculative_dflash_draft_kv_on_swa=True)
 def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.max_running_requests is None:
