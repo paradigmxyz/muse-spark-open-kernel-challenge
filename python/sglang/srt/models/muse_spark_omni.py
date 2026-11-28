@@ -11,6 +11,8 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.kernels.ops.embeddings.vocab_parallel_embedding import vocab_parallel_embedding_pull
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -126,7 +128,38 @@ class _NormalizedEmbedding(nn.Module):
         object.__setattr__(self, "_norm", norm)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self._norm(self._embedding(input_ids))
+        embeds = self._embedding(input_ids)
+        if embeds.shape[0] <= 8192:
+            return self._norm(embeds)
+        for rows in embeds.split(8192):
+            rows.copy_(self._norm(rows))
+        return embeds
+    _peer_weights = None
+    @torch.no_grad()
+    def share_weight_with_peers(self) -> None:
+        import torch.distributed._symmetric_memory as symm_mem
+        from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+        emb, parallel = self._embedding, get_parallel()
+        if self._peer_weights is not None or not (layernorm_sp.layernorm_sp_enabled() and emb.weight.is_cuda and parallel.nnodes == 1 and emb.tp_size == parallel.tp_group.world_size > 1 and not emb.use_attn_tp_group and emb.num_embeddings == emb.org_vocab_size and isinstance(emb.quant_method, UnquantizedEmbeddingMethod)):
+            return
+        shared = symm_mem.empty(emb.weight.shape, dtype=emb.weight.dtype, device=emb.weight.device)
+        shared.copy_(emb.weight)
+        emb.weight.data = shared
+        torch.cuda.empty_cache()
+        handle = symm_mem.rendezvous(shared, parallel.tp_group.device_group.group_name)
+        self._peer_weights = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=shared.device)
+        vocab_parallel_embedding_pull(torch.zeros(1, dtype=torch.int64, device=shared.device), 0, 1, emb.num_embeddings, self._peer_weights, shared)
+    def sp_shard(self, input_ids):
+        if self._peer_weights is None:
+            return self(input_ids)
+        tp = get_parallel().tp_group
+        shard_rows = -(-input_ids.shape[0] // tp.world_size)
+        start = tp.rank_in_group * shard_rows
+        shard = self._norm(vocab_parallel_embedding_pull(input_ids, start, shard_rows, self.num_embeddings, self._peer_weights, self.weight))
+        embeds = shard.new_empty((input_ids.shape[0], shard.shape[1]))
+        rows = max(0, min(shard.shape[0], embeds.shape[0] - start))
+        embeds[start : start + rows] = shard[:rows]
+        return embeds
 
     @property
     def weight(self):
@@ -269,7 +302,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            embeds = self.get_input_embeddings()
+            if isinstance(embeds, _NormalizedEmbedding) and layernorm_sp.runs_sp(forward_batch.forward_mode):
+                embeds = embeds.sp_shard
+            return super().forward(input_ids, positions, forward_batch, input_embeds=embeds(input_ids))
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
@@ -410,7 +446,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
 
     def post_load_weights(self) -> None:
         if not self.encoder_only:
-            return super().post_load_weights()
+            super().post_load_weights()
+            if self._normalized_embedding is not None:
+                self._normalized_embedding.share_weight_with_peers()
+            return
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()

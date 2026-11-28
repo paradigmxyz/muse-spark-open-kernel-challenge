@@ -4154,6 +4154,10 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        mixed_tail_width = (self.draft_worker.mixed_verify_width(running_batch) if self.chunked_prefill_size is not None and self.draft_worker is not None and not running_batch.is_empty() else 1)
+        if mixed_tail_width > 1 and running_bs * mixed_tail_width > self.chunked_prefill_size // 2:
+            mixed_tail_width = 1
+        mix_running = self.is_mixed_chunk or mixed_tail_width > 1
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4166,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * mixed_tail_width if mix_running else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4374,7 +4378,7 @@ class Scheduler(
 
         # Mixed-style chunked prefill
         if (
-            self.is_mixed_chunk
+            mix_running
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -4387,12 +4391,15 @@ class Scheduler(
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
                 running_batch.batch_is_full = False
+            tail_width = mixed_tail_width
+            if tail_width > 1 and not running_batch.is_empty():
+                tail_width = min(tail_width, self.draft_worker.mixed_verify_width(running_batch, prefill_batch=new_batch))
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
+            if not running_batch.is_empty() and (tail_width > 1 or self.is_mixed_chunk) and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_width)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -4879,6 +4886,8 @@ class Scheduler(
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
+            batch.mix_verify_batch = None
+            batch.mix_tail_width = 1
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
             # we can use the correct values in output processing.

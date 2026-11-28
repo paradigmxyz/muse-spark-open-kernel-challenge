@@ -16,7 +16,7 @@ from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
-from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.communication_op import (tensor_model_parallel_all_gather, tensor_model_parallel_all_reduce)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -144,8 +144,9 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    gathered = tensor_model_parallel_all_gather(torch.cat([global_ids, vals.float().view(torch.int32).long()], dim=-1), dim=-1).view(ids.shape[0], -1, 2, k)
+    gathered_ids = gathered[:, :, 0].reshape(ids.shape[0], -1)
+    gathered_vals = gathered[:, :, 1].int().view(torch.float32).reshape(ids.shape[0], -1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -578,8 +579,18 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
+    def _project_kernels(self, hidden_states):
+        weight = self.kernel_projection.weight
+        tp_size = int(get_parallel().tp_size)
+        if tp_size in (4, 8) and hidden_states.dim() == 2 and hidden_states.is_cuda:
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (gemm_ag_supported, split_projection_preferred)
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+            comm = get_parallel().tp_group.ca_comm
+            if split_projection_preferred(hidden_states.device) and gemm_ag_supported(comm, hidden_states, weight):
+                return gemm_ag(comm, hidden_states, weight)
+        return self.kernel_projection(hidden_states)
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self._project_kernels(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -683,6 +694,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    projects_context_on_shards = True
+    context_projected_by_target = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -827,8 +840,12 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def project_context_shard(self, target_hidden):
+        return self.hidden_norm(F.linear(target_hidden, self.fc.weight))
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if self.context_projected_by_target and target_hidden.shape[-1] == int(self.config.hidden_size):
+            return target_hidden
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,11 +856,19 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        projected = self._project_context_features(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
 
+    def _project_context_features(self, target_hidden):
+        tp_size = int(get_parallel().tp_size)
+        if self.quantizable or tp_size == 1 or self.fc.in_features % tp_size != 0:
+            return self.fc(target_hidden)
+        shard = self.fc.in_features // tp_size
+        start = int(get_parallel().tp_rank) * shard
+        partial = F.linear(target_hidden[:, start : start + shard], self.fc.weight[:, start : start + shard])
+        return tensor_model_parallel_all_reduce(partial)
     @torch.no_grad()
     def forward(
         self,
@@ -1059,6 +1084,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    projects_context_on_shards = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

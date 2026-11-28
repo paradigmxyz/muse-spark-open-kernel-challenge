@@ -33,12 +33,18 @@ def _is_sm100_family(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
+@cache
+def _is_sm90(device_index):
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
+
+
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 and SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
     server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
     only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    On SM90 all sizes move; multi-row calls round both operands to TF32 like cuBLAS.
     """
     return (
         x.is_cuda
@@ -47,7 +53,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest" or _is_sm90(x.device.index))
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -56,8 +62,8 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.is_contiguous()
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
-        and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and w.shape[0] % (4 if _is_sm90(x.device.index) else 2) == 0
+        and (_is_sm100_family(x.device.index) or _is_sm90(x.device.index))
     )
 
 
@@ -68,16 +74,21 @@ def router_gemv_cute(
     if use_pdl is None:
         use_pdl = is_arch_support_pdl()
     out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
-    _compile(x.shape[0], w.shape[1], bool(use_pdl))(x, w, out)
+    _build_all(w.shape[1], bool(use_pdl), torch.get_float32_matmul_precision() != "highest")[x.shape[0] - 1](x, w, out)
     return out
 
 
 @cache
-def _compile(tokens, hidden, use_pdl):
+def _build_all(hidden, use_pdl, tf32):
+    return [_compile(tokens, hidden, use_pdl, tf32 and tokens > 1) for tokens in range(1, MAX_TOKENS + 1)]
+
+
+@cache
+def _compile(tokens, hidden, use_pdl, tf32):
     import cutlass
     import cutlass.cute as cute
 
-    kernel = _kernel_type()(tokens, hidden, use_pdl)
+    kernel = _kernel_type(tf32)(tokens, hidden, use_pdl)
     x = cute.runtime.make_fake_tensor(
         cutlass.Float32,
         (tokens, hidden),
@@ -104,15 +115,31 @@ def _compile(tokens, hidden, use_pdl):
 
 
 @cache
-def _kernel_type():
+def _kernel_type(tf32):
     import cutlass
     import cutlass.cute as cute
     from cutlass import Float32
+    from cutlass._mlir.dialects import llvm
+
+    def round_tf32(frags):
+        # Nearest even, as cuBLAS's TF32 GEMM rounds (cute.arch.cvt_f32_tf32 is cvt.rna: ties away).
+        for frag in frags:
+            for j in range(_VEC):
+                bits = llvm.inline_asm(
+                    cutlass.Int32.mlir_type,
+                    [frag[j].ir_value()],
+                    "cvt.rn.tf32.f32 $0, $1;",
+                    "=r,f",
+                    has_side_effects=False,
+                    is_align_stack=False,
+                )
+                frag[j] = cutlass.Int32(bits).bitcast(Float32)
 
     class RouterGemv:
         def __init__(self, tokens, hidden, use_pdl):
             self.tokens = tokens
-            self.experts = _experts_per_cta(tokens)
+            # H200 TF32 path (2-8 rows): four experts per CTA halve the x re-reads from L2 beside the pool GEMM.
+            self.experts = 4 if tf32 else _experts_per_cta(tokens)
             self.warps = _THREADS // 32
             self.iters = hidden // (_THREADS * _VEC)
             self.outputs = tokens * self.experts
@@ -173,6 +200,8 @@ def _kernel_type():
                     frag = cute.make_fragment_like(src)
                     cute.copy(atom, src, frag)
                     xs.append(frag)
+                if cutlass.const_expr(tf32):
+                    round_tf32(xs if t else ws + xs)
                 for e in cutlass.range_constexpr(self.experts):
                     s = Float32(0.0)
                     for i in cutlass.range_constexpr(self.iters):

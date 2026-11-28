@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.fa3_extend_splits import fa3_extend_splits
 from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_capability, is_musa
 
@@ -146,6 +147,8 @@ def flash_attn_with_kvcache(
         assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
 
+    if num_splits == 0 and scheduler_metadata is None and sinks is None:
+        num_splits, sm_margin = fa3_extend_splits(q=q, k_cache=k_cache, page_table=page_table, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q, window_size=window_size, sm_margin=sm_margin)
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_with_kvcache"],
         q,

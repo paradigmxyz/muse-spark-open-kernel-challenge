@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm import hopper_warp_splitk_gemm
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -372,6 +373,7 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    hopper_warp_splitk_gemm.enabled = (backend.is_auto() and _is_cuda and torch.cuda.get_device_capability()[0] == 9 and not get_exec().deterministic.enable_deterministic_inference)
     _BF16_GEMM_BACKEND = backend
 
 
@@ -449,6 +451,8 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (bias is None and addend is None and (output := hopper_warp_splitk_gemm.gemm(x, weight)) is not None):
+        pass
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -595,7 +599,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv() or hopper_warp_splitk_gemm.enabled)
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

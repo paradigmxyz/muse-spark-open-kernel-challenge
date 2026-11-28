@@ -19,6 +19,11 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.attention.verify_attention_sm90 import (VerifyAttentionWorkspace, verify_attention_preferred, verify_attention_sm90, verify_attention_supported)
+from sglang.kernels.ops.attention.fa3_extend_splits import _BLOCK_N as _FA3_BLOCK_N, contiguous_kv_cache, fa3_extend_splits
+from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import fused_fp8_qkv_kv_cache
+from sglang.kernels.ops.speculative.dflash import chain_info as _dflash_chain_info
+from sglang.srt.speculative.prompt_lookup import CHAIN_MAX_BLOCKS
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -127,6 +132,9 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    extend_q_lens: Optional[tuple] = None
+    verify_row_cache_seqlens: Optional[torch.Tensor] = None
+    mixed_tail_rows: Optional[tuple] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -334,6 +342,26 @@ class FlashAttentionBackend(AttentionBackend):
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
+        self._kv_scale_one = torch.ones(1, dtype=torch.float32, device=self.device)
+        self._verify_attn_workspace = None
+        if (
+            self.fa_impl_ver == 3
+            and not self.is_draft_runner
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens
+            and not get_exec().deterministic.enable_deterministic_inference
+            and verify_attention_supported(
+                num_q_heads=self.num_attention_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                q_len=self.speculative_num_draft_tokens,
+                kv_dtype=self.kv_cache_dtype,
+                page_size=self.page_size,
+            )
+        ):
+            self._verify_attn_workspace = VerifyAttentionWorkspace(self.device, max_rows=CHAIN_MAX_BLOCKS * self.req_to_token_pool.size, q_len=self.speculative_num_draft_tokens)
+        self._verify_tree = None if self._verify_attn_workspace is None else _dflash_chain_info(self._verify_attn_workspace.max_rows, self.speculative_num_draft_tokens, self.device)
+        self._verify_tree_active = False
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -1059,6 +1087,7 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.cache_seqlens_int32 = (
                         forward_batch.seq_lens + self.speculative_num_draft_tokens
                     ).to(torch.int32)
+                    metadata.verify_row_cache_seqlens = metadata.cache_seqlens_int32
                     metadata.max_seq_len_q = self.speculative_num_draft_tokens
                     metadata.max_seq_len_k = (
                         eager_max_k + self.speculative_num_draft_tokens
@@ -1208,6 +1237,7 @@ class FlashAttentionBackend(AttentionBackend):
             elif any(forward_batch.extend_prefix_lens_cpu):
                 extend_seq_lens = forward_batch.extend_seq_lens
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
+                metadata.extend_q_lens = tuple(forward_batch.extend_seq_lens_cpu)
                 metadata.cu_seqlens_q = torch.nn.functional.pad(
                     torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
                 )
@@ -1368,6 +1398,9 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.mixed_verify_tail_rows and metadata.extend_q_lens and self._verify_attn_workspace is not None:
+            n = len(metadata.extend_q_lens) - forward_batch.mixed_verify_tail_rows
+            metadata.mixed_tail_rows = None if n < 1 or any(w != self.speculative_num_draft_tokens for w in metadata.extend_q_lens[n:]) else (n, metadata.page_table[n : n + forward_batch.mixed_verify_tail_rows], metadata.cache_seqlens_int32[n : n + forward_batch.mixed_verify_tail_rows])
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1438,9 +1471,37 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _verify_kernel_takes(self, layer, page_table, kv_caches, rows):
+        token_bytes = layer.tp_k_head_num * layer.head_dim
+        return (
+            (layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim, layer.v_head_dim) == (16, 2, 64, 64)
+            and page_table.dtype == torch.int32
+            and all(s is None or s.numel() == 1 for s in (layer.k_scale, layer.v_scale))
+            and all(
+                c.stride(0) == c.shape[1] * token_bytes
+                and (c.shape[1] == 1 or c.stride(1) == token_bytes)
+                and c.stride(2) == layer.head_dim
+                and c.stride(3) == 1
+                for c in kv_caches
+            )
+            and self._verify_attn_workspace is not None
+            and rows <= self._verify_attn_workspace.max_rows
+            and not layer.logit_cap
+        )
+    def _contiguous_kv(self, forward_batch, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, q_lens, plain, window_size):
+        q_lens = (q_lens or forward_batch.extend_seq_lens_cpu or ())[: page_table.shape[0]]
+        row_words = key_cache[0].nbytes // 8
+        if not (plain and self.fa_impl_ver == 3 and self.page_size == 1 and window_size[1] in (-1, 0) and forward_batch.seq_lens_cpu is not None and min(q_lens, default=0) >= 4096 and row_words * 8 == key_cache[0].nbytes and row_words & (row_words - 1) == 0 and key_cache.is_contiguous() and value_cache.is_contiguous() and not torch.cuda.is_current_stream_capturing()):
+            return None
+        seq_lens = forward_batch.seq_lens_cpu[: len(q_lens)].tolist()
+        first = [max(0, n - q - window_size[0]) // _FA3_BLOCK_N * _FA3_BLOCK_N if window_size[0] >= 0 else 0 for n, q in zip(seq_lens, q_lens)]
+        max_keys = max(n - f for n, f in zip(seq_lens, first))
+        if len(q_lens) * max_keys * key_cache[0].nbytes > 1 << 26:
+            return None
+        return contiguous_kv_cache(key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, window_size[0], max_keys)
+    def get_fused_kv_write_buffers(self, layer, forward_batch, dtype=torch.bfloat16):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != dtype
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1532,6 +1593,10 @@ class FlashAttentionBackend(AttentionBackend):
                     cp_strategy.materialize_full_kv(
                         forward_batch, layer, k, v, swa_loc=swa_loc
                     )
+                elif (layer.k_scale is None and layer.v_scale is None and k.shape[0] > 0 and (buffers := self.get_fused_kv_write_buffers(layer, forward_batch, dtype=torch.float8_e4m3fn))):
+                    cast_q = (self.kv_cache_dtype_str != "auto" and layer.head_dim <= 256 and self.fa_impl_ver != 4 and q.shape[0] == k.shape[0])
+                    q_fp8 = fused_fp8_qkv_kv_cache(q if cast_q else None, k, v, *buffers, k_scale=self._kv_scale_one, v_scale=self._kv_scale_one)
+                    q = q if q_fp8 is None else q_fp8.view(q.shape)
                 else:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
@@ -1785,9 +1850,71 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                not (use_local_attn or use_cascade_attn or return_lse)
+                and causal
+                and kwargs.keys() <= {"k_descale", "v_descale"}
+                and metadata.verify_row_cache_seqlens is not None
+                and q.shape[0] == metadata.verify_row_cache_seqlens.numel() * self.speculative_num_draft_tokens
+                and self._verify_kernel_takes(
+                    layer, page_table, (key_cache, value_cache), metadata.verify_row_cache_seqlens.numel()
+                )
+                and forward_batch.forward_mode.is_target_verify()
+                and (self._verify_tree_active or verify_attention_preferred(
+                    rows=metadata.verify_row_cache_seqlens.numel(),
+                    keys_per_row=page_table.shape[1] * self.page_size,
+                    window=layer.sliding_window_size + 1 if is_swa_layer else 0,
+                ))
+            ):
+                q_rows = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                result = verify_attention_sm90(
+                    q_rows,
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    metadata.verify_row_cache_seqlens,
+                    q_len=self.speculative_num_draft_tokens,
+                    new_keys=CHAIN_MAX_BLOCKS * self.speculative_num_draft_tokens,
+                    window=window_size[0] + 1 if is_swa_layer else 0,
+                    softmax_scale=layer.scaling,
+                    k_scale=layer.k_scale,
+                    v_scale=layer.v_scale,
+                    workspace=self._verify_attn_workspace,
+                    out=(
+                        _fa_out
+                        if _fa_out is not None and _fa_out.is_contiguous()
+                        else q_rows.new_empty(q_rows.shape, dtype=torch.bfloat16)
+                    ),
+                    tree=None if self._verify_tree is None else self._verify_tree[: q_rows.shape[0]],
+                )
             else:
+                if self._verify_tree_active and forward_batch.forward_mode.is_target_verify():
+                    raise RuntimeError("token-tree verify needs the masked verify kernel")
+                q_rows = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                num_splits, sm_margin = self.num_splits, 0
+                q_lens, tails = metadata.extend_q_lens, None
+                plain = (not (use_local_attn or use_cascade_attn or return_lse) and causal and kwargs.keys() <= {"k_descale", "v_descale"})
+                if plain:
+                    tail_rows, tail_lens = self.forward_metadata.mixed_tail_rows, self.forward_metadata.extend_q_lens
+                    tails = None if tail_rows is None or is_swa_layer or max(tail_lens) != max_seqlen_q or q.shape[0] < sum(tail_lens) or not self._verify_kernel_takes(layer, page_table, (key_cache, value_cache), tail_rows[2].numel()) else (sum(tail_lens[: tail_rows[0]]), tail_lens[: tail_rows[0]], *tail_rows[1:])
+                if tails is not None:
+                    n, L = len(tails[1]), self.speculative_num_draft_tokens
+                    if _fa_out is None or not _fa_out.is_contiguous():
+                        _fa_out = q_rows.new_empty(q_rows.shape, dtype=torch.bfloat16)
+                    out, rows = _fa_out, slice(tails[0], tails[0] + tails[3].numel() * L)
+                    verify_attention_sm90(q_rows[rows], key_cache, value_cache, tails[2], tails[3], q_len=L, new_keys=CHAIN_MAX_BLOCKS * L, window=0, softmax_scale=layer.scaling, k_scale=layer.k_scale, v_scale=layer.v_scale, workspace=self._verify_attn_workspace, out=out[rows])
+                    q_rows, _fa_out, q_lens = q_rows[: tails[0]], out[: tails[0]], tails[1]
+                    page_table, cache_seqlens, max_seqlen_q = page_table[:n], cache_seqlens[:n], max(q_lens)
+                    cu_seqlens_q, cu_seqlens_k = cu_seqlens_q[: n + 1], cu_seqlens_k[: n + 1]
+                    kwargs = {name: t[:n] for name, t in kwargs.items()}
+                if (num_splits == 0 and self.fa_impl_ver == 3 and not self.is_draft_runner and q_lens is not None and "sinks" not in kwargs):
+                    num_splits, sm_margin = fa3_extend_splits(q=q_rows, k_cache=key_cache, page_table=page_table, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q, window_size=window_size, sm_margin=0, q_lens=q_lens)
+                contiguous = self._contiguous_kv(forward_batch, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, q_lens, plain, window_size)
+                if contiguous is not None:
+                    key_cache, value_cache, cache_seqlens = contiguous
+                    page_table, num_splits = None, num_splits or 1
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_rows,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1800,11 +1927,14 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
+                    sm_margin=sm_margin,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+                if tails is not None:
+                    result = out
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2840,6 +2970,8 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                         :num_tokens
                     ]
+                if getattr(spec_info, "ragged_verify_layout", None) is None:
+                    metadata.verify_row_cache_seqlens = metadata.cache_seqlens_int32
                 self.target_verify_metadata[bs] = metadata
             else:
                 # Target Verify topk>1: two (or three with SWA) metadata objects

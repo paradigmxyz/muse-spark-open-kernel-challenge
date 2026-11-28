@@ -1897,6 +1897,8 @@ class ModelRunner:
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
 
+        if not self.is_draft_worker and hasattr(self.model, "on_forward_pass_end"):
+            self.model.on_forward_pass_end()
         if dumper.may_enable:
             dumper.step()
 

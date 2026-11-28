@@ -78,7 +78,7 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_clusters() and not (num_tokens <= 32 and torch.cuda.get_device_capability()[0] == 9):
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(

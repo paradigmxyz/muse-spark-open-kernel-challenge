@@ -17,9 +17,12 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+if _is_cuda:
+    from sgl_kernel import rmsnorm
 
 
 class GainCenterType(enum.Enum):
@@ -97,7 +100,12 @@ class MuseSpark1xRMSNorm(nn.Module):
                 self, "_frozen_weight", (self.weight + self.gain_center).detach()
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        weight = self._get_effective_weight()
+        if out is not None:
+            if _is_cuda and x.dtype == torch.bfloat16 and weight is not None and weight.dtype == x.dtype and x.numel():
+                return rmsnorm(x.reshape(-1, self.hidden_size), weight, self.eps, out=out)
+            return out.copy_(self.forward(x).reshape(out.shape))
         if x.numel() == 0:
             return x
         dtype = x.dtype
@@ -114,6 +122,8 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if _is_cuda and x.dtype == torch.bfloat16 and weight is not None and weight.dtype == x.dtype:
+            return rmsnorm(x.reshape(-1, self.hidden_size), weight, self.eps).view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

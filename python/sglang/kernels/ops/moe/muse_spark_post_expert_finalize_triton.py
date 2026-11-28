@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
+from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
 
 
 @triton.jit
@@ -23,23 +23,37 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    PREFETCH: tl.constexpr = False,
+    USE_GDC: tl.constexpr = False,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
-    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-
+    lives = ()
+    xs = ()
+    ss = ()
     for k in tl.static_range(TOPK):
-        base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
-        if live:
-            x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+        lives += (live,)
+        if PREFETCH:
+            xs += (tl.load(x_ptr + (tok * TOPK + k) * H + offs, mask=mask & live, other=0.0),)
+            ss += (tl.load(s_ptr + tok * TOPK + k),)
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        if lives[k]:
+            if PREFETCH:
+                x = xs[k].to(tl.float32)
+            else:
+                x = tl.load(x_ptr + (tok * TOPK + k) * H + offs, mask=mask, other=0.0).to(tl.float32)
 
             if APPLY_NORM:
                 if HAS_WEIGHT and WEIGHT_FIRST:
@@ -55,8 +69,8 @@ def _post_expert_norm_weighted_sum_kernel(
             else:
                 y = x
 
-            s = tl.load(s_ptr + tok * TOPK + k).to(tl.float32)
-            product = y * s
+            s = ss[k] if PREFETCH else tl.load(s_ptr + tok * TOPK + k)
+            product = y * s.to(tl.float32)
             if ROUND_PRODUCT:
                 product = product.to(x_ptr.dtype.element_ty).to(tl.float32)
             acc += product
@@ -73,6 +87,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,28 +96,13 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
-        y = x
-        if apply_norm:
-            f = y.float()
-            if norm_weight is not None and weight_first:
-                f = f * norm_weight.float()
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            elif norm_weight is not None:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-                f = f * norm_weight.float()
-            else:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            y = f
-        else:
-            y = y.float()
-        y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
-
     block_h = triton.next_power_of_2(hidden)
+    small = tokens <= 512
+    pdl = small and is_arch_support_pdl()
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
@@ -120,8 +120,30 @@ def fused_post_expert_norm_weighted_sum(
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        PREFETCH=small,
+        **({"USE_GDC": True, "launch_pdl": True} if pdl else {}),
     )
     return out
 
 
+def owner_combine_supported(top_k, hidden):
+    return hidden in (4096, 8192) and top_k * hidden <= 32768
+@cache_once
+def build_owner_combine(top_k, hidden, world_size, weight_first):
+    args = make_cpp_args(top_k, hidden, world_size, weight_first)
+    return load_jit(
+        "muse_spark_owner_combine",
+        *args,
+        cuda_files=["muse_spark/owner_combine.cuh"],
+        cuda_wrappers=[("owner_combine", f"muse_spark_owner_combine<{args}>")],
+    )
+def owner_norm_weighted_sum(routes, route_ranks, topk_scores, *, rank, world_size, norm_weight, eps=1e-8, weight_first=True):
+    tokens, topk, hidden = routes.shape
+    out = torch.empty((tokens, hidden), dtype=routes.dtype, device=routes.device)
+    if tokens == 0:
+        return out
+    if not (is_arch_support_pdl() and routes.dtype == norm_weight.dtype == torch.bfloat16 and topk_scores.dtype == torch.float32 and route_ranks.dtype == torch.int32 and routes.is_contiguous() and route_ranks.is_contiguous() and (routes.data_ptr() | norm_weight.data_ptr()) % 16 == 0 and owner_combine_supported(topk, hidden)):
+        raise ValueError("unsupported owner combine inputs")
+    build_owner_combine(topk, hidden, world_size, weight_first).owner_combine(routes, route_ranks, topk_scores.contiguous(), norm_weight, out, rank, eps)
+    return out
 __all__ = ["fused_post_expert_norm_weighted_sum"]

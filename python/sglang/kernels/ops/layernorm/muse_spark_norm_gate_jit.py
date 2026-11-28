@@ -58,6 +58,9 @@ def rms_norm_gate(
     has_norm: bool = True,
     out: torch.Tensor | None = None,
     config: int = -1,
+    partner_out=None,
+    shard_rows=0,
+    parity=0,
 ) -> torch.Tensor:
     """``rms_norm(x) * weight * sigmoid(gate)``, per head, with all parts optional.
 
@@ -93,5 +96,8 @@ def rms_norm_gate(
         float(eps),
         bool(has_norm),
         int(config),
+        None if partner_out is None else partner_out.reshape(-1, head_dim),
+        int(shard_rows),
+        int(parity),
     )
     return out

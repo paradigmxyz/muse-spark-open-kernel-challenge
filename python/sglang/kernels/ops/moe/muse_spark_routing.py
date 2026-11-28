@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.environ import envs
@@ -938,3 +938,59 @@ class FusedMuseSparkRouting(BaseFusedOp):
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids
+SPLIT2_MAX_TOKENS = 80
+@triton.jit(do_not_specialize=["T"])
+def _router_partials_kernel(x_ptr, w_ptr, part_ptr, T, K: tl.constexpr, N: tl.constexpr, BLOCK_T: tl.constexpr, PDL: tl.constexpr):
+    n = tl.program_id(0) * 64 + tl.arange(0, 64)
+    t = tl.arange(0, BLOCK_T)[None, :]
+    k = tl.program_id(1) * (K // 16) + tl.arange(0, 128)[:, None]
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    acc = tl.zeros((64, BLOCK_T), tl.float32)
+    for i in range(0, K // 16, 128):
+        x = tl.load(x_ptr + t * K + k + i, mask=t < T, other=0.0)
+        acc = tl.dot(tl.trans(tl.load(w_ptr + (k + i) * N + n[None, :])), x, acc)
+    tl.store(part_ptr + (tl.program_id(1) * T + t) * N + n[:, None], acc, mask=t < T)
+@triton.jit(do_not_specialize=["T"])
+def _route_partials_kernel(part_ptr, bias_ptr, map_ptr, out_ptr, T, multiplier, route_scale, eps, E: tl.constexpr, PDL: tl.constexpr):
+    tok = tl.program_id(0)
+    e = tl.arange(0, E)
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+    p = part_ptr + tok * 2 * E + e
+    hi = tl.load(p)
+    lo = tl.load(p + E)
+    for s in tl.static_range(1, 16):
+        hi += tl.load(p + s * T * 2 * E)
+        lo += tl.load(p + s * T * 2 * E + E)
+    scores = tl.sigmoid((hi + lo) * multiplier)
+    keys = scores + tl.load(bias_ptr + e)
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    k = tl.arange(0, 8)
+    picked = e < 0
+    ids = tl.zeros([8], tl.int32)
+    vals = tl.zeros([8], tl.float32)
+    total = 0.0
+    for j in tl.static_range(8):
+        idx, val, picked = _select_expert_and_score(keys, scores, picked, e < E, e)
+        ids = tl.where(k == j, idx, ids)
+        vals = tl.where(k == j, val, vals)
+        total += val
+    weights = vals * (route_scale / (total + eps))
+    if map_ptr is not None:
+        ids = tl.load(map_ptr + ids)
+    tl.store(out_ptr + tok * 8 + k, weights.to(tl.int32, bitcast=True))
+    tl.store(out_ptr + (T + tok) * 8 + k, ids)
+    tl.store(out_ptr + (2 * T + tok) * 8 + k, _pack_id_weight(ids, weights))
+def route_split2(x, w_hilo, op, top_k):
+    (T, K), N = x.shape, w_hilo.shape[1]
+    if T > SPLIT2_MAX_TOKENS or top_k != 8 or not x.is_contiguous() or op.router_score_normalization != "sigmoid" or op.num_valid_tokens is not None or op.sol_topk_out is not None or K % 2048 or N % 64 or N // 2 < 8 or N // 2 & N // 2 - 1 or w_hilo.shape[0] != K or op.is_torch_compile or get_fused_op_backend() not in (None, KernelBackend.JIT):
+        return None
+    pdl = is_arch_support_pdl()
+    part = x.new_empty((16, T, N), dtype=torch.float32)
+    _router_partials_kernel[(N // 64, 16)](x, w_hilo, part, T, K, N, max(16, triton.next_power_of_2(T)), pdl, num_stages=4, launch_pdl=pdl)
+    out = x.new_empty((3, T, 8), dtype=torch.int32)
+    _route_partials_kernel[(T,)](part, op.expert_bias, op.local_expert_mapping, out, T, 1.0 if op.router_output_multiplier is None else op.router_output_multiplier, op.route_scale, op.router_score_division_eps or 0.0, N // 2, pdl, launch_pdl=pdl)
+    return out[0].view(torch.float32), out[1], out[2]

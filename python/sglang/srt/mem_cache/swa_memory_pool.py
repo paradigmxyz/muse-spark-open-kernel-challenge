@@ -266,9 +266,7 @@ class SWAKVPool(BaseSWAKVPool):
         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
         if is_swa_layer:
             # swa_loc is the full->SWA translation, computed once per forward by
-            # the attention backend; set_kv_buffer never translates internally.
-            assert swa_loc is not None
-            loc = swa_loc
+            loc = swa_loc if swa_loc is not None else self.translate_loc_from_full_to_swa(loc)
         if isinstance(pool, MLATokenToKVPool):
             pool.set_kv_buffer(
                 None,
@@ -288,6 +286,11 @@ class SWAKVPool(BaseSWAKVPool):
                 layer_id_override=layer_id_pool,
             )
 
+    def set_kv_buffer_prefix_valid(self, layer, loc_2d, commit_lens, cache_k, cache_v, k_scale=None, v_scale=None):
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        if is_swa_layer:
+            loc_2d = self.translate_loc_from_full_to_swa(loc_2d)
+        (self.swa_kv_pool if is_swa_layer else self.full_kv_pool).set_kv_buffer_prefix_valid(layer, loc_2d, commit_lens, cache_k, cache_v, k_scale, v_scale, layer_id_override=layer_id_pool)
     def set_mla_kv_buffer(
         self,
         layer: RadixAttention,

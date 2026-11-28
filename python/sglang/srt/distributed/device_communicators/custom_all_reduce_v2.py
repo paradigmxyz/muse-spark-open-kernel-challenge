@@ -453,6 +453,15 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    def staging_buffer(self, shape, dtype):
+        nbytes = shape[0] * shape[1] * dtype.itemsize
+        if self.disabled or self.override_algo is not None or not self.pull_enabled or nbytes % 16:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.use_graph or config.algo != AllReduceAlgo.TWO_SHOT_PULL:
+            return None
+        offset = 2 * self.world_size * self.max_push_size
+        return self._symm_tensor[offset : offset + nbytes].view(dtype).view(shape)
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if (

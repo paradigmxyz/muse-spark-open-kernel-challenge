@@ -128,8 +128,11 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                 )
             if batch.enable_overlap and not batch.spec_algorithm.is_none():
                 future_map.resolve_mixed_spec_tails(batch)
-            decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
-            if _DEBUG_ASSERT:
+            if batch.mix_tail_width > 1:
+                decode_gpu = prefill_gpu.new_zeros((batch.mix_running_indices.shape[0] * batch.mix_tail_width,))
+            else:
+                decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
+            if _DEBUG_ASSERT and batch.mix_tail_width <= 1:
                 _assert_nonneg_and_invalidate(
                     decode_gpu,
                     future_map.output_tokens_buf,
@@ -553,12 +556,14 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
+        width = batch.mix_tail_width
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + width
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
+        offsets = torch.arange(width, device=fresh.device)
+        out_cache_loc[-n * width :] = self.req_to_token[idx.long().unsqueeze(1), fresh.long().unsqueeze(1) + offsets].reshape(-1).to(
             out_cache_loc.dtype
         )
         batch.out_cache_loc = out_cache_loc
@@ -577,12 +582,18 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + width
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [
             int(x) for x in fresh_cpu.tolist()
         ]
+        tail_batch = batch.mix_verify_batch
+        if tail_batch is not None:
+            tail_batch.seq_lens = fresh.to(tail_batch.seq_lens.dtype)
+            tail_batch.seq_lens_cpu = fresh_cpu.to(torch.int64)
+            tail_batch.seq_lens_sum = int(fresh_cpu.sum())
+            self._resolve_spec_extras(tail_batch)
 
     def resolve_seq_lens_cpu(
         self, batch: ScheduleBatch, stream_ordered: bool = False

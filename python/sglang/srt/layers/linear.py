@@ -268,6 +268,11 @@ class LinearBase(torch.nn.Module):
         # A model sets this before weights load to ask for the DeepGEMM-packed
         # MXFP8 input path; Fp8LinearMethod keeps it True only once prepared.
         self.deepgemm_mxfp8_input = False
+        self.sp_all_gather = None
+        self.sp_pipelined_all_gather_matmul = None
+        self.sp_two_stage_head_matmul = None
+        self.sp_pair_weight = None
+        self._sp_use_nccl = False
         if quant_config is None:
             from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
