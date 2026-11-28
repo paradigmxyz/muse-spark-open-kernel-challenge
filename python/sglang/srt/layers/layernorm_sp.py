@@ -67,14 +67,17 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    get_flags().sp.min_tokens = get_parallel().layernorm_sp_min_tokens
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: int) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill of at least
+    ``--layernorm-sp-min-tokens`` tokens (the replicated-token count, padded
+    the same way inside and outside a captured prefill graph).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +85,12 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    flags = get_flags().sp
+    return (
+        flags.enabled
+        and forward_mode == ForwardMode.EXTEND
+        and num_tokens >= flags.min_tokens
+    )
 
 
 class _SPForwardState:
@@ -156,7 +164,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,10 +199,12 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
-    if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
-        or linear.bias is not None
-    ):
+    use_cutlass = getattr(linear, "_sp_use_cutlass", None)
+    if use_cutlass is False:
+        # The model opted out of fused collectives (no CUTLASS collective GEMM
+        # on this arch): use the plain all-gather / reduce-scatter path.
+        return False
+    if not (_HAS_TORCH_SYMM_MEM_FUSED or use_cutlass) or linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 

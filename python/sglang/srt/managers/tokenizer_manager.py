@@ -68,6 +68,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import cached_prompt_encode
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -1061,7 +1062,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            # A long prompt mostly repeats earlier turns; same ids, from cache.
+            cached_ids = (
+                cached_prompt_encode(self.tokenizer, texts)
+                if input_format == InputFormat.SINGLE_STRING and not is_cross_encoder
+                else None
+            )
+            if cached_ids is not None:
+                input_ids, token_type_ids = [cached_ids], None
+            elif not is_cross_encoder and (
+                not getattr(self.tokenizer, "is_fast", False)
+            ):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:

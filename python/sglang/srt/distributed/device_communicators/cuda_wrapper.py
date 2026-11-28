@@ -102,6 +102,33 @@ class CudaRTLibrary:
             cudaError_t,
             [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, cudaMemcpyKind],
         ),
+        # cudaError_t cudaMemcpyAsync ( void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream ) # noqa
+        Function(
+            "cudaMemcpyAsync",
+            cudaError_t,
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                cudaMemcpyKind,
+                ctypes.c_void_p,
+            ],
+        ),
+        # cudaError_t cudaMemcpy2DAsync ( void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, cudaMemcpyKind kind, cudaStream_t stream ) # noqa
+        Function(
+            "cudaMemcpy2DAsync",
+            cudaError_t,
+            [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                cudaMemcpyKind,
+                ctypes.c_void_p,
+            ],
+        ),
         # cudaError_t cudaIpcGetMemHandle ( cudaIpcMemHandle_t* handle, void* devPtr ) # noqa
         Function(
             "cudaIpcGetMemHandle",
@@ -177,6 +204,29 @@ class CudaRTLibrary:
         cudaMemcpyDefault = 4
         kind = cudaMemcpyDefault
         self.CUDART_CHECK(self.funcs["cudaMemcpy"](dst, src, count, kind))
+
+    def cudaMemcpyAsync(self, dst: int, src: int, count: int, stream: int) -> None:
+        cudaMemcpyDefault = 4
+        self.CUDART_CHECK(
+            self.funcs["cudaMemcpyAsync"](dst, src, count, cudaMemcpyDefault, stream)
+        )
+
+    def cudaMemcpy2DAsync(
+        self,
+        dst: int,
+        dst_pitch: int,
+        src: int,
+        src_pitch: int,
+        width: int,
+        height: int,
+        stream: int,
+    ) -> None:
+        cudaMemcpyDefault = 4
+        self.CUDART_CHECK(
+            self.funcs["cudaMemcpy2DAsync"](
+                dst, dst_pitch, src, src_pitch, width, height, cudaMemcpyDefault, stream
+            )
+        )
 
     def cudaIpcGetMemHandle(self, devPtr: ctypes.c_void_p) -> cudaIpcMemHandle_t:
         handle = cudaIpcMemHandle_t()

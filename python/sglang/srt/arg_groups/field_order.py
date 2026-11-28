@@ -552,5 +552,9 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "layernorm_sp_min_tokens",
+    "speculative_dflash_prompt_lookup_min",
+    "speculative_dflash_mixed_verify",
+    "speculative_dflash_mixed_verify_min_running_reqs",
 )
 # fmt: on

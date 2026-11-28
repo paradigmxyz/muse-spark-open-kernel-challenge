@@ -435,6 +435,9 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 
     _resolve_dflash_draft_attention_backend(server_args)
 
+    if cfg.speculative_dflash_mixed_verify and not cfg.enable_mixed_chunk:
+        declare_resolution(server_args, "_handle_dflash", enable_mixed_chunk=True)
+
     if cfg.max_running_requests is None:
         declare_resolution(
             server_args,

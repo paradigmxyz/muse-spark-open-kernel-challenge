@@ -51,7 +51,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_device_capability, get_device_core_count
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -65,6 +65,9 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+
+_FP8_VERIFY_MIN_TILES = 8
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -108,6 +111,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # Target-verify counterpart for the sliding-window layers.
+    swa_scheduler_metadata: torch.Tensor = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -379,6 +384,27 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        # Allocated with the CUDA-graph state; eager verify keeps per-layer scheduling.
+        self._verify_sched_meta_bufs = None
+        self._num_sms = get_device_core_count(torch.cuda.current_device())
+        # Full-attention target verify on Hopper with an FP8 cache, when each KV head's
+        # verify rows fill exactly one 64-row tile: a split-KV Gluon kernel instead of FA3.
+        self._use_fp8_verify_kernel = (
+            self.fa_impl_ver == 3
+            and device_capability == (9, 0)
+            and self.num_splits == 0
+            and not self.use_mla
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens is not None
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.head_dim == 64
+            and self.num_kv_heads % 2 == 0
+            and self.speculative_num_draft_tokens
+            * (self.num_attention_heads // self.num_kv_heads)
+            == 64
+        )
+        # Split partials, allocated with the CUDA-graph state.
+        self._fp8_verify_workspace = None
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -434,6 +460,120 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _set_verify_scheduler_metadata(
+        self, metadata: FlashAttentionMetadata, bs: int
+    ) -> None:
+        """Precompute the FA3 tile schedule that every full (and every SWA) layer
+        of a target-verify graph would otherwise rebuild per layer."""
+        if (
+            self._verify_sched_meta_bufs is None
+            or self._disable_scheduler_metadata_precompute
+        ):
+            return
+        # Full layers skip FA3 when the FP8 verify kernel takes them.
+        windows = [] if self._fp8_verify_kernel_takes(bs) else [(False, (-1, -1))]
+        if self.has_swa:
+            windows.append((True, (self.sliding_window_size, 0)))
+        for is_swa, window_size in windows:
+            # max_seqlen_k must be the page-table width the layer call derives its
+            # split count from, so the schedule matches the uncached one exactly.
+            sched = self._get_scheduler_metadata(
+                batch_size=bs,
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=metadata.page_table.shape[1] * self.page_size,
+                num_heads=self.num_attention_heads,
+                num_heads_k=self.num_kv_heads,
+                headdim=self.head_dim,
+                cache_seqlens=metadata.cache_seqlens_int32,
+                qkv_dtype=self.kv_cache_dtype,
+                cu_seqlens_q=metadata.cu_seqlens_q,
+                page_size=self.page_size,
+                causal=True,
+                window_size=window_size,
+                has_softcap=self.has_softcap,
+                num_splits=self._verify_num_splits(bs, metadata.max_seq_len_q),
+            )
+            buf = self._verify_sched_meta_bufs[is_swa]
+            n = sched.shape[0]
+            assert_buffer_fits(n, buf.shape[0], "target verify scheduler metadata")
+            buf[:n].copy_(sched)
+            if is_swa:
+                metadata.swa_scheduler_metadata = buf[:n]
+            else:
+                metadata.scheduler_metadata = buf[:n]
+
+    def _verify_num_splits(self, batch_size: int, max_seqlen_q: int) -> int:
+        """FA3 split-KV count for a target-verify step.
+
+        With few (request, KV head) tiles over a long context, FA3's heuristic can
+        split them into a bit more than one wave of CTAs, and the partial second
+        wave made verify up to 1.4x slower (H200, FP8 KV, head dim 64, 80K
+        context, 14-28 requests). Cap the splits at one wave there instead.
+        """
+        packed_rows = max_seqlen_q * (self.num_attention_heads // self.num_kv_heads)
+        # Split FA3 always packs GQA, and every SM90 tile holds 64 packed rows,
+        # so each (request, KV head) is exactly one tile.
+        if self.num_splits != 0 or self.fa_impl_ver != 3 or packed_rows > 64:
+            return self.num_splits
+        one_wave = self._num_sms // (batch_size * self.num_kv_heads)
+        # Measured from 2 to 8 splits; outside it the heuristic is left alone.
+        return one_wave if 2 <= one_wave <= 8 else self.num_splits
+
+    def _fp8_verify_kernel_takes(self, batch_size: int) -> bool:
+        # Measured on H200 (FP8 KV, 2K-80K context): below 8 (request, KV head pair) tiles
+        # the kernel's fixed cost (~15 us, two launches) loses to FA3 at short contexts.
+        return (
+            self._use_fp8_verify_kernel
+            and batch_size * (self.num_kv_heads // 2) >= _FP8_VERIFY_MIN_TILES
+        )
+
+    def _fp8_verify_kernel_applies(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q: torch.Tensor,
+        window_size: tuple,
+        causal: bool,
+        use_cascade_attn: bool,
+        use_local_attn: bool,
+        has_extra_kwargs: bool,
+        max_seqlen_q: int,
+        kv_contiguous: bool,
+    ) -> bool:
+        return (
+            self._fp8_verify_kernel_takes(forward_batch.batch_size)
+            and forward_batch.forward_mode.is_target_verify()
+            and window_size == (-1, -1)
+            and causal
+            and not (use_cascade_attn or use_local_attn or has_extra_kwargs)
+            and kv_contiguous
+            and not layer.is_cross_attention
+            and layer.logit_cap == 0
+            and q.dtype == torch.float8_e4m3fn
+            and max_seqlen_q == self.speculative_num_draft_tokens
+            and q.shape[0] == forward_batch.batch_size * max_seqlen_q
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        )
+
+    def _verify_scheduler_metadata(
+        self,
+        metadata: FlashAttentionMetadata,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        is_swa_layer: bool,
+        window_size: tuple,
+    ) -> Optional[torch.Tensor]:
+        if not forward_batch.forward_mode.is_target_verify() or (
+            layer.logit_cap > 0
+        ) != self.has_softcap:
+            return None
+        if not is_swa_layer:
+            return metadata.scheduler_metadata if window_size == (-1, -1) else None
+        if window_size != (self.sliding_window_size, 0):
+            return None
+        return metadata.swa_scheduler_metadata
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1438,9 +1578,14 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # allow_fp8: the caller's writer casts to an unscaled FP8 E4M3 cache itself.
+        dtypes = (
+            (torch.bfloat16, torch.float8_e4m3fn) if allow_fp8 else (torch.bfloat16,)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in dtypes
+            or self.kv_cache_is_mxfp8
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1785,7 +1930,51 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif self._fp8_verify_kernel_applies(
+                layer=layer,
+                forward_batch=forward_batch,
+                q=q,
+                window_size=window_size,
+                causal=causal,
+                use_cascade_attn=use_cascade_attn,
+                use_local_attn=use_local_attn,
+                has_extra_kwargs=bool(kwargs) or return_lse,
+                max_seqlen_q=max_seqlen_q,
+                kv_contiguous=key_cache.is_contiguous() and value_cache.is_contiguous(),
+            ):
+                from sglang.kernels.ops.attention.fp8_verify_attention_sm90 import (
+                    fp8_verify_attention,
+                )
+
+                result = fp8_verify_attention(
+                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    q_len=max_seqlen_q,
+                    softmax_scale=layer.scaling,
+                    out=_fa_out,
+                    workspace=self._fp8_verify_workspace,
+                )
             else:
+                sched_meta = (
+                    None
+                    if use_local_attn
+                    or use_cascade_attn
+                    or layer.is_cross_attention
+                    or metadata.swa_spec_metadata is not None
+                    else self._verify_scheduler_metadata(
+                        metadata, layer, forward_batch, is_swa_layer, window_size
+                    )
+                )
+                # Must match the num_splits the precomputed schedule was built with.
+                num_splits = (
+                    self._verify_num_splits(forward_batch.batch_size, max_seqlen_q)
+                    if forward_batch.forward_mode.is_target_verify()
+                    and not use_cascade_attn
+                    else self.num_splits
+                )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,9 +1989,10 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
 
@@ -2457,8 +2647,21 @@ class FlashAttentionBackend(AttentionBackend):
             self._sched_meta_buf = torch.zeros(
                 1 + b_rounded * 4, dtype=torch.int32, device=self.device
             )
+            self._verify_sched_meta_bufs = (
+                torch.zeros_like(self._sched_meta_buf),
+                torch.zeros_like(self._sched_meta_buf),
+            )
         else:
             self._sched_meta_buf = None
+            self._verify_sched_meta_bufs = None
+        if self._use_fp8_verify_kernel:
+            from sglang.kernels.ops.attention.fp8_verify_attention_sm90 import (
+                verify_workspace,
+            )
+
+            self._fp8_verify_workspace = verify_workspace(
+                max_batch=max_bs, num_kv_heads=self.num_kv_heads, device=self.device
+            )
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
@@ -3186,11 +3389,11 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k left unset -- unread here.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                self._set_verify_scheduler_metadata(metadata, bs)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

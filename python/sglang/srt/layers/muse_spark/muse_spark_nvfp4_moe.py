@@ -128,6 +128,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
+        if layer.nvfp4_decode_order:
+            from sglang.kernels.ops.moe.muse_spark_decode_moe import to_decode_order
+
+            to_decode_order(layer.w13_weight, layer.w13_weight_scale)
+            to_decode_order(layer.w2_weight, layer.w2_weight_scale)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.

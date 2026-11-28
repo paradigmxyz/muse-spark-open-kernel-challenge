@@ -94,6 +94,15 @@ __all__ = [
     "sgl_per_token_group_quant_8bit",
 ]
 
+register_kernel(
+    KernelSpec(
+        op="quantization.nvfp4_marlin_dequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.quantization.nvfp4_marlin_dequant:nvfp4_marlin_dequant",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 # Triton / CuTe DSL kernels migrated into this group from
 # srt/layers/quantization (RFC #29630, Phase 2.5); registered for inventory.

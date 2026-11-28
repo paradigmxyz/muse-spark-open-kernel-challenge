@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.openai import (
     encoding_dsv32,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    cached_prompt_decode,
     encode_prompt_segments,
     parallel_prompt_encode,
 )
@@ -2294,6 +2295,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
+        decoded_prompt = None
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -2331,11 +2333,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids = parallel_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
+                if cache_key is not None:
+                    decoded_prompt = cached_prompt_decode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
+        if cache_key is not None and decoded_prompt is None:
+            decoded_prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         if cache_key is not None:
             self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)

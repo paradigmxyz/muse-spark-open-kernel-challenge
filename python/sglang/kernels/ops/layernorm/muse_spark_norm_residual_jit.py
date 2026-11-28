@@ -66,6 +66,30 @@ def cluster_size_for_num_tokens(num_tokens: int) -> int:
     return 1
 
 
+# Rows of at most this many tokens are split over a cluster on SM90, where the
+# one-CTA-per-row launch leaves most SMs idle. Measured on H200 at H = 8192:
+# 4.2 -> 3.0 us at 8 rows, 4.4 -> 3.8 us at 32, slower from 64.
+_ROW_SPLIT_MAX_TOKENS = 32
+_ROW_SPLIT = 8  # CTAs per row; 8 is the largest portable cluster
+
+
+def row_split_for_shape(
+    device: torch.device, num_tokens: int, num_threads: int
+) -> int:
+    """CTAs per row for the exact one-row kernel (1: one CTA per row).
+
+    The split kernel reproduces the one-CTA result bitwise. Blackwell uses the
+    multi-CTA cluster kernel instead, and other GPUs keep one CTA per row.
+    """
+    if (
+        torch.version.hip is not None
+        or torch.cuda.get_device_capability(device)[0] != 9
+        or num_tokens > _ROW_SPLIT_MAX_TOKENS
+    ):
+        return 1
+    return min(_ROW_SPLIT, num_threads // 32)
+
+
 def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     if cluster_size == 1:
         return None
@@ -116,6 +140,7 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    row_split: int = 1,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,6 +148,7 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        row_split,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -154,6 +180,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    row_split: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -162,7 +189,8 @@ def fused_norm_residual(
     ``alpha`` / ``beta`` are the residual-gate coefficients (fp32, ``[H]`` for
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
-    ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    ``(num_threads, prefetch_weights)`` choice, for benchmarking. ``row_split``
+    overrides the CTAs per row of the one-row kernel (bitwise equal for any value).
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
     assert branch.dim() == 2 and stream.shape == branch.shape
@@ -203,7 +231,13 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    if cluster_size != 1:
+        row_split = 1
+    elif row_split is None:
+        row_split = row_split_for_shape(branch.device, m, num_threads)
+    module = _jit_module(
+        hidden_size, num_threads, prefetch_weights, cluster_size, row_split
+    )
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")

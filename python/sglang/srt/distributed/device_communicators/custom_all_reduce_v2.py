@@ -25,6 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
+import math
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -320,11 +321,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +456,30 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Storage in this rank's pull workspace for the next all-reduce's input.
+
+        Returns None unless an all-reduce of this size, called now, takes the
+        multicast 2-shot pull. That all-reduce then skips staging the input in and
+        the result out: it reduces the buffer in place and returns a view of it.
+        The buffer and that result stay valid until the next all-reduce here.
+        """
+        nbytes = math.prod(shape) * dtype.itemsize
+        if (
+            self.disabled
+            or self._pull_workspace is None
+            or self.override_algo is not None
+            or not 0 < nbytes <= self.max_pull_size
+            or nbytes % 16
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

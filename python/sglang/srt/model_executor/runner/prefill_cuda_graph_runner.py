@@ -2057,6 +2057,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # The encoder replay fold: a replay builds the same window floors and
         # compressor slots as an eager prefill.
         static_forward_batch.encoder_swa_replay = forward_batch.encoder_swa_replay
+        static_forward_batch.extend_logits_indices = forward_batch.extend_logits_indices
         static_forward_batch.encoder_swa_row_floor = forward_batch.encoder_swa_row_floor
         static_forward_batch.encoder_swa_compress_rows = (
             forward_batch.encoder_swa_compress_rows

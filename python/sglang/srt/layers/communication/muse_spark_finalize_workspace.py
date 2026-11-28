@@ -1,7 +1,9 @@
-"""Borrowed CustomAllReduceV2 push buffers for the fused Muse Spark MoE finalize + all-reduce.
+"""Push buffers the Muse Spark MoE finalize writes its partial sums into.
 
-The kernel is ``FusedPostExpertNormWeightedSumTRTLLM`` in
-``sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce``.
+``FinalizePushWorkspace`` borrows CustomAllReduceV2 push buffers for the fused
+decode finalize + all-reduce (``FusedPostExpertNormWeightedSumTRTLLM`` in
+``sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce``).
+``SpExpertPushWorkspace`` is the SP prefill experts' reduce-scatter target.
 """
 
 import torch
@@ -137,3 +139,72 @@ class FinalizePushWorkspace:
                 cutlass.Uint32, self.multicast_ptr or self.peers[self.rank].data_ptr()
             ),
         )
+
+
+class SpExpertPushWorkspace:
+    """Symmetric receive buffer for the SP experts' reduce-scatter, filled by the
+    finalize pushing each token's partial sum to the rank that owns its row.
+
+    Layout per rank: [2 parities][source rank][capacity][hidden] rows, then one
+    int32 flag per row. A pushed row's flag is the call's epoch, so rows of
+    tokens a source had no route for need no zeroing; parity alternates per call,
+    so a row is rewritten only after the barrier of the call in between.
+    """
+
+    def __init__(self, group):
+        self.group = group
+        self.capacity = 0
+        self.row_bytes = 0
+        self.epoch = 0
+        self.disabled = False
+        self.buffer = None
+        self.handle = None
+        self.peer_ptrs = None
+        # Smaller buffers stay alive: peers may still be mapping them.
+        self._retired = []
+
+    def reserve(self, rows: int, hidden: int, dtype: torch.dtype) -> bool:
+        """Grow to `rows` per source if needed; collective, same args on every rank."""
+        if self.disabled:
+            return False
+        row_bytes = hidden * dtype.itemsize
+        if rows <= self.capacity and row_bytes == self.row_bytes:
+            return True
+        import torch.distributed._symmetric_memory as symm_mem
+
+        world = self.group.world_size
+        capacity = max(rows, self.capacity)
+        nbytes = 2 * world * capacity * (row_bytes + 4)
+        try:
+            buffer = symm_mem.empty(nbytes, dtype=torch.uint8, device="cuda")
+            handle = symm_mem.rendezvous(buffer, self.group.device_group.group_name)
+            ok = True
+        except RuntimeError:
+            ok = False
+        everyone = [None] * world
+        dist.all_gather_object(everyone, ok, group=self.group.cpu_group)
+        if not all(everyone):
+            self.disabled = True
+            return False
+        # Zero flags never match an epoch; peers write only after this rank's
+        # next expert-input gather, which the stream orders after this fill.
+        buffer.zero_()
+        if self.buffer is not None:
+            self._retired.append((self.buffer, self.handle))
+        self.buffer, self.handle = buffer, handle
+        self.capacity, self.row_bytes = capacity, row_bytes
+        self.peer_ptrs = torch.tensor(
+            handle.buffer_ptrs, dtype=torch.int64, device=buffer.device
+        )
+        return True
+
+    def flags_offset(self) -> int:
+        return 2 * self.group.world_size * self.capacity * self.row_bytes
+
+    def next_epoch(self) -> int:
+        """A fresh nonzero flag value; its parity selects the half of the buffer."""
+        self.epoch = self.epoch % (2**31 - 1) + 1
+        return self.epoch
+
+    def slot_row(self, epoch: int, source: int) -> int:
+        return ((epoch & 1) * self.group.world_size + source) * self.capacity

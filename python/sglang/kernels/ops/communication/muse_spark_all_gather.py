@@ -32,7 +32,26 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper: slicing saves (1 - 1/world) of a bandwidth-bound weight read, about
+# 13-17 us for a 64 MB projection at TP8, while every GPU receives the
+# M * N * 2 gathered bytes over NVLink (about 2.5 us + 4 us/MB on H200). Keep
+# the gather to about half the saving. A projection overlapped by side-stream
+# work also frees the SMs it would share with it, so it gets twice the room.
+SM90_MAX_GATHER_BYTES = 1024 * 1024
+_SLICED_WORLD_SIZES = (4, 8)
 _VEC = 8
+
+
+def projection_max_tokens(
+    device: torch.device, n: int, *, overlapped: bool = False
+) -> int:
+    """Largest M an [M, n] projection runs sliced at TP4/TP8 on this GPU."""
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return MAX_TOKENS
+    if capability[0] == 9 and torch.version.hip is None:
+        return SM90_MAX_GATHER_BYTES * (2 if overlapped else 1) // (n * 2)
+    return SMALL_PROJECTION_MAX_TOKENS
 
 
 @cache_once
@@ -48,7 +67,11 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    overlapped: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -70,9 +93,9 @@ def gemm_ag_supported(
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
-                comm.world_size in (4, 8)
+                comm.world_size in _SLICED_WORLD_SIZES
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m <= projection_max_tokens(x.device, n, overlapped=overlapped)
             )
         )
         and weight.shape[1] == k
