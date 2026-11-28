@@ -12,12 +12,20 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    gemm_ag_supported,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+from sglang.srt.layers.communication.token_sharded_rows import (
+    token_sharded_rows,
+    use_token_sharded_rows,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -683,6 +691,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Set by target_context_projector: target EXTEND forwards hand over projected rows.
+    context_projected_by_target = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -829,6 +839,13 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.context_projected_by_target
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.config.hidden_size
+        ):
+            # A target EXTEND forward ran this projection already.
+            return target_hidden
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +856,40 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        tp_group = get_parallel().tp_group
+        if use_token_sharded_rows(target_hidden.shape[0], tp_group.world_size):
+            return token_sharded_rows(target_hidden, self._project_rows, tp_group)
+        if self.quantizable:
+            projected = self.fc(target_hidden)[0]
+        else:
+            projected = self._project_fc(target_hidden)
+        return self.hidden_norm(projected)
+
+    def target_context_projector(self) -> Optional[tuple]:
+        """(this rank's rows, replicated rows) projections for the target to run; None if raw taps must stay."""
+        fc_in = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        cls = type(self)
+        if (
+            cls.project_target_hidden is not DFlashDraftModel.project_target_hidden
+            or cls._project_rows is not DFlashDraftModel._project_rows
+            or int(self.config.hidden_size) == fc_in
+        ):
+            return None
+        self.context_projected_by_target = True
+        return self._project_rows, self.project_target_hidden
+
+    def _project_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        projected = self.fc(rows)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _project_fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        parallel = get_parallel()
+        comm = parallel.tp_group.ca_comm if parallel.tp_size > 1 else None
+        if gemm_ag_supported(comm, target_hidden, self.fc.weight):
+            return gemm_ag(comm, target_hidden.contiguous(), self.fc.weight.detach())
+        return self.fc(target_hidden)
 
     @torch.no_grad()
     def forward(

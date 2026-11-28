@@ -50,6 +50,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    FP8_Q: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
@@ -102,12 +103,13 @@ def _qk_rms_norm_fwd_kernel(
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
-    if FP8_KV_STORE:
+    if FP8_KV_STORE or FP8_Q:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            x = tl.maximum(x, -FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
+            x = tl.minimum(x, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -177,13 +179,15 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
 
         An FP8 cache also returns FP8 q, matching the TRT-LLM quantization the
         attention backend would otherwise do in its own kernel. Cache scales
-        must be unity.
+        must be unity. ``fp8_q`` returns FP8 E4M3 q without a store, cast as the
+        FA3 backend casts a bf16 q.
         """
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -197,6 +201,8 @@ class FusedQKNorm(BaseFusedOp):
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
+        if fp8_q:
+            normed[0] = normed[0].to(torch.float8_e4m3fn)
         return normed[0], normed[1]
 
     def _store_kv(self, qkv, normed: list, kv_store) -> None:
@@ -233,6 +239,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -240,7 +247,7 @@ class FusedQKNorm(BaseFusedOp):
         which is where the remaining CPU work for this op is.
         """
         if qkv.dtype not in (torch.bfloat16, torch.float16):
-            return self.forward_native(qkv, positions, cos_sin_cache, kv_store)
+            return self.forward_native(qkv, positions, cos_sin_cache, kv_store, fp8_q)
 
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -254,6 +261,8 @@ class FusedQKNorm(BaseFusedOp):
             normed = list(self._rope_native(normed, positions, cos_sin_cache))
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
+        if fp8_q:
+            normed[0] = normed[0].to(torch.float8_e4m3fn)
         return normed[0], normed[1]
 
     def _rope_native(self, normed, positions, cos_sin_cache):
@@ -276,6 +285,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
@@ -306,8 +316,9 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store, fp8_q)
 
     def _forward_triton(
         self,
@@ -315,6 +326,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -324,7 +336,7 @@ class FusedQKNorm(BaseFusedOp):
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
+            dtype=torch.float8_e4m3fn if fp8_kv or fp8_q else qkv.dtype,
             device=qkv.device,
         )
         k_out = torch.empty(
@@ -363,6 +375,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FP8_Q=fp8_q,
             num_warps=num_warps,
             **pdl,
         )
@@ -374,6 +387,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> bool:
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
@@ -402,6 +416,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        fp8_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
 
@@ -417,7 +432,7 @@ class FusedQKNorm(BaseFusedOp):
             k_cache = v_cache = cache_loc = None
         else:
             k_cache, v_cache, cache_loc = kv_store
-        return run_pinned_helion(
+        q, k = run_pinned_helion(
             _qk_norm_helion_kernel,
             QK_NORM_CONFIGS,
             (
@@ -435,6 +450,7 @@ class FusedQKNorm(BaseFusedOp):
             num_tokens=qkv.shape[0],
             launch_pdl=is_arch_support_pdl(),
         )
+        return (q.to(torch.float8_e4m3fn) if fp8_q else q), k
 
 
 def tokens_of(qkv: torch.Tensor) -> int:

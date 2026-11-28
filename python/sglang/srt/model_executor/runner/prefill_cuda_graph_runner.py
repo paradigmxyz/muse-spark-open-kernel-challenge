@@ -298,6 +298,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _use_draft_input_embeds = False
     _fa4_prefill = False
     _backend_can_run_prefill_cuda_graph = None
+    _model_can_run_prefill_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
@@ -324,6 +325,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.dllm_attention.can_run_prefill_cuda_graph
             if self.dllm_attention is not None
             else getattr(model_runner.attn_backend, "can_run_prefill_cuda_graph", None)
+        )
+        self._model_can_run_prefill_graph = getattr(
+            model_runner.model, "can_run_prefill_graph", None
         )
         self._backend_vote_prefill_cuda_graph = getattr(
             model_runner.attn_backend, "vote_prefill_cuda_graph", None
@@ -744,6 +748,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
+        if forward_batch.extend_logits_rows is not None:
+            return int(forward_batch.extend_logits_rows.shape[0])
         if not forward_batch.return_logprob:
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
@@ -1492,6 +1498,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend_can_run = self._backend_can_run_prefill_cuda_graph
         if backend_can_run is not None and not backend_can_run(forward_batch):
             return False
+        # A model whose captured body depends on the batch can refuse it.
+        model_can_run = self._model_can_run_prefill_graph
+        if model_can_run is not None and not model_can_run(forward_batch):
+            return False
         # Multi-req replay is supported by body-capture backends via the
         # layer_model.forward monkey-patch in replay(): the captured graph runs
         # the transformer stack, then the outer model.forward runs
@@ -2023,6 +2033,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
+            extend_logits_rows=forward_batch.extend_logits_rows,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
             attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(

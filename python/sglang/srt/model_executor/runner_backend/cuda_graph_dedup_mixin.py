@@ -24,6 +24,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
+_PCD = [0, 0, 0, 0]  # preferredClusterDim reads failed, ok; SM90-keyed nodes; fallbacks
 
 
 def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
@@ -103,10 +104,14 @@ def kernel_node_payload(node):
     # Verified on B300: driver 590.48.01 needs this fallback; user-space driver
     # 595.58.03 reads preferredClusterDim via the driver API and updates correctly,
     # so matching captures still share executables without a version check.
+    _PCD["preferredClusterDim" in attr_values] += 1
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
     )
+    # SM90 has no preferred substitute clusters; share unless a node reads them.
+    if opaque_cluster and not _PCD[1] and torch.cuda.get_device_capability()[0] == 9:
+        opaque_cluster, _PCD[2] = False, _PCD[2] + 1
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
         (int(params.kern), int(params.func)),
@@ -221,14 +226,25 @@ class DedupedCudaGraphRegistry:
     def register(self, captured_graph) -> DedupedCudaGraph:
         assert not self.sealed
         raw_graph = captured_graph.raw_cuda_graph()
+        n = _PCD[2]
         signature = graph_signature(raw_graph)
+        if (signature,) in self.groups:  # a failed update unshared this key
+            signature = signature, raw_graph
         graph = DedupedCudaGraph(raw_graph, captured_graph, self)
 
         group = self.groups.get(signature)
         if group is not None:
             # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
+            if not ok:
+                # Stock keys SM90-keyed nodes by id: one executable per graph from now.
+                assert _PCD[2] > n, (
+                    f"CUDA graph dedup register update failed ({detail})"
+                )
+                self.groups[signature,] = self.groups.pop(signature)
+                group.current_raw_graph = 0  # the next replay revalidates
+                _PCD[3] += 1
+                return self.register(captured_graph)
             group.current_raw_graph = graph.raw_graph
             graph.group = group
             group.graphs.append(graph)
@@ -349,6 +365,9 @@ class DedupedCudaGraphMixin:
             captured, execs = dedup.stats()
             dedup.seal()
             logger.info("captured %d CUDA graphs, deduped to %d execs", captured, execs)
+            logger.info(
+                "preferredClusterDim reads failed %d ok %d keyed %d fallbacks %d", *_PCD
+            )
 
     def close(self) -> None:
         registries = self._dedup_registries()

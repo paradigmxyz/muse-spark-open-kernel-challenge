@@ -6,6 +6,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -291,6 +292,9 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            verify_tokens = self._resolve_mixed_verify_tokens(
+                batch=batch, result=result, next_token_ids=next_token_ids
+            )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +364,12 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif i in verify_tokens:
+                        accept_tokens = verify_tokens[i]
+                        req.kv.kv_committed_len += len(accept_tokens)
+                        req.output_ids.extend(accept_tokens)
+                        self._maybe_update_reasoning_tokens(req, accept_tokens)
+                        req.update_finish_state(len(accept_tokens))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +381,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and i not in verify_tokens
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -513,6 +524,42 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _resolve_mixed_verify_tokens(
+        self,
+        *,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        next_token_ids: List[int],
+    ) -> Dict[int, List[int]]:
+        if getattr(result, "accept_lens", None) is None or not batch.decoding_reqs:
+            return {}
+        accept_lens = result.accept_lens.tolist()
+        stride = _get_speculative_output_stride(result)
+        num_prefill = len(batch.reqs) - len(accept_lens)
+        verify_tokens = {}
+        num_correct_drafts_per_req = []
+        for j, accept_len in enumerate(accept_lens):
+            i = num_prefill + j
+            req = batch.reqs[i]
+            num_correct_drafts = accept_len - result.num_non_draft_tokens_per_req
+            num_correct_drafts_per_req.append(num_correct_drafts)
+            if req.finished() or req.is_retracted:
+                continue
+            start = num_prefill + j * stride
+            verify_tokens[i] = next_token_ids[start : start + accept_len]
+            req.spec_verify_ct += 1
+            req.spec_num_correct_drafts += num_correct_drafts
+            req.update_spec_correct_drafts_histogram(num_correct_drafts)
+        self.model_worker.on_verify_complete_cpu(
+            num_correct_drafts_per_req, batch_size=len(accept_lens)
+        )
+        self.metrics_reporter.update_spec_metrics(
+            len(accept_lens),
+            sum(num_correct_drafts_per_req),
+            num_accept_tokens=sum(accept_lens),
+        )
+        return verify_tokens
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

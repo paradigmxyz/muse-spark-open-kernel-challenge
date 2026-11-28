@@ -22,6 +22,7 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
@@ -49,6 +50,7 @@ _EPILOGUE_TILE_M = 128
 _BLOCK_K_BYTES = 128
 
 _SWIGLU = 3
+_GROUP_ROWS = 16
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
@@ -126,6 +128,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        self._grouped_min_tokens = 0
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -192,6 +195,10 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                if torch.cuda.get_device_capability(self.gate_up_proj.device) == (9, 0):
+                    self._grouped_min_tokens = (
+                        envs.SGLANG_MUSE_SPARK_BF16_MOE_GROUPED_MIN_TOKENS.get()
+                    )
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -513,6 +520,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        if 0 < self._grouped_min_tokens <= hidden_states.shape[0]:
+            return self._forward_grouped(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
@@ -541,6 +552,68 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+        ).to(hidden_states.dtype)
+
+    def _forward_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        """The Triton path's per-row math on expert-contiguous rows (grouped GEMM)."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.ep_moe_kernels import (
+            ep_scatter,
+            fused_moe_dispatch_index,
+        )
+
+        num_experts, offset = self.num_local_experts, self.local_expert_offset
+        local_ids = torch.where(
+            (topk_ids >= offset) & (topk_ids < offset + num_experts),
+            topk_ids - offset,
+            -1,
+        ).to(torch.int32)
+        counts, _ = fused_moe_dispatch_index(local_ids, num_experts, 1)
+        padded = (counts + _GROUP_ROWS - 1) // _GROUP_ROWS * _GROUP_ROWS
+        nonempty = min(local_ids.numel(), num_experts)
+        rows = _GROUP_ROWS * (nonempty + (local_ids.numel() - nonempty) // _GROUP_ROWS)
+        x = hidden_states.contiguous()
+        packed = x.new_empty(rows, x.shape[1])
+        row_experts = torch.full((rows,), -1, dtype=torch.int32, device=x.device)
+        slot_rows = torch.empty_like(local_ids)
+        ep_scatter(
+            x,
+            None,
+            local_ids,
+            padded,
+            counts,
+            torch.empty_like(counts),
+            packed,
+            x.new_empty(rows, 1, dtype=torch.float32),
+            row_experts,
+            slot_rows,
+            expert_alignment=_GROUP_ROWS,
+        )
+        offs = torch.cumsum(padded, 0, dtype=torch.int32)
+        gate_up = torch._grouped_mm(
+            packed, self.gate_up_proj.transpose(1, 2), offs=offs, out_dtype=x.dtype
+        )
+        del packed
+        act = silu_and_mul(gate_up, expert_ids=row_experts)
+        del gate_up
+        down = torch._grouped_mm(
+            act, self.down_proj.transpose(1, 2), offs=offs, out_dtype=x.dtype
+        )
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(
+            down,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_rows=slot_rows,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

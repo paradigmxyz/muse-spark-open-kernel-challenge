@@ -125,7 +125,9 @@ class Bf16GemmBackend(Enum):
 
 _BF16_GEMM_BACKEND: Optional[Bf16GemmBackend] = None
 _cutedsl_bf16_gemm = None
+_cutedsl_bf16_gemm_out = None
 _use_cutedsl_bf16_gemm = None
+_cutedsl_bf16_gemm_sm90 = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
 _splitk_tactic = None
@@ -292,12 +294,59 @@ def precompile_splitk_tactics() -> bool:
 
 def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     """Return whether the optional Split-K path should be initialized."""
-    return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+    return (
+        backend.is_cutedsl()
+        and get_platform().is_sm100
+        and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
+    )
+
+
+def _initialize_cutedsl_bf16_gemm_sm90() -> Bf16GemmBackend:
+    global _cutedsl_bf16_gemm, _cutedsl_bf16_gemm_out, _cutedsl_bf16_gemm_sm90
+    try:
+        from sglang.kernels.ops.gemm import cutedsl_bf16_gemm_sm90
+    except Exception as e:  # noqa: BLE001 - any import failure falls back to cuBLAS
+        logger.warning(
+            "CuTe DSL BF16 GEMM is unavailable on SM90 (%s: %s); using cuBLAS.",
+            type(e).__name__,
+            e,
+        )
+        return Bf16GemmBackend.TORCH
+    _cutedsl_bf16_gemm_sm90 = cutedsl_bf16_gemm_sm90
+    _cutedsl_bf16_gemm = cutedsl_bf16_gemm_sm90.cutedsl_bf16_gemm_sm90
+    _cutedsl_bf16_gemm_out = cutedsl_bf16_gemm_sm90.cutedsl_bf16_gemm_sm90_out
+    return Bf16GemmBackend.CUTEDSL
+
+
+def _in_graph_capture_warmup() -> bool:
+    from sglang.srt.model_executor.runner_utils import capture_mode
+
+    return (
+        capture_mode.is_capture_mode_thread()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _use_cutedsl_bf16_gemm_sm90(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], m: int
+) -> bool:
+    n, k = weight.shape
+    if bias is not None or x.shape[-1] != k or not x.is_contiguous():
+        return False
+    if _cutedsl_bf16_gemm_sm90.use_cutedsl_bf16_gemm_sm90(
+        m, n, k, device_index=x.get_device()
+    ):
+        return _cutedsl_bf16_gemm_sm90.cutedsl_bf16_gemm_sm90_supports(
+            x.view(-1, k), weight
+        )
+    return _in_graph_capture_warmup() and (
+        _cutedsl_bf16_gemm_sm90.precompile_cutedsl_bf16_gemm_sm90(x.view(-1, k), weight)
+    )
 
 
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
-    global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
+    global _cutedsl_bf16_gemm, _cutedsl_bf16_gemm_out, _use_cutedsl_bf16_gemm
     global _splitk_tactic
     global _run_splitk_dense
     global _direct_default_tactic
@@ -307,7 +356,10 @@ def initialize_bf16_gemm_config() -> None:
     global _enable_bf16_splitk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
-    if backend_str == "auto" and get_platform().is_sm100:
+    sm90_auto = (
+        get_platform().is_sm90 and envs.SGLANG_ENABLE_SM90_CUTEDSL_BF16_GEMM.get()
+    )
+    if backend_str == "auto" and (get_platform().is_sm100 or sm90_auto):
         backend_str = (
             "torch"
             if get_exec().deterministic.enable_deterministic_inference
@@ -334,18 +386,23 @@ def initialize_bf16_gemm_config() -> None:
                 "--bf16-gemm-backend cutedsl is batch-size dependent and cannot "
                 "be combined with --enable-deterministic-inference"
             )
-        if not get_platform().is_sm100:
-            raise ValueError(
-                f"--bf16-gemm-backend {backend.value} requires SM100/SM103 (Blackwell)"
+        if get_platform().is_sm100:
+            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
+                cutedsl_bf16_gemm,
+                cutedsl_bf16_gemm_out,
+                use_cutedsl_bf16_gemm,
             )
 
-        from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
-            cutedsl_bf16_gemm,
-            use_cutedsl_bf16_gemm,
-        )
-
-        _cutedsl_bf16_gemm = cutedsl_bf16_gemm
-        _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
+            _cutedsl_bf16_gemm = cutedsl_bf16_gemm
+            _cutedsl_bf16_gemm_out = cutedsl_bf16_gemm_out
+            _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
+        elif get_platform().is_sm90:
+            backend = _initialize_cutedsl_bf16_gemm_sm90()
+        else:
+            raise ValueError(
+                f"--bf16-gemm-backend {backend.value} requires SM90 (Hopper) "
+                "or SM100/SM103 (Blackwell)"
+            )
 
     _enable_bf16_splitk_gemm = False
     if should_enable_bf16_splitk_gemm(backend):
@@ -447,6 +504,14 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _cutedsl_bf16_gemm_sm90 is not None
+        and addend is None
+        and _use_cutedsl_bf16_gemm_sm90(x, weight, bias, m)
+    ):
+        output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, None).view(
             *x.shape[:-1], -1
         )
     elif addend is not None:
@@ -668,15 +733,20 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and (bias is None or bias.dtype == torch.bfloat16)
             and not layer.weight.requires_grad
             and (bias is None or not bias.requires_grad)
-            and _use_cutedsl_bf16_gemm(
-                x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+            and (
+                (
+                    _use_cutedsl_bf16_gemm is not None
+                    and _use_cutedsl_bf16_gemm(
+                        x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+                    )
+                )
+                or (
+                    _cutedsl_bf16_gemm_sm90 is not None
+                    and _use_cutedsl_bf16_gemm_sm90(x, layer.weight, bias, x.shape[0])
+                )
             )
         ):
-            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
-                cutedsl_bf16_gemm_out,
-            )
-
-            return cutedsl_bf16_gemm_out(x, layer.weight, output, bias)
+            return _cutedsl_bf16_gemm_out(x, layer.weight, output, bias)
 
         if x.ndim != 2:
             raise ValueError("caller-owned linear output currently requires a 2D input")

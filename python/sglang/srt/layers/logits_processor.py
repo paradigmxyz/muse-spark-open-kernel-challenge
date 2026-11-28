@@ -356,6 +356,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    extend_logits_rows: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +420,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            extend_logits_rows=forward_batch.extend_logits_rows,
         )
 
     def compute_dp_attention_metadata(self):
@@ -536,6 +538,59 @@ class LogitsProcessor(nn.Module):
             self.vocab_size, chunking_group=chunking_group
         )
 
+    def hidden_rows_read(
+        self, forward_batch: ForwardBatch, aux_hidden_states_captured: bool
+    ) -> Optional[torch.Tensor]:
+        """The final hidden rows forward() reads for this batch, or None if it may read others."""
+        if (
+            forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or forward_batch._original_forward_mode == ForwardMode.IDLE
+            or forward_batch.return_logprob
+            or forward_batch.multi_item_delimiter_indices is not None
+            or forward_batch.token_indices_to_pool is not None
+            or forward_batch.return_hidden_states_before_norm
+            or forward_batch.extend_seq_lens is None
+            or not self._stores_only_read_rows(
+                forward_batch.capture_hidden_mode, aux_hidden_states_captured
+            )
+        ):
+            return None
+        rows = forward_batch.extend_logits_rows
+        if rows is None:
+            rows = torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+        return rows
+
+    def _stores_only_read_rows(
+        self, capture_hidden_mode: CaptureHiddenMode, aux_captured: bool
+    ) -> bool:
+        # FULL capture stores every row unless aux hidden states replace them.
+        return not capture_hidden_mode.is_full() or (
+            aux_captured and not self.keep_last_hidden_states
+        )
+
+    def _check_final_hidden_rows(
+        self,
+        logits_metadata: LogitsMetadata,
+        aux_hidden_states: Optional[AuxHiddenStates],
+        hidden_states_before_norm: Optional[torch.Tensor],
+        row_selected_inputs: Tuple[Any, ...],
+    ) -> None:
+        if (
+            logits_metadata.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or logits_metadata.extend_return_logprob
+            or hidden_states_before_norm is not None
+            or any(x is not None for x in row_selected_inputs)
+            or not self._stores_only_read_rows(
+                logits_metadata.capture_hidden_mode, aux_hidden_states is not None
+            )
+        ):
+            raise RuntimeError(
+                "final_hidden_rows given, but this batch reads other final hidden rows "
+                f"(mode {logits_metadata.forward_mode.name}, logprob "
+                f"{logits_metadata.extend_return_logprob}, capture "
+                f"{logits_metadata.capture_hidden_mode.name})."
+            )
+
     def forward(
         self,
         input_ids,
@@ -544,6 +599,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+        final_hidden_rows: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
@@ -552,6 +608,15 @@ class LogitsProcessor(nn.Module):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
+        if final_hidden_rows is not None:
+            self._check_final_hidden_rows(
+                logits_metadata,
+                aux_hidden_states,
+                hidden_states_before_norm,
+                (multi_item_delimiter_indices, token_indices_to_pool),
+            )
+            # The prefill branch of _get_pruned_states reads exactly these rows.
+            logits_metadata.extend_logits_rows = final_hidden_rows
 
         # Autotune dummy run discards this output. `is False` not `not`: None
         # means no autotune pass, which must not skip. Placed before the MIS /
@@ -719,7 +784,9 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = logits_metadata.extend_logits_rows
+            if last_index is None:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

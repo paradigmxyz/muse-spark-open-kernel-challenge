@@ -647,6 +647,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     full_prefill_cuda_graph_capture: bool = False
     # For hidden states before normal
     return_hidden_states_before_norm: bool = False
+    extend_logits_rows: Optional[torch.Tensor] = None
+    num_split_verify_reqs: Optional[int] = None
+    # Rows a pruned last layer computed (read by its logits).
+    final_hidden_rows: Optional[torch.Tensor] = None
 
     # Gate for reusing the first MTP draft step's indexer topk across steps;
     # the carried topk lives on spec_info (see EagleDraftInput.dsa_topk_indices).
@@ -966,6 +970,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         spec_mrope_positions: Optional[torch.Tensor] = None,
         kv_loc_plan: Optional[KVLocPlan] = None,
         write_cols: Optional[Cols] = None,
+        extend_logits_rows: Optional[torch.Tensor] = None,
+        num_split_verify_reqs: Optional[int] = None,
     ):
         # init_new must not mutate the input ScheduleBatch; per-forward
         # overrides go through explicit keyword arguments.
@@ -1091,6 +1097,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
+            extend_logits_rows=extend_logits_rows,
+            num_split_verify_reqs=num_split_verify_reqs,
             tbo_split_seq_index=batch.tbo_split_seq_index,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,

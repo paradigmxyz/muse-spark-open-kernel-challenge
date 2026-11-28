@@ -392,6 +392,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.cutedsl_bf16_gemm_sm90",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.cutedsl_bf16_gemm_sm90:cutedsl_bf16_gemm_sm90",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.fp8_blockwise_scaled_mm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.fp8_blockwise_gemm:fp8_blockwise_scaled_mm",

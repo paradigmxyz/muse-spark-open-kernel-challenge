@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -20,6 +21,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -37,6 +39,7 @@ from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -64,6 +67,11 @@ from sgl_kernel import merge_state_v2
 from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
+)
+from sglang.srt.layers.attention.fa3_extend_split_plan import (
+    ExtendSplitPlan,
+    plan_extend_splits,
+    run_extend_split_plan,
 )
 
 
@@ -127,6 +135,8 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    split_groups: Optional[tuple] = None
+    extend_split_plan: Optional[ExtendSplitPlan] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -351,6 +361,8 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._extend_wave_fill = envs.SGLANG_ENABLE_FA3_EXTEND_SPLIT_PLAN.get()
+        self._extend_split_plan_sms = self._init_extend_split_plan_sms()
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -379,6 +391,28 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+
+    def _init_extend_split_plan_sms(self) -> Optional[int]:
+        eligible = (
+            self._extend_wave_fill
+            and self.fa_impl_ver == 3
+            and self.num_splits == 0
+            and get_device_capability() == (9, 0)
+            and not self.use_mla
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.page_size == 1
+            and self.head_dim == 64
+            and self.num_attention_heads > self.num_kv_heads
+            and self.num_attention_heads % self.num_kv_heads == 0
+            and not self.has_softcap
+            and self.local_attn_builder is None
+            and self.attn_cp_size == 1
+            and not self.is_encoder_decoder
+        )
+        if not eligible:
+            return None
+        return torch.cuda.get_device_properties(self.device).multi_processor_count
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -566,6 +600,8 @@ class FlashAttentionBackend(AttentionBackend):
         in_capture: bool = False,
     ):
         """Dispatch full-CG metadata: plain EXTEND (prefill) vs decode modes."""
+        if getattr(forward_batch, "num_split_verify_reqs", 0):
+            raise RuntimeError("A full prefill graph cannot split verify blocks.")
         forward_mode = forward_batch.forward_mode
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
@@ -1211,6 +1247,19 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.cu_seqlens_q = torch.nn.functional.pad(
                     torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
                 )
+                if (
+                    self._extend_split_plan_sms is not None
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and forward_batch.encoder_lens is None
+                    and not is_cp_active(forward_batch)
+                ):
+                    metadata.extend_split_plan = plan_extend_splits(
+                        q_lens=forward_batch.extend_seq_lens_cpu,
+                        prefix_lens=forward_batch.extend_prefix_lens_cpu,
+                        num_q_heads=self.num_attention_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        num_sms=self._extend_split_plan_sms,
+                    )
             else:
                 # max_seq_len_q reaches the kernel -- needs the real host max,
                 # not the static max_seq_len_k bound.
@@ -1369,6 +1418,102 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+        if getattr(forward_batch, "num_split_verify_reqs", 0):
+            metadata.split_groups = self._init_split_verify_groups(
+                forward_batch, metadata
+            )
+            self.forward_metadata = metadata
+
+    def supports_split_verify(self, block: int) -> bool:
+        graphs = get_exec().graph.cuda_graph_config
+        return (
+            block == self.speculative_num_draft_tokens
+            and self.topk <= 1
+            and not (self.use_mla or self.kv_cache_is_mxfp8 or self.fa_skip_kv_cache)
+            and not (
+                self.is_prefill_aware_swa or self.kv_index_translator.is_translating
+            )
+            and self._kv_shard_pool is None
+            and self.local_attn_builder is None
+            and not self.is_encoder_decoder
+            and get_cp_strategy() is None
+            and (graphs is None or graphs.prefill.backend != Backend.FULL)
+        )
+
+    def _init_split_verify_groups(self, forward_batch, metadata):
+        num_verify = forward_batch.num_split_verify_reqs
+        num_extend = forward_batch.batch_size - num_verify
+        block = self.speculative_num_draft_tokens
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if not (
+            num_extend > 0
+            and forward_batch.forward_mode.is_mixed()
+            and forward_batch.seq_lens_cpu is not None
+            and extend_lens is not None
+            and all(n == block for n in extend_lens[num_extend:])
+            and self.supports_split_verify(block)
+        ):
+            raise RuntimeError("Verify blocks cannot run as their own batch.")
+        tokens = int(sum(extend_lens[:num_extend]))
+        return (
+            self._init_split_group(
+                forward_batch,
+                metadata,
+                mode=ForwardMode.EXTEND,
+                reqs=slice(0, num_extend),
+                rows=slice(0, tokens),
+                prefix_offset=0,
+            ),
+            self._init_split_group(
+                forward_batch,
+                metadata,
+                mode=ForwardMode.TARGET_VERIFY,
+                reqs=slice(num_extend, None),
+                rows=slice(tokens, tokens + block * num_verify),
+                prefix_offset=block,
+            ),
+        )
+
+    def _init_split_group(
+        self, forward_batch, metadata, *, mode, reqs, rows, prefix_offset
+    ):
+        batch = copy.copy(forward_batch)
+        batch.forward_mode = mode
+        batch.num_split_verify_reqs = 0
+        batch.spec_info = None
+        batch.req_pool_indices = forward_batch.req_pool_indices[reqs]
+        batch.batch_size = int(batch.req_pool_indices.shape[0])
+        batch.seq_lens = forward_batch.seq_lens[reqs] - prefix_offset
+        batch.seq_lens_cpu = forward_batch.seq_lens_cpu[reqs] - prefix_offset
+        batch.extend_seq_lens = forward_batch.extend_seq_lens[reqs]
+        batch.extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu[reqs]
+        batch.extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu[reqs]
+        batch.out_cache_loc = forward_batch.out_cache_loc[rows]
+        self.init_forward_metadata(batch)
+        if metadata.swa_out_cache_loc is not None:
+            self.forward_metadata.swa_out_cache_loc = metadata.swa_out_cache_loc[rows]
+        return rows, batch, self.forward_metadata
+
+    def _forward_split_verify_groups(
+        self, q, k, v, layer, forward_batch, save_kv_cache, sinks
+    ):
+        folded = self.forward_metadata
+        out = forward_batch._attn_output
+        outputs = []
+        try:
+            for rows, batch, metadata in folded.split_groups:
+                batch.out_cache_loc = forward_batch.out_cache_loc[rows]
+                batch._attn_output = None if out is None else out[rows]
+                self.forward_metadata = metadata
+                qkv = (q[rows], k[rows], v[rows])
+                outputs.append(
+                    self.forward_extend(*qkv, layer, batch, save_kv_cache, sinks=sinks)
+                )
+        finally:
+            self.forward_metadata = folded
+        if out is None:
+            return torch.cat(outputs)
+        return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def get_paged_mha_kv_cache(
         self,
@@ -1405,6 +1550,18 @@ class FlashAttentionBackend(AttentionBackend):
             )
         return key_cache, value_cache
 
+    def paged_mha_query_dtype(
+        self, layer: RadixAttention, *, is_prefill: bool
+    ) -> Optional[torch.dtype]:
+        if (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        ):
+            return self.kv_cache_dtype
+        return None
+
     def prepare_paged_mha_query(
         self,
         q: torch.Tensor,
@@ -1423,12 +1580,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self.paged_mha_query_dtype(layer, is_prefill=is_prefill) is not None:
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1498,6 +1650,21 @@ class FlashAttentionBackend(AttentionBackend):
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
             raise NotImplementedError("MLA extend does not return an LSE.")
+        groups = self.forward_metadata.split_groups
+        if groups is not None:
+            if not (
+                k is not None
+                and q.shape[0] == groups[-1][0].stop
+                and not return_lse
+                and all(t is None for t in (q_rope, k_rope, q_descale, k_descale))
+                and v_descale is None
+                and score_mod is None
+                and rel_bias is None
+            ):
+                raise RuntimeError("This call cannot split verify blocks.")
+            return self._forward_split_verify_groups(
+                q, k, v, layer, forward_batch, save_kv_cache, sinks
+            )
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
 
@@ -1784,6 +1951,27 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif (
+                metadata.extend_split_plan is not None
+                and causal
+                and window_size == (-1, -1)
+                and not (use_local_attn or use_cascade_attn or return_lse or kwargs)
+                and not layer.is_cross_attention
+                and layer.head_dim == layer.v_head_dim == 64
+                and layer.tp_q_head_num == self.num_attention_heads
+                and layer.tp_k_head_num == self.num_kv_heads
+                and q.shape[0] == sum(r[1] for r in metadata.extend_split_plan)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                result = run_extend_split_plan(
+                    plan=metadata.extend_split_plan,
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    page_table=page_table,
+                    softmax_scale=layer.scaling,
+                    out=_fa_out,
                 )
             else:
                 result = flash_attn_with_kvcache(

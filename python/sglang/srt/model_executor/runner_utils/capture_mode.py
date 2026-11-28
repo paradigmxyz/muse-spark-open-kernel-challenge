@@ -19,6 +19,7 @@ which variant to use).
 
 from __future__ import annotations
 
+import threading
 from contextlib import contextmanager
 from typing import Optional
 
@@ -32,6 +33,7 @@ from sglang.srt.utils import is_gfx1250_supported
 
 # Detect whether the current forward pass is in capture mode.
 is_capture_mode = False
+_capture_mode_thread: Optional[int] = None
 
 # When capturing dual MoE backends, tracks which variant is being captured.
 # None = not dual, "lora" = capturing lora variant, "nolora" = capturing nolora variant.
@@ -43,6 +45,10 @@ _capture_attention_variant: Optional[str] = None
 
 def get_is_capture_mode() -> bool:
     return is_capture_mode or is_in_breakable_cuda_graph()
+
+
+def is_capture_mode_thread() -> bool:
+    return is_capture_mode and _capture_mode_thread == threading.get_ident()
 
 
 def compile_in_capture_mode(func):
@@ -106,13 +112,15 @@ def _set_capture_attention_variant(variant: Optional[str]) -> None:
 
 @contextmanager
 def model_capture_mode():
-    global is_capture_mode
+    global is_capture_mode, _capture_mode_thread
 
     # Disable dispose_tensor() during capture: freeing mid-capture records data_ptr()==0 into the graph.
     is_capture_mode = True
+    _capture_mode_thread = threading.get_ident()
     get_flags().capture.disable_dispose_tensor = True
     try:
         yield
     finally:
         is_capture_mode = False
+        _capture_mode_thread = None
         get_flags().capture.disable_dispose_tensor = False

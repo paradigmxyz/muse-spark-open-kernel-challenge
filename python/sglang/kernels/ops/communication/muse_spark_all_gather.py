@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+SM90_MAX_TOKENS = 1024
 _VEC = 8
 
 
@@ -45,6 +46,21 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+@cache_once
+def sharded_projection_arch_supported() -> bool:
+    if torch.version.cuda is None:
+        return False
+    capability = torch.cuda.get_device_capability()
+    return capability[0] == 9 or capability == (10, 3)
+
+
+@cache_once
+def sharded_projection_max_tokens() -> int:
+    if torch.version.cuda is not None and torch.cuda.get_device_capability()[0] == 9:
+        return SM90_MAX_TOKENS
+    return MAX_TOKENS
 
 
 def gemm_ag_supported(
@@ -66,13 +82,13 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m <= sharded_projection_max_tokens()
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and sharded_projection_arch_supported()
             )
         )
         and weight.shape[1] == k
