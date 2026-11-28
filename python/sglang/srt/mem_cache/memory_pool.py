@@ -96,7 +96,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
-from sglang.srt.utils.common import async_h2d
+from sglang.srt.utils.common import async_h2d, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -384,6 +384,11 @@ class ReqToTokenPool:
     # Class default: some decode pools borrow another __init__ (see
     # DecodeReqToTokenPool) but inherit alloc_rows.
     _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
+    # Set by track_token_ids: a row's token ids and their count; columns past the count are stale.
+    # token_ids_step holds the ids the row's latest write added.
+    token_ids: Optional[torch.Tensor] = None
+    token_ids_len: Optional[torch.Tensor] = None
+    token_ids_step: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -412,6 +417,55 @@ class ReqToTokenPool:
 
     def write(self, indices, values):
         self.req_to_token[indices] = values
+
+    def track_token_ids(self, max_write_width: int, id_bound: int) -> None:
+        """Allocate an int32 table of each request's own token ids for prompt lookup."""
+        self.token_id_bound = id_bound
+        rows, cols = self.req_to_token.shape
+        self.token_ids = torch.zeros(
+            (rows, cols + max_write_width), dtype=torch.int32, device=self.device
+        )
+        self.token_ids_len = torch.zeros(rows, dtype=torch.int32, device=self.device)
+        self.token_ids_step = torch.zeros_like(self.token_ids_len)
+
+    def stage_token_ids(self, reqs: List[Req], ends: List[int], pin: bool):
+        parts = [r.get_fill_ids()[r.ids_on_gpu : end] for r, end in zip(reqs, ends)]
+        spans = [(r.kv.req_pool_idx, r.ids_on_gpu, end) for r, end in zip(reqs, ends)]
+        for r, end in zip(reqs, ends):
+            r.ids_on_gpu = end
+        return flatten_arrays_to_pinned_cpu(parts, pin), spans
+
+    def copy_staged_token_ids(self, staged) -> None:
+        host, spans = staged
+        ids = host.to(self.device, non_blocking=True)
+        ids = torch.where((ids >= 0) & (ids < self.token_id_bound), ids, -1)
+        offset = 0
+        for row, start, end in spans:
+            self.token_ids[row, start:end].copy_(ids[offset : offset + end - start])
+            offset += end - start
+
+    def write_token_ids(
+        self,
+        rows: torch.Tensor,
+        start: torch.Tensor,
+        ids: torch.Tensor,
+        count: torch.Tensor,
+        shift: int,
+    ) -> None:
+        """Row ``rows[i]`` takes ``ids[i]`` from column ``start[i] + shift``."""
+        _write_token_ids_kernel[(rows.numel(),)](
+            self.token_ids,
+            self.token_ids_len,
+            self.token_ids_step,
+            rows,
+            start,
+            ids,
+            count,
+            shift,
+            self.token_ids.stride(0),
+            ids.stride(0),
+            ids.shape[1],
+        )
 
     def available_size(self):
         return len(self.free_slots)
@@ -466,6 +520,10 @@ class ReqToTokenPool:
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
+        if self.token_ids is not None:
+            self.token_ids.zero_()
+            self.token_ids_len.zero_()
+            self.token_ids_step.zero_()
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a
         # row's next request the same generation as its previous one.
@@ -5727,6 +5785,33 @@ def masked_set_kv_buffer_kernel(
 
         value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
         tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
+
+
+@triton.jit(do_not_specialize=range(7, 11), do_not_specialize_on_alignment=range(7))
+def _write_token_ids_kernel(
+    token_ids,
+    token_ids_len,
+    token_ids_step,
+    rows,
+    start,
+    ids,
+    count,
+    shift,
+    row_stride,
+    ids_stride,
+    width,
+):
+    i = tl.program_id(0)
+    row = tl.load(rows + i).to(tl.int64)
+    first = tl.load(start + i).to(tl.int64) + shift
+    end = tl.load(count + i).to(tl.int64) + shift
+    for c in range(0, width, 32):
+        cols = c + tl.arange(0, 32)
+        ok = cols < width
+        val = tl.load(ids + i * ids_stride + cols, mask=ok)
+        tl.store(token_ids + row * row_stride + first + cols, val.to(tl.int32), mask=ok)
+    tl.store(token_ids_len + row, end.to(tl.int32))
+    tl.store(token_ids_step + row, (end - first).to(tl.int32))
 
 
 class MHATokenToKOnlyPool(KVCache):

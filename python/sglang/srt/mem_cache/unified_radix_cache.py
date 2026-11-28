@@ -21,6 +21,7 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.kernels.ops.kvcache.cache_move import copy_kv_rows_looped
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -63,6 +64,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PPPrefetchDecision,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -185,6 +187,24 @@ class _StoragePrefetchWait(msgspec.Struct):
     expired: bool = False
 
 
+class _PageTail(msgspec.Struct):
+    token_ids: list[int]
+    slots: torch.Tensor
+    claim: Optional[str] = None
+    hit: int = 0
+    tries: int = 0
+
+
+# Finished requests whose page-edge ids are kept; the oldest go first past it.
+_HEADS_MAX = 4096
+# Matches a waiting request may keep its claimed page through.
+_TAIL_TRIES = 16
+
+
+def _head_key(ns: tuple, ids, edge: int) -> tuple:
+    return (ns, edge, tuple(ids[max(0, edge - 16) : edge]))
+
+
 class _OngoingPrefetch(NamedTuple):
     """Tracks an in-flight storage→host prefetch operation."""
 
@@ -204,6 +224,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.req_to_token_pool = params.req_to_token_pool
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
         self.disable = params.disable
+        self._kv_copies: tuple = ()
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -421,6 +442,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
         self.tree_core.reset()
+        self._page_tails: dict[tuple[NodeId, str], _PageTail] = {}
+        self._tail_off: set[str] = set()
+        # A finished request's ids around its prompt's last page edge.
+        self._heads: dict[NodeId, list] = {}
+        self._heads_at: dict[tuple, list] = {}
         self.session_refs.reset()
 
         # Reset Controller.
@@ -639,7 +665,204 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         ):
             result = self.linker.match(params.key, params.req, result)
-        return result
+        return self._claim_page_tail(params, result)
+
+    def _claim_page_tail(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> MatchResult:
+        req, node, start = params.req, result.last_device_node, result.device_prefix_len
+        if (
+            self.page_size == 1
+            or not (self._page_tails or self._heads)
+            or req is None
+            or req.kv.holds_kv
+            or req.is_dllm()
+            or self.buffer_pipeline is not None
+            or get_disagg().disaggregation_mode != "null"
+        ):
+            return result
+        for key, tail in list(self._page_tails.items()):
+            if tail.claim == req.rid and key != (node, req.rid):
+                self._drop_claim(key, tail)
+        root = self.root_node_handle(params.key.extra_key)
+        if (
+            result.host_hit_length
+            or result.swa_host_hit_length
+            or len(self.tree_core.collect_full_device_indices(node, root)) != start
+        ):
+            if (node, req.rid) in self._page_tails:
+                self._drop_claim((node, req.rid), self._page_tails[(node, req.rid)])
+            return result
+        tail = self._shared_page(
+            node, req.rid, params.key, start, len(params.key) - start
+        )
+        if tail is None:
+            return result
+        return result._replace(
+            device_prefix_len=start + tail.hit, cache_protected_len=start
+        )
+
+    def _drop_claim(self, key, tail: _PageTail) -> None:
+        del self._page_tails[key]
+        self.token_to_kv_pool_allocator.free(tail.slots)
+
+    def attach_kv_runners(self, runners, stream) -> None:
+        """Set the model runners whose pools a shared partial page is copied in."""
+
+        def plain(p) -> bool:
+            return (
+                type(p) is MHATokenToKVPool
+                and not p.is_quantized_kv_cache
+                and p.kv_cache_layout == "nhd"  # token rows
+                and p.head_dim == p.v_head_dim  # grid width is K's
+            )
+
+        ok = all(
+            type(p) is SWAKVPool and plain(p.full_kv_pool) and plain(p.swa_kv_pool)
+            for p in (r.token_to_kv_pool for r in runners)
+        )
+        self._kv_copies = tuple(
+            (r.kv_index_translator.space(kind).write, sub)
+            for r in (runners if ok else ())
+            for kind, sub in (
+                (IdSpaceKind.FULL, r.token_to_kv_pool.full_kv_pool),
+                (IdSpaceKind.SLIDING_WINDOW, r.token_to_kv_pool.swa_kv_pool),
+            )
+            if sub.layer_num
+        )
+        for _, sub in self._kv_copies:
+            if sub._kv_copy_config is None:
+                sub._init_kv_copy_and_warmup()
+            zero = torch.zeros(1, dtype=torch.int64, device=sub.device)
+            copy_kv_rows_looped(
+                sub.data_ptrs, sub.data_strides, zero, zero, sub._kv_copy_config
+            )
+        self._kv_copy_stream = stream
+
+    def _shared_page(
+        self, node: NodeId, rid: str, key: RadixKey, start: int, room: int
+    ) -> Optional[_PageTail]:
+        tail = self._page_tails.get((node, rid))
+        if tail is not None:
+            tail.tries += 1
+            if tail.tries <= _TAIL_TRIES:
+                tail.claim = rid
+                return tail
+            # A page held through this many matches is given up.
+            self._drop_claim((node, rid), tail)
+            if len(self._tail_off) >= _HEADS_MAX:
+                self._tail_off.clear()
+            self._tail_off.add(rid)
+        if rid in self._tail_off:
+            return None
+        ids, ns = key.token_ids, (key.extra_key, key.cache_salt)
+        heads = list(self._heads_at.get(_head_key(ns, ids, start), ()))
+        # Taken before the path reads, so the allocation cannot evict the source.
+        page = self._alloc_page() if heads else None
+        if page is None:
+            return None
+        best, hit = None, 0
+        for leaf, base, w in heads:
+            try:
+                path = self.tree_core.collect_path_info((leaf,))[0]
+            except KeyError:
+                self._heads_drop_gone([leaf])
+                continue
+            at = [i for i in path if i.parent_id == node and i.path_start == start]
+            n, off = 0, start - base
+            while (
+                at
+                and n < min(self.page_size - 1, len(w) - off, room)
+                and (w[off + n] == ids[start + n])
+            ):
+                n += 1
+            if n > hit:
+                best, hit = at[0].node_id, n
+        kinds = (BASE_COMPONENT_TYPE,) + (
+            (ComponentType.SWA,) if self.is_swa_enabled else ()
+        )
+        values = (
+            [self.tree_core.get_component_device_value(best, ct) for ct in kinds]
+            if hit
+            else [None]
+        )
+        # One host load restores a chain of nodes but is keyed by its deepest node only.
+        if self.ongoing_load_back or any(v is None or len(v) < hit for v in values):
+            self.token_to_kv_pool_allocator.free(page)
+            return None
+        dst = page[:hit].to(torch.int64)
+        self._copy_kv_rows(values[0][:hit].to(torch.int64), dst)
+        tail = _PageTail(list(ids[start : start + hit]), dst, claim=rid, hit=hit)
+        self._page_tails[(node, rid)] = tail
+        return tail
+
+    def _alloc_page(self) -> Optional[torch.Tensor]:
+        # The window allocator's alloc takes single rows only.
+        a, ps = self.token_to_kv_pool_allocator, self.page_size
+        if not self.is_swa_enabled:
+            return a.alloc(ps)
+        full, swa = a.full_attn_allocator, a.swa_attn_allocator
+        if full.available_size() < ps or swa.available_size() < ps:
+            return None
+        page = full.alloc(ps)
+        a.set_full_to_swa_mapping(page, swa.alloc(ps))
+        return page
+
+    def _head_add(self, req: Req, node: NodeId, ids, aligned: int) -> None:
+        # The ids from the page holding the prompt's end, for the next turn.
+        ps = self.page_size
+        base = len(req.origin_input_ids) // ps * ps
+        w = list(ids[base : min(base + 2 * ps, aligned)])
+        ns = (req.extra_key, req.cache_salt)
+        if (
+            ps == 1
+            or not self._kv_copies
+            or self.tree_core.is_eagle
+            or set(self.tree_components) - {BASE_COMPONENT_TYPE, ComponentType.SWA}
+            or any(b == base for b, _ in self._heads.get(node, ()))
+        ):
+            return
+        keys = [_head_key(ns, ids, e) for e in (base, base + ps) if e < base + len(w)]
+        self._heads.setdefault(node, []).append((base, keys))
+        for k in keys:
+            self._heads_at.setdefault(k, []).append((node, base, w))
+        while len(self._heads) > _HEADS_MAX:
+            self._heads_pop(next(iter(self._heads)))
+
+    def _heads_drop_gone(self, node_ids) -> None:
+        for node_id in node_ids:
+            if node_id not in self._heads:
+                continue
+            try:
+                self.tree_core.collect_path_info((node_id,))
+                continue
+            except KeyError:
+                self._heads_pop(node_id)
+
+    def _heads_pop(self, node_id: NodeId) -> None:
+        for _, keys in self._heads.pop(node_id):
+            for k in keys:
+                rest = [e for e in self._heads_at.get(k, ()) if e[0] != node_id]
+                if rest:
+                    self._heads_at[k] = rest
+                else:
+                    self._heads_at.pop(k, None)
+
+    def _copy_kv_rows(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        # The copy follows every queued forward, and the request's prefill follows the copy.
+        stream, current = self._kv_copy_stream, torch.cuda.current_stream()
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            for write, pool in self._kv_copies:
+                s, d = (
+                    (src, dst)
+                    if write is None
+                    else (write(src).long(), write(dst).long())
+                )
+                copy_kv_rows_looped(
+                    pool.data_ptrs, pool.data_strides, d, s, pool._kv_copy_config
+                )
+        current.wait_stream(stream)
 
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
@@ -920,8 +1143,10 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
+        path = self._heads and self.tree_core.collect_path_info((node_id,))[0]
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
         self._apply_eviction_result(result)
+        self._heads_drop_gone([i.node_id for i in path or ()])
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
                 result.unbacked_tokens,
@@ -942,6 +1167,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Run the write-back drop fallback, consuming its step result."""
         result = self.tree_core.drop_subtree_no_host(node_id)
         self._apply_eviction_result(result)
+        self._heads_drop_gone(list(self._heads))
         if result.is_dropped:
             self._record_dropped_tokens(
                 result.tracker.get(BASE_COMPONENT_TYPE, 0), reason="host_pressure"
@@ -1316,6 +1542,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Update req fields
         req.kv.cache_protected_len = len(new_indices)
         req.last_node = new_last_node
+        if is_finished:
+            self._head_add(req, new_last_node, token_ids, len(new_indices))
 
         # cleanup
         for comp in self._components_tuple:
@@ -1440,6 +1668,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        self._heads_drop_gone(list(self._heads))
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
@@ -2768,6 +2997,9 @@ class UnifiedRadixCache(BasePrefixCache):
     @rank_consensus(same_params=True)
     def release_aborted_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
+        for key, tail in list(self._page_tails.items()):
+            if tail.claim == rid:
+                self._drop_claim(key, tail)
         self._storage_prefetch_wait.pop(request, None)
         if self.linker is not None:
             self.linker.release_request(rid)
@@ -3805,13 +4037,13 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.evictable_size()
 
     def protected_size(self) -> int:
-        return self.tree_core.protected_size()
+        return self.tree_core.protected_size() + self._page_tail_tokens()
 
     def full_evictable_size(self) -> int:
         return self.tree_core.full_evictable_size()
 
     def full_protected_size(self) -> int:
-        return self.tree_core.full_protected_size()
+        return self.tree_core.full_protected_size() + self._page_tail_tokens()
 
     def swa_evictable_size(self) -> int:
         return self.tree_core.swa_evictable_size()
@@ -3820,7 +4052,10 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.mamba_evictable_size()
 
     def swa_protected_size(self) -> int:
-        return self.tree_core.swa_protected_size()
+        return self.tree_core.swa_protected_size() + self._page_tail_tokens()
+
+    def _page_tail_tokens(self) -> int:
+        return len(self._page_tails) * self.page_size
 
     def mamba_protected_size(self) -> int:
         return self.tree_core.mamba_protected_size()
@@ -3955,6 +4190,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         root = self.root_node_handle(req.extra_key)
         path = self.tree_core.collect_full_device_indices(req.last_node, root)
+        for node_id, tail in list(self._page_tails.items()):
+            if tail.claim == req.rid:
+                del self._page_tails[node_id]
+                path = torch.cat([path, tail.slots[: tail.hit]])
         if self.linker is not None:
             tail = self.linker.private_load_indices.get(req.rid)
             if tail is not None:

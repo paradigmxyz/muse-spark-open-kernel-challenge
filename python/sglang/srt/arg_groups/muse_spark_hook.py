@@ -31,6 +31,13 @@ def _muse_spark_arch_of(hf_config: Any) -> str | None:
     return arch if arch in MUSE_SPARK_ARCHITECTURES else None
 
 
+def runs_muse_spark() -> bool:
+    """Whether this process serves a Muse Spark target."""
+    from sglang.srt.runtime_context import process_model_config
+
+    return _muse_spark_arch_of(process_model_config().hf_config) is not None
+
+
 def apply_muse_spark_env_defaults(server_args: Any) -> None:
     """Muse Spark environment defaults; an explicit value in the environment wins.
 
@@ -64,6 +71,15 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+    server_args._muse_spark_arch = arch
+
+
+def muse_prefill_sizes(server_args: Any, max_bs: int, sizes: list[int]) -> list[int]:
+    """Add prefill graph sizes every 64 tokens to 2048 and every 128 to 4096 for Muse Spark."""
+    if getattr(server_args, "_muse_spark_arch", None) is None:
+        return sizes
+    fine = (*range(1088, 2049, 64), *range(2176, 4097, 128))
+    return sorted({*sizes, *(s for s in fine if s <= max_bs)})
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

@@ -25,6 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
+import math
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -40,6 +41,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     PullPlane,
     PushPlane,
     custom_all_reduce,
+    custom_scatter_gather,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
@@ -107,6 +109,8 @@ class AllReduceConfig(NamedTuple):
 
 
 class CustomAllReduceV2:
+    _exact_two_shot_push = False
+
     def __init__(
         self,
         group: ProcessGroup,
@@ -321,6 +325,7 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            self._pull_workspace = slice_all([pull_bytes], pull_offset)[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -389,6 +394,8 @@ class CustomAllReduceV2:
         if nbytes <= heuristic.one_shot_push_threshold:
             return AllReduceConfig(AllReduceAlgo.ONE_SHOT_PUSH)
         if nbytes <= heuristic.two_shot_push_threshold:
+            if self._exact_two_shot_push:
+                return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PUSH_EXACT)
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PUSH)
         if nbytes <= heuristic.one_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.ONE_SHOT_PULL, use_graph=can_use_graph)
@@ -445,13 +452,49 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.ONE_SHOT_PUSH
 
+    def opt_in_exact_two_shot_push(self, max_bytes: int) -> None:
+        """Send sizes up to max_bytes to 2shot_push_exact, which sums in rank order in FP32."""
+        if self.disabled:
+            return
+
+        def below_multicast(h):
+            return h._replace(two_shot_push_threshold=max_bytes)
+
+        config = self.config._replace(
+            graph=below_multicast(self.config.graph),
+            eager=below_multicast(self.config.eager),
+        )
+        self.reserve_push_capacity(config.max_push_bytes(self.world_size))
+        self.config = config.clip(
+            max_push_bytes=self.max_push_size,
+            max_pull_bytes=self.max_pull_size,
+            world_size=self.world_size,
+        )
+        self._exact_two_shot_push = True
+
     def uses_two_shot_push(self, nbytes: int) -> bool:
         if self.disabled or nbytes <= 0 or nbytes % 16:
             return False
         if self.override_algo is not None:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
-        return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+        return config is not None and config.algo in (
+            AllReduceAlgo.TWO_SHOT_PUSH,
+            AllReduceAlgo.TWO_SHOT_PUSH_EXACT,
+        )
+
+    def sends_exact_push(self, nbytes: int) -> bool:
+        return (
+            self._exact_two_shot_push
+            and self.override_algo is None
+            and self.uses_two_shot_push(nbytes)
+        )
+
+    def all_reduce_sent(self, input: torch.Tensor) -> torch.Tensor:
+        """2shot_push_exact whose partials the producer already stored; input is this rank's whole partial."""
+        module = get_all_reduce_module(input.dtype, self.world_size)
+        out = module.all_reduce(self.obj, input, "2shot_push_exact_sent", None, False)
+        return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
@@ -482,6 +525,41 @@ class CustomAllReduceV2:
             graph_params=graph_params,
             use_multicast=use_multicast,
         )
+
+    def supports_scatter_gather(self, full: torch.Tensor) -> bool:
+        # The kernels are multicast-only.
+        nbytes = full.numel() * full.element_size()
+        return (
+            not self.disabled
+            and self.pull_enabled
+            and self.config.num_mc_blocks is not None
+            and full.dim() >= 1
+            and full.shape[0] % self.world_size == 0
+            and nbytes % (16 * self.world_size) == 0
+            and nbytes <= self.max_pull_size
+            and full.is_contiguous()
+        )
+
+    def reduce_scatter(self, input: torch.Tensor) -> torch.Tensor:
+        out = input.new_empty((input.shape[0] // self.world_size, *input.shape[1:]))
+        custom_scatter_gather(self.obj, input, out, "reduce_scatter")
+        return out
+
+    def workspace_view(self, shape, dtype: torch.dtype) -> torch.Tensor:
+        """The pull workspace as ``shape``; the next collective overwrites it."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
+
+    def all_gather(self, input: torch.Tensor, in_place: bool = False) -> torch.Tensor:
+        """Gather every rank's ``input`` along dim 0, into the pull workspace if ``in_place``."""
+        shape = (input.shape[0] * self.world_size, *input.shape[1:])
+        out = (
+            self.workspace_view(shape, input.dtype)
+            if in_place
+            else input.new_empty(shape)
+        )
+        custom_scatter_gather(self.obj, out, input, "all_gather")
+        return out
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._graph_counter + len(self._graph_inputs)

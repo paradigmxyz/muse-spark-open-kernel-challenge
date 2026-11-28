@@ -13,6 +13,14 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 from sglang.srt.layers.utils import copy_or_rebind_param
 
 
+def _prefill_tokens() -> int:
+    from sglang.srt.layers.dp_attention import deployment_attn_dp_size
+    from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
+
+    tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    return tokens * deployment_attn_dp_size()
+
+
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     """Align Muse's ``[w1, w3]`` checkpoint layout in-place.
 
@@ -125,6 +133,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_moe_w4a16
+
+        if muse_spark_moe_w4a16.supports(layer):
+            torch.cuda.empty_cache()
+            layer.moe_w4a16 = muse_spark_moe_w4a16.prepare(layer, _prefill_tokens())
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                del layer._parameters[native]
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

@@ -266,6 +266,11 @@ def handle_gpu_memory_settings(server_args: Any):
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
             prefill_cuda_graph_config.max_bs
         )
+        from sglang.srt.arg_groups.muse_spark_hook import muse_prefill_sizes
+
+        prefill_cuda_graph_config.bs = muse_prefill_sizes(
+            server_args, prefill_cuda_graph_config.max_bs, prefill_cuda_graph_config.bs
+        )
 
     if cuda_graph_config != cfg.cuda_graph_config:
         declare_resolution(

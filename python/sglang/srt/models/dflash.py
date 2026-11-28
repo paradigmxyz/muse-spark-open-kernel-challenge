@@ -16,8 +16,10 @@ from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import lt_slice
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -268,10 +270,18 @@ class DFlashAttention(nn.Module):
             )
         )
         max_position_embeddings = int(getattr(config, "max_position_embeddings", 32768))
+        rs = rope_scaling or {"rope_type": "default"}
+        # Plain RoPE only: a shorter table is the longer one's first rows.
+        plain = rs.get("rope_type", rs.get("type")) == "default" and not (
+            {"mrope_section", "use_fope"} & rs.keys()
+        )
         self.rotary_emb = get_rope(
             head_dim,
             rotary_dim=rotary_dim,
-            max_position=max_position_embeddings,
+            # + 4096: rows reserve_rope_cache_for_long_sequences would append
+            max_position=min(max_position_embeddings, config.context_len + 4096)
+            if plain
+            else max_position_embeddings,
             base=rope_theta,
             rope_scaling=rope_scaling,
             is_neox_style=rope_is_neox_style,
@@ -558,7 +568,7 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
-        self.kernel_projection = nn.Linear(
+        self.kernel_projection = ReplicatedLinear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
 
@@ -579,7 +589,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self.kernel_projection(hidden_states)[0].reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -773,6 +783,7 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self.fc_slice_rows = 0
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -827,6 +838,13 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def target_rows_projection(self):
+        """Stock's plain fc, which a sequence-parallel target pass runs on its own rows."""
+        fc = self.fc
+        return (
+            fc if type(fc) is nn.Linear and fc.in_features != fc.out_features else None
+        )
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -839,7 +857,15 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        if target_hidden.shape[0] <= self.fc_slice_rows:
+            g, n = get_tp_group(), self.fc.out_features // get_tp_group().world_size
+            projected = tensor_model_parallel_all_gather(
+                lt_slice(
+                    target_hidden.contiguous(), self.fc.weight, g.rank_in_group * n, n
+                )
+            )
+        else:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -1075,6 +1101,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
+
+    def target_rows_projection(self):
+        return None  # each tap is normed before the fc
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(

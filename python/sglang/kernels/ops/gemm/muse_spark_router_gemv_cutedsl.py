@@ -29,25 +29,32 @@ def _experts_per_cta(tokens: int) -> int:
 
 
 @cache
-def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+def _major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 and SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
     server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
     only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    On SM90 every call of 1 to 8 rows moves, because it ends sooner.
     """
+    major = _major(x.device.index) if x.is_cuda else 0
     return (
         x.is_cuda
+        and major in (9, 10)
         and x.dtype == torch.float32
         and w.dtype == torch.float32
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (
+            major == 9
+            or x.shape[0] == 1
+            or torch.get_float32_matmul_precision() == "highest"
+        )
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +64,6 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
     )
 
 
@@ -68,8 +74,17 @@ def router_gemv_cute(
     if use_pdl is None:
         use_pdl = is_arch_support_pdl()
     out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32, device=x.device)
+    if _major(x.device.index) == 9:
+        _compile_all(w.shape[1], bool(use_pdl))
     _compile(x.shape[0], w.shape[1], bool(use_pdl))(x, w, out)
     return out
+
+
+@cache
+def _compile_all(hidden, use_pdl):
+    # SM90 compiles every row count on the first call, none while serving.
+    for tokens in range(1, MAX_TOKENS + 1):
+        _compile(tokens, hidden, use_pdl)
 
 
 @cache

@@ -617,6 +617,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Setwise pooling readout positions (CPU tensors, one per request)
     token_indices_to_pool: Optional[List[torch.Tensor]] = None
 
+    mixed_verify_logit_rows: Optional[torch.Tensor] = None
+    mixed_verify_sample_rows: Optional[torch.Tensor] = None
+    mixed_verify_riders: int = 0
     # Joint schema head decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
@@ -1054,6 +1057,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
+            mixed_verify_logit_rows=batch.mixed_verify_logit_rows,
+            mixed_verify_sample_rows=batch.mixed_verify_sample_rows,
+            mixed_verify_riders=batch.mixed_verify_riders,
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,

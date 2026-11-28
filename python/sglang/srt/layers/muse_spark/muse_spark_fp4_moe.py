@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_moe_w4a16
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -128,6 +129,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self.moe_w4a16 = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -517,6 +519,19 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def owner_push(self, rows: int) -> bool:
+        return self.moe_w4a16 is not None and muse_spark_moe_w4a16.owner_push(
+            self.moe_w4a16, rows
+        )
+
+    def push_own_shard(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        stream: torch.cuda.Stream,
+    ):
+        muse_spark_moe_w4a16.own_shard(self.moe_w4a16, hidden_states, topk_ids, stream)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +539,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        owner_sum: bool = False,
+        sent=None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -535,6 +552,27 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if self.moe_w4a16 is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if not self._post_expert_norm_weight_first:
+                raise RuntimeError(
+                    "the moe_w4a16 experts fuse only the weight-first post-expert norm"
+                )
+            return muse_spark_moe_w4a16.forward(
+                self.moe_w4a16,
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                None
+                if pre_expert_norm is None
+                else pre_expert_norm._get_effective_weight(),
+                None if pre_expert_norm is None else pre_expert_norm.eps,
+                owner_sum,
+                sent,
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
@@ -644,6 +682,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        owner_sum: bool = False,
+        sent=None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +692,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                owner_sum=owner_sum,
+                sent=sent,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

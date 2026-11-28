@@ -255,6 +255,20 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         output.consume(batch, cls._build_auxiliary_commits(batch, output_starts))
 
+    @staticmethod
+    def _mixed_verify_runs(
+        batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> dict[int, list[int]]:
+        if result.mixed_verify_tokens is None:
+            return {}
+        lens = result.mixed_verify_lens.tolist()
+        tokens = result.mixed_verify_tokens.tolist()
+        block = len(tokens) // len(lens)
+        first = len(batch.reqs) - len(lens)
+        return {
+            first + j: tokens[j * block : j * block + n] for j, n in enumerate(lens)
+        }
+
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
@@ -291,6 +305,23 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            rider_runs = self._mixed_verify_runs(batch, result)
+            rider_first = len(batch.reqs) - len(rider_runs)
+            rider_logprobs = result.mixed_verify_logprobs
+            if rider_logprobs is not None:
+                lp = rider_logprobs
+                lp.next_token_logprobs = lp.next_token_logprobs.tolist()
+                if lp.next_token_top_logprobs_val:
+                    lp.next_token_top_logprobs_val = [
+                        v.tolist() for v in lp.next_token_top_logprobs_val
+                    ]
+                    lp.next_token_top_logprobs_idx = [
+                        x.tolist() for x in lp.next_token_top_logprobs_idx
+                    ]
+                if lp.next_token_token_ids_logprobs_val:
+                    lp.next_token_token_ids_logprobs_val = [
+                        v.tolist() for v in lp.next_token_token_ids_logprobs_val
+                    ]
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +391,15 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif i in rider_runs:
+                        run = rider_runs[i]
+                        req.kv.kv_committed_len += len(run)
+                        req.spec_verify_ct += 1
+                        req.spec_num_correct_drafts += len(run) - 1
+                        req.update_spec_correct_drafts_histogram(len(run) - 1)
+                        req.output_ids.extend(run)
+                        self._maybe_update_reasoning_tokens(req, run)
+                        req.update_finish_state(len(run))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +411,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and i not in rider_runs
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -398,7 +439,17 @@ class SchedulerBatchResultProcessor:
                     if discard_finish_reason is None:
                         self._maybe_collect_customized_info(i, req, logits_output)
 
-                    if batch.return_logprob:
+                    if batch.return_logprob and i in rider_runs:
+                        if req.return_logprob and discard_finish_reason is None:
+                            self._apply_decode_logprobs(
+                                req=req,
+                                i=i - rider_first,
+                                batch=batch,
+                                next_token_id=rider_runs[i],
+                                next_token_logprobs=rider_logprobs.next_token_logprobs,
+                                logits_output=rider_logprobs,
+                            )
+                    elif batch.return_logprob:
                         logprob_pt = self._apply_prefill_logprobs(
                             req=req,
                             i=i,

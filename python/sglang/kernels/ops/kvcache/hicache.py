@@ -25,6 +25,32 @@ DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 2
 # Logical copy-group width; this is not the hardware warp/wavefront size.
 COPY_GROUP_THREADS = 32
 
+_registered_host_ranges: list[tuple[int, int]] = []
+_registered_host_ranges_tensor = torch.empty((0, 2), dtype=torch.int64)
+
+
+def _publish_registered_host_ranges() -> None:
+    global _registered_host_ranges_tensor
+    _registered_host_ranges_tensor = torch.tensor(
+        _registered_host_ranges, dtype=torch.int64
+    ).view(-1, 2)
+
+
+def add_registered_host_ranges(ranges: list[tuple[int, int]]) -> None:
+    _registered_host_ranges.extend((ptr, ptr + size) for ptr, size in ranges)
+    _publish_registered_host_ranges()
+
+
+def remove_registered_host_ranges(ranges: list[tuple[int, int]]) -> None:
+    for ptr, size in ranges:
+        _registered_host_ranges.remove((ptr, ptr + size))
+    _publish_registered_host_ranges()
+
+
+def registered_host_ranges() -> torch.Tensor:
+    return _registered_host_ranges_tensor
+
+
 # Copy-round widths, widest first. The narrow rounds admit element sizes 128
 # does not divide, such as MLA's 576 B fp8 row, but only pay off against the
 # ROCm quota above, so CUDA keeps the original 128 B requirement.
@@ -435,6 +461,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     staging_page_capacity = staging_k.shape[0] // page_size
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
+    host_ranges = registered_host_ranges()
     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
@@ -443,6 +470,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
         module.launch_all_lf_pf_staged(
             dst_k,
             dst_v,
+            host_ranges,
             dst_indices[
                 page_begin * page_size : (page_begin + chunk_pages) * page_size
             ],
@@ -480,12 +508,14 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
     )
     staging_page_capacity = staging.shape[0] // page_size
     staging = staging.view(staging.shape[0], staging.shape[1], -1)
+    dst_ranges = registered_host_ranges()
     dst = dst.view(dst.shape[0], dst.shape[1], -1)
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
         chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
         chunk_tokens = chunk_pages * page_size
         module.launch_all_mla_lf_pf_staged(
             dst,
+            dst_ranges,
             dst_indices[
                 page_begin * page_size : (page_begin + chunk_pages) * page_size
             ],
@@ -812,11 +842,13 @@ def _transfer_hicache_all_layer_staged_page_unified(
     capacity = staging.shape[0]
     page_elements = staging[0].numel()
     staging_flat = staging.view(capacity, page_elements)
+    dst_ranges = registered_host_ranges()
     dst_flat = dst.view(dst.shape[0], page_elements)
     for begin in range(0, src_pages.numel(), capacity):
         end = min(begin + capacity, src_pages.numel())
         module.launch(
             dst_flat,
+            dst_ranges,
             staging_flat[: end - begin],
             k_ptr_src,
             v_ptr_src,

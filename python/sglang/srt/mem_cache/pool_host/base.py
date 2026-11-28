@@ -28,6 +28,12 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# MHA staging holds at least this many tokens.
+_WRITE_BACK_STAGING_TOKEN_CHUNK = 1024
+
+
+def mha_write_back_staging_page_chunk(page_size: int) -> int:
+    return max(1, _WRITE_BACK_STAGING_TOKEN_CHUNK // page_size)
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

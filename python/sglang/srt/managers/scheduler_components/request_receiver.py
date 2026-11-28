@@ -70,6 +70,7 @@ class SchedulerRequestReceiver:
     get_last_batch: Callable[[], Any]
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    muse_spark: bool = False
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
@@ -201,7 +202,9 @@ class SchedulerRequestReceiver:
         else:
             if recv_reqs is not None:
                 recv_reqs = [*recv_reqs, *local_reqs]
-            if get_parallel().tp_size != 1:
+            if get_parallel().tp_size != 1 and self.muse_spark:
+                recv_reqs = get_parallel().tp_group.broadcast_object(recv_reqs)
+            elif get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,

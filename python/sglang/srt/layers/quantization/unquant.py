@@ -270,22 +270,63 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+# SM 9.0 tactics for the warp split-K kernel on Muse Spark's TP8 projections, timed on one H200.
+_BF16_WARP_SPLITK_SM90_TACTICS = {
+    (8, 2304, 8192): (32, 8, 256, 7, 1),
+    (16, 2304, 8192): (32, 16, 256, 6, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2),
+    (32, 2304, 8192): (32, 32, 256, 6, 2),
+    (8, 8192, 1024): (16, 8, 256, 3, 1),
+    (16, 8192, 1024): (32, 16, 128, 5, 1),
+    (8, 1024, 4096): (16, 8, 256, 9, 2),
+    (16, 1024, 4096): (16, 16, 256, 8, 2),
+    (24, 1024, 4096): (16, 16, 128, 9, 1),
+    (32, 1024, 4096): (16, 16, 128, 9, 1),
+    (8, 512, 8192): (16, 8, 256, 9, 2),
+    (16, 512, 8192): (16, 8, 256, 9, 1),
+    (24, 512, 8192): (16, 16, 256, 13, 2),
+    (32, 512, 8192): (16, 16, 256, 13, 2),
+    # DFlash drafter TP8 qkv, conv coefficients, gate_up and down: 1.06 to 1.44x.
+    (8, 1280, 8192): (16, 8, 256, 9, 1),
+    (16, 1280, 8192): (16, 16, 256, 8, 2),
+    (24, 1280, 8192): (16, 32, 256, 6, 2),
+    (32, 1280, 8192): (16, 32, 256, 6, 2),
+    (8, 2048, 8192): (16, 8, 256, 9, 2),
+    (16, 2048, 8192): (16, 16, 256, 5, 2),
+    (24, 2048, 8192): (16, 32, 256, 6, 2),
+    (32, 2048, 8192): (16, 32, 256, 6, 2),
+    (8, 7168, 8192): (32, 8, 256, 4, 2),
+    (16, 7168, 8192): (32, 16, 128, 5, 1),
+    (24, 7168, 8192): (32, 32, 128, 5, 1),
+    (32, 7168, 8192): (32, 32, 128, 5, 2),
+    (8, 8192, 3584): (32, 8, 128, 5, 1),
+    (16, 8192, 3584): (32, 16, 128, 5, 1),
+    (24, 8192, 3584): (32, 32, 128, 5, 2),
+    (32, 8192, 3584): (32, 32, 128, 5, 2),
+}
+_splitk_tactics = _BF16_SPLITK_TUNED_TACTICS
+_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
+    return key in _splitk_tactics or key in _warp_splitk_tactics
 
 
-def precompile_splitk_tactics() -> bool:
+def precompile_splitk_tactics(weights=()) -> bool:
     """JIT-compile every tuned tactic through the real dispatch,
     so CUDA graph capture never hits a cold kernel."""
     if not _enable_bf16_splitk_gemm:
         return False
     device = torch.cuda.current_device()
-    for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS}:
+    for m, n, k in {**_splitk_tactics, **_warp_splitk_tactics}:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
         _bf16_splitk_gemm_out(x, weight, None, out)
+        for w in weights:
+            if (m, n, k) in _warp_splitk_tactics and w.shape == (n, k):
+                _bf16_splitk_gemm_out(x, w, None, out)
     torch.cuda.synchronize()
     return True
 
@@ -304,6 +345,7 @@ def initialize_bf16_gemm_config() -> None:
     global _prefer_direct
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
+    global _splitk_tactics, _warp_splitk_tactics
     global _enable_bf16_splitk_gemm
 
     backend_str = get_exec().kernel.bf16_gemm_backend
@@ -371,6 +413,21 @@ def initialize_bf16_gemm_config() -> None:
         _warp_splitk_tactic = WarpSplitKTactic
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
+    elif (
+        backend.is_auto()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+            WarpSplitKTactic,
+            run_warp_splitk_dense,
+        )
+
+        _splitk_tactics = {}
+        _warp_splitk_tactics = _BF16_WARP_SPLITK_SM90_TACTICS
+        _warp_splitk_tactic = WarpSplitKTactic
+        _run_warp_splitk_dense = run_warp_splitk_dense
+        _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
 
@@ -388,7 +445,7 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _BF16_WARP_SPLITK_TUNED_TACTICS.get((m, n, k))
+    warp_tactic = _warp_splitk_tactics.get((m, n, k))
     if warp_tactic is not None:
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
@@ -397,7 +454,7 @@ def _bf16_splitk_gemm_out(
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
-        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        tactic = _splitk_tactic(*_splitk_tactics[(m, n, k)])
         _run_splitk_dense(
             x_2d,
             weight.T,
@@ -595,7 +652,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _enable_bf16_splitk_gemm
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

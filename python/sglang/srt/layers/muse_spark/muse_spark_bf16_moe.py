@@ -14,16 +14,20 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _MIN_TOKENS_FOR_FUSED,
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_moe_w4a16 as w4a16
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
@@ -52,6 +56,51 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+
+# On prompt passes moe_w4a16 migrates whole experts here too, through its plan, slots and kernels.
+_MIGR_ROUTE_S = 0.19e-6
+_MIGR_TAKEN = 77
+
+
+@triton.jit
+def _moved_rows(
+    ids_ptr,
+    pre_ptr,
+    tab_ptr,
+    x_ptr,
+    y_ptr,
+    idc_ptr,
+    E: tl.constexpr,
+    HB: tl.constexpr,
+    K: tl.constexpr,
+    BACK: tl.constexpr,
+):
+    m = tl.program_id(0)
+    sv = tl.arange(0, 8)
+    ev = tl.load(ids_ptr + m * 8 + sv)
+    lv = (ev >= 0) & (ev < E)
+    if tl.sum(lv.to(tl.int32), axis=0) == 0:
+        return
+    b = m // HB
+    j = b * HB * 8 + tl.arange(0, HB * 8)
+    ids = tl.load(ids_ptr + j, mask=j < m * 8, other=-1)
+    ec = tl.where(lv, ev, 0)
+    pos = tl.load(pre_ptr + b * E + ec) + tl.sum(
+        (ids[None, :] == ev[:, None]).to(tl.int32), axis=1
+    )
+    rw = tl.load(tab_ptr + E + ec) + pos
+    q = tl.arange(0, K)
+    for g in tl.static_range(8):
+        hit = (sv == g) & lv
+        if tl.sum(hit.to(tl.int32), axis=0) > 0:
+            r = tl.sum(tl.where(hit, rw, 0), axis=0).to(tl.int64)
+            if BACK:
+                tl.store(
+                    x_ptr + (m.to(tl.int64) * 8 + g) * K + q, tl.load(y_ptr + r * K + q)
+                )
+            else:
+                tl.store(y_ptr + r * K + q, tl.load(x_ptr + m.to(tl.int64) * K + q))
+                tl.store(idc_ptr + r, tl.sum(tl.where(hit, ev, 0), axis=0))
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -126,6 +175,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_trtllm = False
         self.use_triton = False
         self._triton_runner_config = None
+        self._migr = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -156,11 +206,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         shard_id: str,
         expert_id: int,
     ) -> None:
-        if self.use_trtllm:
+        if self.use_trtllm or self.use_triton:
             raise RuntimeError(
                 f"Cannot load {weight_name}: BF16 expert weights are already "
-                "shuffled for TRT-LLM, and per-expert loading needs the "
-                "checkpoint layout"
+                "rearranged for TRT-LLM or Triton, and per-expert loading needs "
+                "the checkpoint layout"
             )
         local_id = expert_id - self.local_expert_offset
         if not 0 <= local_id < self.num_local_experts:
@@ -191,7 +241,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
+                self._interleave_gate_up()
                 self.use_triton = True
+                self._bind_migration()
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -225,6 +277,185 @@ class MuseSpark1xBf16Experts(nn.Module):
             no_combine=True,
             gate_up_interleaved=False,
         )
+
+    def _bind_migration(self) -> None:
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().moe_ep_group
+        w13, w2 = self.gate_up_proj.data, self.down_proj.data
+        ok = torch.tensor([int(w4a16._peer_access(group, w13.data_ptr()))])
+        torch.distributed.all_reduce(
+            ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        if not ok.item():
+            return
+        E = self.num_local_experts
+        ev = torch.arange(group.world_size * E, dtype=torch.int32, device=w13.device)
+        none = torch.zeros(E, dtype=torch.float32, device=w13.device)
+        ptrs = [w13.data_ptr(), w2.data_ptr(), none.data_ptr(), none.data_ptr()]
+        self._migr = {
+            "peers": w4a16._peers(ptrs, group),
+            "none": none,
+            "ev": ev - self.local_expert_offset,
+            "mine": ev // E == self.local_expert_offset // E,
+        }
+
+    def _migration(self, m: int):
+        st, mg = self._migr, w4a16._MIGR.get(self.gate_up_proj.device)
+        if (
+            st is None
+            or mg is None
+            or not w4a16.SLICE_G < m <= w4a16._SCRATCH[mg["w13"].device]["plan"]
+        ):
+            return None
+        if "migr" not in st:
+            w13, w2 = self.gate_up_proj.data, self.down_proj.data
+            n13, n2 = w13[0].nbytes, w2[0].nbytes
+            slots = min(mg["w13"].nbytes // n13, mg["w2"].nbytes // n2)
+            b13 = mg["w13"].view(-1)[: slots * n13].view(slots, n13)
+            b2 = mg["w2"].view(-1)[: slots * n2].view(slots, n2)
+            pull = (n13 + n2) / w4a16.MIGR_LINK_BYTES_PER_S / _MIGR_ROUTE_S
+            st["scratch"] = w4a16._SCRATCH[w13.device]
+            st["migr"] = dict(
+                mg,
+                slots=slots,
+                moves=mg["ne"] // self.num_local_experts * slots // 2,
+                pull=int(round(pull, -2)),
+                sexp=mg["sexp"][:slots],
+            )
+            st["b"] = (b13, b2)
+            st["w"] = (
+                b13.view(torch.bfloat16).view(slots, *w13.shape[1:]),
+                b2.view(torch.bfloat16).view(slots, *w2.shape[1:]),
+            )
+        return st if st["migr"]["slots"] else None
+
+    def _migr_plan(self, st, topk_ids: torch.Tensor):
+        mg, lo = st["migr"], self.local_expert_offset
+        ids = topk_ids.to(torch.int32).contiguous()
+        tab = w4a16._heavy_plan(st, ids, lo, ids.shape[0], count=True)[0]
+        w4a16._migration_runs(st, ids, tab, lo, _MIGR_TAKEN, 0, mg["pull"])
+        mg["side"].wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(mg["side"]):
+            w4a16._migrate_module().pull(
+                st["peers"], mg["sexp"], *st["b"], mg["gs13"], mg["gs2"]
+            )
+        gone = mg["gplan"][: mg["ne"]] >= 0
+        given = torch.where(st["mine"] & gone, st["ev"], -1)
+        return ids, given, torch.where(st["mine"] & ~gone, st["ev"], -1)[ids]
+
+    def _migr_rows(self, st, x, ids, given, out):
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            _fused_moe_kernel_sequence,
+            _prepare_fused_moe_run,
+        )
+
+        mg, mod, c = st["migr"], w4a16._migrate_module(), self._triton_runner_config
+        (m, hdim), E, HB = x.shape, w4a16.LOCAL_COUNT, w4a16.HEAVY_BLOCK
+        torch.cuda.current_stream().wait_stream(mg["side"])
+        idm, idd = torch.empty_like(ids), torch.empty_like(ids)
+        tab, pre = w4a16._heavy_plan(st, ids, 0, m, idm=idm)[:2]
+        idc = torch.full((mg["rows"], 1), -1, dtype=torch.int32, device=x.device)
+        xt = mg["inter_mig"]
+        _moved_rows[(m,)](
+            idm, pre, tab, x, xt, idc, E=E, HB=HB, K=hdim, BACK=0, num_warps=8
+        )
+        q = dict.fromkeys(
+            (
+                "use_fp8_w8a8",
+                "use_int8_w8a8",
+                "use_int8_w8a16",
+                "use_int4_w4a16",
+                "per_channel_quant",
+            ),
+            False,
+        )
+        config, down_config, down_tma, up_tma, sorted_ids, expert_ids, padded = (
+            _prepare_fused_moe_run(
+                x,
+                self.gate_up_proj,
+                self.down_proj,
+                idc,
+                block_shape=None,
+                ignore_invalid_expert=True,
+                **q,
+            )
+        )
+        none = (
+            "b1",
+            "b2",
+            "w1_scale",
+            "w2_scale",
+            "w1_zp",
+            "w2_zp",
+            "a1_scale",
+            "a2_scale",
+            "block_shape",
+        )
+        y = _fused_moe_kernel_sequence(
+            xt,
+            *st["w"],
+            torch.ones(idc.shape, dtype=torch.float32, device=x.device),
+            idc,
+            sorted_ids,
+            expert_ids,
+            padded,
+            config,
+            down_config,
+            down_tma,
+            up_tma,
+            **q,
+            **dict.fromkeys(none),
+            activation=c.activation,
+            is_gated=c.is_gated,
+            no_combine=True,
+            inplace=False,
+            apply_router_weight_on_input=c.apply_router_weight_on_input,
+            routed_scaling_factor=c.routed_scaling_factor,
+            gemm1_alpha=c.gemm1_alpha,
+            gemm1_limit=c.gemm1_clamp_limit,
+            filter_expert=True,
+            swiglu_limit=c.swiglu_limit,
+            gate_up_interleaved=c.gate_up_interleaved,
+            fuse_swiglu_interleaved=True,
+            no_combine_keep_router_weight=c.no_combine_keep_router_weight,
+        )
+        mod.push(
+            y.view(-1, hdim),
+            tab,
+            mg["sexp"],
+            mg["gplan"],
+            mg["peers"],
+            mg["arr"],
+            w4a16.MIGR_CHUNKS,
+        )
+        give = {
+            "scratch": st["scratch"],
+            "migr": {"smap": given, "gcnt": given, "ne": mg["ne"]},
+        }
+        tab, pre = w4a16._heavy_plan(give, ids, 0, m, idm=idd)[:2]
+        lo = self.local_expert_offset
+        mod.land(
+            mg["xym"],
+            tab,
+            mg["gplan"],
+            mg["ret"],
+            mg["arr"],
+            mg["expv"],
+            lo,
+            w4a16.MIGR_CHUNKS,
+        )
+        _moved_rows[(m,)](
+            idd, pre, tab, out, mg["xym"], idc, E=E, HB=HB, K=hdim, BACK=1, num_warps=8
+        )
+
+    def _interleave_gate_up(self) -> None:
+        half = self.intermediate_size
+        idx = torch.empty(2 * half, dtype=torch.long, device=self.gate_up_proj.device)
+        idx[0::2] = torch.arange(half, device=idx.device)
+        idx[1::2] = torch.arange(half, 2 * half, device=idx.device)
+        for i in range(self.num_local_experts):
+            self.gate_up_proj.data[i] = self.gate_up_proj.data[i][idx]
 
     def _shuffle_weights(self) -> None:
         from flashinfer.fused_moe.core import (
@@ -520,18 +751,28 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        local_only = hidden_states.shape[0] >= _MIN_TOKENS_FOR_FUSED
+        hidden_states = hidden_states.contiguous()
+        migr = self._migration(hidden_states.shape[0])
+        run_ids = local_topk_ids
+        if migr is not None:
+            ids, given, run_ids = self._migr_plan(migr, topk_ids)
 
         expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
+            hidden_states=hidden_states,
             w1=self.gate_up_proj,
             w2=self.down_proj,
             topk_output=StandardTopKOutput(
                 topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
+                topk_ids=run_ids,
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=True,
+            ignore_invalid_expert=local_only,
         )
+        if migr is not None:
+            self._migr_rows(migr, hidden_states, ids, given, expert_output)
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
         return fused_post_expert_norm_weighted_sum(
@@ -541,6 +782,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if local_only else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

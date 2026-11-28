@@ -1098,6 +1098,7 @@ class Req(ReqDllmMixin):
         # full_untruncated_fill_ids from lengths alone, so in-place rewrites
         # that preserve length would silently corrupt fill_ids.
         self.output_ids = array("q")
+        self.ids_on_gpu = 0
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
         # extend_end, never mutates this array's length.
@@ -2052,6 +2053,7 @@ class Req(ReqDllmMixin):
         self.retraction_count += 1
 
         self.prefix_len = 0
+        self.ids_on_gpu = 0
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
@@ -2524,6 +2526,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    token_ids_staged: Optional[tuple] = None
+    mixed_verify_logit_rows: Optional[torch.Tensor] = None
+    mixed_verify_sample_rows: Optional[torch.Tensor] = None
+    mixed_verify_riders: int = 0
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -2914,6 +2920,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
         )
+        if self.req_to_token_pool.token_ids is not None:
+            self.token_ids_staged = self.req_to_token_pool.stage_token_ids(
+                reqs, seq_lens, _pin
+            )
 
         # Set fields
         input_embeds = []
@@ -3290,7 +3300,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            # A pageable copy would hold the scheduler until the forward in flight ends.
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
@@ -3448,7 +3459,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_algorithm=self.spec_algorithm,
         )
 
-    def retract_decode(self) -> Tuple[List[Req], float, List[Req]]:
+    def retract_decode(
+        self, requeue_last: bool = False
+    ) -> Tuple[List[Req], float, List[Req]]:
         """Retract the decoding requests when there is not enough memory."""
         sorted_indices = self._get_decode_retraction_order(self.reqs)
         sorted_indices = beam_retraction_order(sorted_indices, self.reqs)
@@ -3512,6 +3525,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Instead of crashing the scheduler, gracefully abort it.
             last_idx = sorted_indices.pop()
             last_req = self.reqs[last_idx]
+            if (
+                requeue_last
+                and last_req.beam_group is None
+                and get_disagg().disaggregation_mode != "decode"
+            ):
+                # Outside decode disaggregation release_req keeps no backup.
+                self.release_req(last_idx, 0)
+                retracted_reqs.append(last_req)
+                self.filter_batch(keep_indices=sorted_indices)
+                return (
+                    retracted_reqs,
+                    NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+                        self.reqs
+                    ),
+                    reqs_to_abort,
+                )
             last_req.to_finish = FINISH_ABORT(
                 "Out of memory even after retracting all other requests "
                 "in the decode batch. Aborting the last request.",

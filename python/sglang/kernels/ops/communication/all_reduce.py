@@ -24,9 +24,14 @@ class AllReduceAlgo(enum.Enum):
     TWO_SHOT_PUSH = enum.auto()
     ONE_SHOT_PULL = enum.auto()
     TWO_SHOT_PULL = enum.auto()
+    TWO_SHOT_PUSH_EXACT = enum.auto()
 
     def is_push(self) -> bool:
-        return self in (AllReduceAlgo.ONE_SHOT_PUSH, AllReduceAlgo.TWO_SHOT_PUSH)
+        return self in (
+            AllReduceAlgo.ONE_SHOT_PUSH,
+            AllReduceAlgo.TWO_SHOT_PUSH,
+            AllReduceAlgo.TWO_SHOT_PUSH_EXACT,
+        )
 
     @property
     def algo_name(self) -> str:
@@ -38,6 +43,7 @@ _ALGO_NAMES = {
     AllReduceAlgo.TWO_SHOT_PUSH: "2shot_push",
     AllReduceAlgo.ONE_SHOT_PULL: "1shot_pull",
     AllReduceAlgo.TWO_SHOT_PULL: "2shot_pull",
+    AllReduceAlgo.TWO_SHOT_PUSH_EXACT: "2shot_push_exact",
 }
 
 if TYPE_CHECKING:
@@ -213,7 +219,10 @@ def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("all_reduce", f"AllReduceKernel<{args}>::run"),
+            ("scatter_gather", f"AllReduceKernel<{args}>::run_scatter_gather"),
+        ],
     )
 
 
@@ -233,6 +242,13 @@ def custom_all_reduce(
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+def custom_scatter_gather(
+    comm: Communicator, full: torch.Tensor, part: torch.Tensor, op: str
+) -> None:
+    module = get_all_reduce_module(full.dtype, comm.world_size)
+    module.scatter_gather(comm, full, part, op)
 
 
 @cache_once

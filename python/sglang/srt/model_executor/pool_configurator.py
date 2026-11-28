@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.arg_groups.muse_spark_hook import runs_muse_spark
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -114,6 +115,19 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     if cell_size is None or int(cell_size) <= 0:
         return 0
     return int(cell_size) * get_parallel().attn_dcp_size
+
+
+def _dflash_draft_in_window_pool(kvc: KVCacheConfigurator) -> bool:
+    draft_config = kvc.spec_aux_config.draft_model_config
+    return (
+        kvc.spec_algorithm.is_dflash_family()
+        and runs_muse_spark()
+        and not kvc.is_draft_worker
+        and not get_memory().enable_unified_memory
+        and draft_config is not None
+        and draft_config.is_hybrid_swa
+        and not draft_config.full_attention_layer_ids
+    )
 
 
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
@@ -759,6 +773,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._draft_swa_cell_size = 0
+        if _dflash_draft_in_window_pool(kvc):
+            self._draft_swa_cell_size = self._draft_cell_size
+            self._draft_cell_size = 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -766,6 +784,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._draft_swa_layers_num = 0
             self._draft_swa_full_layers_num = 0
             self._draft_cell_size = 0
+            self._draft_swa_cell_size = 0
 
         self._recompute_cell_size()
 
@@ -781,7 +800,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (
+            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            + self._draft_swa_cell_size
+        )
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else

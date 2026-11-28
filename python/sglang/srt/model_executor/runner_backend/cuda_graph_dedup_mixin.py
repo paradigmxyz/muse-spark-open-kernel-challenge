@@ -107,13 +107,17 @@ def kernel_node_payload(node):
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
     )
+    cluster_key = int(node) if opaque_cluster else None
+    # A launch can carry a preferred cluster only at compute capability 10.0 and up.
+    if opaque_cluster and torch.cuda.get_device_capability()[0] < 10:
+        cluster_key = int(params.gridDimX), int(params.gridDimY), int(params.gridDimZ)
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
         (int(params.kern), int(params.func)),
         (int(params.blockDimX), int(params.blockDimY), int(params.blockDimZ)),
         int(params.sharedMemBytes),
         attrs,
-        int(node) if opaque_cluster else None,
+        cluster_key,
     )
 
 
@@ -205,6 +209,7 @@ class DedupedCudaGraph:
 class DedupedCudaGraphRegistry:
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
+        self.refused = 0
         self.sealed = False
 
     def instantiate(self, raw_graph: int) -> int:
@@ -226,13 +231,16 @@ class DedupedCudaGraphRegistry:
 
         group = self.groups.get(signature)
         if group is not None:
-            # An incompatible cudaGraphExecUpdate does not modify the executable.
-            ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
-            group.current_raw_graph = graph.raw_graph
-            graph.group = group
-            group.graphs.append(graph)
-            return graph
+            ok, _ = dedup_update(group.graph_exec, graph.raw_graph)
+            if ok:
+                group.current_raw_graph = graph.raw_graph
+                graph.group = group
+                group.graphs.append(graph)
+                return graph
+            # Nothing documents the executable after a refused update, so it is dropped.
+            group.current_raw_graph = None
+            self.refused += 1
+            signature = (signature, raw_graph)
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),
@@ -349,6 +357,10 @@ class DedupedCudaGraphMixin:
             captured, execs = dedup.stats()
             dedup.seal()
             logger.info("captured %d CUDA graphs, deduped to %d execs", captured, execs)
+            if dedup.refused:
+                logger.warning(
+                    "%d refused share updates got their own execs", dedup.refused
+                )
 
     def close(self) -> None:
         registries = self._dedup_registries()

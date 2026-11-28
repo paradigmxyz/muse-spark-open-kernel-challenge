@@ -688,7 +688,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     return out_cache_loc
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=range(5))
 def assign_req_to_token_pool(
     req_pool_indices,
     req_to_token,
@@ -723,6 +723,7 @@ def assign_req_to_token_pool(
         load_offset += BLOCK_SIZE
 
 
+_ASSIGN_BUILT = set()
 ALLOC_FOR_DECODE_FUNCS = defaultdict(lambda: alloc_for_decode_default)
 
 
@@ -752,14 +753,15 @@ def assign_req_to_token_pool_func(
             req_to_token.shape[1],
         )
         return
+    args = (req_pool_indices, req_to_token, start_offset, end_offset, out_cache_loc)
+    key = tuple(a.dtype for a in args) + tuple(req_to_token.shape)
+    if key not in _ASSIGN_BUILT:
+        _ASSIGN_BUILT.add(key)
+        # bs_upper is a constexpr, so each new power of two would compile mid-serve.
+        for i in range(next_power_of_2(req_to_token.shape[0] - 1).bit_length()):
+            assign_req_to_token_pool.warmup(*args, key[-1], 1 << i, grid=(1,))
     assign_req_to_token_pool[(batch_size,)](
-        req_pool_indices,
-        req_to_token,
-        start_offset,
-        end_offset,
-        out_cache_loc,
-        req_to_token.shape[1],
-        next_power_of_2(batch_size),
+        *args, req_to_token.shape[1], next_power_of_2(batch_size)
     )
 
 
