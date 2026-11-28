@@ -361,7 +361,7 @@ from sglang.srt.utils import (
     suppress_other_loggers,
     triton_load_watch,
 )
-from sglang.srt.utils.common import is_confidential_compute, is_npu
+from sglang.srt.utils.common import async_d2h, is_confidential_compute, is_npu
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
     get_tokenizer,
@@ -693,6 +693,7 @@ class Scheduler(
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
+        self.init_spec_tails()
 
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
@@ -1422,7 +1423,7 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
+        if is_extend and not (self._spec_tail_chunk and self.chunked_req is not None and self._spec_tails[0] is batch):
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
@@ -4162,7 +4163,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * (1 if self.is_mixed_chunk else self._spec_tail_block_size if self._spec_tail_chunk else 0),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4173,6 +4174,9 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        if self.chunked_req is None and self._hold_for_pool(running_batch):
+            return None, running_batch
+        continued_req = self.chunked_req
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
@@ -4411,6 +4415,18 @@ class Scheduler(
         else:
             new_batch.decoding_reqs = None
 
+        max_tokens = self.spec_tail_max_tokens
+        if self._spec_tail_chunk and {continued_req, self.chunked_req} != {None}:
+            max_tokens = max(max_tokens, self._spec_tail_chunk)
+        if (max_tokens and self._spec_tail_min_tokens < new_batch.extend_num_tokens
+            and new_batch.extend_num_tokens + self._spec_tail_block_size * running_bs <= max_tokens
+            and not (running_batch.is_empty() or running_batch.has_grammar or new_batch.has_grammar)
+            and not (new_batch.return_logprob or new_batch.is_prefill_only) and new_batch.input_embeds is None and not any(new_batch.multimodal_inputs)
+        ):
+            if running_batch.check_decode_mem():
+                running_batch.prepare_for_decode()
+                self._spec_tails = new_batch, running_batch
+
         return new_batch, running_batch
 
     def can_schedule_lora_req(
@@ -4610,6 +4626,71 @@ class Scheduler(
             else:
                 batch.sampling_info = sched_sampling_info
 
+    def init_spec_tails(self) -> None:
+        from sglang.srt.layers import layernorm_sp
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        runner = self.tp_worker.model_runner
+        graphs = runner.prefill_cuda_graph_runner
+        self._spec_tail_min_tokens = layernorm_sp.sp_min_tokens()
+        self._spec_tail_block_size = get_spec().speculative_num_draft_tokens or 0
+        self._spec_tails = None, None
+        self._spec_tail_ahead = envs.SGLANG_OPT_MUSE_HOST_AHEAD.get()
+        supported = (self.enable_overlap and self.spec_algorithm.is_dflash()
+            and self._spec_tail_min_tokens > 0 and runner.prefill_attention_backend_str == runner.decode_attention_backend_str == "fa3"
+            and not (runner.kv_index_translator.is_translating or self.enable_lora or self.enable_hisparse)
+            and self.disaggregation_mode == DisaggregationMode.NULL and getattr(graphs, "prefill_backend_name", None) == Backend.BREAKABLE)
+        max_tokens = envs.SGLANG_OPT_MUSE_SPEC_TAIL_MAX_TOKENS.get()
+        self.spec_tail_max_tokens = min(max_tokens, graphs.max_num_tokens) if supported else 0
+        self._spec_tail_chunk = min(envs.SGLANG_OPT_MUSE_SPEC_TAIL_CHUNK_MAX_TOKENS.get(), graphs.max_num_tokens) if supported else 0
+        if max_tokens:
+            logger.info("Speculative tails: prefill forwards of up to %d rows carry them (0: not in this launch)", self.spec_tail_max_tokens)
+        self._prefill_pool_held = 0
+
+    def _hold_for_pool(self, running_batch: ScheduleBatch) -> bool:
+        pool, reqs, block = envs.SGLANG_OPT_MUSE_PREFILL_POOL.get(), running_batch.reqs, self._spec_tail_block_size
+        if pool and reqs and len(self.waiting_queue) < pool and self._prefill_pool_held < pool:
+            rows = sum(SchedulePolicy._shortest_prefill_work(r) for r in self.waiting_queue) + block * len(reqs)
+            if rows <= (self.spec_tail_max_tokens or self.max_prefill_tokens) and any(
+                r.sampling_params.max_new_tokens - len(r.output_ids) <= 3 * block for r in reqs
+            ):
+                self._prefill_pool_held += 1
+                return True
+        self._prefill_pool_held = 0
+        return False
+
+    def _forward_generation(self, batch: ScheduleBatch, fwd_kwargs: dict) -> GenerationBatchResult:
+        lead, tails = self._spec_tails
+        if lead is not batch:
+            return self.model_worker.forward_batch_generation(batch, **fwd_kwargs)
+        self._spec_tails = None, None
+        assert batch.forward_mode.is_extend() and tails.forward_mode.is_decode()
+        indices = tails.req_pool_indices
+        ready = None
+        with self.device_module.stream(self.schedule_stream):
+            self.future_map.resolve_seq_lens_cpu(tails)
+            if tails.seq_lens_cpu is not None:
+                prefix_lens_cpu = tails.seq_lens_cpu
+            elif self._spec_tail_ahead:
+                prefix_lens_cpu, ready = async_d2h(tails.seq_lens), self.device_module.Event()
+                ready.record()
+            else:
+                prefix_lens_cpu = tails.seq_lens.cpu()
+        self.forward_stream.wait_stream(self.schedule_stream)
+        resolve_forward_inputs(tails, self.future_map)
+        with self._forward_isolation(tails, overlap=False):
+            self.batch_record_buf[self.batch_record_ct].append(vars(tails).copy())
+            result = self.model_worker.forward_batch_generation(batch, tails=tails, tails_on_publish=partial(self.future_map.publish, indices),
+                tails_prefix_lens_cpu=prefix_lens_cpu, tails_ready=ready, **fwd_kwargs)
+        tails_result = result.tails_result
+        tails_result.copy_done = self.device_module.Event()
+        self._relay_forward_payload(tails, indices, tails_result)
+        self._copy_result_to_cpu(tails_result, tails)
+        tails.spec_info = tails_result.next_draft_input
+        tails.spec_info.future_indices = indices
+        result.tails_batch = tails.copy()
+        return result
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -4701,9 +4782,7 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        batch_result = self._forward_generation(batch, fwd_kwargs)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -5101,6 +5180,8 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
+        if self.is_generation and result.tails_batch is not None:
+            self.batch_result_processor.process_batch_result_decode(result.tails_batch, result.tails_result)
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()

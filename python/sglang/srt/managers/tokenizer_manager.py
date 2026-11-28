@@ -117,6 +117,7 @@ from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
+from sglang.srt.managers.prompt_piece_cache import PromptPieceCache
 from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     get_request_return_hidden_states_mode,
@@ -554,6 +555,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
+        self.init_prompt_piece_cache()
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
@@ -604,6 +606,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.default_priority_value = get_schedule().default_priority_value
         self.num_reserved_tokens = compute_num_reserved_tokens()
         self.validate_total_tokens = True
+
+    def init_prompt_piece_cache(self):
+        self.prompt_piece_cache = PromptPieceCache.create(
+            tokenizer=self.tokenizer, encode_kwargs={}, max_bytes=envs.SGLANG_OPT_PROMPT_PIECE_CACHE_MB.get() << 20)
 
     def init_tokenizer_and_processor(self):
         server_args = self.server_args
@@ -1046,7 +1052,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and input_format == InputFormat.SINGLE_STRING
         )
 
-        if use_async_tokenizer:
+        if self.prompt_piece_cache is not None and input_format == InputFormat.SINGLE_STRING and not is_cross_encoder:
+            input_ids, token_type_ids = [self.prompt_piece_cache.encode(tokenizer_input[0])], None
+        elif use_async_tokenizer:
             logger.debug("Using async dynamic batch tokenizer for single text")
             result = await self.async_dynamic_batch_tokenizer.encode(
                 tokenizer_input[0], **tokenizer_kwargs

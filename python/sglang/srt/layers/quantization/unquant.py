@@ -13,6 +13,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers import okc_gemm
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -455,6 +456,8 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
+        if bias is None and (output := okc_gemm.linear(x, weight)) is not None:
+            return output
         return F.linear(x, weight, bias)
 
     if addend is not None:
@@ -568,6 +571,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
+        okc_gemm.prepare(layer.weight)
 
     def apply(
         self,
@@ -611,6 +615,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None and (output := okc_gemm.linear(x, layer.weight)) is not None:
+            return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
@@ -685,7 +691,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 f"linear output has shape {output.shape}, expected "
                 f"{(x.shape[0], layer.weight.shape[0])}"
             )
-        torch.mm(x, layer.weight.t(), out=output)
+        if not okc_gemm.linear_into(x, layer.weight, output):
+            torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)
         return output

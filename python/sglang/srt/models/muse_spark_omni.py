@@ -40,6 +40,8 @@ from sglang.srt.multimodal.mm_utils import (
 from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
 from sglang.srt.utils import add_prefix, is_cpu
 
+_EMBED_BLOCK_TOKENS = 16384
+
 
 def _run_dp_sharded_encode(
     features: list[torch.Tensor],
@@ -269,7 +271,13 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            embed, slot, size, step = self.get_input_embeddings(), forward_batch.input_embeds, input_ids.shape[0], _EMBED_BLOCK_TOKENS
+            if slot is None or slot.shape[0] != size or not 0 < step < size:
+                input_embeds = embed(input_ids)
+            else:
+                for start in range(0, size, step):
+                    slot[start : start + step].copy_(embed(input_ids[start : start + step]))
+                input_embeds = slot
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )

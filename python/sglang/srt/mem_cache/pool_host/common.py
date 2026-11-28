@@ -199,6 +199,13 @@ def _cuda_host_register(
         raise
 
 
+def host_register_chunk(buffer: torch.Tensor) -> tuple[int, int]:
+    ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    if ranges is None:
+        return (0, -1) if buffer.is_pinned() else (0, 0)
+    return (ranges[0][0], ranges[0][1]) if len(ranges) > 1 else (0, 0)
+
+
 def _cuda_host_unregister_ranges(
     cudart, registered_ranges: list[tuple[int, int]], *, operation: str
 ) -> list[tuple[int, int]]:

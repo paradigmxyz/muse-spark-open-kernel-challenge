@@ -1,3 +1,5 @@
+import dataclasses
+from array import array
 import logging
 import math
 import os
@@ -19,6 +21,8 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.speculative import dflash_prompt_lookup
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
@@ -32,6 +36,7 @@ from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -48,6 +53,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_schedule,
     get_spec,
@@ -219,6 +225,30 @@ def _commit_accept(candidates, accept_len, bonus_tokens):
     return out_tokens, accept_len.to(torch.int32) + 1
 
 
+def _fold_extra_blocks(own, sizes, accept_len, commit_lens, bonus_tokens, out_tokens, first_tokens):
+    num_reqs, block = len(commit_lens) - len(own), out_tokens.shape[1]
+    rows = commit_lens.clone()
+    commit, bonus, last = commit_lens[:num_reqs].clone(), bonus_tokens[:num_reqs].clone(), accept_len[:num_reqs].clone()
+    out = out_tokens.new_zeros((num_reqs, (1 + len(sizes)) * block))
+    out[:, :block] = out_tokens[:num_reqs]
+    lo = 0
+    for level, size in enumerate(sizes, 1):
+        reqs, e = own[lo : lo + size], slice(num_reqs + lo, num_reqs + lo + size)
+        join = (last[reqs] == block - 1) & (bonus[reqs] == first_tokens[lo : lo + size])
+        rows[e] = commit_lens[e] * join
+        commit[reqs] += rows[e]
+        bonus[reqs] = torch.where(join, bonus_tokens[e], bonus[reqs])
+        last[reqs] = torch.where(join, accept_len[e], -1)
+        out[reqs, level * block : (level + 1) * block] = out_tokens[e]
+        lo += size
+    return rows, commit, bonus, out
+
+
+def _info_rows(info, rows):
+    return None if info is None else dataclasses.replace(info, temperatures=info.temperatures[rows], top_ps=info.top_ps[rows], top_ks=info.top_ks[rows],
+        min_ps=info.min_ps[rows], sampling_seed=None if info.sampling_seed is None else info.sampling_seed[rows])
+
+
 def _resolve_dflash_embedding_module(draft_model, target_model):
     if getattr(draft_model, "is_nemotron_35_draft", False):
         embed_module = draft_model.get_input_embeddings()
@@ -257,7 +287,7 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool, conf: bool = False
     ):
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
@@ -276,6 +306,7 @@ class _SelectorDraftSampler:
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
+        self.conf = torch.zeros((max_bs, gamma), dtype=torch.float32, device=device) if conf else None
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -311,6 +342,11 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.conf is not None:
+            idx = (candidate_ids == tokens[..., None]).int().argmax(-1)
+            prev = torch.cat((torch.zeros_like(idx[:, :1]), idx[:, :-1]), 1)
+            rows = scores.float().softmax(-1).gather(2, prev[:, :, None, None].expand(-1, -1, 1, scores.shape[-1]))[:, :, 0]
+            self.conf[:bs].copy_(rows.gather(-1, idx[..., None])[..., 0])
 
 
 class _DominoDraftSampler:
@@ -411,6 +447,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_probs_buf = None
         self._logged_first_verify = False
         self._full_embed_gpu: Optional[torch.Tensor] = None
+        self._mask_row: Optional[torch.Tensor] = None
+        self._draft_kv_block_tokens = 16384
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -540,6 +578,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
+        if self.draft_model.num_context_features > 1 and hasattr(target_model, "set_dflash_sp_projector"):
+            target_model.set_dflash_sp_projector(self.draft_model.project_target_hidden)
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
@@ -568,6 +608,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.block_size, device=self.device
         )
+        self._lookup_min_match = min(envs.SGLANG_OPT_MUSE_DFLASH_PROMPT_LOOKUP.get(), dflash_prompt_lookup.MAX_CONTEXT)
+        self._lookup_tokens: Optional[torch.Tensor] = None
+        self._lookup_lens: Optional[torch.Tensor] = None
+        self._lookup_rids: dict = {}
+        self._host_ahead = envs.SGLANG_OPT_MUSE_HOST_AHEAD.get() and is_cuda()
+        self._lens_fill = envs.SGLANG_OPT_MUSE_LOOKUP_LENS_FILL.get()
+        self._wide_match = envs.SGLANG_OPT_MUSE_DFLASH_WIDE_MATCH.get() if self._lookup_min_match else 0
+        self._wide_blocks = envs.SGLANG_OPT_MUSE_DFLASH_WIDE_BLOCKS.get()
+        self._wide_own = envs.SGLANG_OPT_MUSE_DFLASH_WIDE_OWN.get()
+        self._wide_lazy = envs.SGLANG_OPT_MUSE_DFLASH_WIDE_LAZY.get() and not self._wide_own
+        self._wide_ahead = 0 if self._wide_lazy else envs.SGLANG_OPT_MUSE_DFLASH_WIDE_AHEAD.get()
+        self._wide_prev = None
+        self._trim = envs.SGLANG_OPT_MUSE_DFLASH_TRIM.get()
+        self._wide_host: Optional[torch.Tensor] = None
         self._draft_block_ids_buf: Optional[torch.Tensor] = None  # [cap_bs, block_size]
         self._draft_block_positions_buf: Optional[torch.Tensor] = (
             None  # [cap_bs, block_size]
@@ -681,6 +735,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if isinstance(self.draft_model_runner.token_to_kv_pool, SWAKVPool):
+            assert self.draft_model_runner.model_config.sliding_window_size <= self.model_runner.model_config.sliding_window_size
 
     def init_attention_backends(self):
         with (
@@ -921,6 +977,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                conf=envs.SGLANG_OPT_MUSE_DFLASH_TRIM.get() > 0,
             )
         if self.lilicorr is not None:
             if not head_supported:
@@ -1377,6 +1434,30 @@ class DFlashWorkerV2(BaseSpecWorker):
                 mask_emb_path,
             )
 
+    def _project_verify_rows_early(self, hidden: Optional[torch.Tensor]):
+        draft = self.draft_model
+        if hidden is None or hidden.shape[-1] != draft.num_context_features * draft.config.hidden_size:
+            return None
+        main = torch.cuda.current_stream()
+        side = self.__dict__.get("_early_proj_stream")
+        if side is None:
+            side = self._early_proj_stream = torch.cuda.Stream()
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+            ctx = draft.project_target_hidden(hidden.reshape(-1, hidden.shape[-1]))
+            ready = torch.cuda.Event()
+            ready.record()
+        hidden.record_stream(side)
+        ctx.record_stream(main)
+        return ctx, ready
+
+    def _mask_block_embedding(self, embed_module, block_ids: torch.Tensor) -> torch.Tensor:
+        if self._mask_row is None:
+            self._mask_row = embed_module(block_ids[:1, 1]).detach()
+        out = self._mask_row.expand(*block_ids.shape, -1).clone()
+        out[:, 0] = embed_module(block_ids[:, 0])
+        return out
+
     def _cache_full_embed_weight(self) -> None:
         if not get_parallel().attn_dp_enabled:
             return
@@ -1813,6 +1894,11 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return out_tokens
 
+    @property
+    def _draft_kv_pool(self):
+        pool = self.draft_model_runner.token_to_kv_pool
+        return pool.swa_kv_pool if isinstance(pool, SWAKVPool) else pool
+
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
         """The plan's write ids as the draft pool indexes them: the target's
         physical ids for a fused draft, the virtual ids for a private one."""
@@ -1919,6 +2005,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if commit_lens.dtype != torch.int32:
                 commit_lens = commit_lens.to(torch.int32)
 
+        pool = self.draft_model_runner.token_to_kv_pool
+        if isinstance(pool, SWAKVPool):
+            cache_loc = pool.translate_loc_from_full_to_swa(cache_loc)
+            if cache_loc_2d is not None:
+                cache_loc_2d = pool.translate_loc_from_full_to_swa(cache_loc_2d)
         # `cache_loc` arrives in the draft pool's id space (`_draft_write_ids`);
         # the callers' window buffers stay virtual for the compact
         # req_to_token rebuild.
@@ -1926,7 +2017,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            draft = self.draft_model
+            ctx_hidden = (target_hidden if target_hidden.shape[-1] != draft.num_context_features * draft.config.hidden_size
+                else draft.project_target_hidden(target_hidden))
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -1973,7 +2066,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     k = k.view(-1, attn.num_kv_heads, attn.head_dim)
                     v = v.view(-1, attn.num_kv_heads, attn.head_dim)
 
-                    self.draft_model_runner.token_to_kv_pool.set_kv_buffer_prefix_valid(
+                    self._draft_kv_pool.set_kv_buffer_prefix_valid(
                         attn.attn,
                         cache_loc_2d,
                         commit_lens,
@@ -2028,7 +2121,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 k = attn.apply_k_rope(ctx_positions, k)
             k = k.view(-1, attn.num_kv_heads, attn.head_dim)
             v = v.view(-1, attn.num_kv_heads, attn.head_dim)
-            self.draft_model_runner.token_to_kv_pool.set_kv_buffer(
+            self._draft_kv_pool.set_kv_buffer(
                 attn.attn,
                 KVWriteLoc(ctx_cache_loc, physical=True),
                 k,
@@ -2046,7 +2139,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: Optional[torch.Tensor] = None,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
-        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
+        step = self._draft_kv_block_tokens
+        if ctx_cache_loc_2d is None and 0 < step < ctx_hidden.shape[0]:
+            for start in range(0, ctx_hidden.shape[0], step):
+                block = slice(start, start + step)
+                self._append_target_hidden_fused(ctx_hidden=ctx_hidden[block], ctx_positions=ctx_positions[block], ctx_cache_loc=ctx_cache_loc[block])
+            return
+        token_to_kv_pool = self._draft_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
@@ -2184,6 +2283,153 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _lookup_load(self, batch: ScheduleBatch) -> None:
+        if self._lookup_tokens is None:
+            num_slots = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+            self._lookup_tokens = torch.zeros((num_slots, dflash_prompt_lookup.MAX_TOKENS), dtype=torch.int32, device=self.device)
+            self._lookup_lens = torch.zeros((num_slots,), dtype=torch.int64, device=self.device)
+            self._wide_host = torch.zeros((num_slots,), dtype=torch.int32).pin_memory() if self._wide_match else None
+        for req in batch.reqs:
+            slot = req.kv.req_pool_idx
+            if self._lookup_rids.get(slot) == req.rid:
+                continue
+            self._lookup_rids[slot] = req.rid
+            head = req.origin_input_ids
+            head = torch.frombuffer(head, dtype=torch.int64) if isinstance(head, array) and head.typecode == "q" and len(head) else torch.tensor(list(head), dtype=torch.int64)
+            ids = torch.cat((head, torch.tensor(list(req.output_ids), dtype=torch.int64)))
+            del head
+            fits = 0 < len(ids) < dflash_prompt_lookup.MAX_TOKENS - 5 * int(self.block_size) and 0 <= int(ids.min()) and int(ids.max()) < 2**31
+            if fits and self._host_ahead:
+                host = torch.empty(len(ids), dtype=torch.int32, pin_memory=True).copy_(ids)
+                self._lookup_tokens[slot, : len(ids)].copy_(host, non_blocking=True)
+            elif fits:
+                self._lookup_tokens[slot, : len(ids)] = ids.int()
+            if self._lens_fill:
+                self._lookup_lens[slot].fill_(len(ids) if fits else 0)
+            else:
+                self._lookup_lens[slot] = len(ids) if fits else 0
+
+    def _lookup_find(self, slots: torch.Tensor, anchors: torch.Tensor, wide: bool):
+        lens = self._lookup_lens[slots]
+        on = lens > 0
+        self._lookup_tokens[slots, lens] = anchors.int()
+        lens = lens + on
+        self._lookup_lens[slots] = lens
+        block = int(self.block_size)
+        gamma = block * (1 + (self._wide_blocks if wide else 0)) - 1
+        hits, drafts, context = dflash_prompt_lookup.lookup_drafts(self._lookup_tokens, slots, lens, self._lookup_min_match, gamma)
+        hits = hits & on[:, None]
+        if not wide:
+            return hits, drafts, None
+        if self._wide_ahead:
+            context = context + block * (context >= self._wide_ahead)
+        want = (context >= self._wide_match).int() + (context >= dflash_prompt_lookup.MAX_CONTEXT).int() * (self._wide_blocks - 1)
+        self._wide_host[: len(slots)].copy_(torch.minimum(want, hits[:, 2 * block - 2 :: block].sum(dim=1).int()), non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        return hits, drafts, event
+
+    def _lookup_apply(self, draft_tokens: torch.Tensor, hits: torch.Tensor, drafts: torch.Tensor) -> None:
+        gamma = draft_tokens.shape[1] - 1
+        hits, drafts = hits[:, :gamma], drafts[:, :gamma]
+        draft_tokens[:, 1:] = torch.where(hits, drafts, draft_tokens[:, 1:])
+        if self._selector_sample is not None:
+            candidate_ids, q_rows = self._selector_sample
+            candidate_ids.copy_(torch.where(hits[:, :, None], drafts[:, :, None], candidate_ids))
+            q_rows.copy_(torch.where(hits[:, :, None], 1.0, q_rows))
+
+    def _lookup_commit(self, slots: torch.Tensor, out_tokens: torch.Tensor, commit_lens: torch.Tensor) -> None:
+        lens = self._lookup_lens[slots]
+        cols = lens[:, None] + torch.arange(out_tokens.shape[1], device=lens.device)
+        self._lookup_tokens[slots[:, None], cols] = out_tokens.int()
+        lens = lens + (commit_lens.long() - 1) * (lens > 0)
+        self._lookup_lens[slots] = torch.where(lens + 5 * int(self.block_size) < dflash_prompt_lookup.MAX_TOKENS, lens, 0)
+
+    def _plain_verify(self, batch: ScheduleBatch) -> bool:
+        info = batch.sampling_info
+        return not (batch.has_grammar or batch.return_logprob or self._need_mamba_verify_commit) and (info is None
+            or not (info.has_custom_logit_processor or info.has_watermark_candidates or info.sampling_mask_batch_indices is not None)
+            and (info.penalizer_orchestrator is None or not info.penalizer_orchestrator.is_required))
+
+    def _wide_counts(self, batch: ScheduleBatch) -> torch.Tensor:
+        counts = torch.zeros(len(batch.reqs), dtype=torch.int32)
+        if self._wide_prev is not None:
+            event, rows = self._wide_prev
+            event.synchronize()
+            for i, req in enumerate(batch.reqs):
+                counts[i] = self._wide_host[rows[req.rid]] if req.rid in rows else 0
+        return counts
+
+    def _wide_entries(self, batch: ScheduleBatch, draft_input, found, draft_tokens, positions_2d, cache_loc_2d, prefix_lens):
+        _, drafts, event = found
+        bs, block = draft_tokens.shape
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        room = None if self._wide_own else (runner.max_bs if runner is not None else bs) - bs
+        if room is not None and room <= 0:
+            return None
+        counts = event
+        if self._wide_ahead:
+            drafts = torch.where(found[0], drafts, 0)
+        else:
+            event.synchronize()
+            counts = self._wide_host[:bs]
+        levels = [(counts >= j).nonzero()[:, 0] for j in range(1, self._wide_blocks + 1)]
+        own_cpu = torch.cat(levels)[:room]
+        if len(own_cpu) == 0:
+            return None
+        ends = torch.tensor([len(x) for x in levels]).cumsum(0).clamp(max=len(own_cpu))
+        sizes = [int(n) for n in ends - torch.cat([ends.new_zeros(1), ends[:-1]]) if n > 0]
+        own = async_h2d(own_cpu.tolist(), dtype=torch.int64, device=self.device)
+        ahead_cpu = torch.repeat_interleave(torch.arange(1, len(sizes) + 1), torch.tensor(sizes)) * block
+        ahead = async_h2d(ahead_cpu.tolist(), dtype=torch.int64, device=self.device)[:, None]
+        cols = ahead - 1 + torch.arange(block, device=self.device)
+        tokens = torch.cat([draft_tokens, drafts[own[:, None], cols].to(draft_tokens.dtype)])
+        prefix_lens = torch.cat([prefix_lens, (prefix_lens[own] + ahead[:, 0]).to(prefix_lens.dtype)])
+        positions_2d = torch.cat([positions_2d, positions_2d[own] + ahead])
+        slots = torch.cat([batch.req_pool_indices, batch.req_pool_indices[own]])
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        cache_loc_2d = torch.cat([cache_loc_2d, req_to_token[slots[bs:, None].long(), positions_2d[bs:].long()].to(cache_loc_2d.dtype)])
+        host_lens = batch.seq_lens_cpu if batch.seq_lens_cpu is not None else draft_input.nxt_kv_lens_cpu
+        host_lens = torch.cat([host_lens, host_lens[own_cpu] + ahead_cpu])
+        plan = self.target_worker.model_runner.kv_index_translator.plan(req_pool_indices=slots, seq_lens=prefix_lens, seq_lens_cpu=host_lens,
+            write_virtual=cache_loc_2d.reshape(-1), read_extent=block)
+        info = _info_rows(batch.sampling_info, torch.cat([torch.arange(bs, device=own.device), own]))
+        if self._selector_sample is not None:
+            candidate_ids, q_rows = self._selector_sample
+            ids = tokens[bs:, 1:, None].expand(-1, -1, candidate_ids.shape[2]).to(candidate_ids.dtype)
+            self._selector_sample = (torch.cat([candidate_ids, ids]), torch.cat([q_rows, torch.ones_like(ids, dtype=q_rows.dtype)]))
+        verify_batch = dataclasses.replace(batch, reqs=batch.reqs + [batch.reqs[i] for i in own_cpu.tolist()], req_pool_indices=slots,
+            req_pool_indices_cpu=None, seq_lens=prefix_lens, seq_lens_cpu=host_lens, seq_lens_sum=None, orig_seq_lens=None,
+            out_cache_loc=cache_loc_2d.reshape(-1), sampling_info=info)
+        return verify_batch, tokens, positions_2d.reshape(-1), cache_loc_2d, plan, prefix_lens, own, sizes, (own_cpu, ahead_cpu)
+
+    def _verify_split(self, batch: ScheduleBatch, verify_input: DFlashVerifyInput, head=None, lo0: int = 0):
+        runner, num, block = self.target_worker.model_runner.decode_cuda_graph_runner, len(batch.reqs), int(self.block_size)
+        if head is None and (runner is None or num <= runner.max_bs or get_parallel().attn_dp_enabled):
+            return None
+        step = num if runner is None else runner.max_bs
+        limits = layernorm_sp.verify_row_limits(self.device) if self._trim > 0 else None
+        kept = None if limits is None or head is not None else limits[: num * block].clone()
+        parts = [] if head is None else [(head.logits_output.next_token_logits.clone(), head.logits_output.hidden_states.clone())]
+        tokens, positions, cache_locs = (x.view(num, block) for x in (verify_input.draft_token, verify_input.positions, batch.out_cache_loc))
+        for lo in range(lo0, num, step):
+            s = slice(lo, lo + step)
+            slots, lens, host, cache_loc = batch.req_pool_indices[s], batch.seq_lens[s], batch.seq_lens_cpu[s], cache_locs[s].reshape(-1)
+            part = dataclasses.replace(batch, reqs=batch.reqs[s], req_pool_indices=slots, req_pool_indices_cpu=None, seq_lens=lens, seq_lens_cpu=host,
+                seq_lens_sum=int(host.sum()), orig_seq_lens=None, out_cache_loc=cache_loc, sampling_info=_info_rows(batch.sampling_info, s))
+            plan = self.target_worker.model_runner.kv_index_translator.plan(req_pool_indices=slots, seq_lens=lens, seq_lens_cpu=host - block,
+                write_virtual=cache_loc, read_extent=block)
+            forward_batch, _ = DFlashVerifyInput(draft_token=tokens[s].reshape(-1), positions=positions[s].reshape(-1), draft_token_num=block,
+                kv_loc_plan=plan).prepare_for_verify(part, self.target_worker)
+            if limits is not None:
+                limits.zero_()
+                limits[: len(cache_loc)] = layernorm_sp.ROW_KEPT if kept is None else kept[lo * block : lo * block + len(cache_loc)]
+            out = self.target_worker.forward_batch_generation(batch=None, forward_batch=forward_batch, is_verify=True, skip_attn_backend_init=True)
+            parts.append((out.logits_output.next_token_logits.clone(), out.logits_output.hidden_states.clone()))
+        out = head or out
+        out.logits_output.next_token_logits, out.logits_output.hidden_states = (torch.cat(x) for x in zip(*parts))
+        return out
+
     def _accept_block(
         self,
         *,
@@ -2317,6 +2563,26 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._warned_sampling_fallback = True
 
+    def _verify_in_extend(self, lead: ScheduleBatch, tails: ScheduleBatch, draft_tokens, prefix_lens_cpu):
+        merged, target = lead.with_spec_tails(tails, draft_tokens, prefix_lens_cpu), self.target_worker
+        num_lead_reqs, num_lead_tokens = len(lead.reqs), lead.extend_num_tokens
+        target.set_hicache_consumer(lead.hicache_consumer_index)
+        forward_batch = ForwardBatch.init_new(merged, target.model_runner, capture_hidden_mode=CaptureHiddenMode.FULL, return_hidden_states_before_norm=False)
+        with get_forward().scoped(num_spec_tails=len(draft_tokens)):
+            out = target.forward_batch_generation(batch=None, forward_batch=forward_batch, is_verify=True)
+        logits_output = out.logits_output
+        logits, hidden = logits_output.next_token_logits, logits_output.hidden_states
+        assert len(logits) == num_lead_reqs + draft_tokens.numel() and len(hidden) == merged.extend_num_tokens
+        lead_logits, target_lp = logits[:num_lead_reqs], self._target_logits_processor
+        if target_lp is not None and target_lp.is_deferred_shard(logits):
+            lead_logits = target_lp.finish_deferred_gather(lead_logits)
+        lead_output = LogitsProcessorOutput(next_token_logits=lead_logits, hidden_states=hidden[:num_lead_tokens])
+        forward_batch.seq_lens = forward_batch.seq_lens[:num_lead_reqs]
+        self._lead_output = GenerationBatchResult(logits_output=lead_output, next_token_ids=target.model_runner.sample(lead_output, forward_batch),
+            can_run_cuda_graph=out.can_run_cuda_graph, kv_loc_plan=forward_batch.kv_loc_plan)
+        logits_output.next_token_logits, logits_output.hidden_states = logits[num_lead_reqs:], hidden[num_lead_tokens:]
+        return out
+
     def _make_next_draft_input_prefill(
         self,
         *,
@@ -2339,19 +2605,35 @@ class DFlashWorkerV2(BaseSpecWorker):
         on_publish=None,
         grammar_barrier=None,
         pp_proxy_tensors=None,
+        *,
+        tails: Optional[ScheduleBatch] = None,
+        tails_on_publish=None,
+        tails_prefix_lens_cpu: Optional[torch.Tensor] = None,
+        lead: Optional[ScheduleBatch] = None,
+        tails_ready=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
+        from sglang.srt.layers import okc_moe_place
+
+        if lead is None:
+            okc_moe_place.tick()
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if self._lookup_min_match:
+                self._lookup_load(batch)
+            tails_result = None if tails is None else self.forward_batch_generation(
+                tails, tails_on_publish, tails_prefix_lens_cpu=tails_prefix_lens_cpu, lead=batch, tails_ready=tails_ready)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
+            target_forward = self.target_worker.forward_batch_generation
+            batch_output = self.__dict__.pop("_lead_output") if tails is not None else target_forward(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
                 return_kv_loc_plan=True,
             )
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
+            batch_output.tails_result = tails_result
 
             logits_output, next_token_ids = (
                 batch_output.logits_output,
@@ -2405,9 +2687,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
+            target_hidden = logits_output.hidden_states
+            cache_loc = self._draft_write_ids(kv_loc_plan)[: len(target_hidden)]
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
+                target_hidden=target_hidden, cache_loc=cache_loc,
                 positions=positions,
                 extend_lens=ctx_lens,
             )
@@ -2576,7 +2859,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 block_ids, self._full_embed_gpu
             )
         else:
-            noise_embedding = embed_module(block_ids)
+            noise_embedding = self._mask_block_embedding(embed_module, block_ids)
         if self._noise_embed_scale != 1.0:
             noise_embedding = noise_embedding * self._noise_embed_scale
         input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
@@ -2672,6 +2955,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             else kv_loc_plan
         )
         draft_plan.bind(forward_batch, draft_translator)
+
+        found = None
+        if self._lookup_tokens is not None:
+            wide_on = bool(self._wide_match) and draft_input.wide_ok and (lead is None or self._wide_own) and self._plain_verify(batch)
+            lazy = wide_on and self._wide_lazy
+            skip = lazy and self._wide_prev is not None and (self._wide_prev[0].synchronize() or not self._wide_host[: self._wide_prev[1]].any())
+            ahead = wide_on and self._wide_ahead
+            counts = self._wide_counts(batch) if ahead else None
+            found = self._lookup_find(batch.req_pool_indices.long(), block_ids[:, 0], wide=wide_on)
+            if ahead:
+                self._wide_prev = found[2], {req.rid: i for i, req in enumerate(batch.reqs)}
+                found = found[:2] + (counts,)
+            if lazy:
+                self._wide_prev = found[2], bs
+                found = found[:2] + (None,) if skip else found
 
         if self.selector is not None or self.lilicorr is not None:
             self._selector_sample = None
@@ -2810,11 +3108,30 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        keep = None
+        if (self._trim > 0 and self._selector_sample is None and isinstance(self._draft_sampler, _SelectorDraftSampler) and draft_out.can_run_graph
+            and lead is None and self._plain_verify(batch)
+        ):
+            keep = (self._draft_sampler.conf[:bs].cumprod(dim=1) >= self._trim).sum(dim=1)
+            if found is not None:
+                keep = torch.where(found[0][:, 0], block_size - 1, keep)
+        wide = None
+        if found is not None:
+            self._lookup_apply(draft_tokens, found[0], found[1])
+            if found[2] is not None:
+                wide = self._wide_entries(batch, draft_input, found, draft_tokens, positions_2d, verify_out_cache_loc_2d, prefix_lens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
         )
+
+        slots, req_prefix_lens = batch.req_pool_indices.long(), prefix_lens
+        if wide is not None:
+            batch.out_cache_loc = verify_out_cache_loc
+            base = batch
+            batch, draft_tokens, positions, verify_out_cache_loc_2d, kv_loc_plan, prefix_lens, own, sizes, (own_cpu, ahead_cpu) = wide
+            verify_out_cache_loc, bs = verify_out_cache_loc_2d.reshape(-1), len(prefix_lens)
 
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
@@ -2847,7 +3164,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
+        if self._trim > 0 and lead is None:
+            limits = layernorm_sp.verify_row_limits(self.device)
+            limits.zero_()
+            limits[: bs * block_size] = layernorm_sp.ROW_KEPT
+            if keep is not None:
+                cut = torch.arange(block_size, device=keep.device) > keep[:, None]
+                limits[: cut.numel()][cut.reshape(-1)] = 0
+        target_out = None
+        if lead is not None:
+            if tails_ready is not None:
+                tails_ready.synchronize()
+            if wide is None:
+                target_out = self._verify_in_extend(lead, batch, draft_tokens, tails_prefix_lens_cpu)
+            else:
+                n = len(base.reqs)
+                target_out = self._verify_split(batch, verify_input, self._verify_in_extend(lead, base, draft_tokens[:n], tails_prefix_lens_cpu), n)
+        elif wide is not None:
+            target_out = self._verify_split(batch, verify_input)
+        verify_forward_batch, _ = (None, None) if target_out is not None else verify_input.prepare_for_verify(
             batch,
             self.target_worker,
             defer_metadata_init=get_parallel().attn_dp_enabled,
@@ -2872,7 +3207,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
-        target_out = self.target_worker.forward_batch_generation(
+        target_out = target_out or self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
@@ -2882,6 +3217,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        early_ctx = self._project_verify_rows_early(logits_output.hidden_states)
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
@@ -2919,6 +3255,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
+        if keep is not None:
+            candidates = draft_tokens.clone()
+            candidates[: len(keep), 1:][torch.arange(block_size - 1, device=keep.device) >= keep[:, None]] = -1
         (
             accept_len,
             commit_lens,
@@ -2934,6 +3273,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        commit_rows = commit_lens
+        if wide is not None:
+            commit_rows, commit_lens, bonus, out_tokens = _fold_extra_blocks(
+                own, sizes, accept_len, commit_lens, bonus, out_tokens, draft_tokens[len(slots) :, 0])
+            prefix_lens, new_seq_lens = req_prefix_lens, None
+        if self._lookup_tokens is not None:
+            self._lookup_commit(slots, out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -2983,12 +3329,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
+        if early_ctx is not None:
+            torch.cuda.current_stream().wait_event(early_ctx[1])
+            hidden = early_ctx[0].view(bs, int(self.block_size), -1)
         self._append_target_hidden_to_draft_kv_by_loc(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,
-            commit_lens=commit_lens,
+            commit_lens=commit_rows,
         )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -3006,6 +3355,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.block_size),
+            speculative_output_stride=out_tokens.shape[1],
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,

@@ -444,17 +444,30 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
 
-  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  // On SM90 this computes what the row kernel computes; only the order of the row sums differs. A second exchange
+  // sums the pre-norm moment over the bf16-rounded new stream, and the update keeps the row kernel's fma form.
+  // SM100+ keeps one exchange, expanding the pre-norm moment from unrounded terms.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+  constexpr bool kRowMath = true;
+#else
+  constexpr bool kRowMath = false;
+#endif
+  constexpr int kExchanges = kRowMath ? 2 : 1;
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction[kExchanges];
   if (threadIdx.x == 0) {
-    ptx::mbar_init(&reduction.barrier, 1);
-    ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+#pragma unroll
+    for (int i = 0; i < kExchanges; ++i) {
+      ptx::mbar_init(&reduction[i].barrier, 1);
+      ptx::mbar_arrive_expect_tx(&reduction[i].barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
 
   fp32x2_t values[kPacks][kPairs];
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
-  fp32x2_t residual_terms[kPacks][kPairs];
+  fp32x2_t residual_terms[kPacks][kPairs];  // kRowMath: the stream value, then the new stream
+  fp32x2_t alpha_values_kept[kRowMath ? kPacks : 1][kPairs];
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
@@ -535,26 +548,70 @@ __global__ void __launch_bounds__(kNumThreads)
           beta_value.y * moment_value.y,
       };
       values[pack][pair] = value;
-      residual_terms[pack][pair] = residual;
+      if constexpr (kRowMath) {
+        residual_terms[pack][pair] = stream_value;
+        alpha_values_kept[pack][pair] = alpha_value;
+      } else {
+        residual_terms[pack][pair] = residual;
+      }
       beta_values[pack][pair] = beta_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
-      cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
-      cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
-      scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
-      scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      if constexpr (!kRowMath) {
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+        cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
+        cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
+        scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
+        scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
+      }
     }
   }
   // ---- PDL: Trigger next kernel here to increase overlap
   PDLTriggerSecondary<kUsePDL>();
 
-  local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
+  local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0]);
   ptx::cluster_wait();
-  dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
+  dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0], cluster_rank);
   const float post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  const auto update = [&](int pack, int pair) {
+    auto normed = values[pack][pair];
+    normed.x *= post_rstd;
+    normed.y *= post_rstd;
+    if constexpr (!kPostNormIsInputScale && kPostWeight) {
+      normed.x *= post_w[pack][pair].x;
+      normed.y *= post_w[pack][pair].y;
+    }
+    normed = round_bf16(normed);
+    const auto beta_value = beta_values[pack][pair];
+    const auto residual = residual_terms[pack][pair];
+    if constexpr (kRowMath) {
+      // The row kernel's `alpha * stream + beta * normed` as nvcc contracts it.
+      const auto alpha_value = alpha_values_kept[pack][pair];
+      return fp32x2_t{
+          fmaf(alpha_value.x, residual.x, beta_value.x * normed.x),
+          fmaf(alpha_value.y, residual.y, beta_value.y * normed.y)};
+    }
+    return fp32x2_t{fmaf(beta_value.x, normed.x, residual.x), fmaf(beta_value.y, normed.y, residual.y)};
+  };
+  float pre_sum = 0.0f;
+  if constexpr (kRowMath) {
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        const auto updated = update(pack, pair);
+        residual_terms[pack][pair] = updated;
+        pre_sum = fmaf(updated.x, updated.x, pre_sum);
+        pre_sum = fmaf(updated.y, updated.y, pre_sum);
+      }
+    }
+    float unused0 = 0.0f, unused1 = 0.0f, unused2 = 0.0f;
+    local_reduce(pre_sum, unused0, unused1, unused2, reduction[1]);
+    dsmem_reduce(pre_sum, unused0, unused1, unused2, reduction[1], cluster_rank);
+  } else {
+    pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  }
   const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
 
 #pragma unroll
@@ -574,21 +631,7 @@ __global__ void __launch_bounds__(kNumThreads)
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
       const int lane = pair % kFPairs;
-      auto normed = values[pack][pair];
-      normed.x *= post_rstd;
-      normed.y *= post_rstd;
-      if constexpr (!kPostNormIsInputScale && kPostWeight) {
-        const auto weight = post_w[pack][pair];
-        normed.x *= weight.x;
-        normed.y *= weight.y;
-      }
-      normed = round_bf16(normed);
-      const auto beta_value = beta_values[pack][pair];
-      const auto residual = residual_terms[pack][pair];
-      const fp32x2_t updated = {
-          fmaf(beta_value.x, normed.x, residual.x),
-          fmaf(beta_value.y, normed.y, residual.y),
-      };
+      const fp32x2_t updated = kRowMath ? residual_terms[pack][pair] : update(pack, pair);
       new_stream_values[part][lane] = updated;
       fp32x2_t normalized = {updated.x * pre_rstd, updated.y * pre_rstd};
       if (has_pre_weight) {

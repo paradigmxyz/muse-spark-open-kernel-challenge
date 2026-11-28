@@ -48,7 +48,7 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor, *, gather_fused: bool = False
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -63,8 +63,11 @@ def gemm_ag_supported(
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
+    from sglang.srt.environ import envs
+
     m, k = x.shape
     n = weight.shape[0]
+    cap = torch.cuda.get_device_capability(x.device)
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -72,7 +75,13 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    cap == (10, 3)
+                    or (
+                        cap == (9, 0)
+                        and (gather_fused or m * n <= envs.SGLANG_MUSE_GEMM_AG_SM90_MAX_TOKENS.get() * 4096)
+                    )
+                )
             )
         )
         and weight.shape[1] == k

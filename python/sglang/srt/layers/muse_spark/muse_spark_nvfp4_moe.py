@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,9 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+_OKC_SKIP_WARNED = _OKC_IN_USE_LOGGED = False
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +129,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers import okc_moe_prefill
+
+        packed = self._pack_for_okc(layer)
+        okc_moe_prefill.setup_layer_replicas(layer.okc_state)
+        okc_moe_prefill.setup_layer_m1rs(layer.okc_state)
+        okc_moe_prefill.setup_sp_o(layer.okc_state)
+        if packed:
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +149,47 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    def _pack_for_okc(self, layer) -> bool:
+        from sglang.srt.layers import okc_moe
+        from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNormWithInputScale
+
+        norm = layer.post_expert_norm
+        if not (
+            isinstance(norm, MuseSpark1xRMSNormWithInputScale)
+            and norm.zero_centered_gamma
+            and norm.gain_center == 1.0
+            and norm.eps == 1e-8
+            and okc_moe.supported(
+                hidden_size=layer.hidden_size, intermediate_size=layer.intermediate_size_per_partition,
+                top_k=layer.top_k, num_local_experts=layer.num_local_experts,
+            )
+        ):
+            global _OKC_SKIP_WARNED
+            if not _OKC_SKIP_WARNED:
+                _OKC_SKIP_WARNED = True
+                logger.warning("OKC MoE kernels not used: unsupported expert shape or post-expert norm; keeping Marlin")
+            return False
+        gs13 = layer.gate_up_proj_weight_scale_2
+        gs13 = gs13 if gs13.dim() == 1 else gs13[:, 0]
+        try:
+            torch.cuda.empty_cache()
+            st = okc_moe.pack(w13=layer.gate_up_proj.data, w13_sf=layer.gate_up_proj_weight_scale.data, w13_gs=gs13,
+                w2=layer.down_proj.data, w2_sf=layer.down_proj_weight_scale.data, w2_gs=layer.down_proj_weight_scale_2.data, post_norm_w=norm.weight.data,
+                local_start=layer.local_expert_offset)
+            torch.cuda.synchronize()
+        except Exception as e:
+            logger.error("OKC MoE kernels unavailable, keeping Marlin: %s", e, exc_info=True)
+            return False
+        layer.okc_state = st
+        global _OKC_IN_USE_LOGGED
+        if not _OKC_IN_USE_LOGGED:
+            _OKC_IN_USE_LOGGED = True
+            logger.info("OKC MoE kernels in use (decode builds: %s)", ", ".join(sorted(st["mods"])))
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            layer._parameters.pop(native).data = torch.empty(0, device=layer.okc_state["w"][12].device)
+        torch.cuda.empty_cache()
+        return True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

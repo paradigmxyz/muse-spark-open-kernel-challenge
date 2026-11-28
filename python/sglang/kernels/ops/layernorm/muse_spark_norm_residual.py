@@ -444,7 +444,9 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 router_dtype,
                 pre_norm_dtype=pre_norm_dtype,
             )
+        return self._run_jit(stream, branch, want_router=router_dtype is not None, pre_norm_bf16=pre_norm_dtype is torch.bfloat16)
 
+    def _run_jit(self, stream: torch.Tensor, branch: torch.Tensor, **kwargs):
         from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
             fused_norm_residual as _jit_fused_norm_residual,
         )
@@ -452,9 +454,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         return _jit_fused_norm_residual(
             branch,
             stream,
-            **self.jit_kernel_kwargs(branch_dtype),
-            want_router=router_dtype is not None,
-            pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            **self.jit_kernel_kwargs(), sm90_clusters=True, **kwargs,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

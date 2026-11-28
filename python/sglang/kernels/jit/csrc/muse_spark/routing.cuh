@@ -79,6 +79,7 @@ struct RoutingParams {
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  int valid_stride;                                  // 0: one count for every row; 1: a limit per row
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
@@ -111,9 +112,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+  if (params.num_valid_tokens != nullptr && token >= params.num_valid_tokens[token * params.valid_stride]) {
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
+      params.topk_weights[token * params.stride_wm + lane] = 0.f;
       // The Triton op emits the id sentinel with a zero weight half.
       if (params.packed_topk_ids != nullptr) {
         params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
@@ -320,6 +322,7 @@ void fused_muse_spark_routing(
       .packed_topk_ids = nullptr,
       .local_expert_mapping = nullptr,
       .num_valid_tokens = nullptr,
+      .valid_stride = 0,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
@@ -345,8 +348,9 @@ void fused_muse_spark_routing(
   if (num_valid_tokens.has_value()) {
     SymbolicSize One{"num_valid_numel"};
     TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
-    RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
+    RuntimeCheck(One.unwrap() == 1 || One.unwrap() >= num_tokens, "num_valid_tokens must hold one count or a limit per row");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+    params.valid_stride = One.unwrap() != 1;
   }
 
   if (num_tokens == 0) return;

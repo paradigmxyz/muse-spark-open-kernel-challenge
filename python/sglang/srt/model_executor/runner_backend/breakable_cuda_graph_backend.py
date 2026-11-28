@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import gc
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -26,6 +27,7 @@ import torch
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
@@ -126,8 +128,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
+        plain = str(size) in envs.SGLANG_OPT_MUSE_PREFILL_PLAIN_ROWS.get()
+        graph = BreakableCUDAGraph(None if plain else self.deduped_cuda_graph)
         if self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
@@ -268,8 +271,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
 
     @contextmanager
     def replay_session(self):
-        with enable_breakable_cuda_graph():
-            yield
+        defer_gc = envs.SGLANG_OPT_MUSE_PREFILL_GC_DEFER.get() and gc.isenabled()
+        if defer_gc:
+            gc.disable()
+        try:
+            with enable_breakable_cuda_graph():
+                yield
+        finally:
+            if defer_gc:
+                gc.enable()
 
     def replay(
         self,

@@ -454,6 +454,28 @@ class LogitsMetadata:
         )
 
 
+def extend_reads_last_rows_only(forward_batch: ForwardBatch) -> bool:
+    if (forward_batch.forward_mode != ForwardMode.EXTEND or forward_batch._original_forward_mode == ForwardMode.IDLE or forward_batch.extend_seq_lens is None
+        or not forward_batch.extend_seq_lens_cpu or min(forward_batch.extend_seq_lens_cpu) <= 0 or forward_batch.token_indices_to_pool is not None
+        or forward_batch.multi_item_delimiter_indices is not None or get_exec().features.aux_hidden_state_capture is not None
+    ):
+        return False
+    return not forward_batch.return_logprob or all(
+        extend_len <= start_len
+        for extend_len, start_len in zip(
+            forward_batch.extend_seq_lens_cpu, forward_batch.extend_logprob_start_lens_cpu,
+        )
+    )
+
+
+def spec_tail_read_rows(last_index: torch.Tensor, lens: List[int]) -> torch.Tensor:
+    num_tails = get_forward().num_spec_tails
+    if not num_tails:
+        return last_index
+    tail_rows = torch.arange(sum(lens[:-num_tails]), sum(lens), device=last_index.device)
+    return torch.cat([last_index[:-num_tails], tail_rows])
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -557,6 +579,7 @@ class LogitsProcessor(nn.Module):
         # means no autotune pass, which must not skip. Placed before the MIS /
         # DLLM / common dispatch so all three LM-head paths are skipped.
         if _autotune_run_lm_head is False:
+            get_forward().set("sp_active", False)
             return LogitsProcessorOutput(next_token_logits=None)
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
@@ -720,6 +743,7 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = spec_tail_read_rows(last_index, logits_metadata.extend_seq_lens_cpu)
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1037,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or get_forward().num_spec_tails)
             ):
                 return logits
             return self._gather_softcap_fused(
