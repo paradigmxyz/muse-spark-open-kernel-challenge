@@ -246,7 +246,7 @@ def fused_marlin_moe(
     # M block size selection logic
     # TODO: tune this further for specific models
     for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
+        if M * topk / E / block_size_m < 0.5:
             break
 
     if global_num_experts == -1:
