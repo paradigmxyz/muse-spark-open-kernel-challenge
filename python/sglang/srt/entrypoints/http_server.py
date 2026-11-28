@@ -201,6 +201,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.auth import AuthLevel, app_has_admin_force_endpoints, auth_level
 from sglang.srt.utils.json_response import (
+    CumulativeStreamEncoder,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
@@ -949,11 +950,12 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
+            encoder = CumulativeStreamEncoder()
             try:
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
-                    yield b"data: " + dumps_json(out) + b"\n\n"
+                    yield b"data: " + encoder.dumps(out) + b"\n\n"
             except ValueError as e:
                 # A client disconnect also surfaces here. It's a client-side
                 # cancellation, not a server error or bad input -- log it and

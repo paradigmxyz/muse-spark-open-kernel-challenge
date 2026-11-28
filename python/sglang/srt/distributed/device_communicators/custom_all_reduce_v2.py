@@ -320,11 +320,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -453,6 +456,29 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    def staged_input(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Pull workspace as ``shape`` if its all-reduce is the multicast two-shot pull, then run in place; else None."""
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if (
+            self.disabled
+            or self._pull_workspace is None
+            or self.override_algo is not None
+            or nbytes <= 0
+            or nbytes % 16
+            or nbytes > self._pull_workspace.numel()
+        ):
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if (
+            config is None
+            or config.algo != AllReduceAlgo.TWO_SHOT_PULL
+            or not config.use_multicast
+        ):
+            return None
+        return self._pull_workspace[:nbytes].view(dtype).view(shape)
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if (
@@ -482,6 +508,18 @@ class CustomAllReduceV2:
             graph_params=graph_params,
             use_multicast=use_multicast,
         )
+
+    def graph_peer_table(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        """While a graph is captured: the pointer-table row that will hold every rank's address of ``tensor``; else None."""
+        if self.disabled or not self._can_use_graph() or not tensor.is_contiguous():
+            return None
+        if self._graph_counter + len(self._graph_inputs) >= _MAX_GRAPH_INPUTS:
+            return None
+        return self._allocate_graph_row(tensor, tensor.numel() * tensor.element_size())
+
+    def graph_row_ready(self, row: torch.Tensor) -> bool:
+        """Whether a graph_peer_table row holds its pointers (the capture that asked for it has ended)."""
+        return (row.data_ptr() - self.graph_params.data_ptr()) // row.nbytes < self._graph_counter
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._graph_counter + len(self._graph_inputs)

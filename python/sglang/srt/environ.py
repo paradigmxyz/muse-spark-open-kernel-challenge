@@ -335,6 +335,7 @@ class Envs:
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
     DISABLE_OPENAPI_DOC = EnvBool(False)
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
+    SGLANG_API_LOOP_BUSY_POLL = EnvBool(False)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
     # too short when many workers cold-start and load tokenizers in parallel.
     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
@@ -2026,6 +2027,33 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_MOE = EnvBool(True)
+    # Online expert placement (muse_spark_expert_placement); off: the checkpoint's.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_PLACEMENT = EnvBool(True)
+    # At most this many rebalances per server (< 0: no limit).
+    SGLANG_MUSE_SPARK_PLACEMENT_MAX_REBALANCES = EnvInt(-1)
+    # A replica slot per rank and MoE layer (1.7 GB at TP8); large-T forwards split its rows.
+    SGLANG_MUSE_SPARK_EXPERT_REPLICAS = EnvBool(True)
+    SGLANG_MUSE_SPARK_ROW_ATTENTION_GB = EnvFloat(0.0)
+    # Row layers: o_proj.weight is a view of the whole copy; the shard is freed.
+    SGLANG_MUSE_SPARK_ROW_ALIAS = EnvBool(True)
+    # DFLASH verifies a tree of the selector's most probable nodes, not one path.
+    SGLANG_ENABLE_DFLASH_TREE_VERIFY = EnvBool(False)
+    # DFLASH prompt-lookup drafts (exact verification).
+    SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP = EnvBool(False)
+    # DFLASH verify blocks ride a prompt's last chunk (--enable-mixed-chunk).
+    SGLANG_ENABLE_DFLASH_MIXED_VERIFY = EnvBool(False)
+    # FA3 extend: short trailing queries in a call of their own.
+    SGLANG_ENABLE_FA3_SHORT_TAILS = EnvBool(False)
+    # Few-row Hopper bf16 GEMMs at tuned shapes by the warp split-K kernel.
+    SGLANG_ENABLE_HOPPER_WARP_SPLITK = EnvBool(False)
+    # Prefill CUDA graph buckets every 32 rows to 1024, every 128 to 4096.
+    SGLANG_DENSE_PREFILL_GRAPH_BUCKETS = EnvBool(False)
+    # Captured-graph expert exchange: 1 reads pooled rows from their owners instead of all-gathering them;
+    # 2 also sums the partial rows there instead of reduce-scattering them (0: NCCL for both).
+    SGLANG_MUSE_SPARK_EXPERT_PULL = EnvInt(2)
+    # The split router's two FP32 halves are added inside the JIT routing kernel (the same add), not by a torch add.
+    SGLANG_MUSE_SPARK_ROUTER_PAIR = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
     resolving_view,
 )
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -483,12 +484,13 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
     based on max_bs. For prefill, bs carries the
     captured token count (one shape knob per phase).
     """
+    dense = envs.SGLANG_DENSE_PREFILL_GRAPH_BUCKETS.get()
     capture_sizes = (
         list(range(4, 33, 4))
         + list(range(48, 257, 16))
         + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
-        + list(range(1280, 4096 + 1, 256))
+        + list(range(544, 1024 + 1, 32) if dense else range(576, 1024 + 1, 64))
+        + list(range(1152, 4096 + 1, 128) if dense else range(1280, 4096 + 1, 256))
         + list(range(4608, max_bs + 1, 512))
     )
 

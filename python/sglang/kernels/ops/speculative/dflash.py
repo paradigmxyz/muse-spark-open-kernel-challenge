@@ -322,6 +322,64 @@ def selector_walk_triton(
     return tokens, q_rows
 
 
+TREE_EDGE_COST = tl.constexpr(0.4)
+
+
+@triton.jit
+def _tree_select_kernel(scores_ptr, candidate_ptr, tokens_ptr, word_ptr, slots: tl.constexpr, top_k: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, 8)
+    offs = tl.arange(0, top_k)
+    ninf = -float("inf")
+    logp = tl.zeros((8,), tl.float32)
+    depth = tl.zeros((8,), tl.int32)
+    cand = tl.zeros((8,), tl.int32)
+    used = tl.zeros((8,), tl.int32)
+    anc = tl.where(cols == 0, 1, 0).to(tl.int32)
+    best = tl.full((8,), ninf, tl.float32)
+    best_cand = tl.zeros((8,), tl.int32)
+    ok = tl.full((), 1, tl.int32)
+    parent = tl.full((), 0, tl.int32)
+    for pick in range(1, 8):
+        for stale in range(2):
+            at = cols == tl.where(stale == 0, parent, pick - 1)
+            d = tl.sum(tl.where(at, depth, 0), axis=0)
+            base = ((row * slots + d) * top_k + tl.sum(tl.where(at, cand, 0), axis=0)) * top_k
+            x = tl.load(scores_ptr + base + offs, mask=(d < slots) & (offs < top_k), other=ninf).to(tl.float32)
+            x = tl.minimum(tl.where(x != x, ninf, x), 3.0e38)
+            top = tl.max(x, axis=0)
+            z = tl.where(top > ninf, x - top, ninf)
+            value = tl.sum(tl.where(at, logp, 0.0), axis=0) + z - tl.log(tl.sum(tl.exp(z), axis=0)) - TREE_EDGE_COST
+            taken = ((tl.sum(tl.where(at, used, 0), axis=0) >> offs) & 1) != 0
+            value = tl.where(taken | (z == ninf), ninf, value)
+            top = tl.max(value, axis=0)
+            best = tl.where(at, top, best)
+            best_cand = tl.where(at, tl.min(tl.where(value == top, offs, top_k - 1), axis=0), best_cand)
+        top = tl.max(best, axis=0)
+        ok = ok & (top > ninf).to(tl.int32)
+        parent = tl.min(tl.where(best == top, cols, 7), axis=0)
+        at = cols == parent
+        index = tl.sum(tl.where(at, best_cand, 0), axis=0)
+        d = tl.minimum(tl.sum(tl.where(at, depth, 0), axis=0), slots - 1)
+        new = cols == pick
+        logp = tl.where(new, top, logp)
+        depth = tl.where(new, d + 1, depth)
+        cand = tl.where(new, index, cand)
+        anc = tl.where(new, tl.sum(tl.where(at, anc, 0), axis=0) | (1 << pick), anc)
+        used = tl.where(at, used | (1 << index), used)
+        tl.store(tokens_ptr + row * 7 + (pick - 1), tl.load(candidate_ptr + (row * slots + d) * top_k + index))
+    word = tl.sum(anc.to(tl.int64) << (8 * cols).to(tl.int64), axis=0)
+    tl.store(word_ptr + row, tl.where(ok != 0, word, -0x80C0E0F0F8FCFF))
+
+
+def selector_tree_triton(*, candidate_ids, scores, tokens_out, words_out) -> None:
+    """Each request's verify tree: its tokens of rows 1..7 and its ancestor word."""
+    batch, slots, top_k = candidate_ids.shape
+    _tree_select_kernel[(batch,)](
+        scores.contiguous(), candidate_ids.contiguous(), tokens_out, words_out, slots=slots, top_k=top_k, num_warps=1
+    )
+
+
 @triton.jit
 def _fused_correct_drafts_and_bonus_kernel(
     candidates_ptr,

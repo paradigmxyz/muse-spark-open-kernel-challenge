@@ -173,6 +173,11 @@ class PrefillDelayer:
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
     ) -> _NegotiateOutput:
+        # Without DP all ranks schedule one queue: nothing to prefill here is nothing anywhere ("none").
+        if not local_prefillable and self.num_dp_ranks == 1:
+            waited = (time.perf_counter() - prev_state.start_time) if prev_state else 0.0
+            return _NegotiateOutput(None, "none", True, "", 0, 0, prev_state.delayed_count if prev_state else 0, waited)
+
         # Compute local states
         local_token_watermark_force_allow = (
             local_prefillable

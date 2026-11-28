@@ -17,7 +17,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     borrow_graph_pool,
     graph_pool_borrow_largest_run,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.common import async_d2h, is_pin_memory_available
 
 if TYPE_CHECKING:
@@ -511,6 +511,7 @@ class InputLogprobProcessor:
         get_logits_fn: Callable,
         logits_metadata: LogitsMetadata,
         skip_chunking_for_dp_attn: bool = False,
+        get_shard_fn: Optional[Callable] = None,
     ) -> Tuple[LogprobResult, torch.Tensor]:
         # Non-chunked = one chunk covering every row. DP-attention must stay
         # single-chunk: the collective schedule cannot depend on per-rank rows.
@@ -543,6 +544,7 @@ class InputLogprobProcessor:
             borrow_logits_memory=(
                 borrow_logprob_memory and not skip_chunking_for_dp_attn
             ),
+            get_shard_fn=get_shard_fn,
         )
 
     def _can_borrow_logprob_memory(
@@ -595,8 +597,11 @@ class InputLogprobProcessor:
         chunk_size: int,
         borrow_logprob_memory: bool = False,
         borrow_logits_memory: bool = False,
+        get_shard_fn: Optional[Callable] = None,
     ) -> Tuple[LogprobResult, torch.Tensor]:
-        """Compute input logprobs chunk by chunk to cap peak memory."""
+        """Compute input logprobs chunk by chunk to cap peak memory.
+
+        get_shard_fn: per-rank vocab shards; only per-row statistics cross ranks (_combine_shards)."""
         total_size = pruned_states.shape[0]
         num_chunks = (total_size + chunk_size - 1) // chunk_size
 
@@ -621,6 +626,9 @@ class InputLogprobProcessor:
         split_len_topk = 0
         split_len_token_ids = 0
 
+        pinned_results = borrow_logprob_memory or (
+            pruned_states.is_cuda and is_pin_memory_available(pruned_states.device)
+        )
         fused_kernel, fused_max_k = None, 0
         if self.enable_fast_input_logprobs and pruned_states.is_cuda:
             from sglang.srt.layers.logsumexp import (
@@ -629,6 +637,8 @@ class InputLogprobProcessor:
             )
 
             fused_kernel, fused_max_k = row_logsumexp_topk, FUSED_TOPK_MAX_K
+        if fused_kernel is None:
+            get_shard_fn = None
 
         for i in range(num_chunks):
             start_idx = i * chunk_size
@@ -654,7 +664,8 @@ class InputLogprobProcessor:
                 if borrow_logits_memory
                 else nullcontext()
             ):
-                chunk_logits = get_logits_fn(
+                shard = get_shard_fn and get_shard_fn(chunk_states, lm_head, logits_metadata)
+                chunk_logits = None if shard else get_logits_fn(
                     chunk_states,
                     lm_head,
                     logits_metadata,
@@ -665,16 +676,16 @@ class InputLogprobProcessor:
             # borrowing, then consume and release chunk_logits in the next scope.
             if i == 0:
                 sampled_logits = torch.empty(
-                    (sample_indices.shape[0], chunk_logits.shape[1]),
-                    dtype=chunk_logits.dtype,
-                    device=chunk_logits.device,
+                    (sample_indices.shape[0], self.vocab_size if shard else chunk_logits.shape[1]),
+                    dtype=torch.float32 if shard else chunk_logits.dtype,
+                    device=chunk_states.device,
                 )
                 if borrow_logprob_memory:
                     token_logprobs = torch.empty(
                         input_logprob_indices.shape,
                         dtype=(
                             torch.float32
-                            if self.enable_fast_input_logprobs
+                            if self.enable_fast_input_logprobs or shard
                             else chunk_logits.dtype
                         ),
                         device="cpu",
@@ -685,9 +696,10 @@ class InputLogprobProcessor:
             s_lo = bisect.bisect_left(sample_indices_cpu, start_idx)
             s_hi = bisect.bisect_left(sample_indices_cpu, end_idx)
             if s_hi > s_lo:
-                sampled_logits[s_lo:s_hi] = chunk_logits[
-                    sample_indices[s_lo:s_hi] - start_idx
-                ]
+                rows = sample_indices[s_lo:s_hi] - start_idx
+                sampled_logits[s_lo:s_hi] = (
+                    _gather_shard_rows(shard, rows, self.vocab_size) if shard else chunk_logits[rows]
+                )
 
             borrow_scope = (
                 borrow_graph_pool(user="input logprob processing")
@@ -695,8 +707,10 @@ class InputLogprobProcessor:
                 else nullcontext()
             )
             with borrow_scope:
-                chunk_logprobs = chunk_logits[chunk_indices]
-                del chunk_logits
+                sharded = shard is not None
+                chunk_logprobs = (shard[0] if sharded else chunk_logits)[chunk_indices]
+                shard_col = shard[1] if sharded else 0
+                del chunk_logits, shard
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]
                 # belongs to the next chunk and would emit its sequence twice.
@@ -705,7 +719,17 @@ class InputLogprobProcessor:
                 )
 
                 chunk_precomputed_topk = None
-                if self.enable_fast_input_logprobs:
+                if sharded:
+                    max_k = (
+                        max(logits_metadata.top_logprobs_nums[chunk_slice])
+                        if logits_metadata.extend_return_top_logprob
+                        else 0
+                    )
+                    ids = logits_metadata.extend_input_logprob_token_ids_gpu[lp_lo:lp_hi]
+                    chunk_log_normalizer, chunk_precomputed_topk, chunk_token_logits = _combine_shards(
+                        chunk_logprobs, shard_col, ids, max_k, fused_kernel if max_k <= fused_max_k else None
+                    )
+                elif self.enable_fast_input_logprobs:
                     # Every consumer below needs only small gathers / top-k plus a
                     # per-row normalizer, so keep the raw logits and skip the
                     # full-vocab log-softmax materialization entirely. When top-k
@@ -750,7 +774,7 @@ class InputLogprobProcessor:
                         split_len_topk,
                         log_normalizer=chunk_log_normalizer,
                         precomputed_topk=chunk_precomputed_topk,
-                        copy_to_pinned_cpu=borrow_logprob_memory,
+                        copy_to_pinned_cpu=pinned_results,
                     )
 
                 # Get the logprob of given token id
@@ -767,11 +791,11 @@ class InputLogprobProcessor:
                         token_ids_logprobs_idx,
                         split_len_token_ids,
                         log_normalizer=chunk_log_normalizer,
-                        copy_to_pinned_cpu=borrow_logprob_memory,
+                        copy_to_pinned_cpu=pinned_results,
                     )
 
                 # Get the logprob of the requested token ids
-                chunk_token_logprobs = chunk_logprobs[
+                chunk_token_logprobs = chunk_token_logits if sharded else chunk_logprobs[
                     torch.arange(chunk_logprobs.shape[0], device=chunk_logprobs.device),
                     logits_metadata.extend_input_logprob_token_ids_gpu[lp_lo:lp_hi],
                 ]
@@ -797,11 +821,11 @@ class InputLogprobProcessor:
             lm_head.reset_lm_head_pass()
 
         input_copy_done = None
-        if borrow_logprob_memory:
+        if pinned_results:
             # The copies and the next replay share the forward stream.
             input_copy_done = torch.cuda.Event()
             input_copy_done.record(torch.cuda.current_stream(pruned_states.device))
-        else:
+        if not borrow_logprob_memory:
             # Concatenate the results
             token_logprobs = torch.cat(token_logprobs, dim=0)
 
@@ -816,6 +840,54 @@ class InputLogprobProcessor:
             ),
             sampled_logits,
         )
+
+
+def _all_gather_rows(x):
+    group = get_parallel().tp_group
+    gathered = x.new_empty((group.world_size,) + tuple(x.shape))
+    if x.shape[0]:
+        group.all_gather_into_tensor(gathered.view(-1, x.shape[1]), x.contiguous())
+    return gathered
+
+
+def _gather_shard_rows(shard, rows, vocab_size):
+    local, col, width = shard
+    part = local.new_zeros((rows.shape[0], width))
+    part[:, : local.shape[1]] = local[rows]
+    return _all_gather_rows(part).permute(1, 0, 2).flatten(1)[:, :vocab_size]
+
+
+def _combine_shards(x, col, token_ids, k, fused_kernel):
+    """Whole-vocab (max, logsumexp - max), raw top-k and token logit from each rank's shard ``x`` of columns from ``col``:
+    [rows, 3 + 2k] per rank are all-gathered and merged, ids in stock's order (the fused kernel's: ties to the lowest id;
+    else torch.topk's). Precision: stock's fp32 logits and row_logsumexp per shard; the normaliser's sum over shards is
+    fp32 in another order. Token logit and top-k values are exact."""
+    rows = x.shape[0]
+    if fused_kernel and k:
+        row_max, row_log_sum, top_vals, top_idx = fused_kernel(x, k)
+    else:
+        from sglang.srt.layers.logsumexp import row_logsumexp
+
+        row_max, row_log_sum = row_logsumexp(x)
+        top_vals, top_idx = x.topk(k, dim=1) if k else (x.new_empty((rows, 0)),) * 2
+    loc = token_ids.long() - col
+    own = (loc >= 0) & (loc < x.shape[1])
+    tok = torch.where(own, x.gather(1, loc.clamp(0, x.shape[1] - 1)[:, None])[:, 0], float("-inf"))
+    stats = torch.cat([row_max[:, None], row_log_sum[:, None], tok[:, None], top_vals, (top_idx + col).float()], dim=1)
+    gathered = _all_gather_rows(stats)
+    m = gathered[:, :, 0].amax(dim=0)
+    log_sum = (gathered[:, :, 1] + (gathered[:, :, 0] - m)).exp().sum(dim=0).log()
+    topk = None
+    if k:
+        vals = gathered[:, :, 3 : 3 + k].permute(1, 0, 2).flatten(1)
+        idx = gathered[:, :, 3 + k :].permute(1, 0, 2).flatten(1)
+        if fused_kernel:
+            order = vals.sort(dim=1, descending=True, stable=True).indices[:, :k]
+        else:  # stock's torch.topk order: candidates by id
+            vals, idx = (t.gather(1, idx.argsort(dim=1)) for t in (vals, idx))
+            order = vals.topk(k, dim=1).indices
+        topk = (vals.gather(1, order), idx.gather(1, order).long())
+    return (m, log_sum), topk, gathered[:, :, 2].amax(dim=0)
 
 
 def get_token_ids_logprobs_batch_optimized(

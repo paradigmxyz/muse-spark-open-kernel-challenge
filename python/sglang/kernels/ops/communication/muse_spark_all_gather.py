@@ -31,8 +31,29 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+MAX_TOKENS = 1024
 _VEC = 8
+SPLIT_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def split_projection_arch_supported(device: torch.device) -> bool:
+    """Whether projections of more than 8 tokens split over TP ranks on ``device``."""
+    if device.type == "cuda" and device.index is not None:
+        return _split_projection_supported_on(device.index)
+    if device.type in ("cuda", "meta") and torch.cuda.is_available():
+        return _split_projection_supported_on(torch.cuda.current_device())
+    return False
+
+
+@cache_once
+def _split_projection_supported_on(device_index: int) -> bool:
+    return tuple(torch.cuda.get_device_capability(device_index)) in SPLIT_PROJECTION_CAPABILITIES
+
+
+@cache_once
+def _max_tokens(device_index: int) -> int:
+    """Hopper gathers up to MAX_TOKENS rows; other GPUs keep upstream's 512."""
+    return MAX_TOKENS if tuple(torch.cuda.get_device_capability(device_index)) == (9, 0) else 512
 
 
 @cache_once
@@ -47,9 +68,9 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
-def gemm_ag_supported(
+def gemm_ag_unsupported_reason(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
-) -> bool:
+) -> Optional[str]:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -60,27 +81,29 @@ def gemm_ag_supported(
         or not comm.has_multicast
         or comm.world_size < 2
     ):
-        return False
+        return "no multicast custom all-reduce"
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
-        return False
+        return "not a 2-D bf16 input"
     m, k = x.shape
     n = weight.shape[0]
-    return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
-        and weight.shape[1] == k
-        and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
-        and comm.config.num_push_blocks >= 2
-        and weight.is_contiguous()
-    )
+    cap = _max_tokens(x.device.index)
+    if not 1 <= m <= cap:
+        return f"token count outside 1..{cap}"
+    if m > SMALL_PROJECTION_MAX_TOKENS and not (
+        comm.world_size in (4, 8)
+        and n in (4096, 8192)
+        and split_projection_arch_supported(x.device)
+    ):
+        return f"over {SMALL_PROJECTION_MAX_TOKENS} tokens on this GPU or shape"
+    if weight.shape[1] != k or n % (comm.world_size * _VEC) != 0:
+        return "weight shape"
+    if not weight.is_contiguous():
+        return "non-contiguous weight"
+    if m * n * 2 > comm.max_push_size:
+        return "push workspace too small"
+    if comm.config.num_push_blocks < 2:
+        return "too few push blocks"
+    return None
 
 
 def all_gather(
