@@ -716,6 +716,7 @@ class ModelRunner:
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
+        self.maybe_init_expert_steal()
 
         # Must run before backend/graph init so no draft graph records a
         # routed-experts capture-write kernel.
@@ -1447,6 +1448,17 @@ class ModelRunner:
         set_global_dwdp_manager(manager)
         manager.setup(self.model)
 
+    def maybe_init_expert_steal(self):
+        if self.is_draft_worker or not envs.SGLANG_MOE_EXPERT_STEAL.get():
+            return
+        from sglang.srt.distributed.parallel_state import get_moe_ep_group
+        from sglang.srt.layers.moe.expert_steal import setup_expert_steal
+        group = get_moe_ep_group()
+        layers = [m for m in self.model.modules() if getattr(m, "supports_expert_steal", False)]
+        if group.world_size > 1 and layers:
+            setup_expert_steal(layers, group.cpu_group, tile=256, cap=16, replica_budget=int(envs.SGLANG_MOE_EXPERT_REPLICA_GB.get() * (1 << 30)))
+            if layers[0].replica_pick is not None:
+                layers[0].compile_replica_pick()
     def init_lora_manager(self):
         self.lora_manager = LoRAManager(
             base_model=self.model,

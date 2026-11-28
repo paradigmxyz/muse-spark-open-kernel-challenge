@@ -240,7 +240,8 @@ class Parallel(msgspec.Struct):
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
     enable_layernorm_sp: A[
-        bool,
+        Optional[bool],
+        Arg(action=argparse.BooleanOptionalAction, resolvable=True, fallback=False),
         "Enable Megatron-style sequence parallelism (arXiv:2205.05198) for the "
         "LayerNorm/residual regions under pure tensor parallelism: the row-parallel "
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
@@ -249,7 +250,7 @@ class Parallel(msgspec.Struct):
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
         "NVLink/NVSwitch.",
-    ] = False
+    ] = None
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

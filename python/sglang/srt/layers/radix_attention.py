@@ -110,6 +110,7 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        self.is_last_layer = False
 
     def forward(
         self,
@@ -199,6 +200,9 @@ class RadixAttention(nn.Module):
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
         forward_batch = get_forward_batch()
+        first_row = 0
+        if self.is_last_layer and forward_batch.last_layer_window_rows and forward_batch.first_read_row_cpu is not None:
+            first_row = max(0, min(forward_batch.first_read_row_cpu, output.shape[0] - forward_batch.last_layer_window_rows))
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
         cache_n = n
@@ -215,7 +219,7 @@ class RadixAttention(nn.Module):
                 lse_output.zero_()
         else:
             with attention_input_scope(
-                forward_batch, output, n, kv_n, kwargs, cache_tokens=cache_n
+                forward_batch, output, n, kv_n, kwargs, cache_tokens=cache_n, first_query_row=first_row
             ) as kwargs:
                 result = get_attn_backend().forward(
                     q[:n],

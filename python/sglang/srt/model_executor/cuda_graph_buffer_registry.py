@@ -103,6 +103,7 @@ def same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
+_MAX_HEAD_VIEWS = 64
 class PaddingPolicy(Enum):
     """How to handle ``raw_n < padded_n`` for a slot.
 
@@ -223,6 +224,7 @@ class GraphSlot:
 
     # runtime
     buffer: Optional[torch.Tensor] = field(default=None, repr=False)
+    _head_views = None
 
     def __post_init__(self) -> None:
         if self.axis not in ("bs", "tokens", "none"):
@@ -231,6 +233,17 @@ class GraphSlot:
                 f"'bs'/'tokens'/'none', got {self.axis!r}"
             )
 
+    def head(self, n):
+        cached = self._head_views
+        if cached is None or cached[0] is not self.buffer:
+            cached = self._head_views = (self.buffer, {})
+        views = cached[1]
+        view = views.get(n)
+        if view is None:
+            if len(views) >= _MAX_HEAD_VIEWS:
+                views.clear()
+            view = views[n] = self.buffer[:n]
+        return view
     def _padded_n(self, padded_bs: int, padded_num_tokens: int) -> int:
         if self.axis == "bs":
             return padded_bs
@@ -484,7 +497,7 @@ class CudaGraphBufferRegistry:
                 src = slot.source_fn(forward_batch, ctx)
                 if src is None:
                     continue
-                dst = slot.buffer[: src.shape[0]]
+                dst = slot.head(src.shape[0])
             else:
                 src = getattr(forward_batch, slot.name, None)
                 if src is None:
@@ -499,7 +512,7 @@ class CudaGraphBufferRegistry:
                 elif slot.axis == "none":
                     dst = slot.buffer
                 else:
-                    dst = slot.buffer[:raw_n]
+                    dst = slot.head(raw_n)
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.
             if dst.device.type == "cpu":
@@ -530,7 +543,7 @@ class CudaGraphBufferRegistry:
         dsts: List[torch.Tensor] = []
         srcs: List[torch.Tensor] = []
         for name, src in sources.items():
-            dst = self._slots[name].buffer[: src.shape[0]]
+            dst = self._slots[name].head(src.shape[0])
             if not same_tensor_view(dst, src):
                 dsts.append(dst)
                 srcs.append(src)
@@ -894,6 +907,8 @@ def build_prefill_registry(
     embed_dtype: Optional[torch.dtype] = None,
     enable_mamba_track: bool = False,
     enable_num_token_non_padded: bool = False,
+    first_read_row_fn=None,
+    read_rows_fn: Optional[Callable] = None,
     require_gathered_buffer: bool = False,
     enable_prefill_cp: bool = False,
     # Per-bucket attn-TP sharded (SP) predicate; defaults to replicated.
@@ -1025,6 +1040,28 @@ def build_prefill_registry(
                 axis="none",
                 copy_from_fb=False,
                 post_fill=_prefill_num_token_non_padded_post_fill,
+            )
+        )
+    if first_read_row_fn is not None:
+        def _first_read_row_post_fill(buf, fb, ctx):
+            row = first_read_row_fn(fb)
+            buf.fill_(0 if row is None else row)
+        slots.append(GraphSlot("first_read_row", lambda _bs2, _mt: (1,), torch.int32, axis="none", copy_from_fb=False, post_fill=_first_read_row_post_fill))
+    if read_rows_fn is not None:
+        def _read_rows_post_fill(buf, fb, ctx):
+            rows = read_rows_fn(fb, buf.shape[0])
+            if rows is None:
+                buf.zero_()
+            else:
+                buf.copy_(rows)
+        slots.append(
+            GraphSlot(
+                "read_rows",
+                lambda _bs2, _mt: (512,),
+                torch.int64,
+                axis="none",
+                copy_from_fb=False,
+                post_fill=_read_rows_post_fill,
             )
         )
 

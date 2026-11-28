@@ -47,7 +47,7 @@ def attention_output_tokens(forward_batch, tokens):
 
 @contextmanager
 def attention_input_scope(
-    forward_batch, output, query_tokens, kv_tokens, kwargs, *, cache_tokens=None
+    forward_batch, output, query_tokens, kv_tokens, kwargs, *, cache_tokens=None, first_query_row=0
 ):
     """Narrow per-token operands and restore the caller's batch even on failure."""
     kwargs = dict(kwargs)
@@ -71,17 +71,20 @@ def attention_input_scope(
         ]
     cache_loc, positions = forward_batch.out_cache_loc, forward_batch.positions
     previous_output = forward_batch._attn_output
+    prev_first_row = forward_batch._attn_first_query_row
     if cache_tokens is None:
         cache_tokens = query_tokens
     forward_batch.out_cache_loc = cache_loc[:cache_tokens]
     if positions is not None:
         forward_batch.positions = positions[:cache_tokens]
     forward_batch._attn_output = output[:query_tokens]
+    forward_batch._attn_first_query_row = first_query_row
     try:
         yield kwargs
     finally:
         forward_batch.out_cache_loc, forward_batch.positions = cache_loc, positions
         forward_batch._attn_output = previous_output
+        forward_batch._attn_first_query_row = prev_first_row
 
 
 def allocate_attention_outputs(layer, query, value, index_query):

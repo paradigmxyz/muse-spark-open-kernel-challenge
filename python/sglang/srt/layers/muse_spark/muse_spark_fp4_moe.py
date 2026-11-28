@@ -14,6 +14,8 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
+
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,6 +28,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.nvfp4_marlin_sm90 import nvfp4_marlin_sm90_moe, nvfp4_marlin_sm90_supported
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -35,6 +38,8 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +56,12 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_QUACK_MIN_TOKENS = 960
+_FUSED_DECODE_MAX_TOKENS = 256
+_FUSED_PREFILL_MIN_TOKENS = 960
+_FUSED_PREFILL_MAX_TOKENS = 32768
+_QUACK_TILE_N_CANDIDATES = (32, 64, 128, 256)
+_REPLICA_PHASES = 2
 
 
 def _resolve_moe_runner_backend():
@@ -75,6 +86,18 @@ class _DirectDispatcher:
 
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
+
+
+@functools.cache
+def quack_w4a16_available(device_index):
+    if torch.cuda.get_device_capability(device_index) != (9, 0):
+        return False
+    try:
+        import quack.gemm_tvm_ffi_utils
+        import quack.operand_transform.transform
+    except ImportError:
+        return False
+    return True
 
 
 class MuseSpark1xFp4Experts(nn.Module):
@@ -128,9 +151,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        spec = get_spec()
+        graph = get_exec().graph.cuda_graph_config
+        self._max_decode_tokens = ((graph.decode.max_bs if graph else 0) or 0) * ((spec.speculative_num_draft_tokens or 1) if spec.speculative_algorithm else 1)
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self._marlin_workspace: Optional[torch.Tensor] = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -153,6 +180,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "padding."
             )
 
+        self._fused_decode_min_tokens = envs.SGLANG_MOE_MARLIN_FUSED_MIN_TOKENS.get() if self.use_marlin else 0
+
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
         self._post_expert_norm: Optional[nn.Module] = None
@@ -170,11 +199,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = None
         if num_local_experts != num_experts:
             start = local_expert_offset
-            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+            expert_map = torch.full((num_experts + 1,), -1, dtype=torch.int32)
             expert_map[start : start + num_local_experts] = torch.arange(
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self.register_buffer("_expert_slot", None if expert_map is None else torch.arange(num_experts, dtype=torch.int32), persistent=False)
+        self.supports_expert_steal = self.use_marlin and expert_map is not None
+        self.expert_steal = None
+        self.replica_pick = None
+        # lint: ok-hunk P10 non-persistent slot table like _expert_map; no parameter, routing or top-k change
+        self.replica_weights = None
+        self.replica_plan = None
+        self.register_buffer("_replica_map", None if expert_map is None else expert_map[:-1].repeat(1 + _REPLICA_PHASES, 1), persistent=False)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -196,6 +233,73 @@ class MuseSpark1xFp4Experts(nn.Module):
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
 
+    @property
+    def placement_weights(self):
+        return [self.w13_weight, self.w13_weight_scale, self.w13_weight_scale_2, self.w2_weight, self.w2_weight_scale, self.w2_weight_scale_2]
+    @torch.no_grad()
+    def _lean_census(self):
+        ok = torch.stack(
+            [(e.float() != 0).all() for t in (self.w13_weight_scale, self.w2_weight_scale) for e in t]).all().view(1)
+        lean = getattr(self.w13_weight_scale, "lean_ms", None)
+        if lean is None or lean.device != ok.device:
+            self.w13_weight_scale.lean_ms = ok.int()
+        else:
+            lean.copy_(ok)
+    @torch.no_grad()
+    def set_expert_placement(self, physical_to_logical_map):
+        start = self.local_expert_offset
+        local_logical = physical_to_logical_map[start : start + self.num_local_experts]
+        expert_map = torch.full_like(self._expert_map, -1)
+        expert_map[local_logical.to(expert_map.device, torch.long)] = torch.arange(self.num_local_experts, dtype=expert_map.dtype, device=expert_map.device)
+        self._expert_map.copy_(expert_map)
+        self._lean_census()
+        if self._expert_slot is None:
+            return
+        slots = torch.arange(physical_to_logical_map.numel(), dtype=torch.int32, device=self._expert_slot.device)
+        self._expert_slot[physical_to_logical_map.to(slots.device, torch.long)] = slots
+    @property
+    def replica_plan(self):
+        return self._replica_plan
+    @replica_plan.setter
+    def replica_plan(self, plan):
+        self._replica_plan = plan
+        if self.replica_pick is not None:
+            pick_plan, pick_map = self.replica_pick
+            if plan is None:
+                pick_plan.fill_(-1)
+            else:
+                pick_plan.copy_(plan)
+            pick_map[0].copy_(self._expert_map[:-1])
+    def replica_pick_map(self, num_tokens):
+        if self.replica_pick is None or num_tokens > min(self._max_decode_tokens, _QUACK_MIN_TOKENS - 1):
+            return None
+        return self.replica_pick[1]
+
+    def compile_replica_pick(self):
+        from sglang.kernels.ops.moe.replica_pick_align import replica_pick_align
+
+        numel = self.top_k
+        while numel < 2 * min(self._max_decode_tokens, _QUACK_MIN_TOKENS - 1) * self.top_k:
+            no_rows = torch.full((numel,), -1, dtype=torch.int32, device=self._expert_slot.device)
+            replica_pick_align(no_rows, self._expert_slot, self._expert_map, self.replica_pick[0], rank=0, block_size=_MARLIN_BLOCK_SIZE_M_CANDIDATES[0])
+            numel *= 2
+    @torch.no_grad()
+    def drop_hot_replicas(self):
+        self._replica_map.copy_(self._expert_map[:-1])
+        self.replica_plan = None
+    @torch.no_grad()
+    def set_hot_replicas(self, plan):
+        local = self.num_local_experts
+        rank = self.local_expert_offset // local
+        expert_slot = self._expert_slot.tolist()
+        for slot, (expert, _) in enumerate(plan.tolist()[rank], start=local):
+            if expert >= 0:
+                self.expert_steal.fill_replica(self.placement_weights, self.replica_weights, *divmod(expert_slot[expert], local), slot)
+        self.replica_plan = plan
+    def replica_map(self, num_tokens):
+        if self.replica_weights is None or num_tokens >= _QUACK_MIN_TOKENS:
+            return None
+        return self._replica_map
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
         """Cache the effective weight and norm form for the fused finalize.
@@ -382,6 +486,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -400,18 +505,33 @@ class MuseSpark1xFp4Experts(nn.Module):
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
+        w13, w13_scale, w13_scale_2, w2, w2_scale, w2_scale_2 = self.replica_weights or self.placement_weights
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        pick = expert_map is not None and not topk_ids_are_local and self.replica_pick_map(num_tokens) is not None
+        if expert_map is not None and not topk_ids_are_local and not pick:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        def _pick(experts: int) -> int:
+            for size in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if num_tokens * topk / experts / size < 0.9:
+                    break
+            return size
+        block_size_m = _pick(self.num_local_experts)
+        if num_tokens <= self._max_decode_tokens or num_tokens < _QUACK_MIN_TOKENS:
+            block_size_m = max(_pick(self.global_num_experts), min(block_size_m, 8 if block_size_m <= 16 else 16))
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
+        if pick:
+            from sglang.kernels.ops.moe.replica_pick_align import replica_pick_align
+
+            local_topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded = replica_pick_align(
+                local_topk_ids,
+                self._expert_slot, expert_map, self.replica_pick[0],
+                rank=self.local_expert_offset // self.num_local_experts, block_size=block_size_m
+            )
+        elif num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
             )
@@ -422,21 +542,28 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
+            from sglang.kernels.ops.moe.moe_align_small_numel import SMALL_NUMEL_LIMIT
+            drop_remote = expert_map is not None and local_topk_ids.numel() > SMALL_NUMEL_LIMIT
             align_num_experts = (
                 self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
+                if expert_map is not None and not drop_remote
+                else w13.shape[0]
             )
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
+                ignore_invalid_expert=drop_remote,
                 return_inactive_prefix_count=expert_map is None,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_workspace
+        if workspace is None:
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+            if not torch.cuda.is_current_stream_capturing():
+                self._marlin_workspace = workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -453,10 +580,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
             cache1,
-            self.w13_weight,
+            w13,
             None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
+            w13_scale,
+            w13_scale_2,
             None,
             None,
             None,
@@ -489,10 +616,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         return moe_wna16_marlin_gemm(
             cache2,
             cache3,
-            self.w2_weight,
+            w2,
             None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
+            w2_scale,
+            w2_scale_2,
             None,
             None,
             None,
@@ -517,6 +644,89 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def uses_fused_decode(self, hidden_states):
+        if not 0 < self._fused_decode_min_tokens <= hidden_states.shape[0] <= _FUSED_DECODE_MAX_TOKENS:
+            return False
+        weights = self.replica_weights or self.placement_weights
+        return nvfp4_marlin_sm90_supported(hidden_states, weights[:3], weights[3:])
+
+    def _fused_expert_outputs(self, hidden_states, topk_ids, topk_ids_are_local=False):
+        from sglang.srt.layers.moe.token_dispatcher.standard import _map_topk_ids_to_local_experts
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, topk = topk_ids.shape
+        expert_map = self._expert_map
+        w13, w13_scale, w13_scale_2, w2, w2_scale, w2_scale_2 = self.replica_weights or self.placement_weights
+
+        local_topk_ids = topk_ids.to(torch.int32).contiguous()
+        route_ids, pick = local_topk_ids, None
+        if expert_map is not None and not topk_ids_are_local:
+            if self.replica_pick_map(num_tokens) is not None:
+                local_topk_ids = torch.empty_like(route_ids)
+                pick = (self._expert_slot, expert_map, self.replica_pick[0], local_topk_ids,
+                    self.local_expert_offset // self.num_local_experts, _MARLIN_BLOCK_SIZE_M_CANDIDATES[0])
+            else:
+                local_topk_ids = route_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map).contiguous()
+        outputs = nvfp4_marlin_sm90_moe(
+            hidden_states,
+            route_ids,
+            (w13, w13_scale, w13_scale_2),
+            (w2, w2_scale, w2_scale_2),
+            zero_nonlocal=False,  # as the Marlin path
+            pick=pick,
+        )
+        return outputs.view(num_tokens, topk, hidden_states.shape[1]), local_topk_ids
+    def uses_quack(self, hidden_states):
+        return self.use_marlin and hidden_states.shape[0] >= _QUACK_MIN_TOKENS and hidden_states.dtype == torch.bfloat16 and quack_w4a16_available(hidden_states.device.index) and self.uses_fused_prefill(hidden_states)
+
+    def quack_route(self, topk_ids, topk_ids_are_local=False, pull_after=None):
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None and not topk_ids_are_local:
+            local_topk_ids = self._expert_map[local_topk_ids]
+        local_topk_ids = local_topk_ids.contiguous()
+        rows_per_expert = topk_ids.numel() / self.global_num_experts
+        for tile_n in _QUACK_TILE_N_CANDIDATES:
+            if rows_per_expert / tile_n < 0.9:
+                break
+        steal = self.expert_steal
+        stolen = None
+        if steal is not None and not topk_ids_are_local and tile_n == steal.tile and topk_ids.numel() >= steal.tile * self.global_num_experts:
+            local_topk_ids, live_topk_ids, stolen_routes = steal.begin(topk_ids.to(torch.int32).contiguous(), local_topk_ids, self._expert_slot, pull_after)
+            stolen = live_topk_ids, stolen_routes
+        return local_topk_ids, tile_n, None, stolen
+    def uses_fused_prefill(self, hidden_states):
+        if not _FUSED_PREFILL_MIN_TOKENS <= hidden_states.shape[0] <= _FUSED_PREFILL_MAX_TOKENS:
+            return False
+        return nvfp4_marlin_sm90_supported(
+            hidden_states,
+            (self.w13_weight, self.w13_weight_scale, self.w13_weight_scale_2),
+            (self.w2_weight, self.w2_weight_scale, self.w2_weight_scale_2),
+        )
+
+    def _fused_expert_rows(self, hidden_states, route):
+        from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import nvfp4_w4a16_sm90_moe_rows
+
+        local_topk_ids, _, _, stolen = route
+        hidden_states = hidden_states.contiguous()
+        routes = local_topk_ids.numel()
+        steal = self.expert_steal
+        spare = steal.cap * steal.tile if stolen is not None else 0
+        rows = hidden_states.new_empty((routes + spare, hidden_states.shape[1]))
+        slot_rows = torch.empty_like(local_topk_ids)
+        nvfp4_w4a16_sm90_moe_rows(
+            hidden_states, local_topk_ids, (self.w13_weight, self.w13_weight_scale, self.w13_weight_scale_2),
+            (self.w2_weight, self.w2_weight_scale, self.w2_weight_scale_2), rows[:routes], slot_rows,
+        )
+        if stolen is not None:
+            steal.finish()
+            views = steal.scratch_views
+            live_topk_ids, _ = stolen
+            stolen_ids = (live_topk_ids != local_topk_ids).to(torch.int32) - 1
+            nvfp4_w4a16_sm90_moe_rows(
+                hidden_states, stolen_ids, views[:3], views[3:], rows[routes:], slot_rows, row_base=routes
+            )
+            local_topk_ids = live_topk_ids
+        return rows, slot_rows, local_topk_ids
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +734,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False,
+        quack_route: Optional[tuple] = None,
+        output_alloc=None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,9 +751,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        slot_rows = None
+        if self.uses_quack(hidden_states):
+            if quack_route is None:
+                quack_route = self.quack_route(topk_ids, topk_ids_are_local)
+            expert_outputs, slot_rows, local_topk_ids = self._fused_expert_rows(hidden_states, quack_route)
+        elif self.uses_fused_decode(hidden_states):
+            expert_outputs, local_topk_ids = self._fused_expert_outputs(hidden_states, topk_ids, topk_ids_are_local)
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(hidden_states, topk_scores, topk_ids, topk_ids_are_local)
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -551,6 +770,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                slot_rows=slot_rows,
+                output_alloc=output_alloc,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +865,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
+        quack_route: Optional[tuple] = None,
+        output_alloc=None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +876,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
+                quack_route=quack_route,
+                output_alloc=output_alloc,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

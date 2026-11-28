@@ -128,12 +128,20 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
 
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
+        # The warmup ran the same forward, so its output gives the captured rows.
+        warmup_rows = self._output_rows(warmup_out, size)
         if self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
             if capacity_rows is None:
                 capacity_rows = size
+            # The buffer lives as long as the graphs. Carved from the blocks
+            # the warmups left in the allocator's cache it would keep their
+            # whole segments from ever being returned, so drop the output and
+            # the cache first; a zero-row copy keeps the output's structure.
+            warmup_out = self._alloc_full_buffer(warmup_out, 0)
+            torch.cuda.empty_cache()
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )
@@ -153,7 +161,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 # output buffer.
                 # The warmup ran the same forward, so its output gives the
                 # captured rows.
-                out_rows = self._output_rows(warmup_out, size)
+                out_rows = warmup_rows
 
                 @eager_on_graph
                 def forward_into_buffer(output_buffer: Any) -> None:

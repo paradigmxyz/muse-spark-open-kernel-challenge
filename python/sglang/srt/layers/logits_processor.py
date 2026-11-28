@@ -356,6 +356,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    logits_index: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +420,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            logits_index=forward_batch.logits_index,
         )
 
     def compute_dp_attention_metadata(self):
@@ -561,11 +563,13 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
+        last_rows = self._last_rows_only(logits_metadata, aux_hidden_states, hidden_states_before_norm, token_indices_to_pool is not None or multi_item_delimiter_indices is not None)
         hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
             hidden_states=hidden_states,
             hidden_states_before_norm=hidden_states_before_norm,
             input_ids=input_ids,
             forward_mode=logits_metadata.forward_mode,
+            rows=last_rows,
         )
 
         if self.expected_aux_hidden_states is not None:
@@ -612,6 +616,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            last_rows_only=last_rows is not None,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -664,12 +669,34 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def _last_rows_only(self, logits_metadata, aux_hidden_states, hidden_states_before_norm, scores_positions):
+        capture = logits_metadata.capture_hidden_mode
+        if (
+            not layernorm_sp.runs_sp(logits_metadata.forward_mode)
+            or logits_metadata.extend_return_logprob
+            or scores_positions
+            or (
+                capture.is_full()
+                and (
+                    aux_hidden_states is None
+                    or hidden_states_before_norm is not None
+                    or self.keep_last_hidden_states
+                )
+            )
+        ):
+            return None
+        last_index = logits_metadata.logits_index
+        if last_index is None:
+            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+        return last_index
+
     def _get_pruned_states(
         self,
         hidden_states: torch.Tensor,
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        last_rows_only=False,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -719,10 +746,16 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
-            if hidden_states_before_norm is not None:
-                pruned_states_before_norm = hidden_states_before_norm[last_index]
+            last_index = logits_metadata.logits_index
+            if last_index is None:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if last_rows_only:
+                pruned_states = hidden_states
+                pruned_states_before_norm = hidden_states_before_norm
+            else:
+                pruned_states = hidden_states[last_index]
+                if hidden_states_before_norm is not None:
+                    pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:
                 aux_pruned_states = (
                     aux_hidden_states[last_index]
@@ -1013,7 +1046,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or logits_metadata.logits_index is not None)
             ):
                 return logits
             return self._gather_softcap_fused(

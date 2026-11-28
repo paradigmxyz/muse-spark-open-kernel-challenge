@@ -20,12 +20,15 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
-    if not cfg.enable_layernorm_sp:
+    if not cfg.enable_layernorm_sp and (cfg.enable_layernorm_sp is not None or not _muse_sp_default(server_args, cfg)):
         if use_megamoe:
             raise ValueError(
                 "--enable-megamoe-for-layernorm-sp requires --enable-layernorm-sp."
             )
         return
+    if not cfg.enable_layernorm_sp:
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        declare_resolution(server_args, "handle_layernorm_sp", enable_layernorm_sp=True)
     architectures = model_config_of(server_args).hf_config.architectures
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
@@ -159,12 +162,12 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and (moe_a2a_backend, moe_runner_backend) != ("none", "marlin"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and (enable_megamoe_for_layernorm_sp or (moe_a2a_backend, moe_runner_backend) != ("none", "marlin")):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
@@ -191,6 +194,11 @@ def validate_layernorm_sp(
         )
 
 
+def _muse_sp_default(server_args, cfg):
+    architectures = model_config_of(server_args).hf_config.architectures
+    return (architectures and architectures[0] == "MuseSparkForConditionalGeneration" and (cfg.tp_size, cfg.ep_size) in ((4, 4), (8, 8)) and cfg.pp_size == 1
+        and cfg.quantization == "modelopt_fp4" and (cfg.moe_a2a_backend, cfg.moe_runner_backend) == ("none", "marlin") and not attn_dp_enabled_of(cfg)
+        and not cfg.enable_megamoe_for_layernorm_sp)
 def validate_muse_megamoe_token_budget(
     *, tp_size: int, chunked_prefill_size: int, max_prefill_tokens: int, capacity: int
 ) -> None:

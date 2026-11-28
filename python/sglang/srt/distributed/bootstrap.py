@@ -13,6 +13,7 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 from sglang.srt.distributed.gated_launch import maybe_wait_for_gated_launch
 from sglang.srt.distributed.parallel_state import (
     _tag_groups_for_flashinfer_allreduce_only,
+    eplb_dist,
     get_default_distributed_backend,
     get_tp_group,
     get_world_group,
@@ -22,6 +23,7 @@ from sglang.srt.distributed.parallel_state import (
     set_flashinfer_allreduce_only,
     set_mscclpp,
     set_torch_symm_mem_all_reduce,
+    share_tp_group_with_eplb,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -185,6 +187,7 @@ def init_parallel_runtime(
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
     ):
+        share_tp_group_with_eplb()
         _prewarm_eplb_p2p()
 
     logger.info(f"Init parallel ends. elapsed={time.perf_counter() - tic:.2f} s")
@@ -369,8 +372,22 @@ def _prewarm_nccl() -> None:
     )
 
 
+def _eplb_can_export() -> bool:
+    from sglang.srt.eplb.expert_location_updater import can_export_weight_ptrs
+
+    can_export = [None] * eplb_dist.get_world_size()
+    eplb_dist.all_gather_object(
+        can_export,
+        not get_exec().features.enable_memory_saver and can_export_weight_ptrs(),
+    )
+    return all(can_export)
+
+
 def _prewarm_eplb_p2p() -> None:
     """Materialize EPLB's default-group NCCL transports before KV sizing."""
+    if _eplb_can_export():
+        return
+    dist = eplb_dist
     warmup_start = time.perf_counter()
     rank = dist.get_rank()
     world_size = dist.get_world_size()

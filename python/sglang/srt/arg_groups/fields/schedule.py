@@ -84,7 +84,7 @@ class Schedule(msgspec.Struct):
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
     schedule_policy: A[
-        str,
+        Optional[str],
         Arg(
             help="The scheduling policy of the requests.",
             choices=[
@@ -98,8 +98,10 @@ class Schedule(msgspec.Struct):
                 "hrrn",
                 "shortest-prefill-first",
             ],
+            resolvable=True,
+            fallback="fcfs",
         ),
-    ] = "fcfs"
+    ] = None
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

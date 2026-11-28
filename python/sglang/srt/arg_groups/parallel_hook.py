@@ -759,6 +759,9 @@ def handle_eplb_and_dispatch(server_args: Any):
             "EPLB is enabled. The expert_distribution_recorder_mode is automatically set."
         )
 
+    if cfg.enable_eplb and cfg.elastic_ep_backend is None and cfg.nnodes == 1 and cfg.pp_size == 1:
+        os.environ.setdefault("NCCL_MAX_P2P_NCHANNELS", "4")
+
     # Without an a2a backend all EP ranks run the MoE over the same tokens and
     # sum their partial outputs, so the pick has to agree across ranks.
     needs_rank_invariant_dispatch = resolved_view(server_args).moe_a2a_backend == "none"

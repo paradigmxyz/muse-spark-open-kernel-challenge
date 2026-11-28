@@ -19,6 +19,9 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.attention import fp8_prefill_sm90
+from sglang.kernels.ops.attention.verify_attention import Q_LEN as VERIFY_Q_LEN, TREE_CHAIN, verify_attention, verify_attention_supported
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -127,6 +130,7 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    verify_tree_mask: torch.Tensor = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -182,6 +186,11 @@ class FlashAttentionBackend(AttentionBackend):
         self.device = model_runner.device
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
+        self.verify_tree_enabled = False
+        self._verify_tree_buf = self._verify_tree_chain = None
+        self._verify_tree_staged = False
+        self._verify_tree_buckets = set()
+        self._verify_tree_off = float("inf")
         # Pool refs — captured at construction so they survive deletion of the
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
@@ -335,6 +344,12 @@ class FlashAttentionBackend(AttentionBackend):
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
 
+        self.use_fp8_prefill_sm90 = (self.fa_impl_ver == 3 and not self.use_mla and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.head_dim == fp8_prefill_sm90.HEAD_DIM and self.num_attention_heads == fp8_prefill_sm90.Q_HEADS
+            and self.num_kv_heads == fp8_prefill_sm90.KV_HEADS and not self.has_softcap
+            and self.page_size & (self.page_size - 1) == 0 and fp8_prefill_sm90.supported(self.device))
+        if self.use_fp8_prefill_sm90:
+            fp8_prefill_sm90.load_ext()
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
         if self._get_fa_runtime_policy is None:
@@ -597,6 +612,19 @@ class FlashAttentionBackend(AttentionBackend):
             )[self.speculative_step_id]
         return locations
 
+    def kv_store_rows(self, layer, forward_batch):
+        pool, loc = self.token_to_kv_pool, forward_batch.out_cache_loc
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                loc = self.forward_metadata.swa_out_cache_loc[: loc.shape[0]]
+            pool = pool.swa_kv_pool if is_swa else pool.full_kv_pool
+        if (self.use_mla or self.kv_cache_is_mxfp8 or self.fa_skip_kv_cache or self._kv_shard_pool is not None
+            or layer.is_cross_attention or type(pool) is not MHATokenToKVPool or pool.kv_cache_layout != "nhd"):
+            return None
+        k = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        v = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+        return k.view(k.shape[0], -1), v.view(v.shape[0], -1), loc
     def _init_full_cg_decode_metadata(
         self, forward_batch: ForwardBatch, in_capture: bool
     ):
@@ -1079,6 +1107,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.page_table = self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
                 ]
+                self._stage_verify_tree_mask(metadata, forward_batch.spec_info, batch_size)
 
                 self._maybe_init_local_attn_metadata(metadata, device)
             else:
@@ -1405,6 +1434,34 @@ class FlashAttentionBackend(AttentionBackend):
             )
         return key_cache, value_cache
 
+    @property
+    def verify_tree_max_bs(self):
+        return max((bs for bs in self._verify_tree_buckets if bs < self._verify_tree_off), default=0)
+    def _stage_verify_tree_mask(self, metadata, spec_info, bs):
+        tree_mask = getattr(spec_info, "tree_mask", None)
+        if tree_mask is None:
+            if self._verify_tree_staged:
+                self._verify_tree_buf.copy_(self._verify_tree_chain)
+                self._verify_tree_staged = False
+            return
+        n = tree_mask.numel()
+        if n > bs * VERIFY_Q_LEN or bs > self.verify_tree_max_bs or getattr(spec_info, "ragged_verify_layout", None) is not None:
+            raise RuntimeError
+        buf = self._verify_tree_buf[: bs * VERIFY_Q_LEN]
+        buf[:n].copy_(tree_mask.view(-1))
+        buf[n:].copy_(self._verify_tree_chain[n : bs * VERIFY_Q_LEN])
+        self._verify_tree_staged = True
+        metadata.verify_tree_mask = buf
+    def _verify_tree_layer(self, forward_batch, metadata, masked):
+        bound = metadata.verify_tree_mask is not None
+        if masked:
+            if bound:
+                self._verify_tree_buckets.add(forward_batch.batch_size)
+            return
+        if getattr(forward_batch.spec_info, "tree_mask", None) is not None:
+            raise RuntimeError
+        if bound:
+            self._verify_tree_off = min(self._verify_tree_off, forward_batch.batch_size)
     def prepare_paged_mha_query(
         self,
         q: torch.Tensor,
@@ -1473,6 +1530,53 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def _fp8_prefill_num_long(self, forward_batch, layer, key_cache, value_cache, out, plain):
+        d = fp8_prefill_sm90.HEAD_DIM
+        if not (plain and self.use_fp8_prefill_sm90 and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and not torch.cuda.is_current_stream_capturing() and not layer.is_cross_attention and not layer.logit_cap
+            and layer.tp_q_head_num == fp8_prefill_sm90.Q_HEADS and layer.tp_k_head_num == layer.tp_v_head_num == fp8_prefill_sm90.KV_HEADS
+            and layer.head_dim == layer.v_head_dim == d and key_cache.stride() == value_cache.stride() == (self.page_size * 2 * d, 2 * d, d, 1)
+            and (out is None or out.dtype == torch.bfloat16) and forward_batch.encoder_lens is None and forward_batch.extend_seq_lens_cpu is not None
+            and forward_batch.extend_prefix_lens_cpu is not None):
+            return 0
+        windowed = layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        return fp8_prefill_sm90.leading_long_requests(forward_batch.extend_seq_lens_cpu,
+            fp8_prefill_sm90.MIN_Q_LEN_WINDOWED if windowed else fp8_prefill_sm90.MIN_Q_LEN)
+    def _rest_is_verify_blocks(self, q, q_lens, key_cache):
+        return all(n == VERIFY_Q_LEN for n in q_lens) and verify_attention_supported(q, key_cache, self.page_size, VERIFY_Q_LEN)
+    def _forward_extend_fp8_prefill(self, q, layer, forward_batch, num_long, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q,
+        window_size, out, kwargs):
+        if out is None:
+            out = q.new_empty(q.shape, dtype=torch.bfloat16)
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        prefix_dev = (cache_seqlens[:num_long] - forward_batch.extend_seq_lens[:num_long]).to(torch.int32)
+        one = torch.ones(1, dtype=torch.float32, device=q.device)
+        k_scale = one if layer.k_scale is None else layer.k_scale.reshape(1).float()
+        v_scale = one if layer.v_scale is None else layer.v_scale.reshape(1).float()
+        window = window_size[0] + 1
+        first = 0 if window else getattr(forward_batch, "_attn_first_query_row", 0)
+        start = 0
+        for i in range(num_long):
+            end = start + q_lens[i]
+            unread = max(first - start, 0)
+            if unread < q_lens[i]:
+                fp8_prefill_sm90.fp8_prefill_attention(q[start:end], key_cache, value_cache, page_table[i : i + 1], prefix_dev[i : i + 1],
+                    prefix_lens[i] + q_lens[i], window, k_scale, v_scale, layer.scaling, out[start:end], first_row=unread)
+            start = end
+        if num_long < len(q_lens) and self._rest_is_verify_blocks(q[start:], q_lens[num_long:], key_cache):
+            verify_attention(q[start:], key_cache, value_cache, page_table[num_long:], cache_seqlens[num_long:], softmax_scale=layer.scaling,
+                k_scale=layer.k_scale if "k_descale" in kwargs else None, v_scale=layer.v_scale if "v_descale" in kwargs else None,
+                out=out[start:], window_left=window_size[0])
+        elif num_long < len(q_lens):
+            rest = {k: v[num_long:] for k, v in kwargs.items()}
+            res = flash_attn_with_kvcache(q=q[start:], k_cache=key_cache, v_cache=value_cache, page_table=page_table[num_long:],
+                cache_seqlens=cache_seqlens[num_long:], cu_seqlens_q=cu_seqlens_q[num_long:] - start,
+                max_seqlen_q=max(q_lens[num_long:]), softmax_scale=layer.scaling, causal=True, window_size=window_size,
+                num_splits=self.num_splits, out=out[start:], ver=self.fa_impl_ver, **rest)
+            if res.data_ptr() != out[start:].data_ptr():
+                out[start:].copy_(res)
+        return out
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1696,6 +1800,7 @@ class FlashAttentionBackend(AttentionBackend):
                 cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 window_size = (-1, -1)
 
+            tree_masked = False
             if cp_active:
 
                 def _fa_cp_attn(
@@ -1785,6 +1890,23 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif ((_fa_out is None or _fa_out.dtype == torch.bfloat16)
+                and forward_batch.forward_mode.is_target_verify() and self.fa_impl_ver == 3 and self.topk <= 1
+                and not (use_local_attn or use_cascade_attn or return_lse) and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+                and max_seqlen_q == self.speculative_num_draft_tokens and set(kwargs) <= {"k_descale", "v_descale"}
+                and (window_size == (-1, -1) or window_size[1] == 0) and not layer.logit_cap and not layer.is_cross_attention and verify_attention_supported(
+                qv := q.view(-1, layer.tp_q_head_num, layer.head_dim), key_cache, self.page_size, max_seqlen_q)):
+                result = verify_attention(qv, key_cache, value_cache, page_table, cache_seqlens,
+                    softmax_scale=layer.scaling, k_scale=layer.k_scale if fa_k_descale is not None else None,
+                    v_scale=layer.v_scale if fa_v_descale is not None else None, out=_fa_out, window_left=window_size[0],
+                    early_gather=cache_seqlens is metadata.cache_seqlens_int32
+                    and (page_table is metadata.page_table or page_table is metadata.swa_page_table),
+                    tree_mask=metadata.verify_tree_mask)
+                tree_masked = True
+            elif num_long := self._fp8_prefill_num_long(forward_batch, layer, key_cache, value_cache, _fa_out, plain=causal
+                and not (use_local_attn or use_cascade_attn or return_lse) and kwargs.keys() <= {"k_descale", "v_descale"}):
+                result = self._forward_extend_fp8_prefill(q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), layer, forward_batch, num_long,
+                    key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, window_size, _fa_out, kwargs)
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -1805,6 +1927,7 @@ class FlashAttentionBackend(AttentionBackend):
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+            self._verify_tree_layer(forward_batch, metadata, tree_masked)
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2571,6 +2694,10 @@ class FlashAttentionBackend(AttentionBackend):
                 ),
             }
 
+            if self.verify_tree_enabled and not self.use_mla and not get_exec().overlap.enable_two_batch_overlap:
+                chain = torch.tensor(TREE_CHAIN, dtype=torch.uint8, device=self.device)
+                self._verify_tree_chain = chain.repeat(max_bs)
+                self._verify_tree_buf = self._verify_tree_chain.clone()
             # topk<=1 never extracts the mask; both metadata paths gate on topk > 1.
             self._verify_mask = maybe_create_verify_mask(
                 is_draft_runner=self.is_draft_runner,
@@ -2840,6 +2967,8 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                         :num_tokens
                     ]
+                if self._verify_tree_buf is not None:
+                    metadata.verify_tree_mask = self._verify_tree_buf[: bs * VERIFY_Q_LEN]
                 self.target_verify_metadata[bs] = metadata
             else:
                 # Target Verify topk>1: two (or three with SWA) metadata objects
@@ -3191,6 +3320,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                self._stage_verify_tree_mask(metadata, spec_info, bs)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

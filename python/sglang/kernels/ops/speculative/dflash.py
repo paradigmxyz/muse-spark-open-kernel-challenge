@@ -15,6 +15,7 @@ def _dflash_accept_bonus_contig_kernel(
     out_tokens_ptr,
     prefix_lens_ptr,
     new_seq_lens_out_ptr,
+    relay_slots_ptr, relay_seq_lens_ptr, relay_bonus_ptr,
     candidates_row_stride,
     target_row_stride,
     accept_stride,
@@ -25,6 +26,7 @@ def _dflash_accept_bonus_contig_kernel(
     new_seq_lens_stride,
     block_size,
     BLOCK_SIZE: tl.constexpr,
+    RELAY: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -54,6 +56,10 @@ def _dflash_accept_bonus_contig_kernel(
     tl.store(commit_lens_out_ptr + row * commit_stride, commit_len)
     tl.store(bonus_ids_out_ptr + row * bonus_stride, bonus_id)
     tl.store(new_seq_lens_out_ptr + row * new_seq_lens_stride, new_seq_len)
+    if RELAY:
+        slot = tl.load(relay_slots_ptr + row)
+        tl.store(relay_seq_lens_ptr + slot, new_seq_len.to(tl.int64))
+        tl.store(relay_bonus_ptr + slot, bonus_id.to(tl.int64))
 
     out_val = tl.where(draft_mask, candidate_tail, 0)
     out_val = tl.where(cols == accept_len, bonus_id, out_val)
@@ -85,6 +91,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     out_tokens_out: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
+    relay=None,
 ) -> None:
     batch_size, block_size = candidates.shape
     if batch_size == 0:
@@ -116,6 +123,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         raise ValueError(
             "DFLASH Triton accept_bonus requires contiguous new_seq_lens_out."
         )
+    slots, relay_seq_lens, relay_bonus = relay or (prefix_lens,) * 3
 
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
@@ -128,6 +136,9 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         out_tokens_out,
         prefix_lens,
         new_seq_lens_out,
+        slots,
+        relay_seq_lens,
+        relay_bonus,
         candidates.stride(0),
         target_top1.stride(0),
         accept_lens_out.stride(0),
@@ -138,6 +149,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         new_seq_lens_out.stride(0),
         block_size,
         BLOCK_SIZE=block,
+        RELAY=relay is not None,
         num_warps=num_warps,
     )
 
@@ -322,6 +334,140 @@ def selector_walk_triton(
     return tokens, q_rows
 
 
+@triton.jit
+def _second_choice(scores, index, offsets):
+    first = tl.max(scores, axis=0)
+    rest = tl.where(offsets == index, -float("inf"), scores)
+    second = tl.argmax(rest, axis=0)
+    gap2 = tl.exp(tl.max(rest, axis=0) - first)
+    gap3 = tl.exp(tl.max(tl.where(offsets == second, -float("inf"), rest), axis=0) - first)
+    return second, gap2, 1.0 + gap2 + gap3
+@triton.jit
+def _selector_second_branch_kernel(scores_ptr, candidate_ptr, q_ptr, branch_ptr, slots: tl.constexpr, top_k: tl.constexpr):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, top_k)
+    depth = tl.arange(0, slots + 1)
+    seconds = tl.zeros([slots + 1], dtype=tl.int32)
+    reach = tl.zeros([slots + 1], dtype=tl.float32)
+    chain = tl.zeros([slots + 1], dtype=tl.float32)
+    keep = 1.0
+    previous = 0
+    for slot in range(slots):
+        base = (row * slots + slot) * top_k
+        index = tl.argmax(tl.load(q_ptr + base + offsets), axis=0)
+        scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(tl.float32)
+        second, gap2, denom = _second_choice(scores, index, offsets)
+        seconds = tl.where(depth == slot, second, seconds)
+        reach = tl.where(depth == slot, keep * gap2 / denom, reach)
+        keep = keep / denom
+        chain = tl.where(depth > slot, chain + keep, chain)
+        previous = index
+    best = tl.sum(tl.where(depth == slots, chain, 0.0), axis=0)
+    fork = slots
+    last = slots
+    tokens = tl.zeros([slots + 1], dtype=tl.int64)
+    for slot in range(slots - 1):
+        longest = slots - max(slot + 1, (slot + slots - 1) // 2 + 1)
+        index = tl.sum(tl.where(depth == slot, seconds, 0), axis=0)
+        alive = tl.sum(tl.where(depth == slot, reach, 0.0), axis=0)
+        branch = tl.where(depth <= slots - 1, alive, 0.0)
+        branch_toks = tl.where(depth == 0, tl.load(candidate_ptr + (row * slots + slot) * top_k + index), 0)
+        for step in range(1, longest):
+            base = (row * slots + slot + step) * top_k
+            scores = tl.load(scores_ptr + (base + index) * top_k + offsets).to(tl.float32)
+            index = tl.argmax(scores, axis=0)
+            alive = alive / _second_choice(scores, index, offsets)[2]
+            branch = tl.where(depth <= slots - 1 - step, branch + alive, branch)
+            branch_toks = tl.where(depth == step, tl.load(candidate_ptr + base + index), branch_toks)
+        allowed = (depth > slot) & (depth >= slots - longest) & (depth < slots)
+        value = tl.where(allowed, chain + branch, -float("inf"))
+        top = tl.max(value, axis=0)
+        better = top > best
+        best = tl.where(better, top, best)
+        fork = tl.where(better, slot, fork)
+        last = tl.where(better, tl.argmax(value, axis=0), last)
+        tokens = tl.where(better, branch_toks.to(tl.int64), tokens)
+    out = branch_ptr + row * (slots + 1)
+    tl.store(out + depth, tl.where(depth == 0, fork, tl.where(depth == 1, last, 0)).to(tl.int64))
+    tl.store(out + 2 + depth, tokens, mask=depth < slots - 1)
+def selector_second_branch(*, candidate_ids, scores, q_rows):
+    batch, slots, top_k = candidate_ids.shape
+    branch = torch.empty((batch, slots + 1), dtype=torch.int64, device=scores.device)
+    _selector_second_branch_kernel[(batch,)](scores.contiguous(), candidate_ids.contiguous(), q_rows.contiguous(), branch, slots=slots, top_k=top_k, num_warps=1
+        )
+    return branch
+@triton.jit
+def _lattice_row_pick(row_ptr, rank, top_k: tl.constexpr):
+    offsets = tl.arange(0, top_k)
+    scores = tl.load(row_ptr + offsets).to(tl.float32)
+    top = tl.max(scores, axis=0)
+    lse = top + tl.log(tl.sum(tl.exp(scores - top), axis=0))
+    ahead = (scores[None, :] > scores[:, None]) | ((scores[None, :] == scores[:, None]) & (offsets[None, :] < offsets[:, None]))
+    hit = tl.sum(ahead.to(tl.int32), axis=1) == rank
+    return tl.max(tl.where(hit, offsets, 0), axis=0), tl.max(tl.where(hit, scores, -float("inf")), axis=0) - lse
+@triton.jit
+def _selector_best_first_tree_kernel(scores_ptr, candidate_ptr, tree_ptr, slots: tl.constexpr, top_k: tl.constexpr, ROWS: tl.constexpr,
+    FRONTIER: tl.constexpr, KEY_BITS: tl.constexpr):
+    row = tl.program_id(0)
+    lattice = scores_ptr + row * slots * top_k * top_k
+    f = tl.arange(0, FRONTIER)
+    r = tl.arange(0, ROWS)
+    first, first_lp = _lattice_row_pick(lattice, 0, top_k)
+    zero = tl.zeros([FRONTIER], dtype=tl.int32)
+    one = tl.full((), 1, dtype=tl.int64)
+    q_lp = tl.where(f == 0, first_lp, -float("inf"))
+    q_slot, q_pred, q_rank, q_parent = zero, zero, zero, zero
+    q_c = tl.where(f == 0, first, 0)
+    q_key = tl.where(f == 0, one << (KEY_BITS * (slots - 1)), 0)
+    t_parent = tl.full([ROWS], -1, dtype=tl.int32)
+    t_tok = tl.zeros([ROWS], dtype=tl.int64)
+    t_key = tl.zeros([ROWS], dtype=tl.int64)
+    t_lp = tl.zeros([ROWS], dtype=tl.float32)
+    for n in tl.static_range(1, ROWS):
+        best = tl.max(q_lp, axis=0)
+        key = tl.min(tl.where(q_lp == best, q_key, one << 62), axis=0)
+        w = (q_lp == best) & (q_key == key)
+        e = tl.minimum(tl.max(tl.where(w, q_slot, 0), axis=0), slots - 1)
+        pred = tl.max(tl.where(w, q_pred, 0), axis=0)
+        rank = tl.max(tl.where(w, q_rank, 0), axis=0)
+        parent = tl.max(tl.where(w, q_parent, 0), axis=0)
+        c = tl.max(tl.where(w, q_c, 0), axis=0)
+        t_parent = tl.where(r == n, parent, t_parent)
+        t_tok = tl.where(r == n, tl.load(candidate_ptr + (row * slots + e) * top_k + c).to(tl.int64), t_tok)
+        t_key = tl.where(r == n, key, t_key)
+        t_lp = tl.where(r == n, best, t_lp)
+        q_lp = tl.where(w, -float("inf"), q_lp)
+        shift = KEY_BITS * (slots - 1 - e)
+        sibling, sibling_lp = _lattice_row_pick(lattice + (e * top_k + pred) * top_k, tl.minimum(rank + 1, top_k - 1), top_k)
+        parent_lp = tl.sum(tl.where(r == parent, t_lp, 0.0), axis=0)
+        s = f == 2 * n - 1
+        q_lp = tl.where(s, tl.where(rank + 1 < top_k, parent_lp + sibling_lp, -float("inf")), q_lp)
+        q_slot, q_pred, q_rank = tl.where(s, e, q_slot), tl.where(s, pred, q_pred), tl.where(s, rank + 1, q_rank)
+        q_parent, q_c, q_key = tl.where(s, parent, q_parent), tl.where(s, sibling, q_c), tl.where(s, key + (one << shift), q_key)
+        child, child_lp = _lattice_row_pick(lattice + (tl.minimum(e + 1, slots - 1) * top_k + c) * top_k, 0, top_k)
+        s = f == 2 * n
+        q_lp = tl.where(s, tl.where(e + 1 < slots, best + child_lp, -float("inf")), q_lp)
+        q_slot, q_pred, q_rank = tl.where(s, e + 1, q_slot), tl.where(s, c, q_pred), tl.where(s, 0, q_rank)
+        q_parent, q_c = tl.where(s, n, q_parent), tl.where(s, child, q_c)
+        q_key = tl.where(s, key | (one << tl.maximum(shift - KEY_BITS, 0)), q_key)
+    order = tl.sum((t_key[None, :] < t_key[:, None]).to(tl.int32), axis=1)
+    at = order[None, :] == r[:, None]
+    parent_row = tl.max(tl.where(at, t_parent[None, :], 0), axis=1)
+    parent_place = tl.sum(tl.where(r[None, :] == parent_row[:, None], order[None, :], 0), axis=1)
+    out = tree_ptr + row * 2 * ROWS
+    tl.store(out + r, tl.max(tl.where(at, t_tok[None, :], 0), axis=1))
+    tl.store(out + ROWS + r, tl.where(r == 0, -1, parent_place).to(tl.int64))
+
+
+def selector_best_first_tree(*, candidate_ids, scores):
+    batch, slots, top_k = candidate_ids.shape
+    rows = slots + 1
+    tree = torch.empty((batch, 2, rows), dtype=torch.int64, device=scores.device)
+    _selector_best_first_tree_kernel[(batch,)](
+        scores.contiguous(), candidate_ids.contiguous(), tree, slots=slots, top_k=top_k, ROWS=rows, FRONTIER=2 * rows,
+        KEY_BITS=top_k.bit_length(), num_warps=1,
+    )
+    return tree
 @triton.jit
 def _fused_correct_drafts_and_bonus_kernel(
     candidates_ptr,

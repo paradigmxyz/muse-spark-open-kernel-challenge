@@ -242,6 +242,30 @@ class DedupedCudaGraphRegistry:
         graph.group = group
         self.groups[signature] = group
         return graph
+    def _register(self, captured_graph):
+        assert not self.sealed
+        raw_graph = captured_graph.raw_cuda_graph()
+        signature = graph_signature(raw_graph)
+        graph = DedupedCudaGraph(raw_graph, captured_graph, self)
+        n = 0
+        while (signature, n) in self.groups:
+            n += 1
+        for i in reversed(range(n)):
+            group = self.groups[signature, i]
+            ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
+            if not ok:
+                continue
+            group.current_raw_graph = graph.raw_graph
+            graph.group = group
+            group.graphs.append(graph)
+            return graph
+        if n == 1:
+            logger.warning('[CudaGraph][dedup] exec update refused (%s)', detail)
+        group = GraphExecGroup(graph_exec=self.instantiate(graph.raw_graph), current_raw_graph=graph.raw_graph, graphs=[graph])
+        graph.group = group
+        self.groups[signature, n] = group
+        return graph
+    register = _register
 
     def seal(self) -> None:
         self.sealed = True

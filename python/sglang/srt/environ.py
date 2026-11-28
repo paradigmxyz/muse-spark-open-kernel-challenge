@@ -638,6 +638,11 @@ class Envs:
     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    SGLANG_MOE_EXPERT_STEAL = EnvBool(False)
+    SGLANG_MOE_EXPERT_REPLICA_GB = EnvFloat(0.0)
+    SGLANG_MOE_MARLIN_FUSED_MIN_TOKENS = EnvInt(0)
+    SGLANG_DFLASH_LOOKUP_MIN_MATCH = EnvInt(0)
+    SGLANG_DFLASH_BEST_FIRST_TREE = EnvBool(False)
 
     # ===================================================================
     # Scheduler token budgeting and admission

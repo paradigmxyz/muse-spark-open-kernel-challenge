@@ -135,6 +135,7 @@ _prefer_direct = None
 _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
+_sm90_bf16_splitk_gemm = None
 _enable_bf16_splitk_gemm = False
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
@@ -269,10 +270,29 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+_SM90_BF16_WARP_SPLITK_TUNED_TACTICS = {(8, 512, 8192): (16, 8, 256, 12, 2), (16, 512, 8192): (16, 8, 256, 16, 2),
+    (24, 512, 8192): (16, 16, 256, 13, 2), (32, 512, 8192): (16, 16, 256, 13, 2), (8, 1024, 4096): (16, 8, 256, 16, 2), (16, 1024, 4096): (16, 8, 256, 16, 2),
+    (24, 1024, 4096): (16, 16, 256, 10, 2), (32, 1024, 4096): (16, 16, 256, 13, 2), (8, 2304, 8192): (16, 8, 256, 8, 2), (16, 2304, 8192): (32, 16, 256, 6, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2), (32, 2304, 8192): (32, 32, 256, 6, 2), (8, 4096, 8192): (16, 8, 256, 7, 2), (16, 4096, 8192): (32, 16, 256, 9, 2),
+    (24, 4096, 8192): (32, 32, 256, 6, 2), (32, 4096, 8192): (32, 32, 256, 4, 2), (8, 8192, 1024): (32, 8, 128, 4, 1), (16, 8192, 1024): (32, 16, 128, 4, 2),
+    (8, 8192, 4096): (32, 8, 256, 5, 2), (16, 8192, 4096): (32, 16, 256, 4, 2), (8, 2048, 8192): (16, 8, 256, 12, 1), (16, 2048, 8192): (16, 16, 256, 13, 2),
+    (24, 2048, 8192): (16, 32, 256, 9, 2), (32, 2048, 8192): (16, 32, 256, 9, 2), (8, 1280, 8192): (16, 8, 256, 9, 1), (16, 1280, 8192): (16, 16, 256, 13, 2),
+    (24, 1280, 8192): (16, 32, 256, 9, 2), (32, 1280, 8192): (16, 32, 256, 9, 2), (8, 7168, 8192): (16, 8, 256, 3, 1), (16, 7168, 8192): (32, 16, 256, 4, 2),
+    (24, 7168, 8192): (32, 32, 256, 2, 2), (8, 8192, 3584): (32, 8, 256, 5, 2), (16, 8192, 3584): (32, 16, 256, 4, 2),
+    (8, 256, 8192): (16, 8, 256, 8, 1), (16, 256, 8192): (16, 8, 256, 8, 1), (24, 256, 8192): (16, 8, 256, 8, 1), (32, 256, 8192): (16, 8, 256, 8, 1)}
+_SM90_BF16_SPLITK_ROWS = {(2304, 8192): (64, 128), (8192, 1024): (24, 32, 64), (512, 8192): (64, 112, 128), (1024, 4096): (64, 96, 112, 128, 192)}
+_splitk_tactics = _BF16_SPLITK_TUNED_TACTICS
+_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
+def _use_splitk(m, n, k):
+    key = (m, n, k)
+    return key in _splitk_tactics or key in _warp_splitk_tactics
+use_bf16_splitk_gemm = _use_splitk
+def use_sm90_bf16_splitk_gemm(m, n, k):
+    return m in _SM90_BF16_SPLITK_ROWS.get((n, k), ())
 
 
 def precompile_splitk_tactics() -> bool:
@@ -281,7 +301,7 @@ def precompile_splitk_tactics() -> bool:
     if not _enable_bf16_splitk_gemm:
         return False
     device = torch.cuda.current_device()
-    for m, n, k in {**_BF16_SPLITK_TUNED_TACTICS, **_BF16_WARP_SPLITK_TUNED_TACTICS}:
+    for m, n, k in {**_splitk_tactics, **_warp_splitk_tactics}:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
@@ -305,6 +325,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _sm90_bf16_splitk_gemm, _splitk_tactics, _warp_splitk_tactics
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -371,6 +392,12 @@ def initialize_bf16_gemm_config() -> None:
         _warp_splitk_tactic = WarpSplitKTactic
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
+    elif backend.is_auto() and get_platform().is_sm90 and not get_exec().deterministic.enable_deterministic_inference:
+        from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import WarpSplitKTactic as _warp_splitk_tactic, run_warp_splitk_dense as _run_warp_splitk_dense
+        from sglang.kernels.ops.gemm.bf16_gemm_splitk_sm90 import bf16_gemm_splitk_sm90 as _sm90_bf16_splitk_gemm
+        _splitk_tactics = {}
+        _warp_splitk_tactics = _SM90_BF16_WARP_SPLITK_TUNED_TACTICS
+        _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
 
@@ -388,7 +415,7 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _BF16_WARP_SPLITK_TUNED_TACTICS.get((m, n, k))
+    warp_tactic = _warp_splitk_tactics.get((m, n, k))
     if warp_tactic is not None:
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
@@ -397,7 +424,7 @@ def _bf16_splitk_gemm_out(
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
-        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        tactic = _splitk_tactic(*_splitk_tactics[(m, n, k)])
         _run_splitk_dense(
             x_2d,
             weight.T,
@@ -410,10 +437,11 @@ def _bf16_splitk_gemm_out(
 
 
 def _bf16_splitk_gemm(
-    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], out=None
 ) -> torch.Tensor:
     x_2d = x.view(-1, x.shape[-1])
-    out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
     _bf16_splitk_gemm_out(x_2d, weight, bias, out)
     return out.view(*x.shape[:-1], weight.shape[0])
 
@@ -423,12 +451,17 @@ def _bf16_gemm_dispatch_impl(
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
+    out=None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
-        output = _bf16_splitk_gemm(x, weight, bias)
+        output = _bf16_splitk_gemm(x, weight, bias, out)
+    elif (_sm90_bf16_splitk_gemm is not None and bias is None and addend is None and use_sm90_bf16_splitk_gemm(m, weight.shape[0], weight.shape[1])
+        and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and x.is_contiguous() and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0):
+        output = _sm90_bf16_splitk_gemm(x.view(-1, x.shape[-1]), weight).view(*x.shape[:-1], -1)
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
@@ -454,8 +487,10 @@ def _bf16_gemm_dispatch_impl(
         # a bias would need a third operand, so callers must exclude it.
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
-    else:
+    elif out is None or bias is not None or x.ndim != 2:
         return F.linear(x, weight, bias)
+    else:
+        return torch.mm(x, weight.t(), out=out)
 
     if addend is not None:
         output.add_(addend)
@@ -574,6 +609,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        out=None,
     ) -> torch.Tensor:
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
@@ -595,7 +631,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv()
+             or _enable_bf16_splitk_gemm and x.is_contiguous() and not torch.compiler.is_compiling())
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16
@@ -609,9 +646,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # opaque op resolves it at runtime with concrete shapes,
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
-            return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+            return _bf16_gemm_dispatch_impl(x, layer.weight, bias, out=out)
 
-        return F.linear(x, layer.weight, bias)
+        if out is None or bias is not None or x.ndim != 2:
+            return F.linear(x, layer.weight, bias)
+        return torch.mm(x, layer.weight.t(), out=out)
 
     def apply_with_addend(
         self,

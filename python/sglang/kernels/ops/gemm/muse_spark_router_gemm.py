@@ -87,3 +87,15 @@ def router_gemm(
         x, w, out, _workspace(max_tokens, num_experts, x.device)
     )
     return out
+@cache_once
+def _tf32_jit_module(hidden_size):
+    args = make_cpp_args(hidden_size, is_arch_support_pdl())
+    return load_jit("muse_spark_router_tf32", *args, cuda_files=["muse_spark/router_tf32.cuh"], cuda_wrappers=[("run", f"MuseSparkRouterTf32<{args}>::run")])
+def router_gemm_tf32_supported(x, w):
+    return (x.is_cuda and x.dtype == torch.float32 and w.dtype == torch.float32 and x.dim() == 2
+        and 1 <= x.shape[0] <= MAX_TOKENS and x.is_contiguous() and w.is_contiguous()
+        and w.shape[0] % 16 == 0 and w.shape[1] == x.shape[1] and w.shape[1] % 1024 == 0)
+def router_gemm_tf32(x, w):
+    out = x.new_empty(x.shape[0], w.shape[0])
+    _tf32_jit_module(w.shape[1]).run(x, w, out)
+    return out

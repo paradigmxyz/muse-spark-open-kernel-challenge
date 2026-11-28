@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import _is_supported_rmsnorm_hidden_size, rmsnorm
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -114,6 +115,11 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if x.is_cuda and torch.version.hip is None and weight is not None and x.dtype == weight.dtype == torch.bfloat16 and _is_supported_rmsnorm_hidden_size(self.hidden_size):
+            x_2d = x.reshape(-1, self.hidden_size)
+            out = torch.empty_like(x_2d)
+            rmsnorm(x_2d, weight, out, self.eps)
+            return out.reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

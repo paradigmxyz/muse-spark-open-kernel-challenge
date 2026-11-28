@@ -12,12 +12,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -57,6 +59,7 @@ if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
 
+_FC_ROW_SPLIT_MIN_TOKENS = 1024
 try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
@@ -558,7 +561,7 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
-        self.kernel_projection = nn.Linear(
+        self.kernel_projection = ReplicatedLinear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
 
@@ -586,6 +589,10 @@ class DFlashGroupedConv(nn.Module):
             self._convolve(hidden_states, coefficients[..., 0, :, :], side=0),
             coefficients[..., 1, :, :],
         )
+    def _prepare(self, hidden_states):
+        coefficients = self.kernel_projection(hidden_states)[0].reshape(*hidden_states.shape[:-1], 2, self.taps, self.num_groups)
+        return (self._convolve(hidden_states, coefficients[..., 0, :, :], side=0), coefficients[..., 1, :, :])
+    prepare = _prepare
 
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
         return self._convolve(hidden_states, coefficients, side=1)
@@ -705,6 +712,7 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        self.split_fc = self.projects_target_shards = False
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -772,6 +780,7 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -829,6 +838,8 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if self.projects_target_shards and target_hidden.shape[-1] == self.fc.out_features:
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,11 +850,48 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.split_fc:
+            return self.hidden_norm(self._fc_split_gather(target_hidden))
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
 
+    def _fc_split_gather(self, x):
+        group = get_parallel().tp_group
+        if gemm_ag_supported(group.ca_comm, x, self.fc.weight):
+            return gemm_ag(group.ca_comm, x, self.fc.weight)
+        if group.world_size > 1 and x.shape[0] >= _FC_ROW_SPLIT_MIN_TOKENS and not torch.cuda.is_current_stream_capturing():
+            return self._fc_row_split_gather(group, x)
+        return self.fc(x)
+    def _fc_row_split_gather(self, group, x):
+        num_tokens = x.shape[0]
+        rows = -(-num_tokens // group.world_size)
+        start = min(group.rank_in_group * rows, num_tokens)
+        end = min(start + rows, num_tokens)
+        weight = self.fc.weight
+        local = torch.empty(rows, weight.shape[0], dtype=x.dtype, device=x.device)
+        torch.mm(x[start:end], weight.t(), out=local[: end - start])
+        out = torch.empty(rows * group.world_size, weight.shape[0], dtype=x.dtype, device=x.device)
+        group.all_gather_into_tensor(out, local)
+        return out[:num_tokens]
+    def project_target_shard(self, shard, num_tokens):
+        if num_tokens < _FC_ROW_SPLIT_MIN_TOKENS:
+            return shard
+        rows = shard.shape[0]
+        start = get_parallel().tp_group.rank_in_group * rows
+        valid = max(0, min(rows, num_tokens - start))
+        weight = self.fc.weight
+        out = torch.empty(rows, weight.shape[0], dtype=shard.dtype, device=shard.device)
+        torch.mm(shard[:valid], weight.t(), out=out[:valid])
+        return out
+    def target_shard_projection(self):
+        if not self.split_fc or self.num_context_features == 1:
+            return None
+        self.projects_target_shards = True
+        return self.project_target_shard
+    def enable_split_fc(self):
+        self.split_fc = not self.quantizable and get_parallel().attn_dp_size == 1 and get_parallel().attn_cp_size == 1
     @torch.no_grad()
     def forward(
         self,
@@ -1076,6 +1124,8 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
+    def target_shard_projection(self):
+        return None
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features

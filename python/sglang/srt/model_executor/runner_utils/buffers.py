@@ -274,6 +274,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
     input_ids: torch.Tensor
     out_cache_loc: torch.Tensor
     num_token_non_padded: torch.Tensor
+    first_read_row: torch.Tensor
+    read_rows: torch.Tensor
     mamba_track_indices: Optional[torch.Tensor]
     mamba_track_mask: Optional[torch.Tensor]
     mamba_track_seqlens: Optional[torch.Tensor]
@@ -306,6 +308,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
             input_ids = torch.zeros((max_num_tokens,), dtype=torch.int64)
             out_cache_loc = torch.zeros((max_num_tokens,), dtype=cache_loc_dtype)
             num_token_non_padded = torch.zeros((1,), dtype=torch.int32)
+            first_read_row = torch.zeros((1,), dtype=torch.int32)
+            read_rows = torch.zeros((512,), dtype=torch.int64)
             mamba_track_indices = (
                 torch.zeros((max_bs,), dtype=torch.int64)
                 if enable_mamba_track
@@ -353,6 +357,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
             input_ids=input_ids,
             out_cache_loc=out_cache_loc,
             num_token_non_padded=num_token_non_padded,
+            first_read_row=first_read_row,
+            read_rows=read_rows,
             mamba_track_indices=mamba_track_indices,
             mamba_track_mask=mamba_track_mask,
             mamba_track_seqlens=mamba_track_seqlens,

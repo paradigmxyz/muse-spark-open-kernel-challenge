@@ -325,6 +325,17 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if cfg.swa_full_tokens_ratio is None:
+        overrides["swa_full_tokens_ratio"] = 0.2
+    if (cfg.schedule_policy is None and not (cfg.enable_priority_scheduling or cfg.disable_radix_cache) and cfg.disaggregation_mode != "decode"):
+        overrides["schedule_policy"] = "shortest-prefill-first"
+    if not cfg.enable_eplb and cfg.ep_size > 1 and cfg.moe_runner_backend == "marlin":
+        overrides["enable_eplb"] = True
+        overrides["eplb_min_rebalancing_utilization_threshold"] = 0.95
+        if cfg.eplb_rebalance_layers_per_chunk is None:
+            overrides["eplb_rebalance_layers_per_chunk"] = 1
+        if cfg.eplb_rebalance_max_swaps_per_layer is None:
+            overrides["eplb_rebalance_max_swaps_per_layer"] = 8
     return overrides
 
 

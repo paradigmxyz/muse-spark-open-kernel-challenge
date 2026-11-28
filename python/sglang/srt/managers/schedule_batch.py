@@ -57,6 +57,7 @@ import copy
 import dataclasses
 import hashlib
 import logging
+import operator
 import re
 import sys
 import weakref
@@ -2493,6 +2494,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    verify_in_extend: bool = False
 
     # For split prefill
     split_index: int = 0
@@ -3290,7 +3292,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
@@ -3995,55 +3997,38 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # merge_batch historically mutated the list in place; they now rebind
         # new lists, but the slice stays so this snapshot never aliases the
         # original.
-        return ScheduleBatch(
-            reqs=self.reqs[:],
-            extend_lens=self.extend_lens,
-            prefix_lens=self.prefix_lens,
-            req_to_token_pool=self.req_to_token_pool,
-            req_pool_indices=self.req_pool_indices,
-            req_pool_indices_cpu=self.req_pool_indices_cpu,
-            model_config=self.model_config,
-            forward_mode=self.forward_mode,
-            out_cache_loc=self.out_cache_loc,
-            return_logprob=self.return_logprob,
-            has_grammar=self.has_grammar,
-            return_hidden_states=self.return_hidden_states,
-            return_hidden_states_mode=self.return_hidden_states_mode,
-            decoding_reqs=self.decoding_reqs,
-            spec_algorithm=self.spec_algorithm,
-            spec_info=self.spec_info,
-            dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
-            dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
-            global_num_tokens=self.global_num_tokens,
-            global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
-            can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
-            can_run_dp_draft_cuda_graph=self.can_run_dp_draft_cuda_graph,
-            can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
-            dp_prefill_cuda_graph_max_prefix_len=self.dp_prefill_cuda_graph_max_prefix_len,
-            is_extend_in_batch=self.is_extend_in_batch,
-            is_prefill_only=self.is_prefill_only,
-            seq_lens_cpu=self.seq_lens_cpu,
-            enable_overlap=self.enable_overlap,
-            mamba_track_indices=self.mamba_track_indices,
-            mamba_track_buffer_indices=self.mamba_track_buffer_indices,
-            mamba_track_mask=self.mamba_track_mask,
-            mamba_track_seqlens=self.mamba_track_seqlens,
-            mamba_track_seqlens_cpu=self.mamba_track_seqlens_cpu,
-            mamba_prefill_track_mask_cpu=self.mamba_prefill_track_mask_cpu,
-            mamba_track_mask_cpu=self.mamba_track_mask_cpu,
-            mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,
-            mamba_decode_batch_idx_cpu=self.mamba_decode_batch_idx_cpu,
-            mamba_lazy_spec_track_positions_cpu=self.mamba_lazy_spec_track_positions_cpu,
-            dp_cooperation_info=self.dp_cooperation_info,
-            dp_balance_stats=self.dp_balance_stats,
-            prefill_stats=self.prefill_stats,
-            forward_iter=self.forward_iter,
-            launch_ts=self.launch_ts,
-            after_idle_gap=self.after_idle_gap,
-            split_prefill_start=self.split_prefill_start,
-            extend_num_tokens=self.extend_num_tokens,
-        )
+        values = None
+        if type(self) is ScheduleBatch:
+            try:
+                values = _copied_field_values(self.__dict__)
+            except KeyError:  # a field served by the class, not the instance
+                pass
+        if values is None:
+            values = [getattr(self, name) for name in _COPIED_FIELD_NAMES]
+        # Same object ScheduleBatch(reqs=self.reqs[:], <field>=self.<field>, ...)
+        # builds, without the generated __init__: every field at its default in
+        # declaration order, then the copied ones.
+        snapshot = object.__new__(ScheduleBatch)
+        fields = snapshot.__dict__
+        fields.update(_FIELD_DEFAULTS)
+        fields.update(zip(_COPIED_FIELD_NAMES, values))
+        fields["reqs"] = self.reqs[:]
+        return snapshot
 
+    def snapshot_fields(self):
+        """Every field's current value by name (references, no copies)."""
+        if type(self) is ScheduleBatch:
+            try:
+                return dict(zip(_FIELD_NAMES, _all_field_values(self.__dict__)))
+            except KeyError:  # a field served by the class, not the instance
+                pass
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+    def restore_fields(self, snapshot):
+        if type(self) is ScheduleBatch:
+            self.__dict__.update(snapshot)
+        else:
+            for name, value in snapshot.items():
+                setattr(self, name, value)
     def _swa_eviction_trigger(self, sliding_window_size: int, eviction_interval: int):
         """Pick this forward's per-request SWA eviction trigger.
 
@@ -4135,6 +4120,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
 
+_FIELD_DEFAULTS = {f.name: f.default for f in dataclasses.fields(ScheduleBatch)}
+_FIELD_NAMES = tuple(_FIELD_DEFAULTS)
+_all_field_values = operator.itemgetter(*_FIELD_NAMES)
+_COPIED_FIELD_NAMES = ("reqs", "extend_lens", "prefix_lens", "req_to_token_pool", "req_pool_indices", "req_pool_indices_cpu",
+    "model_config", "forward_mode", "out_cache_loc", "return_logprob", "has_grammar", "return_hidden_states",
+    "return_hidden_states_mode", "decoding_reqs", "verify_in_extend", "spec_algorithm", "spec_info",
+    "dp_spec_prefill_coordination_metadata", "dp_spec_prefill_coordination_applied", "global_num_tokens",
+    "global_num_tokens_for_logprob", "can_run_decode_cuda_graph", "can_run_dp_draft_cuda_graph",
+    "can_run_dp_prefill_cuda_graph", "dp_prefill_cuda_graph_max_prefix_len", "is_extend_in_batch",
+    "is_prefill_only", "seq_lens_cpu", "enable_overlap", "mamba_track_indices", "mamba_track_buffer_indices",
+    "mamba_track_mask", "mamba_track_seqlens", "mamba_track_seqlens_cpu", "mamba_prefill_track_mask_cpu",
+    "mamba_track_mask_cpu", "mamba_track_mask_next_cpu", "mamba_decode_batch_idx_cpu",
+    "mamba_lazy_spec_track_positions_cpu", "dp_cooperation_info", "dp_balance_stats", "prefill_stats",
+    "forward_iter", "launch_ts", "after_idle_gap", "split_prefill_start", "extend_num_tokens")
+_copied_field_values = operator.itemgetter(*_COPIED_FIELD_NAMES)
 class NextBatchPlan(msgspec.Struct):
     batch_to_run: Optional[ScheduleBatch]
     running_batch: ScheduleBatch

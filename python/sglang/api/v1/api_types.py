@@ -2504,3 +2504,13 @@ def encode_KvEventSource(v: KvEventSource) -> Dict[str, Any]:
     d["topic"] = v.topic
     d["block_size"] = v.block_size
     return d
+def _expect_ints(value):
+    s = _expect_seq(value, expected="a sequence")
+    if set(map(type, s)) <= {int}:
+        return list(s)
+    return [_expect_int(e, expected="i64") for e in s]
+decode_TokenIds = decode_Int64List = decode_MatchedTokens = _expect_ints
+def _decode_detok(value):
+    m = _expect_map(value, expected="struct DetokenizeRequest")
+    return DetokenizeRequest(**{k: [] if x is None else _expect_ints(x) for k, x in m.items() if k == "tokens"})
+decode_DetokenizeRequest = _decode_detok

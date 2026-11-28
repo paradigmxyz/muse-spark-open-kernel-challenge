@@ -139,15 +139,18 @@ def compute_post_capture_kv_resize(
         if runner.token_to_kv_pool is not pool
         and runner.token_to_kv_pool.post_capture_active
     )
+    from sglang.srt.layers.moe.expert_steal import replica_bytes
     budget_bytes = (
         int(max(0.0, free_gb - headroom_gb - mm_reservation_gb) * (1 << 30))
         + pool.post_capture_backed_bytes
         + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
         - canary_workspace_bytes
+        + replica_bytes()
     )
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
+    config = pool.align_backing_config(config)
     pool.finalize_backing(config)
     for draft_pool in draft_pools:
         draft_pool.finalize_backing(config)

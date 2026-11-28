@@ -20,6 +20,7 @@ import torch
 import torch.distributed
 from torch.distributed import P2POp
 
+from sglang.srt.distributed.parallel_state import eplb_torch
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import (
@@ -70,6 +71,7 @@ class ExpertLocationUpdater:
             nnodes=topology_num_nodes,
             rank=rank,
         )
+        torch.get_device_module().empty_cache()
         old_expert_location_metadata.update(
             new_expert_location_metadata,
             update_layer_ids=update_layer_ids,
@@ -153,6 +155,9 @@ def _update_expert_weights_raw(
     num_local_physical_experts = old_expert_location_metadata.num_local_physical_experts
     num_gpu_per_node = world_size // nnodes
 
+    peer_weight_ptrs = {}
+    if nnodes == 1 and ElasticEPStateManager.instance() is None:
+        peer_weight_ptrs = _gather_peer_weight_ptrs({i: routed_experts_weights_of_layer[i] for i in update_layer_ids})
     missing_logical_experts_by_layers: Dict[int, List[int]] = {}
 
     for layer_id in update_layer_ids:
@@ -160,6 +165,7 @@ def _update_expert_weights_raw(
         update_expert_weights_single_layer(
             routed_experts_weights=routed_experts_weights_of_layer[layer_id],
             temp_buffers=temp_buffers,
+            peer_weight_ptrs=peer_weight_ptrs.get(layer_id),
             old_physical_to_logical_map=old_expert_location_metadata.physical_to_logical_map_cpu[
                 layer_id
             ].tolist(),
@@ -182,6 +188,59 @@ def create_temp_buffers(sample_tensors):
     return [torch.empty_like(tensor) for tensor in sample_tensors]
 
 
+_ipc_manager = None
+def can_export_weight_ptrs() -> bool:
+    global _ipc_manager
+    from sglang.kernels.ops.communication.all_reduce import IPCManager
+
+    probe = torch.empty(1, device=get_device().device)
+    try:
+        _ipc_manager = _ipc_manager or IPCManager()
+        _ipc_manager.batch_get_handles([probe.data_ptr()])
+    except RuntimeError:
+        return False
+    return True
+
+
+def _gather_peer_weight_ptrs(weights_of_layer):
+    global _ipc_manager
+    torch = eplb_torch
+    from sglang.kernels.ops.communication.all_reduce import IPCManager
+    tensors = [t for weights in weights_of_layer.values() for t in weights]
+    world_size = torch.distributed.get_world_size()
+    mapped = [None] * len(tensors)
+    if envs.SGLANG_MOE_EXPERT_STEAL.get():
+        from sglang.srt.layers.moe.expert_steal import peer_mapping
+        mapped = [peer_mapping(t) for t in tensors]
+    ipc_ptrs = [t.data_ptr() for t, m in zip(tensors, mapped) if m is None]
+    handles = None
+    if all(t.is_contiguous() for t in tensors):
+        try:
+            raw_handles = []
+            if ipc_ptrs:
+                _ipc_manager = _ipc_manager or IPCManager()
+                raw_handles = _ipc_manager.batch_get_handles(ipc_ptrs)
+            handles = [(list(h), int(o)) for h, o in raw_handles]
+        except RuntimeError:
+            pass
+    gathered = [None] * world_size
+    torch.distributed.all_gather_object(gathered, None if handles is None else (handles, mapped))
+    if any(shared is None for shared in gathered):
+        return {}
+    for i, m in enumerate(mapped):
+        expected = [m and (r, world_size, *m[2:]) for r in range(world_size)]
+        if [peer_mapped[i] for _, peer_mapped in gathered] != expected:
+            return {}
+    rank = torch.distributed.get_rank()
+    ptrs_of_rank = []
+    for r, (peer_handles, _) in enumerate(gathered):
+        if r == rank:
+            ipc_shared = iter(ipc_ptrs)
+        else:
+            ipc_shared = iter(_ipc_manager.batch_open_handles(peer_handles) if peer_handles else ())
+        ptrs_of_rank.append([t.data_ptr() + (r - rank) * m[2] if m else next(ipc_shared) for t, m in zip(tensors, mapped)])
+    num_tensors = len(tensors) // len(weights_of_layer)
+    return {layer_id: [ptrs[i * num_tensors : (i + 1) * num_tensors] for ptrs in ptrs_of_rank] for i, layer_id in enumerate(weights_of_layer)}
 def update_expert_weights_single_layer(
     routed_experts_weights: List[torch.Tensor],
     temp_buffers: List[torch.Tensor],
@@ -194,7 +253,10 @@ def update_expert_weights_single_layer(
     missing_logical_experts_info: Optional[List[int]] = None,
     debug: bool = False,
     log_metrics: bool = False,
+    peer_weight_ptrs: Optional[List[List[int]]] = None,
 ):
+    torch = eplb_torch
+    P2POp = torch.distributed.P2POp
     assert all(
         tensor.shape[0] == num_local_physical_experts
         for tensor in routed_experts_weights
@@ -216,6 +278,7 @@ def update_expert_weights_single_layer(
         )
 
     output_logs = [] if debug else None
+    peer_copies = []
 
     num_physical_experts = len(old_physical_to_logical_map)
     num_tensors = len(routed_experts_weights)
@@ -234,9 +297,12 @@ def update_expert_weights_single_layer(
         buffer2weight_copy_infos: List[Tuple[int, int]] = []
 
         _handle_recv(buffer2weight_copy_infos, p2p_op_infos)
-        _create_isend_ops(p2p_op_infos)
-        _filter_p2p_ops(p2p_op_infos)
-        _execute_p2p_ops(p2p_op_infos)
+        if peer_weight_ptrs is None:
+            _create_isend_ops(p2p_op_infos)
+            _filter_p2p_ops(p2p_op_infos)
+            _execute_p2p_ops(p2p_op_infos)
+        else:
+            _execute_peer_copies()
         _execute_buffer2weight_copies(buffer2weight_copy_infos)
 
         if log_metrics:
@@ -348,6 +414,10 @@ def update_expert_weights_single_layer(
         src_rank: int,
         dst_expert_location: int,
     ):
+        buffer2weight_copy_infos.append((dst_expert_location, dst_expert_location))
+        if peer_weight_ptrs is not None:
+            peer_copies.append((src_rank, logical_expert_id, dst_expert_location))
+            return
         p2p_op_infos.append(
             (
                 logical_expert_id,
@@ -361,7 +431,6 @@ def update_expert_weights_single_layer(
                 ],
             )
         )
-        buffer2weight_copy_infos.append((dst_expert_location, dst_expert_location))
 
     def _create_isend_ops(p2p_op_infos):
         handled_logical_expert_ids = set()
@@ -504,6 +573,18 @@ def update_expert_weights_single_layer(
                 for req in reqs:
                     req.wait()
 
+    def _execute_peer_copies():
+        from cuda.bindings import runtime as cudart
+        stream = torch.get_device_module().current_stream().cuda_stream
+        for src_rank, logical_expert_id, dst_expert_location in peer_copies:
+            src_slot = (old_physical_to_logical_map.index(logical_expert_id, src_rank * num_local_physical_experts, (src_rank + 1) * num_local_physical_experts)
+                % num_local_physical_experts)
+            for i in range(num_tensors):
+                dst = _get_tensor(temp_buffers, i, dst_expert_location)
+                (err,) = cudart.cudaMemcpyAsync(dst.data_ptr(), peer_weight_ptrs[src_rank][i] + src_slot * dst.nbytes, dst.nbytes,
+                    cudart.cudaMemcpyKind.cudaMemcpyDefault, stream)
+                assert err == cudart.cudaError_t.cudaSuccess, err
+        torch.distributed.all_reduce(torch.zeros(1, device=temp_buffers[0].device))
     def _execute_buffer2weight_copies(buffer2weight_copy_infos):
         for (
             temp_buffers_expert_location,
