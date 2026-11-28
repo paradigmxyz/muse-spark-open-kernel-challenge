@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): SM90 TP8 graph-mode row.
 """Hand-tuned dispatch configs for the JIT custom all-reduce (v2).
 
 Thresholds and block counts come from sweeps of
@@ -312,12 +313,34 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     }
 
 
+def _msokc_sm90_tp8_graph(
+    configs: dict[int, AllReduceConfig],
+) -> dict[int, AllReduceConfig]:
+    """SM90 TP8 graph-mode row: all-reduces of 128 KB up to 4 MB take the 2shot_push form; multicast starts at 2 MB.
+
+    Thresholds: ZhimaoL/sglang commit b0a2c3433b (Apache-2.0), measured there on 8 x H200.
+    Only the TP8 graph row of an SM90 table is replaced, and only if it still equals the row they measured against.
+    """
+    if 8 not in configs:
+        return configs
+    row = configs[8]
+    base = Heuristic(128 * KB, 128 * KB, 32 * MB, Range(512 * KB, 128 * MB))
+    if row.graph != base:
+        return configs
+    graph = base._replace(
+        one_shot_push_threshold=128 * KB - 16,
+        mc=Range(2 * MB, 128 * MB),
+        two_shot_push_threshold=4 * MB,
+    )
+    return {**configs, 8: row._replace(graph=graph)}
+
+
 @cache
 def _get_all_reduce_configs() -> dict[int, AllReduceConfig]:
     cuda_major, cuda_minor = torch.cuda.get_device_capability()
     num_sm = torch.cuda.get_device_properties().multi_processor_count
     if cuda_major == 9:
-        return _sm90_configs(num_sm)
+        return _msokc_sm90_tp8_graph(_sm90_configs(num_sm))
     if cuda_major == 10:
         if cuda_minor >= 7:
             return _sm107_configs(num_sm)

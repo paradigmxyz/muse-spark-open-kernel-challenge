@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): the fused gather also on SM90, one CTA a row there.
 """Multicast all-gather fused with the FFN norm-residual boundary."""
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _cluster_launch_config,
     norm_residual_launch_config,
 )
 
@@ -29,6 +31,19 @@ _VEC = 8
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+
+
+@cache_once
+def _supports_gather() -> bool:
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    # SM90 runs only the C == 1 row kernel, at stock's one-CTA thread count: stock's SM90 arithmetic line for line (norm_residual.cuh),
+    # so the pre-norm statistic is the sum of squares of the new stream itself. The cluster form is SM100 only, as in stock.
+    if _supports_clusters():
+        return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    return (1, *_cluster_launch_config(hidden_size, num_tokens, 1))
 
 
 @cache_once
@@ -78,12 +93,10 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_gather():
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _launch_config(hidden_size, num_tokens)
     except RuntimeError:
         return False
     return comm.config.num_push_blocks >= 2 and (
@@ -106,7 +119,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

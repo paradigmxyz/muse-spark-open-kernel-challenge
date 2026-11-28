@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): grouped SM90 NVFP4 experts.
 """Packed NVFP4 routed experts for Muse Spark, on public SGLang + FlashInfer.
 
 Muse applies an RMSNorm to each expert's output *before* the top-k weighted sum.
@@ -131,6 +132,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.grouped = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -646,6 +648,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if self.grouped is not None:
+                from sglang.srt.layers.muse_spark import muse_spark_grouped_moe
+
+                return muse_spark_grouped_moe.forward_layer(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

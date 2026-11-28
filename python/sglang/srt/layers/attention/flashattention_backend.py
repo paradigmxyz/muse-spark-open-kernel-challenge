@@ -1,3 +1,6 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): fused KV write buffers for an FP8 cache;
+# Patch VJA: Muse Spark's prefill attention on full layers on SM90 (muse_spark_prefill_attn), with FA3 as the fallback.
+# Patch FLA (Nov 17): the last layer's prefill attention on the logit rows only (_msokc_fla).
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,6 +23,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention import msokc_d2 as _d2
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -379,6 +383,38 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+
+        # Muse Spark's verify attention: 8 draft tokens a request, FP8 E4M3 cache, page size 1, head dim 64.
+        self._muse_verify_attn = (
+            self.fa_impl_ver == 3
+            and not self.is_draft_runner
+            and not self.use_mla
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == 8
+            and self.head_dim == 64
+            and self.num_kv_heads == 2
+            and self.num_attention_heads == 16
+            and self.local_attn_builder is None
+            and self.attn_cp_size == 1
+            and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating
+            and tuple(device_capability[:2]) == (9, 0)
+        )
+        # Patch VJA: Muse Spark's prefill attention for full layers (muse_spark_prefill_attn), checked per call below
+        self._muse_prefill_attn = (
+            (self.fa_impl_ver, self.kv_cache_dtype, self.attn_cp_size) == (3, torch.float8_e4m3fn, 1)
+            and not (self.is_draft_runner or self.use_mla or self.kv_cache_is_mxfp8)
+            and not self.kv_index_translator.is_translating
+            and self.local_attn_builder is None
+            and self._kv_shard_pool is None
+        )
+        if self._muse_prefill_attn:
+            from sglang.srt.layers.muse_spark.muse_spark_prefill_attn import prepare
+
+            prepare(self.device)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -889,6 +925,9 @@ class FlashAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        d2 = _d2.d2_of(forward_batch)
+        if d2 is not None:
+            return self.msokc_d2_init(forward_batch, d2)
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -1438,9 +1477,11 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, fp8=False):
+        # fp8: an E4M3 cache, for a caller that writes E4M3 rows itself (Muse's QK-norm kernel).
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+            or (fp8 and self.kv_cache_is_mxfp8)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1473,6 +1514,36 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def msokc_d2_init(self, forward_batch, d2):
+        self.init_forward_metadata(_d2.p_view(forward_batch, d2))
+        p_meta = self.forward_metadata
+        self.init_forward_metadata(d2.verify)
+        self.msokc_d2_state = (d2, self.forward_metadata)
+        self.forward_metadata = p_meta
+
+    def msokc_d2_extend(self, q, k, v, layer, forward_batch, d2, save_kv_cache, sinks, q_descale, k_descale, v_descale):
+        st = getattr(self, "msokc_d2_state", None)
+        if st is None or st[0] is not d2 or self.use_mla or is_cp_active(forward_batch):
+            raise RuntimeError("D2: no verify metadata for this batch, or MLA / CP")
+        h = layer.tp_q_head_num * layer.v_head_dim
+        out = getattr(forward_batch, "_attn_output", None)
+        dt = q.dtype if q.element_size() > 1 else torch.bfloat16
+        out = q.new_empty((q.shape[0], h), dtype=dt) if out is None else out.view(-1, h)
+        kw = dict(save_kv_cache=save_kv_cache, sinks=sinks, q_descale=q_descale, k_descale=k_descale, v_descale=v_descale)
+        p_meta, loc = self.forward_metadata, forward_batch.out_cache_loc
+
+        def run_p(q_, k_, v_, o_):
+            _d2.put(o_, self.forward_extend(q_, k_, v_, layer, _d2.part(forward_batch, o_, loc[: d2.p_rows]), **kw))
+
+        def run_v(q_, k_, v_, o_):
+            self.forward_metadata = st[1]
+            try:
+                _d2.put(o_, self.forward_extend(q_, k_, v_, layer, _d2.part(d2.verify, o_), **kw))
+            finally:
+                self.forward_metadata = p_meta
+
+        return _d2.run_split(q, k, v, d2, out, run_p, run_v)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1494,6 +1565,11 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_event=None,
         return_lse: bool = False,
     ):
+        d2 = _d2.d2_of(forward_batch)
+        if d2 is not None:
+            if q_rope is not None or score_mod is not None or rel_bias is not None or return_lse:
+                raise NotImplementedError("D2 serves plain MHA extend only")
+            return self.msokc_d2_extend(q, k, v, layer, forward_batch, d2, save_kv_cache, sinks, q_descale, k_descale, v_descale)
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -1786,25 +1862,79 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                # patch FLA: where our prefill kernel may serve (below), and the last layer's attention may cut
+                plain = causal and not (is_swa_layer or use_cascade_attn or use_local_attn or return_lse or kwargs)
+                plain = plain and not (layer.logit_cap or layer.is_cross_attention or metadata is self.full_cg_prefill_metadata)
+                result = self._msokc_fla(q, layer, forward_batch, key_cache, value_cache, page_table, cache_seqlens, _fa_out, plain)
+                if (
+                    result is None
+                    and self._muse_verify_attn
+                    and forward_batch.forward_mode.is_target_verify()
+                    and (
+                        tuple(window_size) == (-1, -1)
+                        if not is_swa_layer
+                        else window_size[0] >= 0 and window_size[1] == 0
+                    )
+                    and metadata.swa_spec_metadata is None
+                    and causal
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not return_lse
+                    and not kwargs
+                    and not layer.logit_cap
+                    and not layer.is_cross_attention
+                    and max_seqlen_q == 8
+                    and getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+                    is None
+                ):
+                    from sglang.srt.layers.muse_spark.muse_spark_verify_attn import (
+                        verify_attention,
+                    )
+
+                    result = verify_attention(
+                        q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        layer.scaling,
+                        out=_fa_out,
+                        window_left=window_size[0],
+                    )
+                if (
+                    result is None
+                    and self._muse_prefill_attn
+                    and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+                    and plain
+                ):
+                    from sglang.srt.layers.muse_spark.muse_spark_prefill_attn import (
+                        prefill_attention,
+                    )
+
+                    q_ = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                    result = prefill_attention(
+                        q_, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, layer.scaling, out=_fa_out
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2067,6 +2197,23 @@ class FlashAttentionBackend(AttentionBackend):
                 raise RuntimeError("This extend path does not return an LSE.")
             return o, extend_lse
         return o
+
+    def _msokc_fla(self, q, layer, forward_batch, key_cache, value_cache, page_table, cache_seqlens, out, plain):
+        """Patch FLA: after the K/V store, attention on the rows layer.msokc_fla names (request i's last row, at position
+        cache_seqlens[i] - 1), else None. Stock's decode call gives row i all cache_seqlens[i] keys of its request."""
+        fla = getattr(layer, "msokc_fla", None)
+        rows = fla(forward_batch, plain) if fla is not None else None
+        if rows is None:
+            return None
+        o = flash_attn_with_kvcache(
+            q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim).view(torch.uint8)[rows].view(q.dtype),
+            k_cache=key_cache, v_cache=value_cache,
+            page_table=page_table, cache_seqlens=cache_seqlens, max_seqlen_q=1, softmax_scale=layer.scaling, causal=True,
+            cu_seqlens_q=torch.arange(rows.shape[0] + 1, dtype=torch.int32, device=q.device),
+            num_splits=self.decode_num_splits, ver=self.fa_impl_ver,
+        )
+        out = o.new_empty(q.shape[0], layer.tp_q_head_num, layer.v_head_dim) if out is None else out
+        return out.zero_().index_copy_(0, rows, o)  # no reader on the other rows
 
     def forward_decode(
         self,
@@ -2429,6 +2576,10 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        if self._muse_verify_attn:
+            from sglang.srt.layers.muse_spark.muse_spark_verify_attn import prepare
+
+            prepare(self.device)
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
 
         # This is being used by normal decode and draft decode when topk == 1

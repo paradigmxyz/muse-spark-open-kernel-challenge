@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch FLT, a model may pass only the rows it reads; patch D2a, the rows a merged D2 forward reads.
 """Logits processing."""
 
 import dataclasses
@@ -38,6 +39,7 @@ from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention import msokc_d2 as _d2
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -122,6 +124,10 @@ class SamplingMaskOutput:
         self.statuses = fn(self.statuses)
         if self.num_accept_tokens is not None:
             self.num_accept_tokens = fn(self.num_accept_tokens)
+
+
+def last_row_index(extend_seq_lens: torch.Tensor) -> torch.Tensor:
+    return torch.cumsum(extend_seq_lens, dim=0) - 1
 
 
 def _trace_e2e_logits(stage: str, **fields) -> None:
@@ -356,6 +362,7 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    msokc_d2_pick: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +426,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            msokc_d2_pick=_d2.pick_for(forward_batch, extend_return_logprob),
         )
 
     def compute_dp_attention_metadata(self):
@@ -544,7 +552,16 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+        last_rows_only: bool = False,
     ) -> LogitsProcessorOutput:
+        """``last_rows_only``: ``hidden_states`` holds only each request's last row, in request order (patch FLT). Allowed
+        only where reads_last_rows_only says this forward reads no other row."""
+        if last_rows_only and not (
+            isinstance(logits_metadata, ForwardBatch)
+            and hidden_states_before_norm is None
+            and self.reads_last_rows_only(logits_metadata, aux_hidden_states is not None)
+        ):
+            raise ValueError("last_rows_only hidden states for a forward that reads other rows")
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
@@ -612,6 +629,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            last_rows_only,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -670,6 +688,7 @@ class LogitsProcessor(nn.Module):
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        last_rows_only: bool = False,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -719,8 +738,10 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
+            last_index = logits_metadata.msokc_d2_pick
+            if last_index is None:
+                last_index = last_row_index(logits_metadata.extend_seq_lens)
+            pruned_states = hidden_states if last_rows_only else hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:
@@ -848,6 +869,33 @@ class LogitsProcessor(nn.Module):
             sample_indices,
             input_logprob_indices,
             token_to_seq_idx,
+        )
+
+    def reads_last_rows_only(
+        self, forward_batch: ForwardBatch, has_aux_hidden_states: bool
+    ) -> bool:
+        """Patch FLT: whether forward() reads the final hidden states of this batch only at last_row_index: a plain extend with no input logprobs, no pooling or scoring, and no capture that keeps them on every row. Output log-probabilities alone come from the last rows' logits; any input log-probability reads more."""
+        mode = forward_batch.capture_hidden_mode
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and getattr(forward_batch, "_original_forward_mode", None) != ForwardMode.IDLE
+            and not (
+                forward_batch.return_logprob
+                and any(
+                    n > s
+                    for n, s in zip(
+                        forward_batch.extend_seq_lens_cpu,
+                        forward_batch.extend_logprob_start_lens_cpu,
+                    )
+                )
+            )
+            and not forward_batch.is_prefill_only
+            and not self.return_full_logits
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and (
+                not mode.is_full()
+                or (has_aux_hidden_states and not self.keep_last_hidden_states)
+            )
         )
 
     def _get_hidden_states_to_store(

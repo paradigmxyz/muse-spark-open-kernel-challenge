@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch BX, our grouped kernels on SM90.
 """BF16 routed experts for Muse Spark, on FlashInfer's TRT-LLM MoE kernel.
 
 The NVFP4 checkpoint's ``exclude_modules`` keeps layers 0 and 61 of the 820B
@@ -192,6 +193,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                from sglang.srt.layers.muse_spark import muse_spark_grouped_moe
+
+                self._bx = muse_spark_grouped_moe.bind_bx(self, post_expert_norm)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -513,6 +517,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        from sglang.srt.layers.muse_spark import muse_spark_grouped_moe as gm
+
+        if getattr(self, "_bx", None) is not None and hidden_states.shape[0] >= gm.BX_MIN_T:
+            return gm.forward_bx(self, hidden_states, topk_scores, topk_ids)
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),

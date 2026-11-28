@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): small MIN agreements as gather + broadcast.
 from __future__ import annotations
 
 import atexit
@@ -116,6 +117,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -305,6 +307,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        try:
+            self._plain_tp = not get_parallel().attn_dp_enabled
+        except Exception:
+            self._plain_tp = False
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -356,10 +362,32 @@ class UnifiedRadixCache(BasePrefixCache):
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
+                if not self._min_by_gather(tensor, op, group):
+                    torch.distributed.all_reduce(tensor, op=op, group=group)
                 reduced = True
         if not reduced and self.tp_world_size > 1:
             torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+
+    def _min_by_gather(self, tensor: torch.Tensor, op, group) -> bool:
+        if (
+            not self._plain_tp
+            or op != torch.distributed.ReduceOp.MIN
+            or tensor.device.type != "cpu"
+            or tensor.dtype not in (torch.int32, torch.int64)
+            or tensor.numel() > 64
+            or not tensor.is_contiguous()
+            or torch.distributed.get_world_size(group=group) != self.tp_world_size
+            or torch.distributed.get_backend(group) != "gloo"
+        ):
+            return False
+        root = torch.distributed.get_global_rank(group, 0)
+        is_root = torch.distributed.get_rank() == root
+        parts = [torch.empty_like(tensor) for _ in range(self.tp_world_size)] if is_root else None
+        torch.distributed.gather(tensor, gather_list=parts, dst=root, group=group)
+        if is_root:
+            tensor.copy_(torch.stack(parts).amin(dim=0))
+        torch.distributed.broadcast(tensor, src=root, group=group)
+        return True
 
     def _drain_async_work(self):
         """

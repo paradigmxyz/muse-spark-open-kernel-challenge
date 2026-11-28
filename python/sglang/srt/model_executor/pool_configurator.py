@@ -1,3 +1,5 @@
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch DKS charges a DFLASH draft on SWA slots per SWA token.
+# Adapted from sgl-project/sglang pull request #48785 by shyeh25, Apache-2.0.
 """Memory pool configurators for profiling and sizing KV cache pools.
 
 Each model architecture has its own configurator that computes pool sizes
@@ -759,13 +761,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        # Patch DKS: a draft on the target's SWA slots costs its row per SWA token.
+        self._draft_swa_cell_size = 0
+        if getattr(kvc.spec_aux_config.draft_model_config, "dflash_draft_kv_on_swa", False):
+            self._draft_swa_cell_size, self._draft_cell_size = self._draft_cell_size, 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
             self._draft_full_layers_num = 0
             self._draft_swa_layers_num = 0
             self._draft_swa_full_layers_num = 0
-            self._draft_cell_size = 0
+            self._draft_cell_size = self._draft_swa_cell_size = 0
 
         self._recompute_cell_size()
 
@@ -798,7 +804,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._cell_size = (
                 self._full_cell_bytes()
                 + self._swa_per_token * self._draft_swa_full_layers_num
-                + self._swa_full_tokens_ratio * self._swa_cell_bytes()
+                + self._swa_full_tokens_ratio * (self._swa_cell_bytes() + self._draft_swa_cell_size)
                 + self._draft_cell_size
             )
 
@@ -1007,7 +1013,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     ) -> MemoryPoolConfig:
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
-        fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
+        fixed_swa_bytes = swa_tokens * (self._swa_cell_bytes() + self._draft_swa_cell_size)
         if self._enable_unified_memory and self._draft_pool_bytes_per_token() > 0:
             full_tokens = self._max_unified_full_tokens(
                 available_bytes, page_size, fixed_swa_tokens=swa_tokens

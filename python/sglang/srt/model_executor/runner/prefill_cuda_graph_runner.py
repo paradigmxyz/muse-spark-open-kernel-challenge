@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Modified by team maxgrev (Muse Spark Open Kernel Challenge, Nov 2026): patch D2b, the verify rows of a merged forward.
 """PrefillCudaGraphRunner — runs the EXTEND phase under a pluggable backend.
 
 Backend selection comes from cuda_graph_config.prefill:
@@ -54,6 +55,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.layers.attention import msokc_d2 as _d2  # Modified by team maxgrev (Nov 2026): patch D2b
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -1982,7 +1984,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             req_pool_indices=forward_batch.req_pool_indices,
             seq_lens=forward_batch.seq_lens,
             next_token_logits_buffer=self._next_token_logits_buffer(
-                self._prefill_logits_buffer_rows(forward_batch)
+                self._prefill_logits_buffer_rows(forward_batch) + _d2.v_rows(forward_batch)
             ),
             orig_seq_lens=forward_batch.orig_seq_lens,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
@@ -2054,6 +2056,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.
         static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
+        static_forward_batch.msokc_d2 = forward_batch.msokc_d2
         # The encoder replay fold: a replay builds the same window floors and
         # compressor slots as an eager prefill.
         static_forward_batch.encoder_swa_replay = forward_batch.encoder_swa_replay

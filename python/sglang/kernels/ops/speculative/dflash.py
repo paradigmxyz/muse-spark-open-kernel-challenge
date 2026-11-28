@@ -1,3 +1,4 @@
+# Modified by team maxgrev (Nov 18 2026, patch NARB): the greedy accept may stop at a request's row cut.
 from typing import Tuple
 
 import torch
@@ -24,7 +25,9 @@ def _dflash_accept_bonus_contig_kernel(
     prefix_lens_stride,
     new_seq_lens_stride,
     block_size,
+    keep_ptr,
     BLOCK_SIZE: tl.constexpr,
+    HAS_KEEP: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -37,8 +40,9 @@ def _dflash_accept_bonus_contig_kernel(
 
     accept_len = tl.full((), 0, tl.int32)
     prefix_live = tl.full((), 1, tl.int32)
+    lim = tl.load(keep_ptr + row) - 1 if HAS_KEEP else block_size - 1  # patch NARB: k rows accept k - 1 drafts at most
     for col in range(BLOCK_SIZE - 1):
-        in_range = col < (block_size - 1)
+        in_range = col < lim
         candidate_id = tl.load(candidate_row_ptr + (col + 1), mask=in_range, other=0)
         target_id = tl.load(target_row_ptr + col, mask=in_range, other=0)
         match_i32 = (candidate_id == target_id).to(tl.int32)
@@ -85,6 +89,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     out_tokens_out: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
+    keep=None,
 ) -> None:
     batch_size, block_size = candidates.shape
     if batch_size == 0:
@@ -137,7 +142,9 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         prefix_lens.stride(0),
         new_seq_lens_out.stride(0),
         block_size,
+        prefix_lens if keep is None else keep,
         BLOCK_SIZE=block,
+        HAS_KEEP=keep is not None,
         num_warps=num_warps,
     )
 
