@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -45,6 +46,8 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -183,19 +186,116 @@ try:
 except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
+# Bytes of Torch's symmetric-memory workspace reserved by
+# ``reserve_sp_symm_mem_workspace`` (0 = none). Participants with a token floor
+# (``_sp_fused_matmul_min_tokens``: Muse Spark on the Marlin MoE runner) take
+# the Torch route only while prefill CUDA graphs are captured, and only when
+# the call fits this reservation: the workspace cannot grow during capture, and
+# growing it afterwards would free the buffer earlier captures recorded. Once a
+# reservation exists, every Torch-route call is held to it.
+_sp_symm_mem_workspace_bytes = 0
 
-def sp_fused_matmul_eligible(linear) -> bool:
+
+def _sp_symm_mem_bytes(
+    rows_per_rank: int, width: int, element_size: int, *, reduce_scatter: bool
+) -> int:
+    """Workspace bytes Torch's fused op stages for one call on ``rows_per_rank``
+    rows per rank: the all-gather stages the ``[rows, width=K]`` input shard, the
+    reduce-scatter two ``[rows, width=N]`` output chunks (double-buffered)."""
+    return (2 if reduce_scatter else 1) * rows_per_rank * width * element_size
+
+
+def reserve_sp_symm_mem_workspace(linears, max_num_tokens: int) -> int:
+    """Reserve Torch's fused-op workspace before CUDA graph capture.
+
+    Sized for an SP forward of ``max_num_tokens`` tokens over the participants
+    that opted into the token-floor Torch route. Every TP rank calls it with the
+    same arguments (it allocates and rendezvouses collectively). If any rank
+    fails, all ranks keep the reservation at 0 and the route stays off; it is
+    also off without Torch's fused ops, at TP 1, or when no participant opted
+    in. Returns the reserved bytes.
+    """
+    global _sp_symm_mem_workspace_bytes
+    from sglang.srt.layers.linear import RowParallelLinear
+
+    linears = [
+        linear
+        for linear in linears
+        if getattr(linear, "_sp_fused_matmul_min_tokens", None) is not None
+    ]
+    tp_group = get_parallel().tp_group
+    if (
+        not _HAS_TORCH_SYMM_MEM_FUSED
+        or not linears
+        or tp_group.world_size == 1
+        or max_num_tokens <= 0
+    ):
+        return 0
+    rows = ceil_align(max_num_tokens, tp_group.world_size) // tp_group.world_size
+    need = 0
+    for linear in linears:
+        row_parallel = isinstance(linear, RowParallelLinear)
+        need = max(
+            need,
+            _sp_symm_mem_bytes(
+                rows,
+                linear.output_size if row_parallel else linear.input_size,
+                linear.params_dtype.itemsize,
+                reduce_scatter=row_parallel,
+            ),
+        )
+    ok = 1
+    try:
+        from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+        get_symm_mem_workspace(tp_group.device_group.group_name, min_size=need)
+    except Exception as e:
+        logger.warning("SP symmetric-memory workspace not reserved: %s", e)
+        ok = 0
+    flag = torch.tensor([ok], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    _sp_symm_mem_workspace_bytes = need if flag.item() == 1 else 0
+    return _sp_symm_mem_workspace_bytes
+
+
+def sp_fused_matmul_eligible(
+    linear, *, num_tokens: Optional[int] = None, workspace_bytes: int = 0
+) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS (Blackwell MoE runners) or the Torch path above
+    a token floor (the Marlin runner); other models keep the Torch
+    symmetric-memory path. All require an unquantized, bias-free bf16/fp16
+    linear. ``num_tokens`` is the call's padded SP token count and
+    ``workspace_bytes`` what Torch's op would stage for it. A token-floor
+    participant takes the Torch route only for ``num_tokens`` at or above its
+    floor while a prefill CUDA graph is captured (eager forwards keep the plain
+    route: Torch's partial-sum reduction would JIT a Triton kernel for each new
+    shape), and any Torch-route call must fit a reservation once one exists.
+    Every input is identical across TP ranks and fixed per captured shape.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or not getattr(linear, "_sp_fused_matmul", True)
         or linear.bias is not None
     ):
         return False
+    if not getattr(linear, "_sp_use_cutlass", False):
+        min_tokens = getattr(linear, "_sp_fused_matmul_min_tokens", None)
+        if min_tokens is not None and (
+            num_tokens is None
+            or num_tokens < min_tokens
+            or not get_flags().dp.capturing_prefill_graph
+            or _sp_symm_mem_workspace_bytes == 0
+        ):
+            return False
+        if (
+            _sp_symm_mem_workspace_bytes
+            and workspace_bytes > _sp_symm_mem_workspace_bytes
+        ):
+            return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
@@ -214,7 +314,11 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(
+        linear,
+        num_tokens=input_parallel.shape[0] * get_parallel().tp_group.world_size,
+        workspace_bytes=input_parallel.numel() * input_parallel.element_size(),
+    ):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +360,16 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(
+        linear,
+        num_tokens=padded,
+        workspace_bytes=_sp_symm_mem_bytes(
+            padded // tp_size,
+            linear.output_size,
+            x.element_size(),
+            reduce_scatter=True,
+        ),
+    ):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

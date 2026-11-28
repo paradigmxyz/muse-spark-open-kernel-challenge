@@ -1,4 +1,4 @@
-"""Column-parallel bf16 GEMM + all-gather for a replicated projection at decode M.
+"""Column-parallel bf16 GEMM + all-gather for a replicated projection.
 
 ``out = x @ weight.T (+ b) (+ c)`` where ``x`` is identical on every TP rank
 (e.g. an all-reduced tensor) and every rank needs the full result. Each rank
@@ -6,6 +6,8 @@ runs the bf16 GEMM dispatcher on its contiguous ``N / world`` row block of the
 weight (reading ``1 / world`` of the bytes), then one kernel multicast-stores the
 slice into every peer's CustomAllReduceV2 push workspace and Lamport-spins the
 full rows together. Any TP world size; needs the plane's multicast mapping.
+Decode batches on B300; on Hopper (sm_90) prefill batches too, where the replicated
+math is compute-bound and each rank doing 1 / world of it is the larger saving.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -54,6 +57,22 @@ def gemm_local(
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+
+
+def hopper_gather_enabled(device=None) -> bool:
+    """sm_90 with SGLANG_ENABLE_MUSE_SPARK_HOPPER_GATHER: Muse Spark's replicated pooler / unpooler projections run
+    as this rank's row slice of the weight + an all-gather, so each rank reads 1 / world of the bytes."""
+    return (
+        envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_GATHER.get()
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    )
+
+
+def gather_projection_arch(device=None) -> bool:
+    """B300, and Hopper when ``hopper_gather_enabled``: the replicated projections run as a row slice + all-gather."""
+    return torch.cuda.get_device_capability(device) == (10, 3) or hopper_gather_enabled(
+        device
+    )
 
 
 def gemm_ag(

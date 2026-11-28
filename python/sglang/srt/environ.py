@@ -1567,6 +1567,8 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Hopper TP4/TP8: the replicated context projection fc runs as each rank's row slice + an all-gather.
+    SGLANG_ENABLE_DFLASH_FC_SLICE_GATHER = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2028,21 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Hopper (sm_90): the NVFP4 experts repacked into one layout that serves every batch size (decode, verify and
+    # prefill kernels share it), the fused target-verify attention, and the replicated pooler / unpooler projections
+    # as a row slice + all-gather. Each falls back to the default path when off or unsupported.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_VERIFY_ATTN = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_GATHER = EnvBool(True)
+    # Hopper: the exact FP32 router GEMV for multi-token calls too, up to its MAX_TOKENS (cuBLAS runs those as a TF32
+    # GEMM).
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_EXACT_ROUTER_GEMV = EnvBool(True)
+    # --enable-layernorm-sp with the Marlin MoE runner (e.g. Hopper): captured SP prefill forwards of at least this
+    # many tokens run the SP participant linears (qkv_proj / o_proj, and gate_up / down on dense layers) through
+    # Torch's fused all-gather-matmul / matmul-reduce-scatter, which overlap the collective with the GEMM; shorter or
+    # eager forwards keep the plain collective + GEMM. The default keeps each rank's chunk GEMM at >= 2048 rows at TP8
+    # (full-size prefill chunks). 0 = always the plain route.
+    SGLANG_MUSE_SPARK_SP_SYMM_MEM_MIN_TOKENS = EnvInt(16384)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

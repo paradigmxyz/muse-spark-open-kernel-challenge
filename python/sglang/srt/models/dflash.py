@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -86,6 +87,37 @@ def _logical_linear_weight_shape(
     if logical_numel % output_features == 0:
         return (output_features, logical_numel // output_features)
     return (logical_numel,)
+
+
+def _fc_slice_gather(fc, x: torch.Tensor):
+    """The context projection ``fc`` is replicated on every TP rank ([hidden, features * hidden]; 671 MB per rank for
+    Muse Spark's drafter), so every rank reads all of it for every draft step. On
+    Hopper at TP4 / TP8, each rank instead computes its 1 / world block of output rows and the TP group gathers them
+    (the multicast all-gather; past 512 tokens it runs over row pieces of the batch). Each output is the same
+    full-length dot product as ``fc``. Returns None to use ``fc``. Off with SGLANG_ENABLE_DFLASH_FC_SLICE_GATHER=0."""
+    if (
+        not torch.cuda.is_available()
+        or not envs.SGLANG_ENABLE_DFLASH_FC_SLICE_GATHER.get()
+    ):
+        return None
+    weight = getattr(fc, "weight", None)
+    if weight is None or getattr(fc, "bias", None) is not None or x.dim() != 2:
+        return None
+    from sglang.kernels.ops.communication.muse_spark_all_gather import (
+        gemm_ag_supported,
+    )
+    from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+    from sglang.srt.runtime_context import get_parallel
+
+    tp = get_parallel().tp_group
+    capability = torch.cuda.get_device_capability(x.device)
+    if tp.world_size not in (4, 8) or capability != (9, 0):
+        return None
+    xc = x.contiguous()
+    comm = tp.ca_comm
+    if comm is not None and gemm_ag_supported(comm, xc, weight, hopper=True):
+        return gemm_ag(comm, xc, weight)
+    return None
 
 
 def _project_candidate_logits(
@@ -839,9 +871,11 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = _fc_slice_gather(self.fc, target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
