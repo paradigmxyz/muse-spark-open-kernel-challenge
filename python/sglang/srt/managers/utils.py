@@ -142,6 +142,10 @@ class GenerationBatchResult:
     # V2 verify ForwardBatch whose tensors must outlive mid-iter SB rebinds).
     extra_keep_alive_refs: Optional[List[Any]] = None
 
+    # An extend that verified the running batch's draft blocks: that ScheduleBatch's snapshot and its decode result.
+    spec_verify_batch: Optional[Any] = None
+    spec_verify_result: Optional[GenerationBatchResult] = None
+
     # Routed experts: pending async D2H for overlap scheduling
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None

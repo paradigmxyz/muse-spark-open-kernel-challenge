@@ -131,7 +131,24 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe_cutedsl import (
+            muse_spark_w4a16_moe_supported,
+        )
+
+        # Marlin-backend experts that fit the CuTe W4A16 kernels run there (weights repacked for them, not Marlin).
+        self.use_cute_w4a16 = (
+            self.use_marlin
+            and self.params_dtype == torch.bfloat16
+            and muse_spark_w4a16_moe_supported(
+                num_local_experts=num_local_experts,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+            )
+        )
         self._sm_major = capability[0] if capability is not None else 0
+        self.copy_slots = 0  # CuTe W4A16: slots after the local experts for copies of others (MuseExpertBalancer)
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -195,6 +212,32 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+
+    def per_expert_tensors(self) -> list[torch.Tensor]:
+        """The expert tensors (Marlin or CuTe W4A16), each indexed by local slot on dim 0."""
+        assert self.use_marlin, "expert rebalancing supports the Marlin layouts only"
+        if self.use_cute_w4a16:
+            tensors = [
+                self.w13_codes,
+                self.w2_codes,
+                self.w13_scale_codes,
+                self.w2_scale_codes,
+                self.w13_global_scale,
+                self.w2_global_scale,
+            ]
+        else:
+            tensors = [
+                self.w13_weight,
+                self.w2_weight,
+                self.w13_weight_scale,
+                self.w2_weight_scale,
+                self.w13_weight_scale_2,
+                self.w2_weight_scale_2,
+            ]
+        assert all(
+            t.shape[0] == self.num_local_experts + self.copy_slots for t in tensors
+        )
+        return [t.data for t in tensors]
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -517,6 +560,52 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_cute_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+        push=None,
+        copies=None,
+        x_ready=None,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe.muse_spark_w4a16_moe_cutedsl import (
+            muse_spark_w4a16_moe,
+        )
+
+        if post_expert_norm is None:
+            raise ValueError(
+                "The CuTe W4A16 MoE requires moe_use_post_expert_norm=True: like "
+                "Marlin, it uses the gate global scale for both w13 halves."
+            )
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            self._post_expert_norm_weight is None
+            or not self._post_expert_norm_weight_first
+        ):
+            raise ValueError(
+                "The CuTe W4A16 MoE applies the post-expert norm weight first."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return muse_spark_w4a16_moe(
+            x=None if hidden_states is None else hidden_states.contiguous(),
+            topk_ids=topk_ids.to(torch.int32).contiguous(),
+            topk_weights=topk_scores.to(torch.float32).contiguous(),
+            expert_map=self._expert_map,
+            w13=(self.w13_codes, self.w13_scale_codes, self.w13_global_scale),
+            w2=(self.w2_codes, self.w2_scale_codes, self.w2_global_scale),
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            push=push,
+            copies=copies,
+            x_ready=x_ready,
+            lean=topk_ids.shape[0] <= 256,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -644,7 +733,21 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        push=None,
+        copies=None,
+        x_ready=None,
     ) -> torch.Tensor:
+        if self.use_cute_w4a16:
+            return self._forward_cute_w4a16(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+                push=push,
+                copies=copies,
+                x_ready=x_ready,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

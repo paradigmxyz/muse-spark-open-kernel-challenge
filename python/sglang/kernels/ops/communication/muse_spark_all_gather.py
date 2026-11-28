@@ -47,6 +47,13 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def sm90_projection_ag_max_tokens() -> int:
+    """Largest row count for which SM90 runs the replicated projections as GEMM + all-gather."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        return SMALL_PROJECTION_MAX_TOKENS
+    return min(MAX_TOKENS, 256)
+
+
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
@@ -71,8 +78,11 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and n in (2048, 4096, 8192)
+                and (
+                    torch.cuda.get_device_capability(x.device) == (10, 3)
+                    or m <= sm90_projection_ag_max_tokens()
+                )
             )
         )
         and weight.shape[1] == k

@@ -2493,6 +2493,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # Speculative decoding: the running batch, whose next draft blocks this extend's forward verifies.
+    spec_verify_batch: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0
