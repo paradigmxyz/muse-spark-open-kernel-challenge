@@ -1,3 +1,13 @@
+# Muse Spark Open Kernel Challenge Submissions
+
+Submissions to the [Muse Spark Open Kernel Challenge](https://openkernelchallenge.dev/).
+
+This repository is SGLang v0.5.23, the version used in the serving (prize) track. Each participant's best serving submission is a [pull request](https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/pulls). Kernels from the top 100 participants in the kernel track are on the [`kernels` branch](https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/tree/kernels).
+
+The full dataset of every scored submission to both tracks is at `paradigmxyz/muse-spark-open-kernel-challenge` on HuggingFace ([link](https://huggingface.co/datasets/paradigmxyz/muse-spark-open-kernel-challenge)).
+
+---
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">
