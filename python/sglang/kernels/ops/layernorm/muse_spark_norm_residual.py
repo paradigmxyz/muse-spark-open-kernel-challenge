@@ -457,6 +457,13 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
         )
 
+    def jit_shape_supported(
+        self, stream: torch.Tensor, branch: torch.Tensor, branch_dtype: torch.dtype = torch.bfloat16,
+        router_dtype: torch.dtype | None = None,
+    ) -> bool:
+        """Whether ``forward_jit`` runs the fused kernel on these operands."""
+        return branch.numel() > 0 and self._triton_supported(stream, branch, branch_dtype, router_dtype, None)
+
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
         """Norm and residual-gate arguments of the JIT kernels for this boundary.
 

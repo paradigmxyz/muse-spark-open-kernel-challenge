@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 from typing import cast
 
 import torch
@@ -9,8 +11,27 @@ import torch
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
+    deinterleave_w13,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_parallel
+
+logger = logging.getLogger(__name__)
+
+
+def all_tp_ranks(*flags: bool) -> tuple:
+    """The flags AND-reduced over the TP group (one gloo collective)."""
+    tp_group = get_parallel().tp_group
+    if tp_group.world_size == 1:
+        return flags
+    t = torch.tensor([int(f) for f in flags], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group)
+    return tuple(bool(v) for v in t.tolist())
+
+
+@functools.cache
+def _warn_gate_up_scale_2_mismatch() -> None:
+    logger.warning("w1_weight_scale_2 must match w3_weight_scale_2. Accuracy may be affected.")
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +159,52 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_native(self, layer):
+        """Global scales: Marlin's for the fused kernel, BF16-rounded for decode."""
+        from sglang.kernels.ops.moe import muse_spark_moe_native as moe_native
+        from sglang.srt.layers.moe.expert_replicas import MAXS
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            nvfp4_marlin_process_global_scale,
+        )
+
+        if getattr(layer, "inference_moe_w13_interleaved", False):
+            layer.gate_up_proj.data = deinterleave_w13(layer.gate_up_proj.data)
+            layer.gate_up_proj_weight_scale.data = deinterleave_w13(layer.gate_up_proj_weight_scale.data)
+        gate_up_scale_2 = layer.gate_up_proj_weight_scale_2
+        if gate_up_scale_2.dim() == 2:
+            if not torch.equal(gate_up_scale_2[:, 0], gate_up_scale_2[:, 1]):
+                _warn_gate_up_scale_2_mismatch()
+            gate_up_scale_2 = gate_up_scale_2[:, 0]
+        (layer.native_s6,) = all_tp_ranks(
+            moe_native.scales_fit_6bit(layer.gate_up_proj_weight_scale.data)
+            and moe_native.scales_fit_6bit(layer.down_proj_weight_scale.data)
+        )
+        for prefix, gated, scale_2 in (
+            ("gate_up_proj", True, gate_up_scale_2), ("down_proj", False, layer.down_proj_weight_scale_2),
+        ):
+            native = "w13_native" if gated else "w2_native"
+            weights = moe_native.repack_(
+                getattr(layer, prefix).data, getattr(layer, prefix + "_weight_scale").data, gated=gated,
+                s6=layer.native_s6,
+            )
+            scale_bf16 = scale_2.to(torch.bfloat16)
+            global_scale = nvfp4_marlin_process_global_scale(scale_bf16)
+            # One per slot (replica slots set when placed).
+            global_scale = torch.cat((global_scale, global_scale.new_zeros(max(0, MAXS - global_scale.numel()))))
+            for name in (prefix, prefix + "_weight_scale", prefix + "_weight_scale_2"):
+                del layer._parameters[name]
+            # Else the next (differently sized) output strands ~235 MB per layer of these segments.
+            torch.cuda.empty_cache()
+            layer.register_parameter(native, torch.nn.Parameter(weights, requires_grad=False))
+            layer.register_buffer(native + "_global_scale", global_scale, persistent=False)
+            layer.register_buffer(native + "_decode_scale", scale_bf16.float().contiguous(), persistent=False)
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_native_moe:
+                return self._process_weights_for_native(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

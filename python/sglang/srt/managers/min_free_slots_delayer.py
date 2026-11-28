@@ -36,3 +36,20 @@ class MinFreeSlotsDelayer:
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
         return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+
+
+class MinQueuedPrefillDelayer:
+    """Clock-free hold until ``int(running_bs * ratio)`` requests wait, so TP ranks agree without a collective."""
+
+    def __init__(self, *, min_queued_ratio: float, max_delay_passes: int):
+        self._min_queued_ratio = min_queued_ratio
+        self._max_delay_passes = max_delay_passes
+        self._delayed_passes = 0
+
+    def should_delay(self, *, running_bs: int, num_waiting_reqs: int) -> bool:
+        target = int(running_bs * self._min_queued_ratio)
+        if num_waiting_reqs < target and self._delayed_passes < self._max_delay_passes:
+            self._delayed_passes += 1
+            return True
+        self._delayed_passes = 0
+        return False

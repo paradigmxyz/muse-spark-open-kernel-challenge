@@ -195,6 +195,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
+    MinQueuedPrefillDelayer,
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
@@ -669,6 +670,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.maybe_init_min_queued_prefill_delayer()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1472,6 +1474,15 @@ class Scheduler(
         )
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+
+    def maybe_init_min_queued_prefill_delayer(self):
+        """Build the queue-based prefill batching delayer when its ratio is set."""
+        self.min_queued_prefill_delayer: Optional[MinQueuedPrefillDelayer] = None
+        if (ratio := get_schedule().min_queued_prefill_ratio) is not None:
+            self.min_queued_prefill_delayer = MinQueuedPrefillDelayer(
+                min_queued_ratio=ratio,
+                max_delay_passes=get_schedule().min_queued_prefill_max_delay_passes,
+            )
 
     def init_soft_watchdog(self):
         if (x := get_device().soft_watchdog_timeout) is not None:
@@ -4110,6 +4121,14 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+            )
+        ):
+            return None, running_batch
+        if (
+            self.min_queued_prefill_delayer is not None
+            and self.chunked_req is None
+            and self.min_queued_prefill_delayer.should_delay(
+                running_bs=running_bs, num_waiting_reqs=len(self.waiting_queue)
             )
         ):
             return None, running_batch

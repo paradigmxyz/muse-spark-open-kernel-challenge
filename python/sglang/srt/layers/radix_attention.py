@@ -93,6 +93,7 @@ class RadixAttention(nn.Module):
         self.use_prefill_attention_wrapper = use_prefill_attention_wrapper
         self.k_scale = None
         self.v_scale = None
+        self.last_rows_only = False  # set per forward by the model
         self.k_scale_float = None
         self.v_scale_float = None
         self.q_scale_float = None

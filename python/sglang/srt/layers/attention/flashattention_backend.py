@@ -67,6 +67,17 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+def last_rows_attention(*, q, cu_seqlens_q, num_splits, out=None, **kwargs):
+    """The FA3 extend's rows at each request's last query, zero elsewhere; bitwise when the full call runs one split
+    (sgl-attn's FA3 from 2049 rows), as max_seqlen_q and the other kwargs pick its kernel."""
+    rows = cu_seqlens_q[1:].long() - 1
+    cu = torch.arange(rows.numel() + 1, dtype=torch.int32, device=q.device)
+    live = flash_attn_with_kvcache(q=q.view(torch.uint8)[rows].view(q.dtype), cu_seqlens_q=cu, num_splits=num_splits or 1, **kwargs)
+    out = live.new_zeros(q.shape[0], *live.shape[1:]) if out is None else out.zero_()
+    out[rows] = live
+    return out
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -1423,12 +1434,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_kv_dtype(layer, is_prefill=is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1444,30 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_query_to_kv_dtype(self, layer, *, is_prefill: bool) -> bool:
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def _fused_fp8_write_matches_store(self, layer, forward_batch) -> bool:
+        # The fused writer's FP8 query matches only where this backend casts it itself.
+        return (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_query_to_kv_dtype(layer, is_prefill=not forward_batch.forward_mode.is_decode())
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_unit_scale_fp8: bool = False):
+        dtype_ok = self.kv_cache_dtype == torch.bfloat16 or (
+            allow_unit_scale_fp8
+            and self._fused_fp8_write_matches_store(layer, forward_batch)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            not dtype_ok
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,7 +1813,11 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                # Read per run, graph replays included; a captured call keeps every row.
+                last_rows = layer.last_rows_only and self.fa_impl_ver == 3 and not (
+                    use_cascade_attn or return_lse or torch.cuda.is_current_stream_capturing()
+                )
+                result = (last_rows_attention if last_rows else flash_attn_with_kvcache)(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,

@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    min_tokens: int = 0
+    # Row-parallel outputs: replicated all-reduce, then a row slice.
+    keep_all_reduce: bool = False
 
 
 class Flags(_FlagGroupBase):

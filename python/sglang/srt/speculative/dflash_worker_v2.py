@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_lookup import DFlashLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -568,6 +569,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.block_size, device=self.device
         )
+        # Shadow mode (< 0) logs on rank 0.
+        lookup = get_spec().speculative_dflash_lookup
+        if lookup < 0 and self._target_tp_rank:
+            lookup = 0
+        self._lookup = (
+            DFlashLookup(lookup, self.block_size, self.device) if lookup else None
+        )
+        self._sp_context = get_spec().speculative_dflash_sp_context
+        if self._sp_context and self.draft_parallel_layout.tp_group is not None:
+            raise ValueError("--speculative-dflash-sp-context needs the draft in the target's TP group.")
+        # A draft at length L loads rows >= L - window_left - (KV tile rows - 1); +256 covers KV tiles up to 257 rows (FA4: 128).
+        self._context_reach = None
+        if get_spec().speculative_dflash_skip_unread_context:
+            windows = [layer.self_attn.attn.sliding_window_size for layer in self.draft_model.layers]
+            if min(windows) < 0 or self.lilicorr is not None:
+                raise ValueError("--speculative-dflash-skip-unread-context needs a sliding-window draft without LiLiCorr.")
+            self._context_reach = max(windows) + 256
         self._draft_block_ids_buf: Optional[torch.Tensor] = None  # [cap_bs, block_size]
         self._draft_block_positions_buf: Optional[torch.Tensor] = (
             None  # [cap_bs, block_size]
@@ -701,6 +719,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            self._warm_context_projection()
             capture_decode_cuda_graph = (
                 get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             )
@@ -750,6 +769,24 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+    def _warm_context_projection(self) -> None:
+        from sglang.srt.models.dflash import DFlashDraftModel
+
+        if is_cuda() and isinstance(self.draft_model, DFlashDraftModel):
+            self.draft_model.warmup_context_projection()
+            replicas = getattr(self.model_runner.model, "expert_replicas", None)  # Muse Spark targets only
+            if self._sp_context and replicas is not None:
+                replicas.notes.append(f"[mko] dflash-sp-context: target {self.model_runner.model.dflash_sp_context}, draft rows split {self.draft_model._fc_rows_split}")
+            if self._context_reach is not None and replicas is not None:
+                replicas.notes.append(f"[mko] dflash-skip-unread-context: reach {self._context_reach} rows")
+
+    def _prefill_context_unread(self, batch: ScheduleBatch) -> bool:
+        # Every row is below its request's draft window, which only moves on from the prompt's end.
+        return self._context_reach is not None and all(
+            pre + ext <= len(req.full_untruncated_fill_ids) - self._context_reach
+            for req, pre, ext in zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
+        )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1870,6 +1907,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._logged_padding_trim = True
             target_hidden = target_hidden[:expected_tokens]
             num_tokens = expected_tokens
+        # --speculative-dflash-sp-context: this rank's tap shard (bucket / tp rows on a padded replay).
+        sp_shard = num_tokens < expected_tokens and self._sp_context and expected_tokens <= num_tokens * get_parallel().tp_size
+        if sp_shard:
+            num_tokens = expected_tokens
         if int(cache_loc.numel()) != num_tokens:
             raise ValueError(
                 "DFLASH cache_loc length mismatch: "
@@ -1926,7 +1967,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if sp_shard:
+                ctx_hidden = self.draft_model.project_context_shard(target_hidden, num_tokens)
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2384,6 +2428,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "but got None."
                 )
 
+            if self._lookup is not None:
+                self._lookup.register(
+                    batch, self.model_runner.req_to_token_pool.req_to_token
+                )
+
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
             device = next_token_ids.device
@@ -2405,12 +2454,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            if not self._prefill_context_unread(batch):
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=logits_output.hidden_states,
+                    cache_loc=self._draft_write_ids(kv_loc_plan),
+                    positions=positions,
+                    extend_lens=ctx_lens,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2810,6 +2860,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        lookup = self._lookup and self._lookup.propose(
+            tokens=draft_tokens,
+            rows=batch.req_pool_indices,
+            cur=prefix_lens,
+            greedy=_is_all_greedy(batch.sampling_info),
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2990,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if lookup:
+            self._lookup.log(lookup, batch.reqs, accept_len)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

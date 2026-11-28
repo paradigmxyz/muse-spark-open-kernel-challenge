@@ -118,6 +118,7 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
+  PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
@@ -267,8 +268,6 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
-
-  PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -458,6 +457,7 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
+  PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float branch_sum = 0.0f;
@@ -547,8 +547,6 @@ __global__ void __launch_bounds__(kNumThreads)
       scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
     }
   }
-  // ---- PDL: Trigger next kernel here to increase overlap
-  PDLTriggerSecondary<kUsePDL>();
 
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();

@@ -34,6 +34,7 @@ like the system prompt, the tool list and earlier turns, is encoded once.
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
+import bisect
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -56,6 +58,8 @@ _MAX_CHUNKS = 64
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# Per tokenizer, ~100 80K-token conversations (4 B per id plus the text); arbitrary.
+_PREFIX_CACHE_MAX_TOKENS = 1 << 23
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -87,6 +91,7 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_prefix_caches = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -265,8 +270,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -284,10 +288,20 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    prefix_cache = _prefix_cache_for(tokenizer)
+    if prefix_cache is not None:
+        return prefix_cache.encode(text)
+    if _parallel_ok is False:
+        return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
+    return list(chain.from_iterable(e.ids for e in _encode_chunks(backend, chunks)))
 
+
+def _encode_chunks(backend, chunks):
+    """``backend.encode_batch``, probing once per process whether it is parallel."""
+    global _parallel_ok
     check = _parallel_ok is None
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
@@ -303,7 +317,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "this process (TOKENIZERS_PARALLELISM off or process forked after "
                 "tokenizers used its pool); using the original encode."
             )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    return encodings
 
 
 def _cuts_at(token, added_tokens):
@@ -425,6 +439,114 @@ def _segment_encoder_for(tokenizer):
     encoder = None if plan is None else _SegmentEncoder(plan)
     _segment_encoders[tokenizer] = encoder
     return encoder
+
+
+def _common_prefix_len(a, b):
+    if a.startswith(b):
+        return len(b)
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a.startswith(b[lo:mid], lo):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+class _PrefixCache:
+    """Reuses a recent prompt's ids up to the last cut point they share: a prompt up to its last cut point ->
+    (cut char offsets, id count before each, ids)."""
+
+    def __init__(self, segment_encoder):
+        self.segments = segment_encoder
+        self.lock = threading.Lock()
+        self.keys = []
+        self.entries = OrderedDict()
+        self.cached_tokens = 0
+
+    def encode(self, text):
+        key, cuts, counts, ids = self._lookup(text)
+        start = cuts[-1] if cuts else 0
+        tail = text[start:]
+        end = self._last_cut(tail)
+        pieces = [tail] if end is None else [tail[:end], tail[end:]]
+        encodings = self._encode_tail(pieces)
+        new_ids = list(chain.from_iterable(e.ids for e in encodings))
+        result = ids.tolist() + new_ids
+        if end is not None:
+            n = len(new_ids) - len(encodings[-1].ids)
+            cuts.append(start + end)
+            counts.append(len(ids) + n)
+            ids.extend(new_ids[:n])
+        if end is not None or key is not None:
+            self._store(text[: cuts[-1]], (cuts, counts, ids), replaces=key)
+        return result
+
+    def _lookup(self, text):
+        """The entry's key if ``text`` extends all of it, and copies up to the last shared cut."""
+        with self.lock:
+            i = bisect.bisect_right(self.keys, text)
+            near = [(k, self.entries[k]) for k in self.keys[max(i - 1, 0) : i + 1]]
+        best_key, best, best_j = None, None, -1
+        for key, entry in near:
+            j = bisect.bisect_right(entry[0], _common_prefix_len(text, key)) - 1
+            if j >= 0 and (best is None or entry[0][j] > best[0][best_j]):
+                best_key, best, best_j = key, entry, j
+        if best is None:
+            return None, array("q"), array("q"), array("i")
+        cuts, counts, ids = best
+        if best_j < len(cuts) - 1:
+            best_key = None
+        return best_key, cuts[: best_j + 1], counts[: best_j + 1], ids[: counts[best_j]]
+
+    def _last_cut(self, text):
+        end = None
+        for m in self.segments.pattern.finditer(text):
+            if self.segments.cut_id(m.group()) is not None:
+                end = m.end()
+        return end
+
+    def _encode_tail(self, pieces):
+        """Encode pieces that each end at a cut point (the last one need not)."""
+        seg = self.segments
+        if (
+            _parallel_ok is not False
+            and len(pieces[0]) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        ):
+            chunks = split_prompt(pieces[0], seg.pattern, seg.npattern, seg.intra)
+            if len(chunks) > 1:
+                return _encode_chunks(seg.backend, chunks + pieces[1:])
+        return seg.backend.encode_batch(pieces, add_special_tokens=False)
+
+    def _store(self, key, entry, replaces):
+        with self.lock:
+            for old in {replaces, key} & self.entries.keys():
+                self._remove(old)
+            bisect.insort(self.keys, key)
+            self.entries[key] = entry
+            self.cached_tokens += len(entry[2])
+            while self.cached_tokens > _PREFIX_CACHE_MAX_TOKENS:
+                self._remove(next(iter(self.entries)))
+
+    def _remove(self, key):
+        del self.keys[bisect.bisect_left(self.keys, key)]
+        self.cached_tokens -= len(self.entries.pop(key)[2])
+
+
+def _prefix_cache_for(tokenizer):
+    try:
+        return _prefix_caches[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    segments = _segment_encoder_for(tokenizer)
+    cache = None
+    if segments is not None and segments.pattern is not None:
+        cache = _PrefixCache(segments)
+    _prefix_caches[tokenizer] = cache
+    return cache
 
 
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
