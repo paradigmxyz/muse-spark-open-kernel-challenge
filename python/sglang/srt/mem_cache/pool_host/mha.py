@@ -93,6 +93,18 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def mha_write_back_staging_pages(
+    buffer_info: MHABufferInfo, *, layer_num: int, page_size: int
+) -> int:
+    """Pages per write-back round: the default chunk, or more while K + V staging fit the byte budget."""
+    head_bytes = (
+        buffer_info.head_dim + buffer_info.v_head_dim
+    ) * buffer_info.dtype.itemsize
+    page_bytes = page_size * layer_num * buffer_info.head_num * head_bytes
+    budget = 8 << 20
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, budget // max(page_bytes, 1))
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
@@ -111,7 +123,10 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    max_pages = mha_write_back_staging_pages(
+        buffer_info, layer_num=layer_num, page_size=page_size
+    )
+    token_capacity = min(page_capacity, max_pages) * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +387,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            mha_write_back_staging_pages(
+                buffer_info, layer_num=self.layer_num, page_size=self.page_size
+            ),
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

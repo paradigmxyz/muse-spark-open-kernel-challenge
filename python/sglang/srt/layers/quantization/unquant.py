@@ -373,6 +373,57 @@ def initialize_bf16_gemm_config() -> None:
         _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
+    global _hopper_skinny_gemm, _use_hopper_skinny_gemm
+    # The skinny GEMM's split differs from cuBLAS's, so batch-invariant runs keep cuBLAS.
+    if (
+        _is_cuda
+        and (backend.is_auto() or backend.is_gemv())
+        and torch.cuda.get_device_capability()[0] == 9
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.hopper_skinny_gemm import (
+            hopper_skinny_gemm,
+            use_hopper_skinny_gemm,
+        )
+
+        _hopper_skinny_gemm, _use_hopper_skinny_gemm = (
+            hopper_skinny_gemm,
+            use_hopper_skinny_gemm,
+        )
+
+
+_hopper_skinny_gemm = None
+_use_hopper_skinny_gemm = None
+_packed_weights = {}  # (data_ptr, N, K) of a BF16 weight -> its hopper_skinny_gemm.pack_weight copy
+_packed_gemm = _use_packed_gemm = None
+
+
+def add_packed_weight(weight: torch.Tensor) -> None:
+    """Keep a 12-bit copy of a decode weight [N, K] (or a row block of one) for the packed skinny GEMM."""
+    global _packed_gemm, _use_packed_gemm
+    if _hopper_skinny_gemm is not None:
+        from sglang.kernels.ops.gemm import hopper_skinny_gemm as sk
+
+        _packed_gemm, _use_packed_gemm = (
+            sk.hopper_skinny_gemm_packed,
+            sk.use_hopper_skinny_gemm_packed,
+        )
+        tiled = any((*weight.shape, mb) in sk._TUNED_PACKED for mb in (1, 2, 4))
+        if tiled and (packed := sk.pack_weight(weight)) is not None:
+            _packed_weights[(weight.data_ptr(), *weight.shape)] = packed
+
+
+def _skinny_gemm_layout_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # 16-byte vector loads of x rows and weight rows; out is allocated contiguous.
+    return (
+        x.dim() == 2
+        and x.dtype == weight.dtype
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+    )
 
 
 def _bf16_gemm_dispatch_fake(
@@ -443,6 +494,23 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _packed_weights
+        and (packed := _packed_weights.get((weight.data_ptr(), *weight.shape)))
+        is not None
+        and bias is None
+        and _use_packed_gemm(m, *weight.shape)
+        and _skinny_gemm_layout_ok(x, weight)
+    ):
+        output = _packed_gemm(x, packed, weight.shape[0])
+    elif (
+        _use_hopper_skinny_gemm is not None
+        and bias is None
+        and weight.dtype == torch.bfloat16
+        and _use_hopper_skinny_gemm(m, weight.shape[0], weight.shape[1], weight.dtype)
+        and _skinny_gemm_layout_ok(x, weight)
+    ):
+        output = _hopper_skinny_gemm(x, weight)
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -595,7 +663,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _use_hopper_skinny_gemm is not None
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

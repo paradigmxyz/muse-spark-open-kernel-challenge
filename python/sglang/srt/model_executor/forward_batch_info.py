@@ -27,6 +27,7 @@ ScheduleBatch -> ForwardBatch
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import warnings
 from dataclasses import dataclass
@@ -670,6 +671,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
+    # Extend only: the last spec_verify_bs requests are draft blocks to verify (tree attention, every row's logits).
+    spec_verify_bs: int = 0
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
@@ -1302,6 +1305,53 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         return ret
+
+    def with_spec_verify_tail(
+        self, verify: ForwardBatch, *, translator
+    ) -> ForwardBatch:
+        """This extend plus a verify batch's blocks as last requests; host lengths include the block, may be over."""
+        n, block = verify.batch_size, verify.input_ids.shape[0] // verify.batch_size
+        fb = copy.copy(self)
+        fb.batch_size, fb.spec_verify_bs = self.batch_size + n, n
+        for name in ("input_ids", "positions", "req_pool_indices", "out_cache_loc"):
+            setattr(fb, name, torch.cat([getattr(self, name), getattr(verify, name)]))
+        fb.seq_lens = torch.cat([self.seq_lens, verify.seq_lens + block])
+        fb.seq_lens_cpu = torch.cat([self.seq_lens_cpu, verify.seq_lens_cpu])
+        fb.seq_lens_sum = self.seq_lens_sum + int(verify.seq_lens_cpu.sum())
+        fb.orig_seq_lens = None
+        fb.req_pool_indices_cpu = None
+        fb.extend_seq_lens = torch.cat(
+            [self.extend_seq_lens, self.extend_seq_lens.new_full((n,), block)]
+        )
+        fb.extend_prefix_lens = torch.cat(
+            [self.extend_prefix_lens, verify.seq_lens.to(self.extend_prefix_lens.dtype)]
+        )
+        fb.extend_start_loc = torch.cat(
+            [
+                self.extend_start_loc,
+                self.extend_num_tokens
+                + block
+                * torch.arange(
+                    n, dtype=self.extend_start_loc.dtype, device=self.seq_lens.device
+                ),
+            ]
+        )
+        fb.extend_num_tokens = self.extend_num_tokens + n * block
+        fb.extend_seq_lens_cpu = self.extend_seq_lens_cpu + [block] * n
+        fb.extend_prefix_lens_cpu = (
+            self.extend_prefix_lens_cpu + (verify.seq_lens_cpu - block).tolist()
+        )
+        if self.extend_logprob_start_lens_cpu is not None:
+            fb.extend_logprob_start_lens_cpu = (
+                self.extend_logprob_start_lens_cpu + [block] * n
+            )
+        fb.lora_ids = self.lora_ids + verify.lora_ids
+        fb.rids = self.rids + verify.rids
+        fb._init_num_token_non_padded(
+            device=self.seq_lens.device, is_draft_worker=False
+        )
+        translator.own_plan(fb).bind(fb, translator)
+        return fb
 
     def _maybe_init_non_generation_fields(self, batch: ScheduleBatch):
         """Derive non-generation (max_new_tokens==0) forward fields from reqs.

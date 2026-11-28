@@ -71,6 +71,16 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_tree_verify: A[
+        bool,
+        "DFLASH with a DFlash2 selector only. Verify a token tree of the selector's most probable paths instead of "
+        "its greedy path (greedy batches); needs the CuTe verify attention (FA3, FP8 KV, page size 1, 8-token blocks).",
+    ] = False
+    speculative_dflash_verify_in_prefill: A[
+        bool,
+        "DFLASH only. Verify the running requests' draft blocks inside prefill forwards instead of pausing them; "
+        "needs the CuTe verify attention and the overlap scheduler.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

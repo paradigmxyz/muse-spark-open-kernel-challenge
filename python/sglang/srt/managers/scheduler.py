@@ -4410,8 +4410,73 @@ class Scheduler(
                 )
         else:
             new_batch.decoding_reqs = None
+            if self._can_verify_in_prefill(new_batch, running_batch):
+                finishing_reqs = self._reqs_finishing_inflight(running_batch)
+                running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+                if finishing_reqs:
+                    running_batch.batch_is_full = False
+                if not running_batch.is_empty():
+                    running_batch.prepare_for_decode()
+                    new_batch.spec_verify_batch = running_batch
 
         return new_batch, running_batch
+
+    def _can_verify_in_prefill(
+        self, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> bool:
+        """Whether the prefill also verifies the running batch's drafts (in its budget); check_decode_mem runs last."""
+        return bool(
+            get_spec().speculative_dflash_verify_in_prefill
+            and not running_batch.is_empty()
+            and new_batch.extend_num_tokens
+            + running_batch.batch_size() * get_spec().speculative_num_draft_tokens
+            <= (self.chunked_prefill_size or self.max_prefill_tokens)
+            and not (new_batch.return_logprob or running_batch.return_logprob)
+            and not (
+                new_batch.return_hidden_states or running_batch.return_hidden_states
+            )
+            and not running_batch.has_grammar
+            and new_batch.input_embeds is None
+            and not new_batch.is_prefill_only
+            and all(r.multimodal_inputs is None for r in new_batch.reqs)
+            and all(r.beam_group is None for r in running_batch.reqs)
+            and running_batch.check_decode_mem()
+        )
+
+    def _forward_generation(
+        self, batch: ScheduleBatch, **kwargs
+    ) -> GenerationBatchResult:
+        """The worker's forward; a prefill with a spec_verify_batch also steps that batch as its decode step would."""
+        running = batch.spec_verify_batch
+        if running is None:
+            return self.model_worker.forward_batch_generation(batch, **kwargs)
+        self.future_map.resolve_seq_lens_cpu(running)
+        resolve_forward_inputs(running, self.future_map)
+        if "on_publish" in kwargs:
+            ids = torch.cat([batch.req_pool_indices, running.req_pool_indices])
+            kwargs["on_publish"] = partial(self.future_map.publish, ids)
+        with self._forward_isolation(running, overlap=False):
+            result = self.model_worker.forward_batch_generation(batch, **kwargs)
+        running_result, running.input_ids, batch.spec_verify_batch = (
+            result.spec_verify_result,
+            None,
+            None,
+        )
+        running.spec_info = running_result.next_draft_input
+        running_result.copy_done = self.device_module.Event()
+        # On the forward stream, as a decode step's relay and readback.
+        self.batch_record_buf[self.batch_record_ct] += [
+            running,
+            [getattr(running, f.name) for f in dataclasses.fields(running)],
+        ]
+        self._relay_forward_payload(running, running.req_pool_indices, running_result)
+        self._copy_result_to_cpu(running_result, running)
+        running.spec_info.future_dsa_topk_indices_available = (
+            running.spec_info.dsa_topk_indices is not None
+        )
+        running.spec_info.future_indices = running.req_pool_indices
+        result.spec_verify_batch = running.copy()
+        return result
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
@@ -4448,6 +4513,8 @@ class Scheduler(
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
         queued_reqs = set(self.result_queue[0][0].reqs)
+        if (verify := self.result_queue[0][1].spec_verify_batch) is not None:
+            queued_reqs.update(verify.reqs)
         return [
             req
             for req in batch.reqs
@@ -4701,9 +4768,7 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        batch_result = self._forward_generation(batch, **fwd_kwargs)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -5097,6 +5162,10 @@ class Scheduler(
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+                if self.is_generation and result.spec_verify_result is not None:
+                    self.batch_result_processor.process_batch_result_decode(
+                        result.spec_verify_batch, result.spec_verify_result
+                    )
         elif batch.forward_mode.is_prebuilt():
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():

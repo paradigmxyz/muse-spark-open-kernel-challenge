@@ -81,6 +81,60 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _process_weights_for_cute_w4a16(layer) -> None:
+    """Repack experts for the CuTe W4A16 kernels, with Marlin's global scales (the gate column, rounded to BF16)."""
+    from sglang.kernels.ops.moe.muse_spark_w4a16_moe_cutedsl import (
+        compile_muse_spark_w4a16_moe,
+        repack_nvfp4_experts_,
+    )
+
+    def global_scale(scale_2: torch.Tensor) -> torch.Tensor:
+        # The kernels' NVFP4 decode leaves a factor 2^-7 for the global scale.
+        return (scale_2.to(torch.bfloat16).float() * 128.0).contiguous()
+
+    w13_scale_2 = layer.gate_up_proj_weight_scale_2
+    if w13_scale_2.dim() == 2:
+        w13_scale_2 = w13_scale_2[:, 0]
+    w13_codes, w13_scale_codes = repack_nvfp4_experts_(
+        layer.gate_up_proj.data, layer.gate_up_proj_weight_scale.data, gated=True
+    )
+    w2_codes, w2_scale_codes = repack_nvfp4_experts_(
+        layer.down_proj.data, layer.down_proj_weight_scale.data, gated=False
+    )
+    packed = {
+        "w13_codes": w13_codes,
+        "w13_scale_codes": w13_scale_codes,
+        "w13_global_scale": global_scale(w13_scale_2),
+        "w2_codes": w2_codes,
+        "w2_scale_codes": w2_scale_codes,
+        "w2_global_scale": global_scale(layer.down_proj_weight_scale_2),
+    }
+    for name in (
+        "gate_up_proj",
+        "down_proj",
+        "gate_up_proj_weight_scale",
+        "down_proj_weight_scale",
+        "gate_up_proj_weight_scale_2",
+        "down_proj_weight_scale_2",
+    ):
+        del layer._parameters[name]
+    if layer.copy_slots:  # zeroed until the balancer fills them
+        # In segments of their own: carved from the repack's freed temporaries, they would pin those for good.
+        torch.cuda.empty_cache()
+        for name, tensor in packed.items():
+            packed[name] = tensor.new_zeros(
+                (tensor.shape[0] + layer.copy_slots, *tensor.shape[1:])
+            )
+            packed[name][: tensor.shape[0]] = tensor
+        del tensor, w13_codes, w13_scale_codes, w2_codes, w2_scale_codes
+    for name, tensor in packed.items():
+        layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+    if layer.copy_slots:  # the old storage
+        del tensor
+        torch.cuda.empty_cache()
+    compile_muse_spark_w4a16_moe()
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -142,6 +196,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_cute_w4a16:
+                return _process_weights_for_cute_w4a16(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

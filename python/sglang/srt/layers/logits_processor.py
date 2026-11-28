@@ -322,6 +322,8 @@ class LogitsMetadata:
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None
+    # ForwardBatch.spec_verify_bs: logits for all rows of those requests.
+    spec_verify_bs: int = 0
     top_logprobs_nums: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
     sample_indices_cpu: Optional[List[int]] = None
@@ -419,6 +421,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            spec_verify_bs=forward_batch.spec_verify_bs,
         )
 
     def compute_dp_attention_metadata(self):
@@ -720,6 +723,10 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if n := logits_metadata.spec_verify_bs:  # every row of the trailing verify blocks
+                lens, start = logits_metadata.extend_seq_lens_cpu, sum(logits_metadata.extend_seq_lens_cpu[:-n])
+                rows = torch.arange(start, start + sum(lens[-n:]), device=last_index.device)
+                last_index = torch.cat([last_index[:-n], rows.to(last_index.dtype)])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1020,7 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (logits_metadata.forward_mode.is_target_verify() or logits_metadata.spec_verify_bs)
             ):
                 return logits
             return self._gather_softcap_fused(

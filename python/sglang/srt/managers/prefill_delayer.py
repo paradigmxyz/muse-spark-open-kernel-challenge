@@ -394,6 +394,9 @@ class PrefillDelayerSinglePassExecutor:
 
     def finalize(self, *, actual_prefill_bs: int) -> int:
         if not self._called:
+            # TP ranks share one queue: no per-pass all-gather.
+            if not self._prefill_delayer.attn_dp_enabled:
+                return actual_prefill_bs
             self.negotiate_should_allow_prefill(local_prefillable=False)
 
         _record_single_pass_result(
