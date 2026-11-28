@@ -371,6 +371,7 @@ def handle_data_parallelism(server_args: Any):
             "graph replay of captured cross-rank collectives can hang with "
             "registered buffers"
         )
+    os.environ.setdefault("NCCL_MAX_P2P_NCHANNELS", "16")
 
 
 def _graph_may_capture_collectives(server_args: Any) -> bool:

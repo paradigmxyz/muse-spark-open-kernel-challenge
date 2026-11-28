@@ -138,10 +138,24 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_hopper_kernel(self, layer):
+        from sglang.srt.layers import layernorm_sp
+        from sglang.srt.layers.moe import muse_spark_hopper_moe as hopper_moe
+        weights = {"w13": layer.gate_up_proj.data, "w13_sf": layer.gate_up_proj_weight_scale.data, "w13_gs": layer.gate_up_proj_weight_scale_2.data[:, 0], "w2":
+         layer.down_proj.data, "w2_sf": layer.down_proj_weight_scale.data, "w2_gs": layer.down_proj_weight_scale_2.data, "post_norm_w": torch.zeros(layer.hidden_size,
+         dtype=torch.bfloat16, device=layer.gate_up_proj.device,),}
+        layer.hopper_moe_state = hopper_moe.prepare(weights=weights, local_start=layer.local_expert_offset)
+        layernorm_sp.sp_out_push_agree(layer.hopper_moe_state)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        del weights
+        torch.cuda.empty_cache()
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_hopper_kernel:
+                return self._process_weights_for_hopper_kernel(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

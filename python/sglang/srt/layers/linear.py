@@ -1613,6 +1613,7 @@ class RowParallelLinear(LinearBase):
         self.use_presharded_weights = use_presharded_weights
         # Flag set by CpDecodeAttnTpContext to enable all_reduce during decode.
         self.use_decode_attn_tp: bool = False
+        self.sp_full_weight = None
 
         self.quant_method.create_weights(
             layer=self,

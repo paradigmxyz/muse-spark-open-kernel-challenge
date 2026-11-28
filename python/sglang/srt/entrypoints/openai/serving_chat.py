@@ -54,7 +54,7 @@ from sglang.srt.entrypoints.openai import (
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
-    parallel_prompt_encode,
+    prefix_cached_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -151,6 +151,19 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 
 
+class _PromptText:
+    __slots__ = ("_tokenizer", "_ids", "_text")
+    def __init__(self, tokenizer, ids: tuple[int, ...]):
+        self._tokenizer = tokenizer
+        self._ids = ids
+        self._text = None
+        if not envs.SGLANG_LAZY_PROMPT_DECODE.get():
+            self()
+    def __call__(self) -> str:
+        if self._text is None:
+            self._text = self._tokenizer.decode(list(self._ids))
+            self._tokenizer = self._ids = None
+        return self._text
 def _incomplete_tool_call_indices(parser) -> set[int]:
     detector = getattr(parser, "detector", parser)
     return getattr(detector, "incomplete_tool_call_indices", set())
@@ -468,9 +481,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], _PromptText]] = OrderedDict()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1244,7 +1255,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
-            return "text", processed_messages.prompt
+            return "text", processed_messages.prompt_text()
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
@@ -2265,7 +2276,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> tuple[List[int], Optional[_PromptText]]:
         cache_key = None
         if use_cache:
             try:
@@ -2328,17 +2339,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
+                prompt_ids = prefix_cached_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
-
+        decoded_prompt = None
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            cached_ids = tuple(prompt_ids)
+            decoded_prompt = _PromptText(self.tokenizer_manager.tokenizer, cached_ids)
+            self._chat_template_cache[cache_key] = (cached_ids, decoded_prompt)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
 

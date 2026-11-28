@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    all_gather_rms,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +43,8 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        max_tokens = projection_max_tokens(world_size=comm.world_size, n=n, device=comm.device)
+        comm.reserve_push_capacity(max_tokens * n * 2)
 
 
 def gemm_local(
@@ -63,9 +65,13 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    norm_weight: Optional[torch.Tensor] = None,
+    eps: float = 0.0,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
     local = gemm_local(comm, x, weight)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    if norm_weight is not None:
+        return all_gather_rms(comm=comm, local=local, out=out, weight=norm_weight, eps=eps)
     return all_gather(comm, local, out, b, c)

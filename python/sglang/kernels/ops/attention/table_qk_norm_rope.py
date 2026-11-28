@@ -1,3 +1,4 @@
+from typing import Optional
 import torch
 import triton
 import triton.language as tl
@@ -10,11 +11,13 @@ def _table_qk_norm_rope_kernel(
     k_weight_ptr,
     cos_sin_ptr,
     pos_ptr,
+    q_out_ptr,
     row_stride,
     q_size,
     NHQ: tl.constexpr,
     D: tl.constexpr,
     EPS: tl.constexpr,
+    Q_SEP: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
@@ -44,8 +47,17 @@ def _table_qk_norm_rope_kernel(
     x2 = x2.to(tl.bfloat16).to(tl.float32)
     o1 = x1 * cos - x2 * sin
     o2 = x2 * cos + x1 * sin
-    tl.store(row + half_ar, o1.to(tl.bfloat16))
-    tl.store(row + HALF + half_ar, o2.to(tl.bfloat16))
+    if Q_SEP:
+        if is_q:
+            q_row = q_out_ptr + t * q_size + col0
+            tl.store(q_row + half_ar, o1.to(tl.bfloat16))
+            tl.store(q_row + HALF + half_ar, o2.to(tl.bfloat16))
+        else:
+            tl.store(row + half_ar, o1.to(tl.bfloat16))
+            tl.store(row + HALF + half_ar, o2.to(tl.bfloat16))
+    else:
+        tl.store(row + half_ar, o1.to(tl.bfloat16))
+        tl.store(row + HALF + half_ar, o2.to(tl.bfloat16))
 
 
 def table_qk_norm_rope_(
@@ -58,12 +70,14 @@ def table_qk_norm_rope_(
     num_k_heads: int,
     head_dim: int,
     eps: float,
+    q_out: Optional[torch.Tensor] = None,
 ) -> None:
     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
 
     Reads cos/sin from the SAME rotary table as the unfused path, so there is
     no large-position angle drift (unlike theta-recompute kernels). V columns
-    are untouched.
+    are untouched. With q_out (a contiguous [T, q_size] bf16 tensor) the Q heads
+    are written there and the Q columns of qkv are left as they were.
     """
     T = qkv.shape[0]
     if T == 0:
@@ -75,9 +89,11 @@ def table_qk_norm_rope_(
         k_weight,
         cos_sin_cache,
         positions,
+        qkv if q_out is None else q_out,
         qkv.stride(0),
         num_q_heads * head_dim,
         NHQ=num_q_heads,
         D=head_dim,
         EPS=eps,
+        Q_SEP=q_out is not None,
     )

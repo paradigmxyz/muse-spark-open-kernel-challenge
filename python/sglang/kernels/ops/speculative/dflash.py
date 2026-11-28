@@ -399,3 +399,35 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+@triton.jit
+def _conv_finish_add_rmsnorm_kernel(x_ptr, coef_ptr, base_ptr, res_ptr, w_ptr, out_ptr, x_stride, coef_stride_row, coef_stride_tap, hidden, block_size, eps,
+ TAPS: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr,):
+    t = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < hidden
+    group = cols // GROUP
+    pos = t % block_size
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for tap in tl.static_range(TAPS):
+        base = tl.load(base_ptr + tap * hidden + cols, mask=mask, other=0.0)
+        delta = tl.load(coef_ptr + t * coef_stride_row + tap * coef_stride_tap + group, mask=mask, other=0.0,)
+        x = tl.load(x_ptr + (t - tap) * x_stride + cols, mask=mask & (pos >= tap), other=0.0,)
+        acc += (base.to(tl.float32) + delta.to(tl.float32)) * x.to(tl.float32)
+    conv = acc.to(tl.bfloat16).to(tl.float32)
+    res = tl.load(res_ptr + t * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+    summed = conv + res
+    tl.store(res_ptr + t * hidden + cols, summed.to(tl.bfloat16), mask=mask)
+    inv = 1.0 / tl.sqrt(tl.sum(summed * summed, 0) / hidden + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + t * hidden + cols, (summed * inv * w).to(tl.bfloat16), mask=mask)
+def conv_finish_add_rmsnorm(x: torch.Tensor, coefficients: torch.Tensor, base_kernel: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
+ block_size: int, group_size: int,) -> torch.Tensor:
+    rows, hidden = x.shape
+    out = torch.empty_like(x)
+    if rows == 0:
+        return out
+    taps = base_kernel.shape[0]
+    block = triton.next_power_of_2(hidden)
+    _conv_finish_add_rmsnorm_kernel[(rows,)](x, coefficients, base_kernel, residual, weight, out, x.stride(0), coefficients.stride(0), coefficients.stride(1),
+     hidden, block_size, eps, TAPS=taps, GROUP=group_size, BLOCK=block, num_warps=max(4, min(16, block // 512)),)
+    return out

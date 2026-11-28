@@ -10,10 +10,13 @@ finalize combines the un-permuted output.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -27,6 +30,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_with_post_expert_norm,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
 
 logger = logging.getLogger(__name__)
@@ -42,6 +46,11 @@ if TYPE_CHECKING:
 
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
+_GROUPED = os.environ.get("SGLANG_BF16_GROUPED", "1") != "0"
+_GROUPED_MIN_ROWS = int(os.environ.get("SGLANG_BF16_GROUPED_MIN", "6144"))
+_GROUPED_GRAPH = _GROUPED and os.environ.get("SGLANG_BF16_GROUPED_GRAPH", "1") != "0"
+_GROUPED_GRAPH_WARM_SHAPES = 32
+_grouped_mm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
 
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
@@ -54,6 +63,27 @@ _SWIGLU = 3
 _ROUTING_METHOD_UNUSED = 1
 
 
+@triton.jit
+def _gather_pair_rows_kernel(x_ptr, order_ptr, offs_ptr, out_ptr, TOPK: tl.constexpr, NE: tl.constexpr, H: tl.constexpr, BLOCK_H: tl.constexpr,):
+    row = tl.program_id(0)
+    if row < tl.load(offs_ptr + NE - 1):
+        tok = tl.load(order_ptr + row) // TOPK
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < H
+        vals = tl.load(x_ptr + tok * H + cols, mask=mask)
+        tl.store(out_ptr + row.to(tl.int64) * H + cols, vals, mask=mask)
+@triton.jit
+def _silu_mul_pair_rows_kernel(gate_up_ptr, offs_ptr, out_ptr, NE: tl.constexpr, INTER: tl.constexpr, BLOCK_I: tl.constexpr,):
+    row = tl.program_id(0)
+    if row < tl.load(offs_ptr + NE - 1):
+        cols = tl.arange(0, BLOCK_I)
+        mask = cols < INTER
+        src = gate_up_ptr + row.to(tl.int64) * (2 * INTER)
+        gate = tl.load(src + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(src + INTER + cols, mask=mask, other=0.0).to(tl.float32)
+        act = gate * tl.sigmoid(gate) * up
+        out_row = out_ptr + row.to(tl.int64) * INTER
+        tl.store(out_row + cols, act.to(out_ptr.dtype.element_ty), mask=mask)
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
@@ -125,6 +155,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        self._grouped_graph_ok: Optional[bool] = None
+        self._grouped_graph_rows: set[int] = set()
+        self.router_mapped_ids = False
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -514,34 +547,130 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
+        mapped = self.router_mapped_ids
+        local_topk_ids = (
+            topk_ids
+            if mapped
+            else torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            )
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
-
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
-        )
-
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        norm_args = dict(norm_weight=weight, eps=eps, weight_first=weight_first, apply_norm=post_expert_norm is not None,)
+
+        big = (
+            _GROUPED
+            and hidden_states.shape[0] >= _GROUPED_MIN_ROWS
+            and hidden_states.dtype == torch.bfloat16
+        )
+        capturing = big and torch.cuda.is_current_stream_capturing()
+        if (big and _GROUPED_GRAPH and not capturing and self._grouped_graph_ok is None):
+            self._grouped_graph_ok = self._probe_grouped_graph(hidden_states, topk_scores, post_expert_norm)
+        if (big and not capturing and self._grouped_graph_ok and hidden_states.shape[0] not in self._grouped_graph_rows and len(self._grouped_graph_rows) <
+         _GROUPED_GRAPH_WARM_SHAPES):
+            self._grouped_graph_rows.add(hidden_states.shape[0])
+            warm, warm_rows = self._grouped_experts_graph(hidden_states.contiguous(), local_topk_ids)
+            fused_post_expert_norm_weighted_sum(warm, topk_scores, slot_expert_ids=local_topk_ids, slot_rows=warm_rows, **norm_args,)
+            del warm, warm_rows
+        grouped = big and not capturing
+        slot_rows = None
+        if capturing and self._grouped_graph_ok:
+            expert_output, slot_rows = self._grouped_experts_graph(hidden_states.contiguous(), local_topk_ids)
+        elif grouped:
+            expert_output = self._grouped_experts(hidden_states.contiguous(), local_topk_ids)
+        else:
+            expert_output = fused_experts(hidden_states=hidden_states.contiguous(), w1=self.gate_up_proj, w2=self.down_proj, topk_output=StandardTopKOutput(topk_weights=topk_scores.to(torch.float32).contiguous(),
+             topk_ids=local_topk_ids, router_logits=None,), moe_runner_config=self._triton_runner_config,)
+
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
+            slot_expert_ids=(
+                local_topk_ids if (mapped or grouped or slot_rows is not None) else None
+            ),
+            slot_rows=slot_rows,
+            **norm_args,
+        ).to(hidden_states.dtype)
+    def _grouped_experts(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        from sgl_kernel import silu_and_mul
+        rows, hidden = x.shape
+        n = self.num_local_experts
+        flat = ids.reshape(-1)
+        key = torch.where(flat < 0, n, flat)
+        order = torch.argsort(key, stable=True)
+        counts = torch.bincount(key, minlength=n + 1)[:n].tolist()
+        pairs = sum(counts)
+        pidx = order[:pairs]
+        xs = x.index_select(0, torch.div(pidx, self.top_k, rounding_mode="floor"))
+        gate_up = torch.empty((pairs, 2 * self.intermediate_size), dtype=x.dtype, device=x.device)
+        o = 0
+        for e, c in enumerate(counts):
+            if c:
+                torch.matmul(xs[o : o + c], self.gate_up_proj[e].t(), out=gate_up[o : o + c])
+                o += c
+        act = torch.empty((pairs, self.intermediate_size), dtype=x.dtype, device=x.device)
+        if pairs:
+            silu_and_mul(gate_up, act)
+        y = torch.empty((pairs, hidden), dtype=x.dtype, device=x.device)
+        o = 0
+        for e, c in enumerate(counts):
+            if c:
+                torch.matmul(act[o : o + c], self.down_proj[e].t(), out=y[o : o + c])
+                o += c
+        out = torch.empty((rows * self.top_k, hidden), dtype=x.dtype, device=x.device)
+        out.index_copy_(0, pidx, y)
+        return out.view(rows, self.top_k, hidden)
+    def _grouped_experts_graph(self, x: torch.Tensor, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, hidden = x.shape
+        n = self.num_local_experts
+        slots = rows * self.top_k
+        key = torch.where(ids.reshape(-1) < 0, n, ids.reshape(-1)).to(torch.int32)
+        sorted_key, order = torch.sort(key)
+        offs = torch.searchsorted(sorted_key, torch.arange(n, dtype=torch.int32, device=x.device), right=True, out_int32=True,)
+        xs = torch.empty((slots, hidden), dtype=x.dtype, device=x.device)
+        _gather_pair_rows_kernel[(slots,)](x, order, offs, xs, TOPK=self.top_k, NE=n, H=hidden, BLOCK_H=next_power_of_2(hidden), num_warps=8,)
+        gate_up = _grouped_mm(xs, self.gate_up_proj.transpose(-2, -1), offs=offs)
+        del xs
+        act = torch.empty((slots, self.intermediate_size), dtype=x.dtype, device=x.device)
+        _silu_mul_pair_rows_kernel[(slots,)](gate_up, offs, act, NE=n, INTER=self.intermediate_size, BLOCK_I=next_power_of_2(self.intermediate_size), num_warps=4,)
+        del gate_up
+        y = _grouped_mm(act, self.down_proj.transpose(-2, -1), offs=offs)
+        slot_rows = torch.empty(slots, dtype=torch.int32, device=x.device)
+        slot_rows.index_copy_(0, order, torch.arange(slots, dtype=torch.int32, device=x.device))
+        return y, slot_rows.view(rows, self.top_k)
+    @torch.no_grad()
+    def _probe_grouped_graph(self, x: torch.Tensor, scores: torch.Tensor, post_expert_norm: Optional[nn.Module],) -> bool:
+        rows, n = 256, self.num_local_experts
+        gen = torch.Generator(device=x.device).manual_seed(0)
+        probe_x = torch.randn((rows, x.shape[1]), generator=gen, device=x.device, dtype=torch.float32).to(x.dtype)
+        slot = torch.arange(rows * self.top_k, device=x.device)
+        ids = (slot * 7 % n).masked_fill(slot % 13 == 12, -1)
+        ids = ids.view(rows, self.top_k).to(torch.int32)
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        finalize = dict(
             norm_weight=weight,
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
-        ).to(hidden_states.dtype)
+            slot_expert_ids=ids,
+        )
+        probe_scores = torch.ones((rows, self.top_k), dtype=scores.dtype, device=x.device)
+        try:
+            y, slot_rows = self._grouped_experts_graph(probe_x, ids)
+            got = fused_post_expert_norm_weighted_sum(y, probe_scores, slot_rows=slot_rows, **finalize).float()
+            want = fused_post_expert_norm_weighted_sum(self._grouped_experts(probe_x, ids), probe_scores, **finalize).float()
+            ok = bool((got - want).abs().max() <= 2e-2 * want.abs().max())
+            reason = "its output differs from the eager path"
+        except Exception as exc:
+            ok, reason = False, f"{type(exc).__name__}: {exc}"
+        if not ok:
+            logger.warning("Muse BF16 expert layers: the grouped path does not run in CUDA graphs (%s)", reason,)
+        elif get_parallel().tp_rank == 0:
+            logger.info("Muse BF16 expert layers: grouped multiply in CUDA graphs, pair counts on the device")
+        return ok
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

@@ -108,6 +108,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
@@ -594,6 +595,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_rank_index_buf: Optional[torch.Tensor] = None
         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_index_cap: int = 0
+        self._fc_shard_rows = (int(os.environ.get("SGLANG_DFLASH_FC_SHARD_ROWS", "256")) if is_cuda() else 0)
+        self._fc_shard_logged = False
+        self._skip_margin = self._resolve_skip_margin()
+        self._skip_logged = False
+        self._shard_prefill = self._resolve_shard_prefill()
+        self._shard_logged = False
+        self._l61_kv_only = self._resolve_l61_kv_only()
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
@@ -1813,6 +1821,104 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return out_tokens
 
+    def _resolve_skip_margin(self) -> Optional[int]:
+        if os.environ.get("SGLANG_DFLASH_SKIP_OUT_OF_WINDOW", "1") != "1":
+            return None
+        from sglang.srt.models.dflash import DFlashDraftModel
+        target_model = self._target_worker.model_runner.model
+        windows = []
+        reason = None
+        if get_parallel().attn_dp_enabled:
+            reason = "dp attention"
+        elif not hasattr(target_model, "dflash_prefill_aux"):
+            reason = "the target model has no per-forward aux switch"
+        elif not isinstance(self.draft_model, DFlashDraftModel):
+            reason = "the draft model is not a DFlash draft"
+        elif self._is_domino or self.lilicorr is not None:
+            reason = "the draft has a Domino or LiLiCorr head"
+        elif self.use_compact_draft_cache:
+            reason = "compact draft cache"
+        else:
+            for layer in self.draft_model.layers:
+                attn = getattr(getattr(layer, "self_attn", None), "attn", None)
+                window = getattr(attn, "sliding_window_size", None)
+                if window is None or window < 0:
+                    reason = "a draft layer reads the full context"
+                    break
+                windows.append(int(window))
+            if not windows and reason is None:
+                reason = "the draft has no layers"
+        if reason is not None:
+            if self._target_tp_rank == 0:
+                logger.info("DFLASH out-of-window context skip is off: %s", reason)
+            return None
+        return max(windows) + 1 + int(self.block_size) + max(int(self.page_size), 128)
+    def _resolve_shard_prefill(self) -> bool:
+        if os.environ.get("SGLANG_DFLASH_FC_SHARD_PREFILL", "1") != "1":
+            return False
+        from sglang.srt.layers import layernorm_sp
+        from sglang.srt.models.dflash import DFlashDraftModel
+        model = self.draft_model
+        fc = getattr(model, "fc", None)
+        reason = None
+        if not is_cuda() or not layernorm_sp.layernorm_sp_enabled():
+            reason = "no sequence-parallel prefill"
+        elif get_parallel().attn_dp_enabled or get_parallel().tp_group.world_size < 2:
+            reason = "dp attention or a single rank"
+        elif not hasattr(self._target_worker.model_runner.model, "dflash_prefill_aux"):
+            reason = "the target model has no per-forward aux switch"
+        elif (not isinstance(fc, torch.nn.Linear) or fc.bias is not None or fc.weight.dtype != torch.bfloat16 or type(model).project_target_hidden is not
+         DFlashDraftModel.project_target_hidden):
+            reason = "the draft projection is not a plain bf16 linear"
+        if reason is not None:
+            if self._target_tp_rank == 0:
+                logger.info("DFLASH sharded prefill projection is off: %s", reason)
+            return False
+        return True
+    def _resolve_l61_kv_only(self) -> bool:
+        if os.environ.get("SGLANG_L61_KV_ONLY", "1") == "0":
+            return False
+        reason = None
+        if get_parallel().attn_dp_enabled:
+            reason = "dp attention"
+        elif not hasattr(self._target_worker.model_runner.model, "l61_kv_only"):
+            reason = "the target model has no per-forward switch"
+        elif self._skip_margin is None:
+            reason = "the draft context skip is off, so no prefill is known to go unread"
+        if reason is not None:
+            if self._target_tp_rank == 0:
+                logger.info("Last layer K/V-only prefill is off: %s", reason)
+            return False
+        return True
+    def _plan_l61_kv_only(self, batch: ScheduleBatch, aux_plan: Optional[str]) -> bool:
+        if (not self._l61_kv_only or aux_plan != "skip" or not batch.forward_mode.is_extend() or batch.decoding_reqs or batch.return_logprob or batch.return_hidden_states
+         or batch.is_prefill_only or get_global_experts_capturer() is not None):
+            return False
+        return not any(req.return_sampling_mask or req.return_routed_experts or req.return_indexer_topk for req in batch.reqs)
+    def _plan_prefill_aux(self, batch: ScheduleBatch) -> Optional[str]:
+        if ((self._skip_margin is None and not self._shard_prefill) or batch.forward_mode.is_mixed() or not batch.reqs or batch.extend_lens is None or batch.prefix_lens
+         is None):
+            return None
+        if self._skip_margin is not None and all(prefix + extend <= max(prefix + extend, len(req.origin_input_ids)) - self._skip_margin for req, prefix, extend
+         in zip(batch.reqs, batch.prefix_lens, batch.extend_lens)):
+            return "skip"
+        return "shard" if self._shard_prefill else None
+    def _project_prefill_aux_shard(self, shard: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        model = self.draft_model
+        weight = model.fc.weight
+        tp_group = get_parallel().tp_group
+        world = tp_group.world_size
+        if (shard.ndim != 2 or shard.shape[1] != weight.shape[1] or shard.dtype != weight.dtype or shard.shape[0] * world < num_tokens):
+            raise ValueError("DFLASH prefill aux shard does not match the draft projection: " f"shard={tuple(shard.shape)} {shard.dtype}, " f"fc weight={tuple(weight.shape)}, tokens={num_tokens}, world={world}.")
+        with torch.inference_mode():
+            local = torch.nn.functional.linear(shard, weight)
+            projected = local.new_empty((local.shape[0] * world, local.shape[1]))
+            tp_group.all_gather_into_tensor(projected, local)
+            if not self._shard_logged:
+                self._shard_logged = True
+                if self._target_tp_rank == 0:
+                    logger.info("DFLASH prefill context projection: local shard GEMM + all-gather (%d rows, world %d)", num_tokens, world,)
+            return model.hidden_norm(projected[:num_tokens])
     def _draft_write_ids(self, plan: KVLocPlan) -> torch.Tensor:
         """The plan's write ids as the draft pool indexes them: the target's
         physical ids for a fused draft, the virtual ids for a private one."""
@@ -1827,8 +1933,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
         extend_lens: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        With `projected`, `target_hidden` already holds the normalized draft context
+        rows and the projection is skipped.
 
         For the spec-v2 overlap path, callers can pass dense `[bs, block_size]`
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
@@ -1926,7 +2036,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if projected:
+                ctx_hidden = target_hidden
+            else:
+                ctx_hidden = (self._project_target_hidden_sharded(target_hidden) if cache_loc_2d is not None else None)
+                if ctx_hidden is None:
+                    ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2006,6 +2121,31 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_cache_loc=cache_loc,
             )
 
+    def _project_target_hidden_sharded(self, target_hidden: torch.Tensor) -> Optional[torch.Tensor]:
+        if self._fc_shard_rows <= 0:
+            return None
+        from sglang.kernels.ops.communication.muse_spark_all_gather import all_gather
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (CustomAllReduceV2,)
+        from sglang.srt.models.dflash import DFlashDraftModel
+        model = self.draft_model
+        fc = getattr(model, "fc", None)
+        if (not isinstance(fc, torch.nn.Linear) or fc.bias is not None or type(model).project_target_hidden is not DFlashDraftModel.project_target_hidden):
+            return None
+        weight = fc.weight
+        comm = getattr(get_parallel().tp_group, "ca_comm", None)
+        m, n = int(target_hidden.shape[0]), int(weight.shape[0])
+        if (not 1 <= m <= self._fc_shard_rows or target_hidden.shape[1] != weight.shape[1] or target_hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+         or not weight.is_contiguous() or not isinstance(comm, CustomAllReduceV2) or comm.disabled or not comm.has_multicast or comm.world_size < 2 or n % (comm.world_size
+         * 8) or m * n * 2 > comm.max_push_size or comm.config.num_push_blocks < 2):
+            return None
+        n_local = n // comm.world_size
+        w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+        local = torch.nn.functional.linear(target_hidden.contiguous(), w_slice)
+        out = torch.empty((m, n), dtype=local.dtype, device=local.device)
+        if not self._fc_shard_logged:
+            self._fc_shard_logged = True
+            logger.info("DFLASH context projection: slice GEMM + all-gather (%d rows, world %d)", m, comm.world_size,)
+        return model.hidden_norm(all_gather(comm, local, out))
     def _append_target_hidden_sequential(
         self,
         ctx_hidden: torch.Tensor,
@@ -2345,12 +2485,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
-                return_kv_loc_plan=True,
-            )
+            aux_plan = self._plan_prefill_aux(batch)
+            kv_only = self._plan_l61_kv_only(batch, aux_plan)
+            target_model = self._target_worker.model_runner.model
+            if aux_plan is not None:
+                target_model.dflash_prefill_aux = aux_plan
+            if kv_only:
+                target_model.l61_kv_only = True
+            try:
+                batch_output = self.target_worker.forward_batch_generation(batch, pp_proxy_tensors=pp_proxy_tensors, capture_hidden_mode=(CaptureHiddenMode.NULL
+                 if aux_plan == "skip" else CaptureHiddenMode.FULL), return_kv_loc_plan=True,)
+            finally:
+                if aux_plan is not None:
+                    target_model.dflash_prefill_aux = None
+                if kv_only:
+                    target_model.l61_kv_only = False
+            aux_shard = None
+            if aux_plan == "shard":
+                aux_shard, target_model.dflash_aux_shard = (target_model.dflash_aux_shard, None,)
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
 
             logits_output, next_token_ids = (
@@ -2372,7 +2524,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 return batch_output
 
-            if logits_output.hidden_states is None:
+            if aux_plan == "skip":
+                if not self._skip_logged:
+                    self._skip_logged = True
+                    if self._target_tp_rank == 0:
+                        logger.info("DFLASH draft context skip: no row of this prefill (%d rows) is within %d tokens of its prompt end", int(sum(batch.extend_lens)),
+                         self._skip_margin,)
+                logits_output.hidden_states = None
+                batch_output.next_draft_input = self._make_next_draft_input_prefill(bonus_tokens=next_token_ids, seq_lens=new_seq_lens,)
+                return batch_output
+            if aux_shard is None and logits_output.hidden_states is None:
                 raise RuntimeError(
                     "DFLASH requires target aux hidden capture for prefill, but got None. "
                     "Make sure the target model has DFlash layers-to-capture configured."
@@ -2405,12 +2566,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            cache_loc = self._draft_write_ids(kv_loc_plan)
+            if aux_shard is not None:
+                logits_output.hidden_states = None
+                self._append_target_hidden_to_draft_kv_by_loc(target_hidden=self._project_prefill_aux_shard(aux_shard, int(cache_loc.numel())), cache_loc=cache_loc,
+                 positions=positions, extend_lens=ctx_lens, projected=True,)
+            else:
+                self._append_target_hidden_to_draft_kv_by_loc(target_hidden=logits_output.hidden_states, cache_loc=cache_loc, positions=positions, extend_lens=ctx_lens,)
+            aux_shard = None
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None

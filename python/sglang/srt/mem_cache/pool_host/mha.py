@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
@@ -49,6 +50,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
+from sglang.srt.mem_cache.pool_host.write_back_runs import (can_gather_rows, plan_write_back_runs, prepare_write_back_indices, write_back_runs,)
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
@@ -365,6 +367,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_k_buffer = None
         self.staging_v_buffer = None
         self.can_use_write_back_jit = False
+        self.can_use_write_back_runs = False
         # The staged kernel reads whole device pages, so it needs packed rows.
         if (
             self.layout != "page_first"
@@ -383,12 +386,31 @@ class MHATokenToKVPoolHost(HostKVCache):
         if staging is None:
             return
         self.can_use_write_back_jit = True
+        self.can_use_write_back_runs = self._can_write_back_runs()
         self.staging_page_capacity = page_capacity
         self.staging_token_capacity = page_capacity * self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
         )
 
+    def _can_write_back_runs(self) -> bool:
+        host_buffers = (self.k_buffer, self.v_buffer)
+        register_limit = max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1)
+        host_bytes = sum((buffer.numel() + self.page_size * buffer[0].numel()) * buffer.element_size() for buffer in host_buffers)
+        usable = host_bytes <= register_limit * 1024**3 and all(can_gather_rows(device_buffers=buffers, device_ptrs=ptrs, host_buffer=host_buffer) for buffers,
+         ptrs, host_buffer in zip((self.device_k_buffers, self.device_v_buffers), (self.device_k_data_ptrs, self.device_v_data_ptrs), host_buffers,))
+        logger.info("HiCache write-back, %d layers: %s", self.layer_num, "one host copy per slot run" if usable else "staged page copies",)
+        return usable
+    def _try_write_back_runs(self, *, host_indices: torch.Tensor, device_indices: torch.Tensor) -> bool:
+        if (not self.can_use_write_back_runs or host_indices.numel() != device_indices.numel()):
+            return False
+        plan = plan_write_back_runs(host_indices)
+        if plan is None:
+            return False
+        device_indices = prepare_write_back_indices(device_indices, plan, self.device_k_buffers[0].device)
+        for buffers, host_buffer in zip((self.device_k_buffers, self.device_v_buffers), (self.k_buffer, self.v_buffer),):
+            write_back_runs(device_buffers=buffers, host_buffer=host_buffer, device_indices=device_indices, plan=plan,)
+        return True
     @property
     def k_buffer(self):
         return self.kv_buffer[0]
@@ -615,7 +637,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         num_layers=self.layer_num,
                     )
             elif self.layout == "page_first":
-                if self.can_use_write_back_jit:
+                if self._try_write_back_runs(host_indices=host_indices, device_indices=device_indices):
+                    pass
+                elif self.can_use_write_back_jit:
                     jit_transfer_hicache_all_layer_staged_lf_pf(
                         k_ptr_src=device_k_data_ptrs,
                         v_ptr_src=device_v_data_ptrs,
@@ -1525,7 +1549,9 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
                     f"Unsupported layout for models with head_dim != v_head_dim "
                     f"and io_backend='kernel': {self.layout}; expected 'page_first'."
                 )
-            if self.can_use_write_back_jit:
+            if self._try_write_back_runs(host_indices=host_indices, device_indices=device_indices):
+                pass
+            elif self.can_use_write_back_jit:
                 jit_transfer_hicache_all_layer_mla_staged_lf_pf(
                     ptr_src=device_k_data_ptrs,
                     src_indices=device_indices,

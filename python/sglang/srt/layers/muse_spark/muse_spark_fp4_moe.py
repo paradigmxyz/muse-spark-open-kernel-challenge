@@ -30,6 +30,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe import muse_spark_hopper_moe as hopper_moe
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
@@ -96,6 +97,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        slot_to_expert: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
@@ -132,6 +134,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        self.use_hopper_kernel = (self.use_marlin and self._sm_major == 9 and hidden_size == hopper_moe.H and intermediate_size == hopper_moe.I and top_k ==
+         hopper_moe.TOPK and num_local_experts == hopper_moe.NLOCAL)
+        self.hopper_moe_state: Optional[dict] = None
+        self.router_mapped_ids = False
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -168,13 +174,20 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
         expert_map = None
+        expert_slot = None
+        self.hosted_experts: Optional[torch.Tensor] = None
         if num_local_experts != num_experts:
             start = local_expert_offset
+            hosted = torch.arange(start, start + num_local_experts)
+            if slot_to_expert is not None and self.use_marlin:
+                hosted = slot_to_expert[start : start + num_local_experts]
+                self.hosted_experts = hosted
+                expert_slot = torch.empty(num_experts, dtype=torch.int32)
+                expert_slot[slot_to_expert] = torch.arange(num_experts, dtype=torch.int32)
             expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
-            expert_map[start : start + num_local_experts] = torch.arange(
-                num_local_experts, dtype=torch.int32
-            )
+            expert_map[hosted] = torch.arange(num_local_experts, dtype=torch.int32)
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self.register_buffer("_expert_slot", expert_slot, persistent=False)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -237,6 +250,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
         self._post_expert_norm_weight_first = weight_first
+        if self.use_hopper_kernel:
+            self._bind_hopper_post_norm(eps=eps, weight_first=weight_first)
         # Rebuild the fused op with the correct eps/weight_first; the old
         # op (wrong form) is discarded so it cannot silently mis-scale.
         if self._fused_finalize_op is not None and (
@@ -517,6 +532,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _bind_hopper_post_norm(self, *, eps: float, weight_first: bool) -> None:
+        if not weight_first or eps != 1e-8:
+            raise ValueError("The Hopper NVFP4 MoE kernel implements only the weight-first " f"post-expert RMSNorm with eps=1e-8, got eps={eps}, " f"weight_first={weight_first}.")
+        self.hopper_moe_state["nw1"].copy_(self._post_expert_norm_weight)
+    def _forward_hopper_kernel(self, hidden_states: torch.Tensor, topk_scores: torch.Tensor, topk_ids: torch.Tensor, post_expert_norm: Optional[nn.Module],
+     pre_expert_norm: Optional[nn.Module] = None, out_push: Optional[dict] = None,) -> torch.Tensor:
+        if post_expert_norm is None:
+            raise ValueError("The Hopper NVFP4 MoE kernel requires moe_use_post_expert_norm=True: "
+             "like Marlin it uses the gate column of w13_weight_scale_2 only, " "and the post-expert RMSNorm cancels the missing up gain.")
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self._expert_slot is not None and not self.router_mapped_ids:
+            topk_ids = self._expert_slot[topk_ids]
+        return hopper_moe.moe_forward(x=hidden_states, ids=topk_ids, tw=topk_scores, state=self.hopper_moe_state, out_push=out_push,)
+    def forward_out_push(self, hidden_states: torch.Tensor, topk_scores: torch.Tensor, topk_ids: torch.Tensor, post_expert_norm: Optional[nn.Module], out_push:
+     dict,) -> torch.Tensor:
+        return self._forward_hopper_kernel(hidden_states=hidden_states, topk_scores=topk_scores, topk_ids=topk_ids, post_expert_norm=post_expert_norm, out_push=out_push,)
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +679,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_hopper_kernel:
+            return self._forward_hopper_kernel(hidden_states=hidden_states, topk_scores=topk_scores, topk_ids=topk_ids, post_expert_norm=post_expert_norm,
+             pre_expert_norm=pre_expert_norm,)
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
