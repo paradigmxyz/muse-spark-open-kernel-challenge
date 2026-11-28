@@ -79,10 +79,11 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate, bool kTriggerFirst = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
+  if constexpr (kTriggerFirst && !SGL_ARCH_BLACKWELL_OR_GREATER) PDLTriggerSecondary<kUsePDL>();
   using namespace device::norm_residual;
 
   constexpr int kPacks = kHidden / (kNumThreads * kVec);
@@ -118,17 +119,9 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
-  float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
-#pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -148,6 +141,18 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kPairs; ++q)
         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
+  }
+  PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kTriggerFirst && !SGL_ARCH_BLACKWELL_OR_GREATER) PDLTriggerSecondary<kUsePDL>();
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    BF16Vec branch_v;
+    branch_v.load(branch, idx);
+#pragma unroll
+    for (int j = 0; j < kFParts; ++j)
+      stream_v[p][j].load(stream, idx * kFParts + j);
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);
@@ -615,6 +620,7 @@ template <
     bool kUsePDL,
     bool kPrefetchWeights,
     int kClusterSize,
+    bool kTriggerFirst,
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
@@ -704,7 +710,7 @@ struct MuseSparkNormResidual {
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
-                    kHasGate>,
+                    kHasGate, kTriggerFirst>,
                 params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<

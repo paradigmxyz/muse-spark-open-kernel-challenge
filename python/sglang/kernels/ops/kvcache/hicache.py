@@ -427,6 +427,12 @@ def transfer_hicache_all_layer_staged_lf_pf(
     block_quota = block_quota or DEFAULT_BLOCK_QUOTA
     unroll = unroll or _default_unroll(element_size)
     src_page_indices = src_indices[::page_size].contiguous()
+    dst_pages = dst_indices[::page_size]
+    if dst_pages.numel() > 1 and not bool((dst_pages[1:] >= dst_pages[:-1]).all()):
+        order = torch.argsort(dst_pages)
+        dst_indices = dst_indices.reshape(-1, page_size)[order].reshape(-1)
+        order_dev = order.pin_memory().to(src_page_indices.device, non_blocking=True)
+        src_page_indices = src_page_indices[order_dev]
     module = _jit_hicache_staged_module(
         element_size=element_size,
         unroll=unroll,

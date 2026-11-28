@@ -92,6 +92,9 @@ class BaseTpWorker(ABC):
     ) -> None:
         """No-op mirror of BaseSpecWorker's hook: PP+spec non-last stages
         process relayed spec results through a plain worker."""
+    verify_fold_tail_len = 1
+    def can_fold_verify(self, new_batch, running_batch):
+        return False
 
     @property
     def last_shared_read_runner(self):
@@ -629,6 +632,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        logits_select_index=None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -658,6 +662,7 @@ class TpModelWorker(BaseTpWorker):
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
+            forward_batch.logits_select_index = logits_select_index
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None

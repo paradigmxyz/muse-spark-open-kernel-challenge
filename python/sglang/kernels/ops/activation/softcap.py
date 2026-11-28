@@ -91,7 +91,7 @@ def cast_to_float32_logits(logits, output):
     return _softcap_logits(logits, None, output)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _gathered_softcap_logits_kernel(
     gathered_ptr,
     output_ptr,

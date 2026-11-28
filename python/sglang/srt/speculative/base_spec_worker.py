@@ -385,6 +385,9 @@ class BaseSpecWorker(ABC):
         controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
+    verify_fold_tail_len = 1
+    def can_fold_verify(self, new_batch, running_batch):
+        return False
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.

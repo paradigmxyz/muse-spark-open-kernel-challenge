@@ -78,6 +78,11 @@ def _estimate_hicache_bytes(
         drafts = draft_plan.device_pools
     return total + sum(_draft_bytes(pool, draft) for draft in drafts)
 
+def _min_over_ranks(value):
+	if not torch.distributed.is_initialized(): return value
+	tensor = torch.tensor([value], dtype=torch.float64)
+	torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MIN, group=get_parallel().world_group.cpu_group)
+	return int(tensor.item())
 
 @contextmanager
 def auto_size_hicache(
@@ -88,8 +93,12 @@ def auto_size_hicache(
     Resolution nulls the fraction for an explicit --hicache-ratio/--hicache-size.
     """
     fraction = get_memory().hicache_host_memory_fraction
-    if not enabled or fraction is None:
+    if not enabled:
         yield
+        return
+    if fraction is None:
+        budget = _min_over_ranks(host_memory_budget_bytes())
+        with host_memory_budget_scope(budget): yield
         return
     requested = get_memory().hicache_ratio
     device_bytes = _estimate_hicache_bytes(params, draft_plan)

@@ -161,6 +161,7 @@ class AttentionBackend(ABC):
 
     # Opt out only when this backend never reads seq_lens_cpu / seq_lens_sum.
     needs_cpu_seq_lens: bool = True
+    verify_reads_same_step_kv: bool = False
 
     # True for backends that preallocate per-seq extend metadata at req-pool
     # size (e.g. triton's kv_indptr): dummy extend batches must then keep

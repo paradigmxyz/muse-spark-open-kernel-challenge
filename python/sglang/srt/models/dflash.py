@@ -11,13 +11,17 @@ from typing import Iterable, Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import nn
+from sglang.kernels.ops.communication import muse_spark_all_gather as _ag
 
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2
+from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -532,6 +536,11 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
         out = out + coefficients[:, tap] * shifted
     return out.flatten(-2)
 
+def _gather_comm(n):
+	p = get_parallel()
+	c = p.tp_group.ca_comm
+	ok = isinstance(c, CustomAllReduceV2) and not c.disabled and c.has_multicast and c.world_size == p.tp_size
+	return c if ok and n >= 512 and n % (c.world_size * 8) == 0 else None
 
 class DFlashGroupedConv(nn.Module):
     """Grouped dynamic depthwise K-tap convolution across one DFlash block.
@@ -561,6 +570,17 @@ class DFlashGroupedConv(nn.Module):
         self.kernel_projection = nn.Linear(
             hidden_size, 2 * self.taps * self.num_groups, bias=False
         )
+        n = self.kernel_projection.out_features
+        if torch.cuda.is_available() and model_parallel_is_initialized() and get_parallel().tp_size > 1:
+            if (c := _gather_comm(n)) is not None:
+                if not (c._capture_started or c._graph_mode_allowed or torch.cuda.is_current_stream_capturing()):
+                    c.reserve_push_capacity(_ag.HOPPER_PROJECTION_MAX_TOKENS * n * 2)
+                _ag._jit_module(n, c.world_size)
+    def _project_coefficients(self, x):
+        w = self.kernel_projection.weight
+        if (get_parallel().tp_size > 1 and x.dim() == 2 and (c := _gather_comm(w.shape[0])) is not None and c.config.num_push_blocks >= 2 and c.max_push_size * c.world_size >= w.shape[0] * 2 and x.is_cuda and x.dtype == w.dtype == torch.bfloat16 and w.is_contiguous() and 1 <= x.shape[0] <= 2048):
+            return gemm_ag(c, x, w)
+        return self.kernel_projection(x)
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -579,7 +599,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = self._project_coefficients(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -773,6 +793,7 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self.taps_projected_before_gather = False
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -830,6 +851,8 @@ class DFlashDraftModel(nn.Module):
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        if self.taps_projected_before_gather and target_hidden.shape[-1] == self.config.hidden_size < expected:
+            return target_hidden
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +862,22 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = self._fc_column_slice(target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable: projected = projected[0]
         return self.hidden_norm(projected)
+    def _fc_column_slice(self, target_hidden):
+        if self.quantizable: return None
+        if self.draft_parallel_spec.tp_execution is not DraftTPExecution.SINGLE_GROUP: return None
+        parallel = get_parallel()
+        tp_size = parallel.tp_size
+        weight = self.fc.weight
+        if (tp_size <= 1 or weight.shape[0] % tp_size or self.fc.bias is not None or not target_hidden.is_cuda or target_hidden.shape[0] == 0 or torch.cuda.is_current_stream_capturing()): return None
+        cols = weight.shape[0] // tp_size
+        start = parallel.tp_rank * cols
+        local = F.linear(target_hidden, weight[start : start + cols])
+        return parallel.tp_group.all_gather(local, dim=-1)
 
     @torch.no_grad()
     def forward(

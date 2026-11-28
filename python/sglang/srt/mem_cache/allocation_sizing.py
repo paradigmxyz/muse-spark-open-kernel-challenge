@@ -24,6 +24,10 @@ def get_alloc_page_size() -> int:
     # allocators that skip it page smaller, so this is an upper bound for them.
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
+def dflash_lookup_next_block_enabled():
+	from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+	algorithm = get_spec().speculative_algorithm
+	return algorithm is not None and SpeculativeAlgorithm.from_string(algorithm).is_dflash()
 
 def get_alloc_len_per_decode() -> int:
     """KV length one request may allocate in a single decode step.
@@ -50,7 +54,8 @@ def get_alloc_len_per_decode() -> int:
         # UNO retains an additional clean-root position beside Q/F draft slots.
         return spec_tokens + 1
     if page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
-        return max(spec_steps * spec_topk, spec_tokens)
+        alloc_len = max(spec_steps * spec_topk, spec_tokens)
+        return 2 * alloc_len if dflash_lookup_next_block_enabled() else alloc_len
     else:
         # spec v2 tree (page>1, topk>1): worst-case page-aligned footprint per
         # topk branch is ceil((page_size-1 + num_steps) / page) pages, each branch
@@ -103,6 +108,8 @@ def get_req_to_token_extra_context_len() -> int:
     """
     # FIXME(lsyin): temporary fix for the context length issue under spec decoding
     extra = 4 + (max_speculative_num_draft_tokens() or 0)
+    if dflash_lookup_next_block_enabled():
+        extra += get_alloc_reserve_per_decode() - 2 * max_speculative_num_draft_tokens()
     page_size = get_alloc_page_size()
     spec_algorithm = get_spec().speculative_algorithm
     if spec_algorithm is not None:

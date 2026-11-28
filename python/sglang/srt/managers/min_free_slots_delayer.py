@@ -1,4 +1,5 @@
 from typing import Optional
+from typing import Dict
 
 
 def resolve_min_free_slots(
@@ -28,11 +29,31 @@ class MinFreeSlotsDelayer:
     time. Useful when each admission is expensive (e.g. DFlash's draft prefill).
 
     Per-rank local: running-batch slots are private to each DP rank, so a rank
-    with free slots does not wait for a congested peer.
+    with free slots does not wait for a congested peer. With ``hold_passes``,
+    a fresh prefill also waits up to that many passes for company while the
+    arrivals expected in a pass outnumber the waiting requests.
     """
 
-    def __init__(self, min_free_slots: int):
+    def __init__(self, min_free_slots, hold_passes=0):
         self._min_free_slots = min_free_slots
+        self._hold_passes = hold_passes
+        self._rate = 0.0
+        self._arrivals = self._rate_ct = self.holds = 0
+        self._held: Dict[str, int] = {}
+    def on_arrival(self):
+        self._arrivals += 1
 
-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+    def should_delay(self, *, running_bs, num_allocatable_reqs, waiting=(), forward_ct=0):
+        if running_bs > 0 and num_allocatable_reqs < self._min_free_slots: return True
+        passes = forward_ct - self._rate_ct
+        if passes > 0:
+            keep = (1 - 1 / 64) ** passes
+            self._rate = self._rate * keep + self._arrivals / passes * (1 - keep)
+            self._arrivals, self._rate_ct = 0, forward_ct
+        if self._hold_passes <= 0: return False
+        held = self._held = {r.rid: self._held.get(r.rid, 0) for r in waiting}
+        n = len(held)
+        if not (running_bs > 0 and 0 < n < num_allocatable_reqs and self._rate * (running_bs + n) > n and all(c < self._hold_passes for c in held.values())): return False
+        for rid in held: held[rid] += 1
+        self.holds += 1
+        return True

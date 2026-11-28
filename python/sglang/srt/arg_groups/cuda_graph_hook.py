@@ -387,6 +387,11 @@ def apply_muse_glimmer_prefill_cuda_graph_max_bs_default(server_args: Any):
             "_apply_muse_glimmer_prefill_cuda_graph_max_bs_default",
             cuda_graph_max_bs_prefill=512,
         )
+    elif arch in ("MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"):
+        from sglang.srt.runtime_context import get_platform
+        if get_platform().is_sm90 and not cfg.enable_megamoe_for_layernorm_sp:
+            sizes = sorted({*generate_prefill_cuda_graph_batch_sizes(2560), 672, 728, 784, 824} - {704, 768, 832, 960})
+            declare_resolution(server_args, "_apply_muse_spark_prefill_cuda_graph_max_bs_default", cuda_graph_max_bs_prefill=2560, cuda_graph_bs_prefill=cfg.cuda_graph_bs_prefill or sizes)
 
 
 def handle_cuda_graph_config(server_args: Any):

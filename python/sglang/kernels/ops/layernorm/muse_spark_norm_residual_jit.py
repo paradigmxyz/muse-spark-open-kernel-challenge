@@ -117,12 +117,14 @@ def _jit_module(
     prefetch_weights: bool,
     cluster_size: int,
 ) -> Module:
+    pdl = is_arch_support_pdl()
     args = make_cpp_args(
         hidden_size,
         num_threads,
-        is_arch_support_pdl(),
+        pdl,
         prefetch_weights,
         cluster_size,
+        pdl,
     )
     return load_jit(
         "muse_spark_norm_residual",

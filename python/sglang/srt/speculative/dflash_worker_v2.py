@@ -1,7 +1,11 @@
+import copy
+import contextlib
 import logging
 import math
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
+import numpy as np
 
 import torch
 
@@ -19,6 +23,8 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.speculative import dflash_lattice_tree as lt
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
@@ -47,11 +53,14 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
     get_spec,
     mamba_track_grid,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
@@ -117,6 +126,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+_NO_DRAFT_ROWS = object()
 
 _FusedKVMaterializeHelper = None
 
@@ -276,6 +286,7 @@ class _SelectorDraftSampler:
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
+        self.lattice = self.candidate_out, torch.empty((max_bs, gamma, top_k, top_k), dtype=torch.float32, device=device)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -311,6 +322,7 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        self.lattice[1][:bs].copy_(scores)
 
 
 class _DominoDraftSampler:
@@ -400,6 +412,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
         self._need_mamba_verify_commit = False
+        self._verify_fold_limit: Optional[int] = None
+        self._verify_fold_eager_limit = 0
+        self._verify_fold_ct = 0
+        self._verify_fold_row_ct = 0
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
@@ -439,6 +455,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        m = self.draft_model
+        target_model = target_worker.model_runner.model
+        target_arch = (target_worker.model_runner.model_config.hf_config.architectures or [None])[0]
+        if (m.num_context_features > 1 and not m.quantizable and layernorm_sp.layernorm_sp_enabled() and layernorm_sp.is_muse_spark_architecture(target_arch)):
+            target_model.aux_projector = lambda h: m.hidden_norm(m.fc(h))
+            m.taps_projected_before_gather = True
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -522,6 +544,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
+        self._fold_widths = sorted({int(self.block_size), int(max_speculative_num_draft_tokens() or self.block_size)})
+        self._width_states, self._draft_sampler_hook, self._fold_width = None, None, 0
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
@@ -614,6 +638,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._request_lookup = None
+        self._next_block_prev_committed: Optional[np.ndarray] = None
+        self._next_block_prev_verify_ct: Optional[np.ndarray] = None
+        self._draft_kv_reach = self._resolve_draft_kv_reach()
+        self._draft_kv_window = None
+        lt.tree_init(self)
+    def _resolve_draft_kv_reach(self):
+        w = [layer.self_attn.sliding_window_size for layer in self.draft_model.layers]
+        if (not w or min(w) < 0 or self.lilicorr is not None or self._is_domino or get_parallel().attn_dp_enabled or get_parallel().pp_size > 1 or get_disagg().disaggregation_mode != "null"): return None
+        if self.use_compact_draft_cache: return max(max(w), int(self.draft_window_size) + max(self.page_size, 1) - 1)
+        return max(w)
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +716,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        if self.block_size > 1 and is_cuda() and req_to_token_pool is not None:
+            from sglang.srt.speculative.request_lookup import RequestLookup
+            self._request_lookup = RequestLookup.create(req_to_token_pool=req_to_token_pool, block_size=self.block_size, vocab_size=self.model_runner.model_config.vocab_size, device=self.device, gpu_id=self.gpu_id)
+            if self._request_lookup is not None and self._request_lookup.next_block is not None:
+                self._next_block_prev_committed = np.full((req_to_token_pool.req_to_token.shape[0],), -1, dtype=np.int64)
+                self._next_block_prev_verify_ct = np.zeros_like(self._next_block_prev_committed)
 
     def init_attention_backends(self):
         with (
@@ -694,6 +735,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._next_block_prev_committed is not None:
+            backend_ok = self.model_runner.attn_backend.verify_reads_same_step_kv
+            logger.info("DFLASH request lookup next block: %s", "on" if backend_ok else "off (the target attention backend does not opt in)")
+            if not backend_ok: self._next_block_prev_committed = None
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
@@ -742,14 +787,80 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
                 if self._draft_sampler is not None:
-                    self.draft_model_runner.capture_tail_hooks.append(
-                        make_draft_sampler_capture_hook(self._draft_sampler)
-                    )
+                    self._draft_sampler_hook = make_draft_sampler_capture_hook(self._draft_sampler)
+                    self.draft_model_runner.capture_tail_hooks.append(self._draft_sampler_hook)
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        self._init_fold_width(capture_decode_cuda_graph=capture_decode_cuda_graph)
+    _WIDTH_ATTRS = ("block_size", "speculative_num_draft_tokens", "_block_pos_offsets", "_draft_block_ids_buf", "_draft_block_positions_buf", "_draft_block_tokens_buf", "_draft_verify_out_cache_loc_buf", "_draft_block_end_buf", "_draft_seq_lens_cpu_buf", "_draft_block_spec_info", "_draft_sampler", "_accept_bonus_buffer_cap", "_accept_bonus_buffer_slot", "_accept_len_buf", "_commit_lens_bufs",
+        "_bonus_id_bufs", "_out_tokens_bufs", "_new_seq_lens_bufs",)
+    def _init_fold_width(self, *, capture_decode_cuda_graph):
+        off = next((why for why, on in (("no draft decode CUDA graphs", not capture_decode_cuda_graph or not is_cuda() or self.draft_model_runner.decode_cuda_graph_runner is None), ("no in-graph selector sampler", self.selector is None or self._draft_sampler is None), ("compact draft cache, DP attention or two-batch overlap", self.use_compact_draft_cache
+             or get_parallel().attn_dp_enabled or get_exec().overlap.enable_two_batch_overlap),) if on), None)
+        if len(self._fold_widths) > 1 and get_parallel().tp_rank == 0:
+            logger.info("DFLASH verify fold: tails at %s", f"off ({off})" if off else f"{self._fold_widths[1]} rows a request")
+        if len(self._fold_widths) < 2 or off:
+            self._fold_widths = self._fold_widths[:1]
+            return
+        base = self._width_state()
+        try: self._width_states = [base, self._build_width_state(self._fold_widths[1], base)]
+        finally: self._apply_width_state(base)
+    def _width_state(self):
+        draft = self.draft_model_runner
+        return dict({name: getattr(self, name) for name in self._WIDTH_ATTRS}, runners=(draft.attn_backend, draft.decode_cuda_graph_runner))
+    def _apply_width_state(self, state):
+        for name in self._WIDTH_ATTRS: setattr(self, name, state[name])
+        self.draft_model_runner.attn_backend, self.draft_model_runner.decode_cuda_graph_runner = state["runners"]
+        self.draft_model.set_block_size(self.block_size)
+        if self._request_lookup is not None: self._request_lookup.block_size = self.block_size
+    def _build_width_state(self, width, base):
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import capture_decode_graph
+        self.block_size = self.speculative_num_draft_tokens = int(width)
+        self._block_pos_offsets = build_block_pos_offsets(length=width, device=self.device)
+        for name in self._WIDTH_ATTRS[3:9] + ("_accept_len_buf",): setattr(self, name, None)
+        self._accept_bonus_buffer_cap = self._accept_bonus_buffer_slot = 0
+        self._commit_lens_bufs, self._bonus_id_bufs, self._out_tokens_bufs, self._new_seq_lens_bufs = [], [], [], []
+        self._draft_block_spec_info = make_draft_block_spec_info(draft_token_num=int(width), device=self.device)
+        self.draft_model.set_block_size(width)
+        if self._request_lookup is not None:
+            self._request_lookup.block_size = int(width)
+            self._request_lookup._build()
+        draft, base_tokens = self.draft_model_runner, get_spec().speculative_num_draft_tokens
+        hooks = draft.capture_tail_hooks
+        at = hooks.index(self._draft_sampler_hook)
+        get_context().override("dflash_fold_width", speculative_num_draft_tokens=int(width))
+        try:
+            with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
+                self._draft_sampler = self._maybe_build_draft_sampler()
+                if self._request_lookup is not None:
+                    self._request_lookup._build(getattr(self._draft_sampler, "lattice", None))
+                hooks[at] = make_draft_sampler_capture_hook(self._draft_sampler)
+                backend = draft._get_attention_backend(init_new_workspace=True)
+                backend.prefill_attention_backend_str = base["runners"][0].prefill_attention_backend_str
+                backend.decode_attention_backend_str = base["runners"][0].decode_attention_backend_str
+                draft.kv_index_translator.bind_and_verify_backends([backend])
+                draft.attn_backend = backend
+                draft.decode_cuda_graph_runner = capture_decode_graph(model_runner=draft).runner
+        finally:
+            hooks[at] = self._draft_sampler_hook
+            get_context().override("dflash_fold_width", speculative_num_draft_tokens=base_tokens)
+        if draft.decode_cuda_graph_runner is None:
+            raise RuntimeError(f"DFLASH verify fold: no {width}-row draft graphs")
+        return self._width_state()
+    @contextlib.contextmanager
+    def _at_width(self, w):
+        if w == 0:
+            yield
+            return
+        self._width_states[0] = self._width_state()
+        self._apply_width_state(self._width_states[w])
+        try: yield
+        finally:
+            self._width_states[w] = self._width_state()
+            self._apply_width_state(self._width_states[0])
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1072,7 +1183,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 head_dim=first_attn.head_dim,
                 device=self.device,
                 max_position_hint=self.target_worker.model_runner.model_config.context_len
-                + int(self.block_size),
+                + int(self._fold_widths[-1]),
             )
             if get_parallel().tp_rank == 0:
                 logger.info(
@@ -1515,6 +1626,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
             self._selector_sample = (candidate_ids, q_rows)
+        self._lattice = candidate_ids, scores.contiguous()
         return tokens.view(bs, num_pred)
 
     def _selector_sampling_accept(
@@ -2316,6 +2428,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "falling back to greedy argmax verification."
             )
             self._warned_sampling_fallback = True
+    def _prefill_draft_rows(self, batch):
+        if (self._draft_kv_reach is None or batch.forward_mode.is_idle() or batch.return_hidden_states_mode.need_capture() or batch.extend_lens is None or batch.prefix_lens is None): return None
+        if self._draft_kv_window is None:
+            self._draft_kv_window = batch.tree_cache.enable_draft_kv_window(self._draft_kv_reach) or 0
+            logger.info("DFLASH prefill draft K/V: rows %d back from a prefill's end and newer (0: every row)", self._draft_kv_window)
+        if self._draft_kv_window <= 0: return None
+        page = max(int(self.page_size), 1)
+        ends = [max(0, len(r.origin_input_ids) + len(r.output_ids) - self._draft_kv_window) // page * page for r in batch.reqs]
+        if all(p + e <= a for p, e, a in zip(batch.prefix_lens, batch.extend_lens, ends)):
+            for r, a in zip(batch.reqs, ends): r.draft_kv_absent_end = max(r.draft_kv_absent_end, a)
+            return _NO_DRAFT_ROWS
+        return None
 
     def _make_next_draft_input_prefill(
         self,
@@ -2332,6 +2456,103 @@ class DFlashWorkerV2(BaseSpecWorker):
         new_seq_lens: torch.Tensor,
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+    @property
+    def verify_fold_tail_len(self):
+        return int(self._fold_widths[self._fold_width])
+    def _verify_fold_token_limit(self):
+        if self._verify_fold_limit is None:
+            from sglang.srt.model_executor.runner import EagerRunner
+            target_runner = self.target_worker.model_runner
+            graph_runner = target_runner.prefill_cuda_graph_runner
+            off_reasons = [reason for reason, off in (("block size 1", int(self.block_size) <= 1), ("mamba verify commit", self._need_mamba_verify_commit), ("LoRA", target_runner.lora_manager is not None), ("pipeline parallelism", get_parallel().pp_size > 1), ("DP attention", get_parallel().attn_dp_enabled),
+                    ("--enable-mixed-chunk", get_schedule().enable_mixed_chunk), ("encoder SWA bounded replay", get_exec().features.enable_encoder_swa_bounded_replay,), ("no prefill CUDA graph", graph_runner is None or isinstance(graph_runner, EagerRunner),), ("full prefill CUDA graph with several request slots", getattr(graph_runner, "_is_full_backend", False)
+                        and getattr(graph_runner, "_capture_req_slots", 1) > 1,),) if off]
+            self._verify_fold_limit = (0 if off_reasons else int(graph_runner.max_num_tokens))
+            schedule = get_schedule()
+            chunk_size = schedule.chunked_prefill_size or 0
+            self._verify_fold_eager_limit = (chunk_size if chunk_size > 0 else int(schedule.max_prefill_tokens or 0))
+            if get_parallel().tp_rank == 0:
+                logger.info("DFLASH verify fold: %s.", (f"off ({', '.join(off_reasons)})" if off_reasons else f"on, up to {self._verify_fold_limit} tokens" f" ({self._verify_fold_eager_limit} eager)"))
+        return self._verify_fold_limit
+    def can_fold_verify(self, new_batch, running_batch):
+        limit, new, bs = self._verify_fold_token_limit(), new_batch.extend_num_tokens, running_batch.batch_size()
+        states = self._width_states or [None]
+        widths = [i for i, st in enumerate(states) if i == 0 or bs <= st["runners"][1].max_bs]
+        for w in reversed(widths):
+            num_tokens = new + self._fold_widths[w] * bs
+            if num_tokens <= limit or (0 < limit < new and num_tokens <= self._verify_fold_eager_limit):
+                self._fold_width = w
+                break
+        else: return False
+        for batch in (new_batch, running_batch):
+            sampling_info = batch.sampling_info
+            if (batch.return_logprob or batch.has_grammar or batch.return_hidden_states or batch.input_embeds is not None or not sampling_info.is_all_greedy or sampling_info.has_custom_logit_processor or sampling_info.logit_bias is not None): return False
+        return all(req.beam_group is None and req.multimodal_inputs is None and not req.return_sampling_mask and req.sampling_params.repetition_penalty == 1.0 and req.sampling_params.frequency_penalty == 0.0 and req.sampling_params.presence_penalty == 0.0 for req in new_batch.reqs + running_batch.reqs)
+    def fold_early_tail_draft_ok(self, batch):
+        return self._is_folded_verify_batch(batch)
+    def _is_folded_verify_batch(self, batch):
+        return (batch.forward_mode.is_mixed() and bool(batch.decoding_reqs) and int(self.block_size) > 1 and batch.extend_lens[-1] in self._fold_widths)
+    def _forward_folded_verify(self, batch, on_publish=None):
+        block_size = int(self.block_size)
+        num_tails = len(batch.decoding_reqs)
+        num_new = len(batch.reqs) - num_tails
+        new_extend_lens = batch.extend_lens[:num_new]
+        num_new_tokens = int(sum(new_extend_lens))
+        device = self.device
+        self._wait_for_fused_hicache_load(batch)
+        tail_prefix_lens = batch.seq_lens[num_new:] - block_size
+        finish_tails_cpu = getattr(batch, "finish_mixed_tails_cpu", None)
+        tails = SimpleNamespace(seq_lens=tail_prefix_lens, seq_lens_cpu=(None if finish_tails_cpu is not None else batch.seq_lens_cpu[num_new:] - block_size), req_pool_indices=batch.req_pool_indices[num_new:], reqs=batch.decoding_reqs, sampling_info=None, can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph)
+        tail_input = SimpleNamespace(bonus_tokens=batch.input_ids[num_new_tokens:], nxt_kv_lens_cpu=None, nxt_kv_lens_sum=None)
+        drafted = self._draft_block(tails, tail_input, require_graph=finish_tails_cpu is not None)
+        if drafted is None:
+            batch.mixed_tails_cpu_done = finish_tails_cpu()
+            finish_tails_cpu = None
+            tails.seq_lens_cpu = batch.seq_lens_cpu[num_new:] - block_size
+            drafted = self._draft_block(tails, tail_input)
+        draft_tokens, tail_positions, tail_cache_loc_2d, tail_plan = drafted
+        if finish_tails_cpu is not None: batch.mixed_tails_cpu_done = finish_tails_cpu()
+        assert self._selector_sample is None
+        batch.input_ids = torch.cat([batch.input_ids[:num_new_tokens], draft_tokens.reshape(-1)])
+        new_last_rows = torch.tensor(new_extend_lens, dtype=torch.int64).cumsum(0) - 1
+        verify_rows = torch.arange(num_new_tokens, num_new_tokens + num_tails * block_size, dtype=torch.int64)
+        select_index = torch.cat([new_last_rows, verify_rows]) .pin_memory() .to(device, non_blocking=True)
+        batch_output = self.target_worker.forward_batch_generation(batch, is_verify=True, capture_hidden_mode=CaptureHiddenMode.FULL, return_kv_loc_plan=True, logits_select_index=select_index)
+        kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
+        logits_output = batch_output.logits_output
+        logits = logits_output.next_token_logits
+        sampling_info = batch.sampling_info
+        if sampling_info.penalizer_orchestrator is not None: sampling_info.update_penalties()
+        acc = sampling_info.acc_additive_penalties
+        if acc is not None and num_new: logits[:num_new].add_(acc[:num_new].to(logits.dtype))
+        predict = torch.argmax(logits, dim=-1)
+        new_next_tokens = predict[:num_new]
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, new_next_tokens)
+        accept_len, commit_lens, bonus, out_tokens, tail_new_seq_lens = (self._accept_block(candidates=draft_tokens, next_token_logits=None, sampling_info=None, draft_input=None, prefix_lens=tail_prefix_lens, bs=num_tails, target_predict=predict[num_new:].view(num_tails, block_size)))
+        if tail_new_seq_lens is None: tail_new_seq_lens = tail_prefix_lens + commit_lens.to(tail_prefix_lens.dtype)
+        new_seq_lens = torch.cat([batch.seq_lens[:num_new], tail_new_seq_lens.to(batch.seq_lens.dtype)])
+        if on_publish is not None: on_publish(new_seq_lens)
+        hidden = logits_output.hidden_states
+        if hidden is None: raise RuntimeError("DFLASH verify fold requires target hidden states.")
+        new_ctx_lens = torch.tensor(new_extend_lens, dtype=torch.int32, pin_memory=True).to(device, non_blocking=True)
+        new_prefix_lens = torch.tensor(batch.prefix_lens[:num_new], dtype=torch.int32, pin_memory=True).to(device, non_blocking=True)
+        new_positions, _ = compute_position(self.model_runner.prefill_attention_backend_str, new_prefix_lens, new_ctx_lens, num_new_tokens)
+        if self._request_lookup is not None:
+            self._request_lookup.write_prefill(reqs=batch.reqs[:num_new], req_pool_indices=batch.req_pool_indices[:num_new], prefix_lens=batch.prefix_lens[:num_new], extend_lens=new_extend_lens, input_ids=batch.input_ids, positions=new_positions)
+        self._append_target_hidden_to_draft_kv_by_loc(target_hidden=hidden[:num_new_tokens], cache_loc=self._draft_write_ids(kv_loc_plan)[:num_new_tokens], positions=new_positions, extend_lens=new_ctx_lens)
+        tail_cache_loc = self._draft_write_ids(tail_plan)
+        self._append_target_hidden_to_draft_kv_by_loc(target_hidden=hidden[num_new_tokens : num_new_tokens + num_tails * block_size], cache_loc=tail_cache_loc, cache_loc_2d=tail_cache_loc.view(tail_cache_loc_2d.shape), positions=tail_positions, commit_lens=commit_lens)
+        logits_output.hidden_states = None
+        logits_output.next_token_logits = None
+        self._log_verify_fold(num_tails=num_tails, num_new_tokens=num_new_tokens)
+        return GenerationBatchResult(logits_output=logits_output, next_token_ids=torch.cat([new_next_tokens, out_tokens.reshape(-1)]), accept_lens=commit_lens, can_run_cuda_graph=batch_output.can_run_cuda_graph, next_draft_input=self._make_next_draft_input_decode(bonus_tokens=torch.cat([new_next_tokens, bonus]), new_seq_lens=new_seq_lens),
+            speculative_num_draft_tokens=block_size, new_seq_lens=new_seq_lens, routed_experts_output=batch_output.routed_experts_output, indexer_topk_output=batch_output.indexer_topk_output)
+    def _log_verify_fold(self, *, num_tails, num_new_tokens):
+        self._verify_fold_ct += 1
+        self._verify_fold_row_ct += num_tails
+        if get_parallel().tp_rank != 0: return
+        if self._verify_fold_ct == 1 or self._verify_fold_ct % 256 == 0:
+            logger.info("DFLASH verify fold: %d requests in a %d-token prefill (%d folds, %d rows).", num_tails, num_new_tokens + num_tails * int(self.block_size), self._verify_fold_ct, self._verify_fold_row_ct)
 
     def forward_batch_generation(
         self,
@@ -2341,14 +2562,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
+        if self._is_folded_verify_batch(batch):
+            with self._at_width(self._fold_widths.index(batch.extend_lens[-1])):
+                return self._forward_folded_verify(batch, on_publish=on_publish)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            draft_rows = self._prefill_draft_rows(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=(
+                    CaptureHiddenMode.NULL if draft_rows is _NO_DRAFT_ROWS else CaptureHiddenMode.FULL
+                ),
                 return_kv_loc_plan=True,
             )
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
@@ -2372,7 +2599,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 return batch_output
 
-            if logits_output.hidden_states is None:
+            if logits_output.hidden_states is None and draft_rows is not _NO_DRAFT_ROWS:
                 raise RuntimeError(
                     "DFLASH requires target aux hidden capture for prefill, but got None. "
                     "Make sure the target model has DFlash layers-to-capture configured."
@@ -2404,13 +2631,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            if self._request_lookup is not None:
+                self._request_lookup.write_prefill(reqs=batch.reqs, req_pool_indices=batch.req_pool_indices, prefix_lens=batch.prefix_lens, extend_lens=batch.extend_lens, input_ids=batch.input_ids, positions=positions)
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            if draft_rows is not _NO_DRAFT_ROWS:
+                self._append_target_hidden_to_draft_kv_by_loc(target_hidden=logits_output.hidden_states, cache_loc=self._draft_write_ids(kv_loc_plan), positions=positions, extend_lens=ctx_lens)
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -2481,6 +2706,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.seq_lens.record_stream(
             torch.get_device_module(self.device).current_stream()
         )
+        drafted = self._draft_block(batch, draft_input, allow_tree=True)
+        if self._next_block_prev_committed is not None:
+            num_next = self._plan_num_next_blocks(batch)
+            if num_next > 0: return self._verify_two_blocks(batch, draft_input, drafted, num_next, on_publish)
+        return self._verify_drafted_block(batch, draft_input, drafted, grammar_barrier, on_publish)
+    def _draft_block(self, batch, draft_input, require_graph=False, *, allow_tree=False):
 
         bs = len(batch.seq_lens)
         device = self.device
@@ -2680,6 +2911,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._draft_sampler.stage_sampling_params(
                     bs=bs, sampling_info=batch.sampling_info
                 )
+        if require_graph:
+            runner = self.draft_model_runner.decode_cuda_graph_runner
+            if not (forward_batch.forward_mode.is_cuda_graph() and runner is not None and runner.can_run_graph(forward_batch)): return None
 
         with (
             torch.inference_mode(),
@@ -2810,6 +3044,37 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._request_lookup is not None:
+            self._request_lookup.propose(draft_tokens=draft_tokens, anchor_pos=prefix_lens, req_pool_indices=batch.req_pool_indices, reqs=batch.reqs, greedy=_is_all_greedy(batch.sampling_info) and self._selector_sample is None, lattice=getattr(self, "_lattice", None) if self._draft_sampler is None or not draft_out.can_run_graph else getattr(self._draft_sampler, "lattice", None))
+        self._tree = self._tree_online_args = None
+        if allow_tree:
+            self._tree = lt.tree_maybe(self, batch, draft_input, draft_tokens, prefix_lens, draft_out.can_run_graph, _is_all_greedy(batch.sampling_info))
+        return draft_tokens, positions, verify_out_cache_loc_2d, kv_loc_plan
+    def _plan_num_next_blocks(self, batch):
+        bs = len(batch.reqs)
+        block_size = int(self.block_size)
+        slots = np.fromiter((req.kv.req_pool_idx for req in batch.reqs), dtype=np.int64, count=bs)
+        committed = np.fromiter((req.kv.kv_committed_len for req in batch.reqs), dtype=np.int64, count=bs)
+        verify_ct = np.fromiter((req.spec_verify_ct for req in batch.reqs), dtype=np.int64, count=bs)
+        advance = committed - self._next_block_prev_committed[slots]
+        num_verifies = verify_ct - self._next_block_prev_verify_ct[slots]
+        self._next_block_prev_committed[slots] = committed
+        self._next_block_prev_verify_ct[slots] = verify_ct
+        served_slots = self._request_lookup.note_served(slots)
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        room = (runner.max_bs if runner is not None else 0) - bs
+        if room <= 0 or served_slots is None or not self._can_verify_next_block(batch): return 0
+        whole = ((num_verifies > 0) & (advance % block_size == 0) & (advance >= num_verifies * block_size) & (advance <= 2 * num_verifies * block_size))
+        num_next = int(np.count_nonzero(whole & np.isin(slots, served_slots)))
+        return min(num_next, room)
+    def _can_verify_next_block(self, batch):
+        return (self._can_skip_verify_logits(batch, batch.sampling_info) and not batch.is_extend_in_batch and not self._need_mamba_verify_commit and not self.use_compact_draft_cache and self.lilicorr is None and not get_parallel().attn_dp_enabled and SIMULATE_ACC_LEN <= 0)
+    def _verify_drafted_block(self, batch, draft_input, drafted, grammar_barrier, on_publish):
+        draft_tokens, positions, verify_out_cache_loc_2d, kv_loc_plan = drafted
+        bs = len(batch.seq_lens)
+        block_size = int(self.block_size)
+        prefix_lens = batch.seq_lens
+        verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2821,9 +3086,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         custom_mask = None
 
         verify_input_ids = draft_tokens.reshape(-1)
+        tree = self._tree
+        if tree is None: lt.tree_reset(self)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=positions if tree is None else tree[1],
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -2919,13 +3186,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
+        acc = tree and lt.tree_accept(self, tree[0], candidates, torch.argmax(logits_output.next_token_logits, dim=-1) if target_predict is None else target_predict, prefix_lens, verify_out_cache_loc_2d, batch.req_pool_indices, self._draft_write_ids(kv_loc_plan).view(bs, -1))
         (
             accept_len,
             commit_lens,
             bonus,
             out_tokens,
             new_seq_lens,
-        ) = self._accept_block(
+        ) = acc[:5] if acc else self._accept_block(
             candidates=candidates,
             next_token_logits=logits_output.next_token_logits,
             sampling_info=sampling_info,
@@ -2979,10 +3247,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH verify requires target hidden states, but got None."
             )
         hidden = hidden.view(bs, int(self.block_size), -1)
+        if acc: hidden = hidden.gather(1, acc[5][:, :, None].expand(-1, -1, hidden.shape[-1]))
 
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        cache_loc = self._draft_write_ids(kv_loc_plan)
+        cache_loc = acc[6].reshape(-1) if acc else self._draft_write_ids(kv_loc_plan)
         self._append_target_hidden_to_draft_kv_by_loc(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -2990,6 +3259,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             positions=positions,
             commit_lens=commit_lens,
         )
+        lt.tree_counts(self, out_tokens, accept_len)
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
@@ -2998,6 +3268,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
         )
+        verify_input.tree_parent = tree and tree[0]
 
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -3012,3 +3283,83 @@ class DFlashWorkerV2(BaseSpecWorker):
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )
+    def _verify_two_blocks(self, batch, draft_input, drafted, num_next, on_publish):
+        draft_tokens, _, cache_loc_2d, _ = drafted
+        bs = len(batch.seq_lens)
+        block_size = int(self.block_size)
+        lookup = self._request_lookup
+        prefix_lens = batch.seq_lens
+        tree = self._tree
+        served = lookup.next_ok[:bs] != 0
+        if tree is not None: served = served & (tree[0] == self._block_pos_offsets[:-1]).all(dim=1)
+        rows = torch.argsort(served.to(torch.int32), descending=True, stable=True)[:num_next]
+        num_entries = bs + num_next
+        req_pool_indices = torch.cat([batch.req_pool_indices, batch.req_pool_indices[rows]])
+        entry_prefix_lens = torch.cat([prefix_lens, prefix_lens[rows] + block_size])
+        if batch.seq_lens_cpu is not None: host_lens = batch.seq_lens_cpu + block_size
+        elif draft_input.nxt_kv_lens_cpu is not None: host_lens = draft_input.nxt_kv_lens_cpu
+        else: host_lens = torch.tensor([req.kv.kv_allocated_len for req in batch.reqs], dtype=torch.int32)
+        entry_host_lens = torch.cat([host_lens, (host_lens.max() + block_size).expand(num_next)])
+        if tree is not None and not lt.tree_shape_ok(self, num_entries, entry_host_lens):
+            return self._verify_drafted_block(batch, draft_input, drafted, None, on_publish)
+        entry_tokens = torch.cat([draft_tokens, lookup.next_block[rows]])
+        entry_positions = (entry_prefix_lens.unsqueeze(1) + self._block_pos_offsets).to(torch.int64)
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        next_cache_loc = req_to_token[batch.req_pool_indices[rows].long().unsqueeze(1), entry_positions[bs:].long(),]
+        entry_cache_loc_2d = torch.cat([cache_loc_2d, next_cache_loc.to(cache_loc_2d.dtype)])
+        kv_loc_plan = self.target_worker.model_runner.kv_index_translator.plan(req_pool_indices=req_pool_indices, seq_lens=entry_prefix_lens, seq_lens_cpu=entry_host_lens, write_virtual=entry_cache_loc_2d.reshape(-1), read_extent=block_size)
+        verify_positions = entry_positions
+        if tree is None: lt.tree_reset(self)
+        else: verify_positions = torch.cat([tree[1].view(bs, block_size).to(torch.int64), entry_positions[bs:]])
+        verify_input = DFlashVerifyInput(draft_token=entry_tokens.reshape(-1), positions=verify_positions.reshape(-1), draft_token_num=block_size, custom_mask=None, capture_hidden_mode=CaptureHiddenMode.FULL, kv_loc_plan=kv_loc_plan)
+        verify_input.tree_parent = tree and tree[0]
+        entry_batch = copy.copy(batch)
+        entry_batch.req_pool_indices = req_pool_indices
+        entry_batch.seq_lens = entry_prefix_lens
+        entry_batch.out_cache_loc = entry_cache_loc_2d.reshape(-1)
+        entry_batch.seq_lens_cpu = entry_host_lens
+        entry_batch.seq_lens_sum = int(entry_host_lens.sum())
+        verify_forward_batch, _ = verify_input.prepare_for_verify(entry_batch, self.target_worker)
+        batch.out_cache_loc = entry_batch.out_cache_loc
+        batch.input_ids = draft_tokens.reshape(-1)
+        batch.spec_info = verify_input
+        batch.forward_mode = entry_batch.forward_mode
+        target_out = self.target_worker.forward_batch_generation(batch=None, forward_batch=verify_forward_batch, is_verify=True, skip_attn_backend_init=None if _is_npu else True)
+        logits_output = target_out.logits_output
+        target_predict = None
+        target_lp = self._target_logits_processor
+        if target_lp is not None and target_lp.is_deferred_shard(logits_output.next_token_logits):
+            target_predict = target_lp.deferred_argmax(logits_output.next_token_logits)
+            logits_output.next_token_logits = None
+        draft_write_ids = self._draft_write_ids(kv_loc_plan).view(num_entries, block_size)
+        acc = None
+        if tree is not None:
+            if target_predict is None: target_predict = torch.argmax(logits_output.next_token_logits, dim=-1)
+            target_predict = target_predict.view(num_entries, block_size)
+            *first, commit_rows, first_loc = lt.tree_accept(self, tree[0], draft_tokens, target_predict[:bs], prefix_lens, cache_loc_2d, batch.req_pool_indices, draft_write_ids[:bs].contiguous())
+            second = self._accept_block(candidates=entry_tokens[bs:], next_token_logits=None, sampling_info=batch.sampling_info, draft_input=draft_input, prefix_lens=entry_prefix_lens[bs:], bs=num_next, target_predict=target_predict[bs:])
+            acc = [torch.cat([a.to(b.dtype), b]) for a, b in zip(first, second[:4])] + [None]
+            draft_write_ids = torch.cat([first_loc, draft_write_ids[bs:]])
+        accept_len, commit_lens, bonus, out_tokens, _ = acc or self._accept_block(candidates=entry_tokens, next_token_logits=logits_output.next_token_logits, sampling_info=batch.sampling_info, draft_input=draft_input, prefix_lens=entry_prefix_lens, bs=num_entries, target_predict=target_predict)
+        lt.tree_counts(self, out_tokens[:bs], accept_len[:bs])
+        chained = served[rows] & (accept_len[rows] == block_size - 1) & (bonus[rows] == entry_tokens[bs:, 0])
+        next_commit_lens = torch.where(chained, commit_lens[bs:], 0)
+        entry_commit_lens = torch.cat([commit_lens[:bs], next_commit_lens])
+        req_commit_lens = commit_lens[:bs].index_add(0, rows, next_commit_lens)
+        req_bonus = bonus[:bs].clone()
+        req_bonus[rows] = torch.where(chained, bonus[bs:], bonus[rows])
+        req_out_tokens = out_tokens.new_zeros((bs, 2 * block_size))
+        req_out_tokens[:, :block_size] = out_tokens[:bs]
+        req_out_tokens[rows, block_size:] = out_tokens[bs:]
+        new_seq_lens = prefix_lens + req_commit_lens.to(prefix_lens.dtype)
+        if on_publish is not None: on_publish(new_seq_lens)
+        hidden = logits_output.hidden_states
+        if hidden is None: raise RuntimeError("DFLASH verify requires target hidden states, but got None.")
+        if tree is not None:
+            hidden = hidden.view(num_entries, block_size, -1)
+            hidden = torch.cat([hidden[:bs].gather(1, commit_rows[:, :, None].expand(-1, -1, hidden.shape[-1])), hidden[bs:]])
+        cache_loc = draft_write_ids.reshape(-1)
+        self._append_target_hidden_to_draft_kv_by_loc(target_hidden=hidden.reshape(-1, hidden.shape[-1]), cache_loc=cache_loc, cache_loc_2d=cache_loc.view(entry_cache_loc_2d.shape), positions=entry_positions.reshape(-1), commit_lens=entry_commit_lens)
+        logits_output.hidden_states = None
+        return GenerationBatchResult(logits_output=logits_output, next_token_ids=req_out_tokens.reshape(-1), accept_lens=req_commit_lens, can_run_cuda_graph=target_out.can_run_cuda_graph, next_draft_input=self._make_next_draft_input_decode(bonus_tokens=req_bonus, new_seq_lens=new_seq_lens), speculative_num_draft_tokens=block_size, speculative_output_stride=2 * block_size,
+            new_seq_lens=new_seq_lens, extra_keep_alive_refs=[verify_forward_batch], routed_experts_output=target_out.routed_experts_output, indexer_topk_output=target_out.indexer_topk_output)

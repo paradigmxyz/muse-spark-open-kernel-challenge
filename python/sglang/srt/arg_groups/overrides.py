@@ -1849,7 +1849,10 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         if (
             prefill_cfg.backend == Backend.DISABLED
             or cfg.chunked_prefill_size <= 0
-            or max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
+            or (
+                eager_prefill_gap_tokens(server_args) > 0
+                and eager_prefill_activation_reserve_gb(server_args) <= 0
+            )
         ):
             return False
 
@@ -1861,6 +1864,13 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
 
     return True
 
+def eager_prefill_gap_tokens(server_args):
+	prefill_cfg = resolving_view(server_args).cuda_graph_config.prefill
+	return max(0, max_prefill_buffer_tokens(server_args) - max(prefill_cfg.bs or (0,)))
+def eager_prefill_activation_reserve_gb(server_args):
+	architectures = model_config_of(server_args).hf_config.architectures or []
+	if not any(a.startswith("MuseSpark") for a in architectures): return 0.0
+	return 3.0
 
 def max_prefill_buffer_tokens(server_args: Any) -> int:
     """Prefill-buffer ceiling: chunked_prefill_size, except PP dynamic

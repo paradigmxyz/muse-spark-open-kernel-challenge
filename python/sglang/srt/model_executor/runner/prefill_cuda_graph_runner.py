@@ -745,6 +745,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
+            if forward_batch.logits_select_index is not None: return int(forward_batch.logits_select_index.numel())
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
@@ -2043,6 +2044,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            logits_select_index=forward_batch.logits_select_index,
         )
         forward_batch.kv_loc_plan.bind_replay(
             static_forward_batch,

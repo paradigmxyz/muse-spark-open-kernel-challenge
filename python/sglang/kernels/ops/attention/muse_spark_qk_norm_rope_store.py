@@ -22,12 +22,18 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
 
 
-@triton.jit
+@cache_once
+def _store_verify():
+	try:
+		return load_jit("muse_spark_qk_norm_store_verify", cuda_files=["muse_spark/qk_norm_store_verify.cuh"], cuda_wrappers=[("run", "sglang::MuseSparkQKNormStoreVerify::run")], extra_cuda_cflags=["-O3"])
+	except Exception: return None
+@triton.jit(do_not_specialize=["n_rows"])
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -107,7 +113,11 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            x = tl.minimum(
+                tl.maximum(x, -FP8_MAX, propagate_nan=tl.PropagateNan.ALL),
+                FP8_MAX,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -334,6 +344,9 @@ class FusedQKNorm(BaseFusedOp):
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
+        if has_kv and getattr(self, "store_block_m_cap", None):
+            cap = min(self.store_block_m_cap, max(1, 1024 >> (self._head_dim - 1).bit_length()))
+            block_m = min(_triton_config(tokens * (heads - self._num_kv_heads))[0], cap)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -342,6 +355,10 @@ class FusedQKNorm(BaseFusedOp):
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
+        mode = {4: 1, 8: 2, 16: 0}.get(block_m)
+        if (has_kv and has_rope and fp8_kv and d == 64 and mode is not None and pdl and {positions.dtype, cache_loc.dtype} <= {torch.int32, torch.int64} and cos_sin_cache.dtype == torch.float32 and qkv.stride(1) == 1 and qkv.stride(0) % 8 == 0 and qkv.data_ptr() % 16 == 0 and _store_verify() is not None):
+            _store_verify().run(qkv, positions, cos_sin_cache, cache_loc, q_out, k_out, k_cache, v_cache, self._eps, mode)
+            return q_out, k_out
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,

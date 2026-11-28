@@ -111,6 +111,11 @@ def compute_post_capture_kv_resize(
                 )
                 / 1024,
             )
+    from sglang.srt.arg_groups.overrides import eager_prefill_activation_reserve_gb, eager_prefill_gap_tokens
+    server_args = getattr(model_runner, "server_args", None)
+    if (server_args is not None and get_disagg().disaggregation_mode != "decode" and eager_prefill_gap_tokens(server_args) > 0):
+        eager_prefill_gb = eager_prefill_activation_reserve_gb(server_args)
+        headroom_gb += eager_prefill_gb
     if not graph_pool_borrow_enabled():
         # Borrowing serves the sampling temporaries out of idle graph storage;
         # without it they need real headroom the KV pool must not claim.

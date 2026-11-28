@@ -118,6 +118,8 @@ def get_torch_distributed_pg_options(group_name=None):
     options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
     return options
 
+class CustomAllreduceSetupTimeout(RuntimeError):
+	pass
 
 @dataclass
 class GraphCaptureContext:
@@ -511,6 +513,9 @@ class GroupCoordinator:
                     device=self.device,
                 )
             except Exception as e:
+                if isinstance(e, torch.distributed.DistStoreError):
+                    logger.error(f"Setup Custom allreduce timed out waiting for its peers: {e}")
+                    raise CustomAllreduceSetupTimeout(str(e)) from e
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."

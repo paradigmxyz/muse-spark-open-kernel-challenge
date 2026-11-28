@@ -1510,7 +1510,7 @@ class Envs:
     # (see sanitize_nan_logits).
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
     SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
-    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
+    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(256)
     # Compute input logprobs from logits via per-row logsumexp instead of
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
@@ -2029,6 +2029,14 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # LayerNorm SP prefill exit: gather only the rows that get logits when no reader needs the others; off: every row.
+    SGLANG_ENABLE_SP_EXIT_GATHER_LOGIT_ROWS = EnvBool(True)
+    SGLANG_ENABLE_GEMM_FIRST_USE_WARMUP = EnvBool(True)
+    # Per forward: the fused W4A16 prefill kernel takes forwards above this many tokens
+    SGLANG_MUSE_SPARK_FUSED_W4A16_MIN_TOKENS = EnvInt(0)
+    SGLANG_ENABLE_MUSE_SPARK_MOE_W4A16 = EnvBool(True)
+    # The EP help plan may also move a replicated expert between two other ranks when it lowers their max
+    SGLANG_MUSE_SPARK_EP_HELP_PAIR_PLAN = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3
