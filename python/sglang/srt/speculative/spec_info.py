@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 
+DFLASH_LONG_VERIFY_WIDTH = 16
+
+
 class SpeculativeAlgorithm(Enum):
     """Builtin speculative decoding algorithms. Plugin-registered ones are
     ``CustomSpecAlgo`` instances; ``from_string`` returns either type, and
@@ -275,6 +278,8 @@ class SpeculativeAlgorithm(Enum):
         if cfg.speculative_num_draft_tokens is None:
             return None
         if not cfg.speculative_adaptive:
+            if self.is_dflash():
+                return max(cfg.speculative_num_draft_tokens, DFLASH_LONG_VERIFY_WIDTH)
             return cfg.speculative_num_draft_tokens
 
         from sglang.srt.speculative.adaptive_spec_params import (

@@ -2454,6 +2454,13 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    prompt_loader: Optional[Callable[[], str]] = None
+
+    def get_prompt(self) -> str:
+        if self.prompt_loader is not None:
+            self.prompt = self.prompt_loader()
+            self.prompt_loader = None
+        return self.prompt
 
 
 class ToolCallProcessingResult(NamedTuple):

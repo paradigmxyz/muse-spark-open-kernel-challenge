@@ -466,8 +466,8 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const bool staged = !use_graph && in.data_ptr() == static_cast<void*>(pull.workspaces[pull.rank]);
+    const auto is_inplace = (use_graph || staged) && algo == "2shot_pull";
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -507,7 +507,7 @@ struct AllReduceKernel {
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !staged) cuda_memcpy(local_workspace, in.data_ptr());
       const auto kernel = use_graph ? all_reduce_1shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                     : all_reduce_1shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
       // then launch kernel to reduce and write to output
@@ -516,7 +516,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !staged) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +535,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !staged) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

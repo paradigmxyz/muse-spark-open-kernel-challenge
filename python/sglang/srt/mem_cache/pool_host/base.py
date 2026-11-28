@@ -28,6 +28,12 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+_WRITE_BACK_STAGING_MIN_TOKENS = 512
+
+
+def write_back_staging_pages(page_size: int) -> int:
+    """Pages per write-back staging round."""
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, _WRITE_BACK_STAGING_MIN_TOKENS // max(page_size, 1))
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

@@ -38,6 +38,94 @@ _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
 class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
+        self._transport = None
+        self._pending = []
+
+    def update_in_place(
+        self,
+        model,
+        model_config,
+        layer_ids: List[int],
+        rows: torch.Tensor,
+    ) -> int:
+        """Placement without redundant experts: permute the expert weights of
+        ``layer_ids`` in place (graphs stay valid) to the physical-to-logical
+        ``rows`` (CPU, identical on every rank). Returns the number of layers moved."""
+        from sglang.srt.eplb.expert_permutation import (
+            DEFAULT_STAGING_BYTES,
+            P2PTransport,
+            carve_staging,
+            move_experts_in_place,
+            staging_slots_for,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        old_metadata = get_global_expert_location_metadata()
+        assert old_metadata is not None
+        assert (
+            old_metadata.num_physical_experts == old_metadata.num_logical_experts
+        ), "in-place expert permutation needs a placement without redundant experts"
+        group = get_parallel().moe_ep_group
+        rank = group.rank_in_group
+        nl = old_metadata.num_local_physical_experts
+        if self._transport is None:
+            self._transport = P2PTransport(group)
+
+        weights_of_layer = None
+        moved_layers, moved_rows, canaries = [], [], []
+        for layer_id, row in zip(layer_ids, rows):
+            old_row = old_metadata.physical_to_logical_map_cpu[layer_id].tolist()
+            new_row = row.tolist()
+            if old_row == new_row:
+                continue
+            if weights_of_layer is None:
+                weights_of_layer = model.routed_experts_weights_of_layer
+            tensors = list(weights_of_layer[layer_id])
+            canary = old_metadata.physical_to_logical_map[
+                layer_id, rank * nl : (rank + 1) * nl
+            ].to(device=tensors[0].device, dtype=torch.int32, copy=True)
+            tensors.append(canary)
+            slots = staging_slots_for(tensors, DEFAULT_STAGING_BYTES)
+            move_experts_in_place(
+                tensors,
+                old_row,
+                new_row,
+                num_local_physical_experts=nl,
+                rank=rank,
+                transport=self._transport,
+                staging=carve_staging(model.eplb_staging, tensors, slots),
+            )
+            moved_layers.append(layer_id)
+            moved_rows.append(row)
+            canaries.append(canary)
+
+        if moved_layers:
+            self._pending += zip(moved_layers, canaries)
+            _install_rows(model, model_config, old_metadata, moved_layers, torch.stack(moved_rows))
+        return len(moved_layers)
+
+    def verify_in_place(self, model, model_config) -> None:
+        """One host sync per rebalance: a canary set that is not a permutation
+        raises; another valid permutation is recorded as the placement."""
+        if not self._pending:
+            return
+        from sglang.srt.runtime_context import get_parallel
+
+        layers, canaries = zip(*self._pending)
+        self._pending = []
+        group = get_parallel().moe_ep_group
+        local = torch.stack(canaries).cpu()
+        gathered = [torch.empty_like(local) for _ in range(group.world_size)]
+        torch.distributed.all_gather(gathered, local, group=group.cpu_group)
+        actual = torch.cat(gathered, dim=1).to(torch.int64)
+        meta = get_global_expert_location_metadata()
+        layers = list(layers)
+        if torch.equal(actual, meta.physical_to_logical_map_cpu[layers].to(torch.int64)):
+            return
+        if any(sorted(row.tolist()) != list(range(actual.shape[1])) for row in actual):
+            raise RuntimeError(f"EPLB in-place move lost experts: canaries {actual.tolist()}")
+        logger.error("EPLB in-place move: layers %s hold another placement than planned; recording it", layers)
+        _install_rows(model, model_config, meta, layers, actual)
 
     def update(
         self,
@@ -76,6 +164,15 @@ class ExpertLocationUpdater:
         )
 
         return missing_logical_experts_by_layers
+
+
+def _install_rows(model, model_config, meta, layer_ids, rows) -> None:
+    """Record ``rows`` (CPU) as the placement of ``layer_ids`` and refresh the
+    model's routing tables for them."""
+    meta.set_permutation_rows(layer_ids, rows)
+    on_updated = getattr(model, "on_expert_location_updated", None)
+    if on_updated is not None:
+        on_updated(layer_ids)
 
 
 def _update_expert_weights(**kwargs):

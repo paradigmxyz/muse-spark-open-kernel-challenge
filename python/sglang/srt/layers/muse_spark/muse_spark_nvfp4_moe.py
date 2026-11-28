@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +141,51 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_wgs(self, layer) -> bool:
+        """Repack for the sm_90a WGS kernel; False leaves the weights for Marlin."""
+        from sglang.kernels.ops.moe.muse_spark_moe_wgs import (
+            pack_wgs_weights,
+            prepare,
+            wgs_scales_supported,
+        )
+
+        if not wgs_scales_supported(
+            layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+        ):
+            return False
+        w13_global_scale = layer.gate_up_proj_weight_scale_2
+        if w13_global_scale.dim() == 2:
+            w13_global_scale = w13_global_scale[:, 0]
+        layer.wgs_w13_global_scale = w13_global_scale.float().contiguous()
+        layer.wgs_w2_global_scale = layer.down_proj_weight_scale_2.float().contiguous()
+        torch.cuda.empty_cache()
+        layer.wgs_w13, layer.wgs_w2 = pack_wgs_weights(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+        )
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[name]
+        prepare(layer.wgs_w13.device)
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "use_wgs", False):
+                if self._process_weights_for_wgs(layer):
+                    return
+                layer.use_wgs = False
+                logger.warning(
+                    "NVFP4 experts: block scales outside the WGS range; Marlin for this layer"
+                )
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

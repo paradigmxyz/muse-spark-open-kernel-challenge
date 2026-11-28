@@ -418,6 +418,25 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _small_m_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> Optional[torch.Tensor]:
+    """Hopper small-M GEMM for decode / verify batches (M <= 32) of the planned shapes; None otherwise."""
+    if (
+        bias is not None
+        or not _is_cuda
+        or x.dim() != 2
+        or x.shape[0] > 32
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    from sglang.kernels.ops.gemm import hopper_skinny_gemm as skinny
+
+    if not skinny.use_hopper_skinny_gemm(x, weight):
+        return None
+    return skinny.hopper_skinny_gemm(x, weight)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -455,7 +474,8 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        output = _small_m_linear(x, weight, bias)
+        return F.linear(x, weight, bias) if output is None else output
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +631,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        output = _small_m_linear(x, layer.weight, bias)
+        return F.linear(x, layer.weight, bias) if output is None else output
 
     def apply_with_addend(
         self,
@@ -631,6 +652,29 @@ class UnquantizedLinearMethod(LinearMethodBase):
         ):
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias, addend=addend)
         return self.apply(layer, x, bias).add_(addend)
+
+    def apply_staged(
+        self, layer: torch.nn.Module, x: torch.Tensor, output: torch.Tensor
+    ) -> bool:
+        """``apply(layer, x)`` into ``output`` on its default route; False, writing nothing, on any other."""
+        backend = get_bf16_gemm_backend()
+        if (
+            use_intel_amx_backend(layer)
+            or _use_aiter
+            or backend.is_cutedsl()
+            or backend.is_gemv()
+            or x.dim() != 2
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        if _is_cuda and x.shape[0] <= 32:
+            from sglang.kernels.ops.gemm import hopper_skinny_gemm as skinny
+
+            if skinny.use_hopper_skinny_gemm(x, layer.weight):
+                skinny.hopper_skinny_gemm(x, layer.weight, out=output)
+                return True
+        torch.mm(x, layer.weight.t(), out=output)
+        return True
 
     def apply_into(
         self,

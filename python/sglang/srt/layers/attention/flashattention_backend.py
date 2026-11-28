@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -15,6 +16,8 @@ from sglang.kernels.ops.attention.suffix_attention_merge import (
     can_use_fused_suffix_attention_merge,
     merge_suffix_attention_in_place,
 )
+from sglang.kernels.ops.attention import muse_spark_hopper_prefill_attn as hopper_prefill_attn
+from sglang.kernels.ops.attention import muse_spark_hopper_verify_attn as hopper_verify_attn
 from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
@@ -356,6 +359,29 @@ class FlashAttentionBackend(AttentionBackend):
         # block-schedule cache (see forward_extend rel_bias handling).
         self.full_cg_prefill_metadata = None
 
+        self._hopper_prefill_attn_ok = (
+            self.fa_impl_ver == 3
+            and not self.use_mla
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.num_attention_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_dim == 64
+            and not self.has_softcap
+            and not self.kv_index_translator.is_translating
+            and self._kv_shard_pool is None
+            and hopper_prefill_attn.hopper_prefill_attn_supported(self.device)
+        )
+        if self._hopper_prefill_attn_ok:
+            hopper_prefill_attn.prepare()
+        self._hopper_verify_attn = (
+            hopper_verify_attn.HopperVerifyAttention(self.device)
+            if self._hopper_prefill_attn_ok
+            and self.page_size == 1
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == hopper_verify_attn.TOKENS
+            else None
+        )
+
         # In embedding mode with no chunked prefill and radix cache disabled,
         # skip KV cache write and use flash_attn_varlen_func with raw K/V
         # instead of flash_attn_with_kvcache, bypassing paged KV cache entirely.
@@ -379,6 +405,7 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._swa_verify_sched = None
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1438,9 +1465,18 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto"
+            and not self.kv_cache_is_mxfp8
+            and getattr(layer, "k_scale", None) is None
+            and getattr(layer, "v_scale", None) is None
+            and layer.head_dim <= 256
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1471,7 +1507,116 @@ class FlashAttentionBackend(AttentionBackend):
         for buffer, shape in zip(buffers, shapes):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
+            if buffer.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+                return None
         return (*buffers, locations)
+
+    def _hopper_attn_layout_ok(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        page_table: torch.Tensor,
+        causal: bool,
+        window_size: tuple,
+        extra_kwargs: dict,
+        other_path: bool,
+    ) -> bool:
+        """What the Hopper attention kernels need: Muse Spark's per-rank head shape, an FP8 KV cache and query,
+        causal attention on FA3's plain paged path."""
+        if not self._hopper_prefill_attn_ok or other_path or extra_kwargs:
+            return False
+        if (
+            page_table.dim() != 2
+            or not causal
+            or layer.is_cross_attention
+            or layer.logit_cap
+            or q.dtype != torch.float8_e4m3fn
+            or layer.tp_q_head_num != 16
+            or layer.tp_k_head_num != 2
+            or layer.head_dim != 64
+            or layer.v_head_dim != 64
+            or window_size[1] not in (0, -1)
+        ):
+            return False
+        key_cache, value_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        return (
+            key_cache.is_contiguous()
+            and value_cache.is_contiguous()
+            and key_cache.element_size() == 1
+            and key_cache.shape[-2:] == (2, 64)
+            and value_cache.shape == key_cache.shape
+        )
+
+    @staticmethod
+    def _hopper_window(window_size: tuple) -> int:
+        """Keys a query attends including itself (0: full attention), from FA3's ``window_size``."""
+        return window_size[0] + 1 if window_size[0] >= 0 else 0
+
+    def _select_hopper_attn(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        causal: bool,
+        window_size: tuple,
+        extra_kwargs: dict,
+        other_path: bool,
+    ):
+        """The Hopper attention kernel for this call (a one-request prefill chunk or a same-block verify batch
+        where it beats FA3), or None for FA3."""
+        mode = forward_batch.forward_mode
+        prefill = mode == ForwardMode.EXTEND and not torch.cuda.is_current_stream_capturing()
+        verify = self._hopper_verify_attn if mode.is_target_verify() else None
+        if not (prefill or verify is not None) or not self._hopper_attn_layout_ok(
+            q, layer, page_table, causal, window_size, extra_kwargs, other_path
+        ):
+            return None
+        window = self._hopper_window(window_size)
+        if prefill:
+            if page_table.shape[0] == 1 and hopper_prefill_attn.use_for(q.shape[0], window):
+                return functools.partial(self._hopper_attention, False)
+        elif (
+            getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and page_table.is_contiguous()
+            and q.shape[0] == page_table.shape[0] * verify.tokens
+            and hopper_verify_attn.use_for(page_table.shape[0], window)
+        ):
+            return functools.partial(self._hopper_attention, True)
+        return None
+
+    def _hopper_attention(
+        self,
+        verify: bool,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        window_size: tuple,
+        out: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        key_cache, value_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        rows = key_cache.numel() // (2 * 64)
+        q = q.contiguous().view(-1, 16, 64)
+        k = key_cache.view(torch.float8_e4m3fn).view(rows, 2, 64)
+        v = value_cache.view(torch.float8_e4m3fn).view(rows, 2, 64)
+        window = self._hopper_window(window_size)
+        if verify:
+            return self._hopper_verify_attn(
+                q, k, v, page_table, cache_seqlens, window, layer.scaling, out
+            )
+        return hopper_prefill_attn.hopper_prefill_attention(
+            q,
+            k,
+            v,
+            page_table[0],
+            cache_seqlens[:1],
+            max_cache_len=page_table.shape[1] * self.page_size,
+            page_size=self.page_size,
+            window=window,
+            softmax_scale=layer.scaling,
+            out=out,
+        )
 
     def forward_extend(
         self,
@@ -1547,6 +1692,9 @@ class FlashAttentionBackend(AttentionBackend):
                         k_scale,
                         v_scale,
                     )
+
+        if getattr(forward_batch, "kv_store_only", False):
+            return forward_batch._attn_output
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
@@ -1785,7 +1933,33 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif hopper_attn := self._select_hopper_attn(
+                q,
+                layer,
+                forward_batch,
+                page_table,
+                causal,
+                window_size,
+                kwargs,
+                use_local_attn or use_cascade_attn or return_lse,
+            ):
+                result = hopper_attn(
+                    q, layer, page_table, cache_seqlens, window_size, _fa_out
+                )
             else:
+                sched_meta = None
+                if is_swa_layer and self.fa_impl_ver == 3 and forward_batch.forward_mode.is_target_verify() and (
+                    q.shape[0] == (cu_seqlens_q.shape[0] - 1) * max_seqlen_q
+                ):
+                    c = self._swa_verify_sched
+                    if c is None or layer.layer_id <= c[0] or c[1] != window_size:
+                        p = key_cache.shape[1]
+                        c = self._swa_verify_sched = (layer.layer_id, window_size, self._get_scheduler_metadata(
+                            cu_seqlens_q.shape[0] - 1, max_seqlen_q, page_table.shape[1] * p, layer.tp_q_head_num,
+                            key_cache.shape[-2], layer.head_dim, cache_seqlens, q.dtype, value_cache.shape[-1],
+                            cu_seqlens_q, page_size=p, causal=causal, window_size=window_size,
+                            has_softcap=layer.logit_cap > 0, num_splits=self.num_splits))
+                    sched_meta = c[2]
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1794,6 +1968,7 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                    scheduler_metadata=sched_meta,
                     max_seqlen_q=max_seqlen_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,

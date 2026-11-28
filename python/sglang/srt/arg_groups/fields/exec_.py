@@ -928,6 +928,10 @@ class ExecMoe(msgspec.Struct):
         Optional[int],
         "Number of layers to rebalance per forward pass.",
     ] = None
+    eplb_decode_weight: A[
+        float,
+        "need_aware: weight of the max decode experts touched.",
+    ] = 0.0
     eplb_min_rebalancing_utilization_threshold: A[
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",

@@ -98,6 +98,19 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_a2a_backend == "none":
+            from sglang.srt.layers.layernorm_sp import MUSE_TP_EXPERTS_SP_MIN_TOKENS
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            prefill_backend = cfg.cuda_graph_config.prefill.backend
+            if prefill_backend not in (Backend.BREAKABLE, Backend.DISABLED):
+                raise ValueError(f"layernorm SP: prefill graph backend {prefill_backend}")
+            logger.info(
+                "LayerNorm SP with TP experts: chunks >= %d tokens",
+                MUSE_TP_EXPERTS_SP_MIN_TOKENS,
+            )
+            return
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -159,12 +172,14 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend not in ("none", "flashinfer"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer or none."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if (
+            enable_megamoe_for_layernorm_sp or moe_a2a_backend == "flashinfer"
+        ) and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

@@ -1373,9 +1373,14 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_req = None
         self._pending_chunked_abort_req = None
-        self.is_mixed_chunk = (
-            self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        mixed = self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        self.rides_verify = (
+            mixed
+            and self.enable_overlap
+            and self.spec_algorithm.is_dflash()
+            and not get_exec().features.enable_return_routed_experts
         )
+        self.is_mixed_chunk = mixed and not self.rides_verify
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2682,6 +2687,7 @@ class Scheduler(
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             abort_request=self.abort_request,
+            prefill_delayer=self.prefill_delayer,
         )
 
     def init_internal_state(self) -> None:
@@ -3491,6 +3497,8 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
+            if self.prefill_delayer is not None and not is_retracted:
+                self.prefill_delayer.note_request_arrived()
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -3972,9 +3980,24 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
         else:
+            rides = self.rides_verify and self.chunked_req is None
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+            info = running_batch.sampling_info
+            if (
+                rides
+                and new_batch
+                and self.chunked_req is None
+                and new_batch.input_embeds is None
+                and info
+                and info.is_all_greedy
+                and not (new_batch.return_logprob or running_batch.has_grammar)
+                and new_batch.extend_num_tokens
+                + running_batch.batch_size() * get_spec().speculative_num_draft_tokens
+                <= self.chunked_prefill_size
+            ):
+                new_batch.riders = self.update_running_batch(running_batch)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4447,7 +4470,10 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch, queued_result = self.result_queue[0]
+        queued_reqs = set(queued_batch.reqs)
+        if getattr(queued_result, "rider", None):
+            queued_reqs.update(queued_result.rider[0].reqs)
         return [
             req
             for req in batch.reqs
@@ -4615,8 +4641,17 @@ class Scheduler(
         self,
         batch: ScheduleBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        ride: Optional[ScheduleBatch] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
-        """Run a batch."""
+        """Run a batch. ``ride`` is the extend batch whose forward verifies this
+        decode batch's draft blocks; the extend itself runs right after."""
+        riders, batch.riders = batch.riders, None
+        if riders and not riders.reqs:
+            riders = None
+        if riders:
+            rider_result = self.run_batch(riders, ride=batch)
+            rider_record = self.batch_record_buf[self.batch_record_ct]
+            self.batch_record_ct ^= 1
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
@@ -4679,6 +4714,8 @@ class Scheduler(
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
+                    if ride:
+                        resolve_forward_inputs(ride, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -4691,6 +4728,8 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
+                            if ride:
+                                fwd_kwargs["ride"] = ride
                             # Grammar-overlap-capable workers advance the grammar FSM
                             # inside verify() before building the bitmask; hand them the
                             # barrier that resolves the previous batch's committed
@@ -4932,6 +4971,9 @@ class Scheduler(
 
         self._maybe_report_active_ranks()
 
+        if riders:
+            ret.rider = (riders.copy(), rider_result)
+            self.batch_record_buf[self.batch_record_ct].extend(rider_record)
         return ret
 
     def _maybe_report_active_ranks(self) -> None:
@@ -5076,6 +5118,8 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        if getattr(result, "rider", None):
+            self.process_batch_result(*result.rider)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)

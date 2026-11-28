@@ -56,6 +56,8 @@ if TYPE_CHECKING:
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
+_DEDUP_MIN_NUM_TOKENS = 2048
+
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
     """Segmented capture: graphs break at attention / mamba boundaries;
@@ -126,7 +128,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph = BreakableCUDAGraph(self.deduped_cuda_graph)
+        graph = BreakableCUDAGraph(
+            self.deduped_cuda_graph
+            if shape_key.size > _DEDUP_MIN_NUM_TOKENS
+            else None
+        )
         size = shape_key.size
         if self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(

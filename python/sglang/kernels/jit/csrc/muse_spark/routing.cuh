@@ -79,6 +79,8 @@ struct RoutingParams {
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  int32_t* __restrict__ expert_counts;
+  const int32_t* __restrict__ count_num_valid;
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
@@ -269,6 +271,9 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     if (params.packed_topk_ids != nullptr) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
+    if (params.expert_counts != nullptr && (params.count_num_valid == nullptr || token < *params.count_num_valid)) {
+      atomicAdd(params.expert_counts + out_id, 1);
+    }
   }
 }
 
@@ -283,6 +288,8 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+    tvm::ffi::Optional<tvm::ffi::TensorView> expert_counts,
+    tvm::ffi::Optional<tvm::ffi::TensorView> count_num_valid,
     double router_output_multiplier,
     double route_scale,
     double division_eps) {
@@ -320,6 +327,8 @@ void fused_muse_spark_routing(
       .packed_topk_ids = nullptr,
       .local_expert_mapping = nullptr,
       .num_valid_tokens = nullptr,
+      .expert_counts = nullptr,
+      .count_num_valid = nullptr,
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
@@ -347,6 +356,16 @@ void fused_muse_spark_routing(
     TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+  }
+  if (expert_counts.has_value()) {
+    TensorMatcher({E}).with_dtype<int32_t>().with_device(device_).verify(expert_counts.value());
+    params.expert_counts = static_cast<int32_t*>(expert_counts.value().data_ptr());
+  }
+  if (count_num_valid.has_value()) {
+    SymbolicSize One{"count_num_valid_numel"};
+    TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(count_num_valid.value());
+    RuntimeCheck(One.unwrap() == 1);
+    params.count_num_valid = static_cast<const int32_t*>(count_num_valid.value().data_ptr());
   }
 
   if (num_tokens == 0) return;

@@ -266,6 +266,22 @@ class Schedule(msgspec.Struct):
             "5000; defaults to 5000 if unset."
         ),
     ] = None
+    prefill_delayer_finish_window_ms: A[
+        Optional[float],
+        (
+            "Opt-in finish-aware trigger: for this many ms after a running "
+            "request finishes and before its client's follow-up arrives, hold "
+            "an under-filled prefill batch so the follow-up joins it. Unset "
+            "(default) disables it. Typical: 40 ~ 100."
+        ),
+    ] = None
+    prefill_delayer_finish_max_hold_ms: A[
+        float,
+        (
+            "Wall-clock cap (ms) on a delay that the finish-aware trigger "
+            "extends, counted from the start of the delay."
+        ),
+    ] = 400.0
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)

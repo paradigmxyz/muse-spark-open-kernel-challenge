@@ -10,13 +10,16 @@ full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
-from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
+from sglang.kernels.ops.communication.muse_spark_all_gather import (  # noqa: F401
     all_gather,
+    all_gather_rms_norm,
+    gather_gemm_arch_supported,
+    prepare_gather_gemm,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -25,12 +28,10 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
-    """Reserve shared push storage during model construction, before capture.
-
-    Keep the all-reduce thresholds and counter/launch geometry unchanged.
-    The gather strides over its output using the existing counter capacity.
-    """
+def reserve_projection_workspace(
+    comm: Optional[CustomAllReduceV2], widths: Sequence[int]
+) -> None:
+    """Reserve shared push storage before capture: the largest gathered output over ``widths``."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -40,9 +41,16 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and not comm.disabled
         and comm.has_multicast
         and comm.world_size in (4, 8)
-        and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        nbytes = max(
+            (
+                projection_max_tokens(comm.world_size, n, comm.device) * n * 2
+                for n in widths
+                if n in (4096, 8192)
+            ),
+            default=0,
+        )
+        comm.reserve_push_capacity(nbytes)
 
 
 def gemm_local(
@@ -69,3 +77,16 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_ag_rms_norm(
+    comm: CustomAllReduceV2,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """``rms_norm(x @ weight.T) * norm_weight`` with the norm fused into the gather (rounds as ``F.rms_norm``)."""
+    local = gemm_local(comm, x, weight)
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    return all_gather_rms_norm(comm, local, out, norm_weight, eps)

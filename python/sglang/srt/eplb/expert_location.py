@@ -174,6 +174,31 @@ class ExpertLocationMetadata:
         )
 
     @staticmethod
+    def init_by_permutation(physical_to_logical_map: torch.Tensor, ep_size: int):
+        """A placement without redundant experts from its CPU map, without host syncs."""
+        num_layers, num = physical_to_logical_map.shape
+        device = torch.device(get_device().device or "cpu")
+        meta = ExpertLocationMetadata(
+            physical_to_logical_map=torch.empty(
+                (num_layers, num), dtype=torch.int64, device=device
+            ),
+            physical_to_logical_map_cpu=torch.empty((num_layers, num), dtype=torch.int64),
+            logical_to_all_physical_map=torch.empty(
+                (num_layers, num, num), dtype=torch.int64, device=device
+            ),
+            logical_to_all_physical_map_cpu=torch.empty(
+                (num_layers, num, num), dtype=torch.int64
+            ),
+            logical_to_all_physical_map_num_valid=torch.empty(
+                (num_layers, num), dtype=torch.int64, device=device
+            ),
+            ep_size=ep_size,
+            logical_to_rank_dispatch_physical_map=None,
+        )
+        meta.set_permutation_rows(list(range(num_layers)), physical_to_logical_map)
+        return meta
+
+    @staticmethod
     def init_by_eplb(
         model_config: ModelConfig,
         logical_count: torch.Tensor,
@@ -337,6 +362,26 @@ class ExpertLocationMetadata:
                 mask_update = mask_update.view(*([-1] + [1] * (self_field.dim() - 1)))
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
                 self_field[...] = torch.where(mask_update, other_field, self_field)
+
+    def set_permutation_rows(self, layer_ids: List[int], rows: torch.Tensor) -> None:
+        """Placement without redundant experts: install the physical-to-logical ``rows``
+        (CPU) of ``layer_ids`` in every field, without a host sync."""
+        assert self.logical_to_rank_dispatch_physical_map is None
+        rows = rows.to(torch.int64)
+        k, num = rows.shape
+        inverse = torch.empty_like(rows)
+        inverse.scatter_(1, rows, torch.arange(num).expand(k, -1))
+        index = torch.tensor(layer_ids, dtype=torch.long)
+        self.physical_to_logical_map_cpu[index] = rows
+        self.logical_to_all_physical_map_cpu.index_fill_(0, index, -1)
+        self.logical_to_all_physical_map_cpu[index, :, 0] = inverse
+        packed = torch.stack((index.unsqueeze(1).expand(k, num), rows, inverse))
+        packed = packed.to(self.physical_to_logical_map.device, non_blocking=True)
+        index = packed[0, :, 0]
+        self.physical_to_logical_map[index] = packed[1].to(self.physical_to_logical_map.dtype)
+        self.logical_to_all_physical_map.index_fill_(0, index, -1)
+        self.logical_to_all_physical_map[index, :, 0] = packed[2]
+        self.logical_to_all_physical_map_num_valid.index_fill_(0, index, 1)
 
     # -------------------------------- usage ------------------------------------
 

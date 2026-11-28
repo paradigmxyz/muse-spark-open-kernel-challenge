@@ -178,6 +178,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         target.copy_(loaded_weight)
 
+    def expert_weight_tensors(self) -> Optional[list[torch.Tensor]]:
+        """Every per-expert tensor the forward reads ([num_local, ...]), for EPLB to move experts in place."""
+        if getattr(self, "use_megamoe", False):
+            return None
+        return [self.gate_up_proj.data, self.down_proj.data]
+
     @torch.no_grad()
     def prepare_trtllm_weights(self, post_expert_norm: Optional[nn.Module]) -> None:
         """Shuffle the weights into BlockMajorK and bind the finalize op.
@@ -208,6 +214,25 @@ class MuseSpark1xBf16Experts(nn.Module):
             bind_megamoe_shared_weights(self, "bf16xbf16")
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
+
+    def prepare_tile(self) -> bool:
+        """Hopper, at load: whether SP prefill chunks can run on the tile engine (``forward`` with ``scatter``)."""
+        from sglang.kernels.ops.moe import muse_spark_moe_wgs as wgs
+
+        weight, eps, weight_first = self._finalize_norm_params(self.post_expert_norm)
+        if not (
+            weight is not None
+            and weight_first
+            and eps == wgs.POST_NORM_EPS
+            and self.post_expert_norm.gain_center == 1.0
+            and self.gate_up_proj.dtype == torch.bfloat16
+            and self.gate_up_proj.shape == (wgs.LOCAL_EXPERTS, 2 * wgs.INTERMEDIATE, wgs.HIDDEN)
+            and self.top_k == wgs.TOP_K
+            and wgs.prepare_tile_bf16(self.gate_up_proj.device)
+        ):
+            return False
+        self._tile_norm_offset = (weight.float() - 1.0).to(torch.bfloat16)
+        return True
 
     def _build_triton_runner_config(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -385,7 +410,23 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        pre_expert_norm: Optional[nn.Module] = None,
+        scatter: Optional[tuple] = None,
     ) -> torch.Tensor:
+        if scatter is not None:
+            from sglang.kernels.ops.moe.muse_spark_moe_wgs import moe_tile_bf16_forward
+
+            return moe_tile_bf16_forward(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self.gate_up_proj.data,
+                self.down_proj.data,
+                self._tile_norm_offset,
+                self.local_expert_offset,
+                (pre_expert_norm._get_effective_weight(), pre_expert_norm.eps),
+                scatter,
+            )
         if self.use_trtllm:
             return self._forward_trtllm(
                 hidden_states,
@@ -510,8 +551,13 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
-        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            moe_align_block_size,
+            try_get_optimal_moe_config,
+        )
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            _fused_moe_kernel_sequence,
+        )
 
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
@@ -521,16 +567,61 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
+        num_tokens = hidden_states.shape[0]
+        config, (down_config, _) = try_get_optimal_moe_config(
+            self.gate_up_proj.shape,
+            self.down_proj.shape,
+            self.top_k,
+            None,
+            num_tokens,
+            return_down_config=True,
+        )
+        config = {k: v for k, v in config.items() if k != "USE_TMA"}
+        if down_config is not None:
+            down_config.pop("USE_TMA", None)
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids,
+            config["BLOCK_SIZE_M"],
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+        expert_output = _fused_moe_kernel_sequence(
+            hidden_states.contiguous(),
+            self.gate_up_proj,
+            self.down_proj,
+            topk_scores.to(torch.float32).contiguous(),
+            local_topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            config,
+            down_config,
+            False,
+            False,
+            b1=None,
+            b2=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+            per_channel_quant=False,
+            w1_scale=None,
+            w2_scale=None,
+            w1_zp=None,
+            w2_zp=None,
+            a1_scale=None,
+            a2_scale=None,
+            block_shape=None,
+            activation="silu",
+            is_gated=True,
+            no_combine=True,
+            inplace=False,
+            apply_router_weight_on_input=False,
+            routed_scaling_factor=None,
+            gemm1_alpha=None,
+            gemm1_limit=None,
+            filter_expert=True,
+            gate_up_interleaved=False,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +632,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()
