@@ -44,7 +44,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, is_sm90_supported, is_sm100_supported
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -73,8 +73,15 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+SP_FP32_MIN_ROWS = 1024
+
+
+def runs_sp(forward_mode, num_tokens: int) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
+
+    SP's reduce sums in FP32 (``sp_reduce_scatter``), so its precision matches or
+    exceeds stock's all-reduce. ``num_tokens`` counts rows before the entry scatter,
+    as stock's all-reduce sees them (the captured size under a prefill CUDA graph).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +89,192 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    row_bytes = get_flags().sp.reduce_row_bytes
+    if not row_bytes:
+        return True
+    form = _stock_all_reduce_form(get_parallel().tp_group, num_tokens * row_bytes)
+    if form == "nccl":
+        return True
+    return (
+        form == "fp32" and num_tokens >= SP_FP32_MIN_ROWS and not is_sm100_supported()
+    )
+
+
+def _stock_all_reduce_form(group, nbytes: int) -> Optional[str]:
+    if group._fi_workspace_hint is not None or any(
+        comm is not None and not comm.disabled
+        for comm in (group.pymscclpp_comm, group.qr_comm, group.pcie_ipc_comm)
+    ):
+        return None
+    ca_comm, symm_comm = group.ca_comm, group.torch_symm_mem_comm
+    if (
+        ca_comm is not None and not ca_comm.disabled and nbytes <= ca_comm.max_size
+    ) or (
+        symm_comm is not None and not symm_comm.disabled and nbytes < symm_comm.max_size
+    ):
+        return "fp32"
+    return "nccl"
+
+
+def _sp_reduces_in_fp32(row_bytes: int) -> bool:
+    return (
+        bool(get_flags().sp.reduce_row_bytes)
+        and _stock_all_reduce_form(get_parallel().tp_group, sp_num_tokens() * row_bytes)
+        == "fp32"
+    )
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    # g-bar: sum ``full`` over the TP group into this rank's rows. BF16/FP16 partials sum in FP32 and round
+    # once, as the TP all-reduce does; NCCL's reduce-scatter would add them in their dtype.
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    rest = full.shape[1:]
+    if full.dtype in (torch.bfloat16, torch.float16):
+        ca_comm = _k3_pull_comm(sp_num_tokens() * rest.numel() * full.itemsize)
+        if ca_comm is not None and full.dtype == torch.bfloat16:
+            return _k3_reduce_scatter(ca_comm=ca_comm, full=full)
+        recv = full.new_empty(full.shape)
+        tp_group.all_to_all_single(recv.view(-1), full.reshape(-1))
+        return recv.view(tp_size, -1, *rest).sum(dim=0)
+    output = full.new_empty((full.shape[0] // tp_size, *rest))
+    tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
+# K3 reduce-scatter: stock's first-shot multimem.ld_reduce (FP32 sum, one cast), so each shard is stock's bits.
+# Both K3 kernels run on the all-reduce pull plane's semaphores (kimi_k3/comm/sp_collective.cuh).
+_K3_WORLD_SIZE = 8
+# Fastest grids at the 1,024-row bucket on 8xH200; one-GEMM: its 8,192-wide gather.
+_K3_GATHER_GRIDS = ((64, 256), (32, 1024), (16, 512))
+_K3_ONE_GEMM_GATHER_GRID = (32, 512)
+# o_proj's K3 rows above stock's FP32 form: under K3's crossover with torch's op.
+_K3_OPROJ_MAX_ROWS = 4096
+_k3_buffers: dict[str, tuple[torch.Tensor, int]] = {}
+
+
+def _k3_pull_comm(nbytes: int):
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    group = get_parallel().tp_group
+    ca_comm = group.ca_comm
+    if (
+        group.world_size != _K3_WORLD_SIZE
+        or not is_sm90_supported()
+        or _stock_all_reduce_form(group, nbytes) != "fp32"
+        or not isinstance(ca_comm, CustomAllReduceV2)
+        or ca_comm.disabled
+        or ca_comm.override_algo is not None
+    ):
+        return None
+    config = ca_comm._pick_config(nbytes, ca_comm._can_use_graph())
+    if config is None or not config.use_multicast:
+        return None
+    return ca_comm
+
+
+def k3_owns_o_proj(linear, num_tokens: int) -> bool:
+    return (
+        _k3_pull_comm(num_tokens * linear.weight.shape[0] * linear.weight.itemsize)
+        is not None
+    )
+
+
+def _k3_buffer(ca_comm, name: str, max_rows: int, width: int):
+    # Symmetric buffer and multicast address, made by a collective on first use: every rank makes them in the
+    # same order (the same forwards), and the prefill graphs' eager warmups make them before any capture.
+    if name not in _k3_buffers:
+        from sglang.kernels.ops.communication import sp_collective
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            _alloc_symm,
+        )
+
+        sp_collective.register_comm(ca_comm.obj)
+        with torch.inference_mode(False):
+            buf, mc_ptr = _alloc_symm(
+                get_parallel().tp_group, (max_rows, width), torch.bfloat16
+            )
+        assert mc_ptr != 0, "K3 SP buffer has no multicast address"
+        _k3_buffers[name] = (buf, mc_ptr)
+    return _k3_buffers[name]
+
+
+def _k3_max_rows(ca_comm, row_bytes: int) -> int:
+    return ceil_align(ca_comm.max_pull_size // row_bytes, _K3_WORLD_SIZE)
+
+
+def _k3_reduce_scatter(ca_comm, full: torch.Tensor) -> torch.Tensor:
+    from sglang.kernels.ops.communication import sp_collective
+
+    rows = full.shape[0]
+    width = full[0].numel()
+    staged, mc_ptr = _k3_buffer(
+        ca_comm=ca_comm,
+        name=f"sp_small_rs_{width}",
+        max_rows=max(
+            _k3_max_rows(ca_comm=ca_comm, row_bytes=width * 2), _K3_OPROJ_MAX_ROWS
+        ),
+        width=width,
+    )
+    # Peers read ``staged`` (multicast) until the kernel's closing barrier waits for every rank's reads;
+    # the next write to it comes later on this stream, so it cannot race a peer's read.
+    staged = staged[:rows]
+    staged.copy_(full.view(rows, width))
+    output = full.new_empty((rows // _K3_WORLD_SIZE, *full.shape[1:]))
+    num_blocks = min(ca_comm.config.num_pull_blocks, max(1, staged.nbytes >> 18))
+    return sp_collective.reduce_scatter_pull(
+        _K3_WORLD_SIZE,
+        staged,
+        output,
+        input_mc_ptr=mc_ptr,
+        tuning=sp_collective.Tuning(num_blocks, 512),
+    )
+
+
+def sp_gather_moe_inputs(
+    expert_input: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tensors = (expert_input, topk_scores, topk_ids)
+    row_bytes = expert_input.shape[1] * expert_input.itemsize
+    ca_comm = (
+        _k3_pull_comm(sp_num_tokens() * row_bytes)
+        if expert_input.dtype == torch.bfloat16
+        else None
+    )
+    if ca_comm is None:
+        return tuple(sp_exit_gather(t, num_tokens=num_tokens) for t in tensors)
+    from sglang.kernels.ops.communication import sp_collective
+
+    max_rows = _k3_max_rows(ca_comm=ca_comm, row_bytes=row_bytes)
+    gathered = []
+    for t, grid in zip(tensors, _K3_GATHER_GRIDS):
+        shard = t.contiguous().view(torch.bfloat16)
+        width = shard.shape[1]
+        output, mc_ptr = _k3_buffer(
+            ca_comm=ca_comm,
+            name=f"sp_small_ag_{t.dtype}_{width}",
+            max_rows=max_rows,
+            width=width,
+        )
+        # The caller reads this view before the next gather into it, a layer later on this stream; a peer
+        # stores into it only after this rank's next call reaches the kernel's opening barrier.
+        output = output[: shard.shape[0] * _K3_WORLD_SIZE]
+        sp_collective.all_gather_direct(
+            _K3_WORLD_SIZE,
+            shard,
+            output,
+            output_mc_ptr=mc_ptr,
+            tuning=sp_collective.Tuning(*grid),
+        )
+        gathered.append(output.view(t.dtype)[:num_tokens])
+    return tuple(gathered)
 
 
 class _SPForwardState:
@@ -156,7 +348,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -211,10 +403,12 @@ def column_parallel_g_matmul(
     The input is this rank's sequence shard ``[M_pad/tp, K]``; all-gather it back
     to the full sequence, matmul, and narrow to the real token count (recorded at
     the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
-    tile-gated all-gather; other models retain their existing implementation.
+    tile-gated all-gather; other models retain their existing implementation;
+    at most ``linear.sp_one_gemm_max_rows`` rows gather first (through K3's direct
+    gather where it takes the bytes), then one GEMM.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear) and num_tokens > linear.sp_one_gemm_max_rows:
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -237,8 +431,34 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
-    gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
-    return linear.quant_method.apply(linear, gathered, bias)
+    row_bytes = input_parallel.shape[1] * input_parallel.itemsize
+    ca_comm = (
+        _k3_pull_comm(num_tokens * row_bytes)
+        if num_tokens <= linear.sp_one_gemm_max_rows
+        and input_parallel.dtype == torch.bfloat16
+        else None
+    )
+    if ca_comm is None:
+        gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
+        return linear.quant_method.apply(linear, gathered, bias)
+    from sglang.kernels.ops.communication import sp_collective
+
+    shard = input_parallel.contiguous()
+    output, mc_ptr = _k3_buffer(
+        ca_comm=ca_comm,
+        name="sp_small_ag_qkv",
+        max_rows=_k3_max_rows(ca_comm=ca_comm, row_bytes=row_bytes),
+        width=shard.shape[1],
+    )
+    # Read only by the GEMM below; a peer stores here only after our next gather's opening barrier.
+    gathered = sp_collective.all_gather_direct(
+        _K3_WORLD_SIZE,
+        shard,
+        output[: shard.shape[0] * _K3_WORLD_SIZE],
+        output_mc_ptr=mc_ptr,
+        tuning=sp_collective.Tuning(*_K3_ONE_GEMM_GATHER_GRID),
+    )
+    return linear.quant_method.apply(linear, gathered[:num_tokens], bias)
 
 
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
@@ -248,16 +468,37 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     TP group along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. The token
     dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
-    multicast reduce-scatter epilogue; other models retain their existing path.
+    multicast reduce-scatter epilogue; other eligible layers use torch's fused
+    op, ``sp_reduce_scatter`` where stock's all-reduce sums in FP32, or K3.
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
+    use_cutlass = getattr(linear, "_sp_use_cutlass", False)
+    engine = linear.sp_o_proj_engine
+    if (
+        engine is not None
+        and engine.o_proj_active
+        and not k3_owns_o_proj(linear, sp_num_tokens())
+    ):
+        if (
+            sp_fused_matmul_eligible(linear)
+            and not use_cutlass
+            and not _sp_reduces_in_fp32(linear.weight.shape[0] * linear.weight.itemsize)
+        ):
+            torch.distributed._symmetric_memory.get_symm_mem_workspace(
+                get_parallel().tp_group.device_group.group_name,
+                min_size=2
+                * (ceil_align(input_.shape[0], tp_size) // tp_size)
+                * linear.weight.shape[0]
+                * input_.element_size(),
+            )
+        return engine.o_proj(input_, layer=linear.sp_o_proj_layer)
     x = input_.contiguous()
     num_tokens = x.shape[0]
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
     if sp_fused_matmul_eligible(linear):
-        if getattr(linear, "_sp_use_cutlass", False):
+        if use_cutlass:
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
             )
@@ -271,15 +512,22 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
-        )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+        if not _sp_reduces_in_fp32(linear.weight.shape[0] * linear.weight.itemsize):
+            if (
+                x.dtype == torch.bfloat16
+                and padded <= _K3_OPROJ_MAX_ROWS
+                and k3_owns_o_proj(linear, SP_FP32_MIN_ROWS)
+            ):
+                return _k3_reduce_scatter(
+                    ca_comm=get_parallel().tp_group.ca_comm,
+                    full=linear.quant_method.apply(linear, x, bias),
+                )
+            group_name = get_parallel().tp_group.device_group.group_name
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x,
+                linear.weight.t(),
+                "sum",
+                scatter_dim=0,
+                group_name=group_name,
+            )
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

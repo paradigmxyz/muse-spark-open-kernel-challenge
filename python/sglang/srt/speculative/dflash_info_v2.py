@@ -1,18 +1,17 @@
 """DFLASH spec-v2 overlap scheduling data structures."""
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, dflash_verify_units
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
-from sglang.srt.mem_cache.allocation_sizing import page_aligned_decode_alloc_lens
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.common import ceil_align, is_pin_memory_available
 
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
 
@@ -30,6 +29,30 @@ def _get_overlap_plan_stream(
         stream = torch.get_device_module(device_str).Stream()
         _OVERLAP_PLAN_STREAMS[device_str] = stream
     return stream, torch.get_device_module(device_str).stream(stream)
+
+
+def _is_tail_step(batch: ScheduleBatch) -> bool:
+    sampling_info = batch.sampling_info
+    orchestrator = sampling_info.penalizer_orchestrator
+    if orchestrator is not None:
+        penalized = orchestrator.is_required
+    else:
+        penalized = (
+            sampling_info.acc_additive_penalties is not None
+            or sampling_info.acc_scaling_penalties is not None
+        )
+    return (
+        sampling_info.is_all_greedy
+        and not penalized
+        and not sampling_info.has_custom_logit_processor
+        and not batch.has_grammar
+        and not batch.return_logprob
+        and not batch.return_hidden_states
+        and not any(
+            req.sampling_params.logit_bias is not None or req.return_sampling_mask
+            for req in batch.reqs
+        )
+    )
 
 
 @dataclass
@@ -56,6 +79,15 @@ class DFlashDraftInputV2(SpecInput):
     future_indices: Optional[torch.Tensor] = None
 
     verify_token_budget: Optional[int] = None
+
+    tail_rows_cap: int = 0
+    tail_step: bool = False
+    tail_parents_cpu: torch.Tensor = field(
+        default_factory=lambda: torch.empty((0,), dtype=torch.int64)
+    )
+    tail_units_cpu: torch.Tensor = field(
+        default_factory=lambda: torch.empty((0,), dtype=torch.int64)
+    )
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_DRAFT)
@@ -144,25 +176,26 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
         page_size = batch.token_to_kv_pool_allocator.page_size
-
-        cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
-            batch.reqs,
-            reserve=reserve,
-            page_size=page_size,
-        )
+        slots = self._plan_tail_slots(batch, block_size=block_size, page_size=page_size)
 
         max_top_k = 1
         uniform_top_k_value = None
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
+        num_needed_tokens = 0
+        for i, req in enumerate(batch.reqs):
             committed_len = int(req.kv.kv_committed_len)
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
+            reserve = block_size * (req.spec_verify_slots_inflight + slots[i])
+            req.spec_verify_slots_inflight = slots[i]
+            req.spec_verify_steps_running += 1
+            cur = req.kv.kv_allocated_len
+            nxt = max(cur, ceil_align(committed_len + reserve, page_size))
+            num_needed_tokens += nxt - cur
             batch_seq_lens_cpu_t[i] = committed_len
             cur_kv_lens_cpu_t[i] = cur
             nxt_kv_lens_cpu_t[i] = nxt
@@ -218,6 +251,44 @@ class DFlashDraftInputV2(SpecInput):
         batch.seq_lens_sum = committed_seq_lens_sum
         self.nxt_kv_lens_cpu = nxt_kv_lens_cpu_t
         self.nxt_kv_lens_sum = nxt_kv_lens_sum
+
+    def _plan_tail_slots(
+        self, batch: ScheduleBatch, *, block_size: int, page_size: int
+    ) -> List[int]:
+        bs = len(batch.reqs)
+        slots = [1] * bs
+        if self.tail_rows_cap == 0:
+            return slots
+        self.tail_step = _is_tail_step(batch)
+        if self.tail_step:
+            row_len = batch.req_to_token_pool.req_to_token.shape[1]
+            budget = self.tail_rows_cap - bs
+            for i, req in enumerate(batch.reqs):
+                units = dflash_verify_units(req.spec_lookup_run)
+                while units > 1 and units - 1 > budget:
+                    units //= 2
+                # The prepare kernel maps a position past the row to slot 0, so the
+                # next step's end (`inflight` blocks on, these units plus one) must fit.
+                end = ceil_align(
+                    req.kv.kv_committed_len
+                    + block_size * (req.spec_verify_slots_inflight + units + 1),
+                    page_size,
+                )
+                if end <= row_len:
+                    slots[i] = units
+                    budget -= units - 1
+        pin_memory = is_pin_memory_available(batch.device)
+        self.tail_parents_cpu = torch.tensor(
+            [i for i, k in enumerate(slots) for _ in range(k - 1)],
+            dtype=torch.int64,
+            pin_memory=pin_memory,
+        )
+        self.tail_units_cpu = torch.tensor(
+            [j for k in slots for j in range(1, k)],
+            dtype=torch.int64,
+            pin_memory=pin_memory,
+        )
+        return slots
 
     def filter_batch(
         self,

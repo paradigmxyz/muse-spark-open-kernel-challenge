@@ -600,6 +600,11 @@ class Scheduler(
                 if self.draft_worker is not None
                 else 0
             ),
+            draft_context_window=(
+                self.draft_worker.draft_context_window
+                if self.draft_worker is not None
+                else None
+            ),
         )
         self.is_hybrid_swa = result.is_hybrid_swa
         self.is_hybrid_ssm = result.is_hybrid_ssm
@@ -1376,6 +1381,17 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.prefill_ahead_of_chunk_run = (
+            self.chunked_prefill_size is not None
+            and (self.prefill_decode_interval > 0 or self.is_mixed_chunk)
+            and not self.require_mlp_sync
+            and get_exec().dllm.dllm_algorithm is None
+            and get_parallel().pp_size == 1
+            and get_disagg().disaggregation_mode == "null"
+            and not self.enable_lora
+            and not self.disable_radix_cache
+        )
+        self._forwards_ahead_in_a_row = 0
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1401,6 +1417,12 @@ class Scheduler(
         if self._prefill_decode_interval_remaining == 0:
             return False
 
+        # An open chunked prompt takes its next chunk now: deferring it would hold
+        # its first token and queue later turns behind its remaining chunks. The
+        # run's final chunk arms the interval again. DP keeps the synced cadence.
+        if self.chunked_req is not None and not self.require_mlp_sync:
+            self._prefill_decode_interval_remaining = 0
+            return False
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs:
@@ -1422,7 +1444,15 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
+        if not is_extend:
+            return
+        # Arm once the batch finishes a prompt (a lone middle chunk only delays it); the test is rank-local, so DP keeps the synced cadence.
+        decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
+        if self.require_mlp_sync or any(
+            req.extend_end == len(req.full_untruncated_fill_ids)
+            for req in batch.reqs
+            if id(req) not in decoding_req_ids
+        ):
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
@@ -1947,6 +1977,7 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        result_dict["replica_bank"] = self._muse_replica_model() is not None
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
         if get_serving().grpc_port is not None and not (
@@ -1958,6 +1989,18 @@ class Scheduler(
                 )
             )
         return result_dict
+
+    def _muse_replica_model(self):
+        if "MuseSparkForConditionalGeneration" not in (
+            self.model_config.hf_config.architectures or ()
+        ):
+            return None
+        from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
+
+        model = self.tp_worker.model_runner.model
+        if isinstance(model, MuseSparkTextForCausalLM) and model.replica_experts():
+            return model
+        return None
 
     def release_host_resources(self) -> None:
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -4154,6 +4197,15 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        ahead = (
+            self.policy.prefills_ahead_of_chunk_run(
+                chunked_req=self.chunked_req,
+                waiting_queue=self.waiting_queue,
+                budget=chunked_prefill_size,
+            )
+            if self.prefill_ahead_of_chunk_run and self._forwards_ahead_in_a_row < 4
+            else []
+        )
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4172,8 +4224,8 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
         )
-
-        if self.chunked_req is not None:
+        was_full = running_batch.batch_is_full
+        if self.chunked_req is not None and not ahead:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
@@ -4182,6 +4234,8 @@ class Scheduler(
                 self.page_size,
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        elif self.chunked_req is not None:
+            adder.reserve_chunked_req(self.chunked_req)
 
         if self.enable_lora:
             running_loras = {
@@ -4201,7 +4255,7 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        for req in ahead or self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
@@ -4269,7 +4323,7 @@ class Scheduler(
                     continue
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=(self.chunked_req is not None or bool(ahead)),
                 truncation_align_size=self.truncation_align_size,
             )
 
@@ -4309,9 +4363,15 @@ class Scheduler(
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+            if ahead:
+                running_batch.batch_is_full = was_full
+                self._forwards_ahead_in_a_row = 4
             return None, running_batch
 
         can_run_set = set(can_run_list)
+        self._forwards_ahead_in_a_row = (
+            self._forwards_ahead_in_a_row + 1 if ahead else 0
+        )
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:
             for req in can_run_list:
@@ -4326,7 +4386,7 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        if self.chunked_req is not None:
+        if self.chunked_req in can_run_set:
             self.chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -4344,7 +4404,7 @@ class Scheduler(
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            self.chunked_req not in can_run_set or len(can_run_list) != 1
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -5536,6 +5596,8 @@ class Scheduler(
             # state-synchronous, but DP groups may diverge.
             if self.metrics_reporter.is_stats_logging_rank:
                 logger.info("Cache flushed successfully!")
+            if (model := self._muse_replica_model()) is not None:
+                model.log_replica_table("flush")
             success = True
         else:
             logging.warning(

@@ -1100,10 +1100,13 @@ class LogitsProcessor(nn.Module):
         """Full softcapped logits from a target-verify vocab shard."""
         return self._gather_softcap_fused(logits, None, use_buffer=False)
 
-    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def deferred_argmax(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """``argmax`` of the full softcapped logits from a target-verify vocab
         shard, gathering only each rank's row maxima. Ties resolve to the lowest
-        vocab index, as ``torch.argmax`` over the gathered row does."""
+        vocab index, as ``torch.argmax`` over the gathered row does. Writes into
+        the int64 ``out`` when given."""
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
         col_offset = group.rank_in_group * shard_width
@@ -1116,7 +1119,8 @@ class LogitsProcessor(nn.Module):
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
-        return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+        ids = gathered[..., 1].gather(0, best_rank).squeeze(0)
+        return ids.long() if out is None else out.copy_(ids)
 
     def _gather_softcap_fused(
         self,

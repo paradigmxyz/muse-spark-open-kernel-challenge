@@ -61,6 +61,7 @@ class CacheInitParams:
     # Tokens back from the committed length that a fused draft reads in the
     # swa sub-pool (BaseSpecWorker.draft_swa_window); 0 when it reads none.
     draft_swa_window: int = 0
+    draft_context_window: Optional[int] = None
 
     tree_components: Optional[tuple[ComponentType, ...]] = None
     component_registry_override: Optional[dict[ComponentType, type[TreeComponent]]] = (

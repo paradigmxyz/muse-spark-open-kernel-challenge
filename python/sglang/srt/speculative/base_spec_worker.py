@@ -167,6 +167,11 @@ class BaseSpecWorker(ABC):
         target's swa sub-pool; 0 when the target's own window covers them."""
         return 0
 
+    @property
+    def draft_context_window(self) -> Optional[int]:
+        """The draft's window_left when it reads target-context KV only within it; None reads all."""
+        return None
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model

@@ -319,6 +319,7 @@ def build_kv_cache(
     dynamo_kv_event_format: bool = False,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     draft_swa_window: int = 0,
+    draft_context_window: Optional[int] = None,
 ) -> KVCacheBuildResult:
     parallel = get_parallel()
     sliding_window_size: Optional[int] = None
@@ -421,6 +422,7 @@ def build_kv_cache(
         sliding_window_size=sliding_window_size,
         swa_gates_prefix_match=swa_gates_prefix_match,
         draft_swa_window=draft_swa_window,
+        draft_context_window=draft_context_window,
         mtp_draft_device_pools=mtp_draft_device_pools,
         mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(

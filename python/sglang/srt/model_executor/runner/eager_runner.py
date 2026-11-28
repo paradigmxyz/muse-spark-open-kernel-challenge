@@ -183,9 +183,12 @@ class EagerRunner(BaseRunner):
         """Copy the live batch into the fixed-max eager static buffers (sliced to
         this batch's shape) — the eager counterpart of the cuda-graph runners'
         load_batch."""
-        if envs.SGLANG_EAGER_INPUT_NO_COPY.get():
-            return replace(forward_batch)
         raw_bs = forward_batch.batch_size
+        if (
+            envs.SGLANG_EAGER_INPUT_NO_COPY.get()
+            or raw_bs > self._eager_registry.max_bs
+        ):
+            return replace(forward_batch)
         if forward_batch.input_ids is not None:
             raw_num_tokens = forward_batch.input_ids.shape[0]
         elif forward_batch.input_embeds is not None:

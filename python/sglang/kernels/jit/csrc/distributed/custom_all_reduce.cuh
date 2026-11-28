@@ -382,8 +382,10 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+// No __restrict__: src may be a PDL primary's output, which a read-only-cache load
+// must not read (the primary may still store when this grid starts).
 template <uint32_t N>
-__global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
+__global__ void memcpy_kernel(void* dst, const void* src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
   using vec_t = device::AlignedVector<uint32_t, N / 4>;
   const auto tid = blockIdx.x * blockDim.x + threadIdx.x;

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.metadata import (
@@ -47,7 +48,10 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+    resolve_ragged_verify_layout,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -69,6 +73,64 @@ from sglang.kernels.ops.attention.flash_attention import (
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
+
+
+# kBlockN of FA3's SM90 paged tile with one MMA warpgroup (kBlockM 64), keyed by
+# (element size, head dim); FA3 hopper/tile_size.h.
+_FA3_ONE_MMA_WG_BLOCK_N = {(1, 64): 128, (1, 128): 96, (2, 64): 192, (2, 128): 128}
+
+
+def _fa3_num_splits_heuristic(
+    *, total_mblocks: int, num_sms: int, num_n_blocks: int, fill_exit: bool = True
+) -> int:
+    f32 = np.float32
+    if fill_exit and total_mblocks >= f32(0.8) * f32(num_sms) or num_n_blocks <= 4:
+        return 1
+    efficiency = []
+    for num_splits in range(1, min(128, num_sms, num_n_blocks) + 1):
+        n_waves = f32(total_mblocks * num_splits) / f32(num_sms)
+        efficiency.append(float(n_waves / np.ceil(n_waves)))
+    threshold = 0.85 * max(efficiency)
+    return next(s for s, eff in enumerate(efficiency, 1) if eff >= threshold)
+
+
+def _fa3_verify_num_splits(
+    *,
+    batch_size: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    element_size: int,
+    num_sms: int,
+) -> int:
+    block_n = _FA3_ONE_MMA_WG_BLOCK_N.get((element_size, head_dim))
+    rows_per_kv_head = max_seqlen_q * (num_heads // num_kv_heads)
+    if block_n is None or rows_per_kv_head > 64:
+        return 0
+    tiles = -(-batch_size * rows_per_kv_head // 64) * num_kv_heads
+    cap = num_sms // tiles
+    heuristic = _fa3_num_splits_heuristic(
+        total_mblocks=tiles,
+        num_sms=num_sms,
+        num_n_blocks=-(-max_seqlen_k // block_n),
+    )
+    return cap if cap < heuristic else 0
+
+
+def _fa3_extend_num_splits(
+    *, q_lens, k_lens, qheads_per_kvhead: int, num_kv_heads: int, num_sms: int
+) -> int:
+    if max(q_lens) * qheads_per_kvhead <= 64:
+        return 1
+    tiles = sum(-(-q * qheads_per_kvhead // 192) for q in q_lens) * num_kv_heads
+    return _fa3_num_splits_heuristic(
+        total_mblocks=tiles,
+        num_sms=num_sms,
+        num_n_blocks=-(-min(k_lens) // 160),
+        fill_exit=False,
+    )
 
 
 @dataclass
@@ -108,6 +170,10 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    swa_scheduler_metadata: torch.Tensor = None
+    # The num_splits scheduler_metadata was built with; a target-verify call
+    # that reads it must pass the same count
+    scheduler_num_splits: int = 0
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -351,6 +417,13 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._verify_split_cap_sms = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self.fa_impl_ver == 3
+            and device_capability[0] == 9
+            and self.num_splits == 0
+            else None
+        )
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -379,6 +452,34 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._fa3_extend_split = (
+            self._verify_split_cap_sms is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.head_dim == 64
+            and self._fa3_split_layout_ok()
+        )
+
+    def _fa3_split_layout_ok(self) -> bool:
+        # FA3's schedule layout (sgl-attn flash_api.cpp:1013-1019) at a known shape.
+        i32 = dict(dtype=torch.int32, device=self.device)
+        md = self._get_scheduler_metadata(
+            batch_size=2,
+            max_seqlen_q=8,
+            max_seqlen_k=4096,
+            num_heads=16,
+            num_heads_k=2,
+            headdim=64,
+            cache_seqlens=torch.full((2,), 4096, **i32),
+            qkv_dtype=torch.float8_e4m3fn,
+            cu_seqlens_q=torch.tensor([0, 8, 16], **i32),
+            page_size=1,
+            causal=True,
+            num_splits=3,
+        ).tolist()
+        got = md[:2] + md[4:6] + sorted(md[8:10]) + md[12:14] + md[16:]
+        return got == [3, 3, 1, 1, 0, 1, 2, 2, 0]
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -407,9 +508,16 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self,
+        batch_size,
+        max_seq_len_k,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q=1,
+        window_size=(-1, -1),
+        num_splits=None,
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode or target verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +525,9 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -431,9 +537,53 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
             causal=True,
+            window_size=window_size,
             has_softcap=self.has_softcap,
-            num_splits=self.num_splits,
+            num_splits=self.num_splits if num_splits is None else num_splits,
         )
+
+    def _set_verify_scheduler_metadata(self, forward_batch, metadata):
+        """Precompute FA3's schedule for the fixed-width target-verify calls from the inputs its
+        per-call schedule reads (cu_seqlens_q, page-table width): a call that passes the
+        schedule's split count gets the splits it would build itself."""
+        if self.topk > 1 or resolve_ragged_verify_layout(forward_batch) is not None:
+            return
+
+        def schedule(page_table, window_size, num_splits):
+            return self._compute_scheduler_metadata(
+                metadata.cu_seqlens_q.shape[0] - 1,
+                page_table.shape[1] * self.page_size,
+                metadata.cache_seqlens_int32,
+                metadata.cu_seqlens_q,
+                max_seqlen_q=metadata.max_seq_len_q,
+                window_size=window_size,
+                num_splits=num_splits,
+            )
+
+        metadata.scheduler_num_splits = self.num_splits
+        if self._verify_split_cap_sms is not None:
+            metadata.scheduler_num_splits = _fa3_verify_num_splits(
+                batch_size=metadata.cu_seqlens_q.shape[0] - 1,
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=metadata.page_table.shape[1] * self.page_size,
+                num_heads=self.num_attention_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                element_size=self.kv_cache_dtype.itemsize,
+                num_sms=self._verify_split_cap_sms,
+            )
+        metadata.scheduler_metadata = schedule(
+            metadata.page_table, (-1, -1), metadata.scheduler_num_splits
+        )
+        if self.has_swa:
+            swa_page_table = (
+                metadata.page_table
+                if metadata.swa_page_table is None
+                else metadata.swa_page_table
+            )
+            metadata.swa_scheduler_metadata = schedule(
+                swa_page_table, (self.sliding_window_size, 0), self.num_splits
+            )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -495,6 +645,11 @@ class FlashAttentionBackend(AttentionBackend):
                 swa_v2p=None if swa is None else swa.read_v2p,
                 zero_tail=True,
             )
+            return
+        if forward_batch.forward_mode.is_target_verify():
+            # Recorded in the graph: every replay rebuilds the schedule from its
+            # own cache_seqlens before the layers read it.
+            self._set_verify_scheduler_metadata(forward_batch, self.forward_metadata)
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
@@ -1368,6 +1523,32 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if forward_batch.forward_mode.is_target_verify():
+            # After the page tables reach their final width, which the schedule reads.
+            self._set_verify_scheduler_metadata(forward_batch, metadata)
+        elif (
+            self._fa3_extend_split
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and seq_lens_cpu is not None
+        ):
+            splits = _fa3_extend_num_splits(
+                q_lens=forward_batch.extend_seq_lens_cpu,
+                k_lens=seq_lens_cpu[:batch_size].tolist(),
+                qheads_per_kvhead=self.num_attention_heads // self.num_kv_heads,
+                num_kv_heads=self.num_kv_heads,
+                num_sms=self._verify_split_cap_sms,
+            )
+            if splits > 1:
+                metadata.scheduler_num_splits = splits
+                metadata.scheduler_metadata = self._compute_scheduler_metadata(
+                    batch_size,
+                    metadata.max_seq_len_k,
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_q,
+                    max_seqlen_q=metadata.max_seq_len_q,
+                    num_splits=splits,
+                )
+                metadata.scheduler_metadata[:batch_size].fill_(splits)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1441,6 +1622,13 @@ class FlashAttentionBackend(AttentionBackend):
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
+            and (
+                self.kv_cache_dtype != torch.float8_e4m3fn
+                or self.kv_cache_is_mxfp8
+                # The stock FP8 write divides by these; a fused writer only casts.
+                or layer.k_scale is not None
+                or layer.v_scale is not None
+            )
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1472,6 +1660,31 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def store_extend_kv(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_descale: Optional[torch.Tensor] = None,
+        v_descale: Optional[torch.Tensor] = None,
+    ) -> None:
+        """forward_extend's dense-MHA KV store without CP, for callers that skip the unread attention."""
+        k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
+        v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
+        self.token_to_kv_pool.set_kv_buffer(
+            layer,
+            KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                swa_loc=self.forward_metadata.swa_out_cache_loc,
+            ),
+            k,
+            v,
+            k_scale,
+            v_scale,
+        )
 
     def forward_extend(
         self,
@@ -1533,19 +1746,13 @@ class FlashAttentionBackend(AttentionBackend):
                         forward_batch, layer, k, v, swa_loc=swa_loc
                     )
                 else:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
+                    self.store_extend_kv(
                         layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
+                        forward_batch,
                         k,
                         v,
-                        k_scale,
-                        v_scale,
+                        k_descale=k_descale,
+                        v_descale=v_descale,
                     )
 
         # Use precomputed metadata across all layers
@@ -1786,6 +1993,25 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                sched_meta = None
+                num_splits = self.num_splits
+                if (
+                    causal
+                    and (
+                        page_table is metadata.page_table
+                        or page_table is metadata.swa_page_table
+                    )
+                    and layer.tp_q_head_num == self.num_attention_heads
+                    and layer.tp_k_head_num == self.num_kv_heads
+                    and layer.head_dim == layer.v_head_dim == self.head_dim
+                    and (layer.logit_cap > 0) == self.has_softcap
+                ):
+                    if window_size == (-1, -1):
+                        sched_meta = metadata.scheduler_metadata
+                        if sched_meta is not None:
+                            num_splits = metadata.scheduler_num_splits
+                    elif window_size == (self.sliding_window_size, 0):
+                        sched_meta = metadata.swa_scheduler_metadata
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,7 +2026,8 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
+                    scheduler_metadata=sched_meta,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -3186,8 +3413,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k left unset: the verify schedule reads the page-table width.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )

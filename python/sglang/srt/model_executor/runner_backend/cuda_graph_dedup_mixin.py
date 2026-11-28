@@ -117,6 +117,48 @@ def kernel_node_payload(node):
     )
 
 
+def updatable_operands(dims: tuple[int, ...], device_ptrs: tuple) -> bool:
+    # cudaGraphExecUpdate changes only 1-D memcpy/memset nodes on this device (CUDA Programming Guide,
+    # "Graph Update Limitations"); a peer or unreadable operand keeps its graph's signature unique (else err 910).
+    assert cuda_drv is not None
+    device = torch.cuda.current_device()
+    attr = cuda_drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
+    return all(dim <= 1 for dim in dims) and all(
+        maybe_cuda_result(cuda_drv.cuPointerGetAttribute(attr, ptr)) == device
+        for ptr in device_ptrs
+    )
+
+
+def memcpy_node_payload(node):
+    assert cuda_drv is not None
+    params = checkCudaErrors(cuda_drv.cuGraphMemcpyNodeGetParams(node))
+    device_types = (
+        cuda_drv.CUmemorytype.CU_MEMORYTYPE_DEVICE,
+        cuda_drv.CUmemorytype.CU_MEMORYTYPE_UNIFIED,
+    )
+    device_ptrs = tuple(
+        ptr
+        for ptr, memory_type in (
+            (params.srcDevice, params.srcMemoryType),
+            (params.dstDevice, params.dstMemoryType),
+        )
+        if memory_type in device_types
+    )
+    updatable = updatable_operands((params.Height, params.Depth), device_ptrs)
+    return (
+        int(params.srcMemoryType),
+        int(params.dstMemoryType),
+        None if updatable else int(node),
+    )
+
+
+def memset_node_payload(node):
+    assert cuda_drv is not None
+    params = checkCudaErrors(cuda_drv.cuGraphMemsetNodeGetParams(node))
+    updatable = updatable_operands((params.height,), (params.dst,))
+    return (int(params.elementSize), None if updatable else int(node))
+
+
 def graph_node_payload(node):
     assert cuda_drv is not None
     node_type = checkCudaErrors(cuda_drv.cuGraphNodeGetType(node))
@@ -124,11 +166,9 @@ def graph_node_payload(node):
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             payload = kernel_node_payload(node)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
-            params = checkCudaErrors(cuda_drv.cuGraphMemcpyNodeGetParams(node))
-            payload = (int(params.srcMemoryType), int(params.dstMemoryType))
+            payload = memcpy_node_payload(node)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
-            params = checkCudaErrors(cuda_drv.cuGraphMemsetNodeGetParams(node))
-            payload = (int(params.elementSize),)
+            payload = memset_node_payload(node)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH:
             child_graph = checkCudaErrors(cuda_drv.cuGraphChildGraphNodeGetGraph(node))
             payload = graph_signature(child_graph)
@@ -206,6 +246,7 @@ class DedupedCudaGraphRegistry:
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
         self.sealed = False
+        self.refused = 0
 
     def instantiate(self, raw_graph: int) -> int:
         assert cuda_rt is not None
@@ -226,9 +267,9 @@ class DedupedCudaGraphRegistry:
 
         group = self.groups.get(signature)
         if group is not None:
-            # An incompatible cudaGraphExecUpdate does not modify the executable.
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
+            if not ok:
+                return self.split_refused(graph, group, detail)
             group.current_raw_graph = graph.raw_graph
             graph.group = group
             group.graphs.append(graph)
@@ -241,6 +282,28 @@ class DedupedCudaGraphRegistry:
         )
         graph.group = group
         self.groups[signature] = group
+        return graph
+
+    def split_refused(
+        self, graph: DedupedCudaGraph, group: GraphExecGroup, detail: str
+    ) -> DedupedCudaGraph:
+        self.refused += 1
+        logger.warning(
+            "CUDA graph dedup: exec update refused (%s) by a group of %d graphs; "
+            "refusal %d: the graph takes its own executable",
+            detail,
+            len(group.graphs),
+            self.refused,
+        )
+        self.destroy_exec(group.graph_exec)
+        group.current_raw_graph = group.graphs[0].raw_graph
+        group.graph_exec = self.instantiate(group.current_raw_graph)
+        graph.group = GraphExecGroup(
+            graph_exec=self.instantiate(graph.raw_graph),
+            current_raw_graph=graph.raw_graph,
+            graphs=[graph],
+        )
+        self.groups[(None, graph.raw_graph)] = graph.group
         return graph
 
     def seal(self) -> None:
@@ -259,16 +322,15 @@ class DedupedCudaGraphRegistry:
         )
 
         raw_graph = graph.raw_graph
-        graph_exec = group.graph_exec
         if group.current_raw_graph != raw_graph:
-            ok, detail = dedup_update(graph_exec, raw_graph)
-            assert ok, (
-                "CUDA graph dedup replay update failed "
-                f"({detail}); captured graph is not compatible with its dedup group"
-            )
-            group.current_raw_graph = raw_graph
+            ok, detail = dedup_update(group.graph_exec, raw_graph)
+            if ok:
+                group.current_raw_graph = raw_graph
+            else:
+                group.graphs.remove(graph)
+                group = self.split_refused(graph, group, detail).group
 
-        checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
+        checkCudaErrors(cuda_rt.cudaGraphLaunch(group.graph_exec, stream))
 
     def close(self) -> None:
         self.sealed = True
@@ -348,7 +410,12 @@ class DedupedCudaGraphMixin:
         if dedup is not None:
             captured, execs = dedup.stats()
             dedup.seal()
-            logger.info("captured %d CUDA graphs, deduped to %d execs", captured, execs)
+            logger.info(
+                "captured %d CUDA graphs, deduped to %d execs, %d updates refused",
+                captured,
+                execs,
+                dedup.refused,
+            )
 
     def close(self) -> None:
         registries = self._dedup_registries()

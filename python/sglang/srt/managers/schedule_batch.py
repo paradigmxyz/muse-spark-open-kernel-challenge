@@ -104,7 +104,7 @@ from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
 from sglang.srt.mem_cache.allocation import alloc_for_decode, alloc_for_extend
-from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
+from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -1235,6 +1235,7 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        self.draft_context_start = 0
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
@@ -1366,6 +1367,9 @@ class Req(ReqDllmMixin):
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
+        self.spec_lookup_run = 0
+        self.spec_verify_slots_inflight = 1
+        self.spec_verify_steps_running = 0
 
         self.spec_num_block_accept_tokens = 0
 
@@ -2059,6 +2063,7 @@ class Req(ReqDllmMixin):
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.draft_context_start = 0
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
@@ -2087,6 +2092,8 @@ class Req(ReqDllmMixin):
         self.kv.kv_committed_len = 0
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self.spec_verify_slots_inflight = 1
+        self.spec_verify_steps_running = 0
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.
@@ -2355,6 +2362,14 @@ def set_mamba_track_indices_from_reqs(
         # treats a negative destination as a no-op, while the old fallback to
         # position 0 could overwrite the reused live slot.
         batch.mamba_track_indices[freed_rows] = -1
+
+
+DFLASH_MAX_VERIFY_UNITS = 4
+
+
+def dflash_verify_units(lookup_run: int) -> int:
+    units = 4 if lookup_run >= 24 else 2 if lookup_run >= 8 else 1
+    return min(units, DFLASH_MAX_VERIFY_UNITS)
 
 
 def release_req(
@@ -2714,6 +2729,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def is_empty(self):
         return len(self.reqs) == 0
+
+    def final_hidden_unread(self) -> bool:
+        return (
+            self.forward_mode == ForwardMode.EXTEND
+            and len(self.reqs) == 1
+            and not self.decoding_reqs
+            and self.reqs[0].extend_end < len(self.reqs[0].full_untruncated_fill_ids)
+            and not self.return_logprob
+            and not self.return_hidden_states_mode.need_capture()
+        )
 
     def is_dllm(self):
         return self.dllm_config is not None
@@ -3420,9 +3445,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _new_tokens_required_next_decode_spec_v2(self, requests, page_size):
         """Tight estimate matching eagle_utils.eagle_prepare_for_decode allocation."""
-        reserve = get_alloc_reserve_per_decode()
+        alloc_len = get_alloc_len_per_decode()
+        verify_units = (
+            self.spec_algorithm.is_dflash_family()
+            and self.spec_info.tail_rows_cap > 0
+            and self.sampling_info.is_all_greedy
+        )
         total = 0
         for r in requests:
+            slots_now = dflash_verify_units(r.spec_lookup_run) if verify_units else 1
+            reserve = alloc_len * (r.spec_verify_slots_inflight + slots_now)
             x = max(0, r.kv.kv_committed_len + reserve - r.kv.kv_allocated_len)
             cur = r.kv.kv_allocated_len
             nxt = cur + x

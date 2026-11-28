@@ -437,6 +437,19 @@ class SchedulePolicy:
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 
+    def prefills_ahead_of_chunk_run(
+        self, *, chunked_req: Optional[Req], waiting_queue: List[Req], budget: int
+    ) -> List[Req]:
+        if chunked_req is None and len(waiting_queue) < 2:
+            return []
+        if not self.waiting_queue_prefix_matched(waiting_queue):
+            for req in waiting_queue:
+                match_kv_cache(req, self.tree_cache)
+        fits = [r for r in waiting_queue if self._shortest_prefill_work(r) <= budget]
+        if chunked_req is None and len(fits) == len(waiting_queue):
+            return []
+        return fits
+
     @staticmethod
     def _sort_by_longest_prefix(
         waiting_queue: List[Req], temporary_deprioritized: Set[int]
@@ -1221,6 +1234,20 @@ class PrefillAdder:
         # Return if chunked prefill not finished
         return req if truncated else None
 
+    def reserve_chunked_req(self, req: Req):
+        self.memory_budget.reserve(
+            len(req.full_untruncated_fill_ids) - req.prefix_len,
+            min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            extra_tokens=(
+                self._mamba_gap_budget_for_req(req)
+                + self._request_slot_reserve_for_req(req)
+                + self.per_req_token_overhead
+                - self.page_size
+            ),
+            chunk_limit=self.rem_chunk_tokens,
+            is_chunked_continuation=True,
+        )
+
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
         host_lock_params = (
@@ -1644,10 +1671,7 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
-            if (
-                has_chunked_req
-                and get_schedule().schedule_policy == "shortest-prefill-first"
-            ):
+            if has_chunked_req:
                 # Only one unfinished chunked request can be tracked.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:

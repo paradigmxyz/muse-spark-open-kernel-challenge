@@ -41,6 +41,7 @@ import copy
 import dataclasses
 import inspect
 import logging
+import sys
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -1740,6 +1741,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         num_tokens,
                         prefix_num_chunks=captured_n,
                     )
+            symm = sys.modules.get("torch.distributed._symmetric_memory")
+            tensors = symm._group_name_to_workspace_tensor.items() if symm else ()
+            live = {k: (t.data_ptr(), t.nbytes) for k, t in tensors}
+            if num_tokens == capture_shapes[0]:
+                first = live
+            elif {k: live.get(k) for k in first} != first:
+                raise RuntimeError(f"graphs captured workspace {first}, now {live}")
 
     def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
@@ -2002,6 +2010,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            final_hidden_unread=forward_batch.final_hidden_unread,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,

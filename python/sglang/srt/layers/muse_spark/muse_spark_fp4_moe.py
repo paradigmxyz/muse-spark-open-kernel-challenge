@@ -32,12 +32,16 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    _BORROW_K,
+    _BORROW_PULL_CTAS,
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.communication.all_reduce import IPCManager
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
     )
@@ -45,6 +49,7 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import _BorrowScratch
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -84,6 +89,15 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    use_nvfp4_bank = False
+    # Set at EP 8 when the expert borrow serves this layer (muse_spark_nvfp4_moe._refresh_borrow_peers).
+    borrow_peers: Optional[tuple[torch.Tensor, ...]] = None
+    borrow_moves: Optional[torch.Tensor] = None
+    borrow_scratch: Optional[_BorrowScratch] = None
+    borrow_ipc: Optional[IPCManager] = None
+    rep_table: Optional[torch.Tensor] = None
+    expert_counts: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -517,6 +531,56 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _nvfp4_bank_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        count_routes: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.moe.muse_spark_expert_borrow import (
+            _BORROW_MIN_ROUTES,
+        )
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_experts import (
+            muse_spark_nvfp4_experts,
+            muse_spark_nvfp4_experts_replica,
+        )
+
+        # Only SP gives every rank the same ids to plan from.
+        if (
+            self.borrow_peers is not None
+            and get_forward().sp_active
+            and topk_ids.numel() >= _BORROW_MIN_ROUTES
+        ):
+            return self._borrow_expert_outputs(hidden_states, topk_ids)
+        route_pos = torch.empty(
+            topk_ids.shape, dtype=torch.int32, device=topk_ids.device
+        )
+        if self.rep_table is not None:
+            out = muse_spark_nvfp4_experts_replica(
+                hidden_states=hidden_states.contiguous(),
+                topk_ids=topk_ids,
+                rank=self.local_expert_offset // self.num_local_experts,
+                w13_bank=self.w13_weight,
+                w2_bank=self.w2_weight,
+                w13_scale=self.w13_weight_scale_2,
+                w2_scale=self.w2_weight_scale_2,
+                rep_table=self.rep_table,
+                route_pos=route_pos.view(-1),
+                expert_counts=self.expert_counts if count_routes else None,
+            )
+            return out, route_pos
+        expert_outputs = muse_spark_nvfp4_experts(
+            hidden_states=hidden_states.contiguous(),
+            topk_ids=topk_ids,
+            local_start=self.local_expert_offset,
+            w13_bank=self.w13_weight,
+            w2_bank=self.w2_weight,
+            w13_scale=self.w13_weight_scale_2,
+            w2_scale=self.w2_weight_scale_2,
+            route_pos=route_pos.view(-1),
+        )
+        return expert_outputs, route_pos
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +588,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        count_routes: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,9 +603,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.use_nvfp4_bank:
+            expert_outputs, local_topk_ids = self._nvfp4_bank_expert_outputs(
+                hidden_states, topk_ids, count_routes=count_routes
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -644,6 +714,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        count_routes: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +723,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                count_routes=count_routes,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
@@ -726,6 +798,94 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+    def _borrow_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.moe.muse_spark_expert_borrow import (
+            borrow_count,
+            borrow_plan,
+            borrow_pull,
+            borrow_remap,
+        )
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_experts import (
+            muse_spark_nvfp4_experts,
+        )
+
+        scratch, moves, homes = (
+            self.borrow_scratch,
+            self.borrow_moves,
+            self.num_local_experts,
+        )
+        rank = self.local_expert_offset // homes
+        x = hidden_states.contiguous()
+        ids = topk_ids.reshape(-1).to(torch.int32)
+        counts_rows = borrow_count(ids)
+        borrow_plan(counts_rows=counts_rows, k=_BORROW_K, moves_out=moves)
+        main = torch.cuda.current_stream()
+        # After this layer's plan, so after the previous layer's borrowed call on this stream: a pull never
+        # overwrites scratch slots that call still reads.
+        scratch.side.wait_stream(main)
+        with torch.cuda.stream(scratch.side):
+            scratch.pulls.zero_()
+            peer_w13, peer_w2, peer_s13, peer_s2 = self.borrow_peers
+            borrow_pull(
+                moves=moves,
+                rank=rank,
+                peer_w13=peer_w13,
+                peer_w2=peer_w2,
+                peer_s13=peer_s13,
+                peer_s2=peer_s2,
+                scratch_w13=scratch.w13,
+                scratch_w2=scratch.w2,
+                scratch_s13=scratch.s13,
+                scratch_s2=scratch.s2,
+                pulls=scratch.pulls,
+                num_ctas=_BORROW_PULL_CTAS,
+            )
+        home_ids, borrowed_ids = torch.empty_like(ids), torch.empty_like(ids)
+        borrow_remap(
+            topk_ids_flat=ids,
+            counts_rows=counts_rows,
+            moves=moves,
+            rank=rank,
+            home_ids_out=home_ids,
+            borrowed_ids_out=borrowed_ids,
+        )
+        out = x.new_empty((x.shape[0], self.top_k, self.hidden_size))
+        xs = x.new_empty((ids.shape[0], self.hidden_size))
+        inter = torch.empty_like(xs)
+        home_pos, borrowed_pos = torch.empty_like(ids), torch.empty_like(ids)
+        muse_spark_nvfp4_experts(
+            hidden_states=x,
+            topk_ids=home_ids,
+            local_start=self.local_expert_offset,
+            w13_bank=self.w13_weight[:homes],
+            w2_bank=self.w2_weight[:homes],
+            w13_scale=self.w13_weight_scale_2[:homes],
+            w2_scale=self.w2_weight_scale_2[:homes],
+            route_pos=home_pos,
+            out=out,
+            xs=xs,
+            inter=inter,
+        )
+        main.wait_stream(scratch.side)
+        muse_spark_nvfp4_experts(
+            hidden_states=x,
+            topk_ids=borrowed_ids,
+            local_start=0,
+            w13_bank=scratch.w13,
+            w2_bank=scratch.w2,
+            w13_scale=scratch.s13,
+            w2_scale=scratch.s2,
+            route_pos=borrowed_pos,
+            out=out,
+            xs=xs,
+            inter=inter,
+        )
+        # Each call's route_pos is -1 exactly where that call does not serve the route.
+        torch.maximum(home_pos, borrowed_pos, out=home_pos)
+        return out, home_pos.view(topk_ids.shape)
 
 
 def finalize_with_post_expert_norm(

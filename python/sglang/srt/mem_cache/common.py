@@ -230,13 +230,20 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len)
     match_result = tree_cache.match_prefix(
-        MatchPrefixParams(
-            key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
-            cow_mamba=cow_mamba,
-            req=req,
-        )
+        MatchPrefixParams(key=key, cow_mamba=cow_mamba, req=req)
     )
+    req.draft_context_start = tree_cache.draft_context_start(len(token_ids))
+    draft_gap = tree_cache.draft_context_gap(key, match_result)
+    if draft_gap is not None:
+        match_result = tree_cache.match_prefix(
+            MatchPrefixParams(
+                key=_req_radix_key(tree_cache, req, token_ids, draft_gap),
+                cow_mamba=cow_mamba,
+                req=req,
+            )
+        )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
@@ -274,6 +281,10 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
+    if not req.skip_radix_cache_insert and tree_cache.rebinds_unwritten_draft_context(
+        req, up_to=req.extend_end
+    ):
+        req.skip_radix_cache_insert = True
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
