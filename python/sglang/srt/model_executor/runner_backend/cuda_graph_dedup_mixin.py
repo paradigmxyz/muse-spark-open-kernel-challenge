@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 from dataclasses import dataclass, field
@@ -90,6 +91,14 @@ def kernel_attrs(node) -> tuple[tuple[str, object], ...]:
     return tuple(attrs)
 
 
+_OPAQUE = [0]
+
+
+@functools.cache
+def _pre_sm100(device: int) -> bool:
+    return not torch.version.hip and torch.cuda.get_device_capability(device)[0] < 10
+
+
 def kernel_node_payload(node):
     assert cuda_drv is not None
     params = checkCudaErrors(cuda_drv.cuGraphKernelNodeGetParams(node))
@@ -106,7 +115,12 @@ def kernel_node_payload(node):
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and not (
+            get_exec().graph.cuda_graph_dedup_hopper_clusters
+            and _pre_sm100(torch.cuda.current_device())
+        )
     )
+    _OPAQUE[0] += opaque_cluster
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
         (int(params.kern), int(params.func)),
@@ -348,7 +362,13 @@ class DedupedCudaGraphMixin:
         if dedup is not None:
             captured, execs = dedup.stats()
             dedup.seal()
-            logger.info("captured %d CUDA graphs, deduped to %d execs", captured, execs)
+            logger.info(
+                "captured %d CUDA graphs, deduped to %d execs (%d opaque cluster nodes)",
+                captured,
+                execs,
+                _OPAQUE[0],
+            )
+            _OPAQUE[0] = 0
 
     def close(self) -> None:
         registries = self._dedup_registries()

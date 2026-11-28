@@ -331,7 +331,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
-from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dflash_utils import (
+    dflash_mixed_verify_eligible,
+    validate_dflash_request,
+)
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -4162,7 +4165,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs if self.is_mixed_chunk and not self._mixed_verify else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4390,10 +4393,18 @@ class Scheduler(
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
+            tail_rows = (
+                0
+                if running_batch.is_empty()
+                else self._mixed_tail_rows(
+                    new_batch, running_batch, chunked_prefill_size
+                )
+            )
+            if tail_rows and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
+                new_batch.ride_verify = tail_rows > 1
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
@@ -4440,6 +4451,36 @@ class Scheduler(
             return self.tp_worker.model_runner.lora_manager.validate_lora_batch(
                 new_lora_set
             )
+
+    @property
+    def _mixed_verify(self) -> bool:
+        return (
+            get_spec().speculative_dflash_mixed_verify
+            and self.spec_algorithm.is_dflash()
+        )
+
+    def _mixed_tail_rows(
+        self,
+        new_batch: ScheduleBatch,
+        running_batch: ScheduleBatch,
+        chunked_prefill_size: Optional[int],
+    ) -> int:
+        """Rows each decode request adds to a mixed step. With
+        --speculative-dflash-mixed-verify it verifies a full draft block when
+        the whole batch is plain greedy, and the rows only use spare room: the
+        step stays within the prefill token budget, and 0 means no mixing."""
+        if not self._mixed_verify:
+            return 1
+        rows = 1
+        if dflash_mixed_verify_eligible(new_batch) and dflash_mixed_verify_eligible(
+            running_batch
+        ):
+            rows = int(get_spec().speculative_num_draft_tokens)
+        budget = self.max_prefill_tokens
+        if chunked_prefill_size is not None:
+            budget = min(budget, chunked_prefill_size)
+        needed = new_batch.extend_num_tokens + rows * running_batch.batch_size()
+        return rows if needed <= budget else 0
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose queued result commits their last output by length."""

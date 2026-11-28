@@ -957,7 +957,7 @@ def handle_model_capability_adjustments(server_args: Any):
                 }
                 if (Phase.PREFILL, "bs") not in cuda_graph_config_locked:
                     sizing["bs"] = generate_prefill_cuda_graph_batch_sizes(
-                        sizing["max_bs"]
+                        sizing["max_bs"], cfg.cuda_graph_prefill_fine_steps
                     )
                 declare_resolution(
                     server_args,

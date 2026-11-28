@@ -80,7 +80,7 @@ def _tensor(x):
     )
 
 
-def _check_inputs(x, weight, group):
+def _check_inputs(x, weight, group, backend="auto"):
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -96,7 +96,8 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    major = torch.cuda.get_device_capability(x.device)[0]
+    if major != 10 and not (backend == "cublas" and major == 9):
         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
@@ -112,8 +113,10 @@ def _all_gather_matmul_cublas(
     rows: int,
     out: torch.Tensor,
 ) -> None:
-    """Overlap peer copies with per-shard GEMMs using cuStreamWaitValue32."""
     import cuda.bindings.driver as cuda
+
+    use_events = torch.cuda.get_device_capability(local.device)[0] != 10
+    ready = {}
 
     padded, k = local.shape
     gathered = ws.gathered[: padded * ws.world]
@@ -140,6 +143,10 @@ def _all_gather_matmul_cublas(
             )
             if status != cuda.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"SP cuBLAS peer copy failed: {status}")
+            if use_events:
+                ready[peer] = torch.cuda.Event()
+                ready[peer].record(ws.copy_stream)
+                continue
             # Default flags fence the peer copy's writes before publishing readiness.
             (status,) = cuda.cuStreamWriteValue32(
                 stream, cuda.CUdeviceptr(flag_base + peer * flag_bytes), 1, 0
@@ -150,7 +157,9 @@ def _all_gather_matmul_cublas(
     main_stream = cuda.CUstream(main.cuda_stream)
     for step in range(ws.world):
         peer = (rank + step) % ws.world
-        if step:
+        if step and use_events:
+            main.wait_event(ready[peer])
+        elif step:
             (status,) = cuda.cuStreamWaitValue32(
                 main_stream,
                 cuda.CUdeviceptr(flag_base + peer * flag_bytes),
@@ -194,7 +203,7 @@ def all_gather_matmul(
 
     if backend not in ("auto", "cutlass", "cublas"):
         raise ValueError(f"Unknown SP AG backend: {backend}")
-    world, rank = _check_inputs(x, weight, group)
+    world, rank = _check_inputs(x, weight, group, backend)
     rows, k = x.shape
     n = weight.shape[0]
     if rows == 0:

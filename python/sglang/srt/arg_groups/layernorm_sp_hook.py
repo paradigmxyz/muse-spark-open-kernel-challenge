@@ -20,13 +20,52 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    min_tokens = getattr(cfg, "layernorm_sp_min_tokens", 0)
+    if min_tokens < 0:
+        raise ValueError("--layernorm-sp-min-tokens must be >= 0.")
+    for flag, need in (
+        ("direct_route_gather", "direct_expert_pack"),
+        ("push_expert_combine", "direct_expert_combine"),
+    ):
+        if getattr(cfg, "layernorm_sp_" + flag, False) and not getattr(cfg, "layernorm_sp_" + need, False):
+            raise ValueError(f"--layernorm-sp-{flag} requires --layernorm-sp-{need}.".replace("_", "-"))
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
             raise ValueError(
                 "--enable-megamoe-for-layernorm-sp requires --enable-layernorm-sp."
             )
+        if min_tokens:
+            raise ValueError(
+                "--layernorm-sp-min-tokens requires --enable-layernorm-sp."
+            )
+        if getattr(cfg, "layernorm_sp_fused_gather", False):
+            raise ValueError(
+                "--layernorm-sp-fused-gather requires --enable-layernorm-sp."
+            )
+        if cfg.layernorm_sp_replicate_o_proj:
+            raise ValueError(
+                "--layernorm-sp-replicate-o-proj requires --enable-layernorm-sp."
+            )
+        if getattr(cfg, "layernorm_sp_direct_expert_pack", False):
+            raise ValueError(
+                "--layernorm-sp-direct-expert-pack requires --enable-layernorm-sp."
+            )
+        if getattr(cfg, "layernorm_sp_direct_expert_combine", False):
+            raise ValueError(
+                "--layernorm-sp-direct-expert-combine requires --enable-layernorm-sp."
+            )
         return
+    if getattr(cfg, "layernorm_sp_direct_expert_combine", False) and getattr(
+        cfg, "enable_pdmux", False
+    ):
+        raise ValueError(
+            "--layernorm-sp-direct-expert-combine is not compatible with --enable-pdmux."
+        )
     architectures = model_config_of(server_args).hf_config.architectures
+    if cfg.layernorm_sp_replicate_o_proj and not (
+        architectures and architectures[0] == "MuseSparkForConditionalGeneration"
+    ):
+        raise ValueError("--layernorm-sp-replicate-o-proj supports only Muse Spark.")
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
         tp_size=cfg.tp_size,
@@ -98,7 +137,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -137,7 +176,28 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if is_muse_spark_architecture(architecture):
+    if is_muse_spark_architecture(architecture) and moe_runner_backend == "marlin":
+        if quantization != "modelopt_fp4":
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                "requires serialized NVFP4 weights with --quantization modelopt_fp4."
+            )
+        if enable_megamoe_for_layernorm_sp:
+            raise ValueError(
+                "--enable-megamoe-for-layernorm-sp is not compatible with "
+                "--moe-runner-backend marlin."
+            )
+        if moe_a2a_backend != "none":
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                "requires --moe-a2a-backend none."
+            )
+        if ep_size != tp_size:
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                f"requires ep_size == tp_size; got TP{tp_size}/EP{ep_size}."
+            )
+    elif is_muse_spark_architecture(architecture):
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
@@ -167,7 +227,7 @@ def validate_layernorm_sp(
         if moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
             )
     if attn_dp_enabled:
         raise ValueError(

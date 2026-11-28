@@ -95,3 +95,43 @@ def rms_norm_gate(
         int(config),
     )
     return out
+
+
+@cache_once
+def _jit_scatter_module(dtype: torch.dtype, head_dim: int) -> Module:
+    args = make_cpp_args(dtype, head_dim, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_norm_gate_scatter",
+        *args,
+        cuda_files=["muse_spark/norm_gate.cuh"],
+        cuda_wrappers=[("rms_norm_gate_scatter", f"NormGateKernel<{args}>::run_scatter")],
+    )
+
+
+def rms_norm_gate_scatter(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor | None,
+    local: torch.Tensor,
+    dst: torch.Tensor,
+    rank: int,
+    *,
+    head_dim: int,
+    eps: float = 0.0,
+    has_norm: bool = True,
+) -> None:
+    assert x.is_contiguous(), "x must be contiguous"
+    assert x.shape[-1] % head_dim == 0
+    num_heads = x.shape[-1] // head_dim
+    module = _jit_scatter_module(x.dtype, head_dim)
+    module.rms_norm_gate_scatter(
+        x.reshape(-1, head_dim),
+        _grouped_gate_view(x, gate, head_dim),
+        weight if has_norm else None,
+        local,
+        dst,
+        num_heads,
+        float(eps),
+        bool(has_norm),
+        int(rank),
+    )

@@ -3200,10 +3200,22 @@ class KVCacheConfigurator:
             create_memory_pool_configurator,
         )
 
+        from sglang.srt.layers.layernorm_sp import replicated_weight_bytes
+
         configurator = create_memory_pool_configurator(self)
         config = configurator.calculate_pool_sizes(
             budget_bytes, get_schedule().page_size
         )
+        replicated = replicated_weight_bytes()
+        if replicated and budget_bytes > 0:
+            tokens = config.max_total_num_tokens
+            logger.info(
+                "KV token capacity %d with the whole o_proj weights "
+                "(--layernorm-sp-replicate-o-proj, %.2f GB), about %d without them",
+                tokens,
+                replicated / (1 << 30),
+                int(tokens * (budget_bytes + replicated) / budget_bytes),
+            )
         if get_memory().enable_unified_memory:
             # Floor-align to 4096 B: the factories `.view()` the whole uint8
             # buffer as the KV/state dtype, so the total must be a dtype-size

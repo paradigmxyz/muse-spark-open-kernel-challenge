@@ -2433,9 +2433,25 @@ class RequestResponseMetadata(BaseModel):
     final_usage_info: Optional[UsageInfo] = None
 
 
+class _BuiltOnRead:
+    def __set_name__(self, owner, name):
+        self._slot = "_built_" + name
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            raise AttributeError(self._slot)
+        value = obj.__dict__[self._slot]
+        if callable(value):
+            value = obj.__dict__[self._slot] = value()
+        return value
+
+    def __set__(self, obj, value):
+        obj.__dict__[self._slot] = value
+
+
 @dataclass
 class MessageProcessingResult:
-    prompt: str
+    prompt: str = _BuiltOnRead()
     prompt_ids: Union[str, List[int]]
     image_data: Optional[Any]
     audio_data: Optional[Any]

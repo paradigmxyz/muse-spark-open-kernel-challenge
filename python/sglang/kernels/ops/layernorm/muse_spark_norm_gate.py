@@ -243,6 +243,45 @@ class FusedRMSNormGate(BaseFusedOp):
             has_norm=self._use_o_norm,
         )
 
+    def scatter_eligible(self, x: torch.Tensor, g: torch.Tensor = None) -> bool:
+        from sglang.kernels.fused_op import _oot_dispatch_key, get_fused_op_backend
+
+        return (
+            get_fused_op_backend() is None
+            and not self.is_torch_compile
+            and _oot_dispatch_key() is None
+            and self._use_o_gate
+            and g is not None
+            and g.ndim == 2
+            and x.numel() > 0
+            and self._auto_backend_candidates()[:1] == (KernelBackend.JIT,)
+            and self.backend_eligible(KernelBackend.JIT, x, g)
+        )
+
+    def scatter_rows(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        local: torch.Tensor,
+        dst: torch.Tensor,
+        rank: int,
+    ) -> None:
+        from sglang.kernels.ops.layernorm.muse_spark_norm_gate_jit import (
+            rms_norm_gate_scatter,
+        )
+
+        rms_norm_gate_scatter(
+            x,
+            g,
+            self._effective_weight,
+            local,
+            dst,
+            rank,
+            head_dim=self._head_dim,
+            eps=self._eps,
+            has_norm=self._use_o_norm,
+        )
+
     def _helion_eligible(
         self,
         x: torch.Tensor,

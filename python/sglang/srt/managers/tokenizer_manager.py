@@ -55,6 +55,7 @@ import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
+from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
@@ -68,6 +69,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_rendered_prompt
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -1063,6 +1065,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
+                token_type_ids = None
+            elif (
+                input_format == InputFormat.SINGLE_STRING
+                and not is_cross_encoder
+                and type(self.tokenizer).__call__ is PreTrainedTokenizerBase.__call__
+                and type(self.tokenizer).encode is PreTrainedTokenizerBase.encode
+            ):
+                input_ids = [encode_rendered_prompt(self.tokenizer, texts)]
                 token_type_ids = None
             else:
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)

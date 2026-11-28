@@ -144,8 +144,10 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    pairs = torch.stack((vals.float().view(torch.int32).long(), global_ids), 1)
+    pairs = tensor_model_parallel_all_gather(pairs, dim=1).unflatten(1, (-1, 2))
+    gathered_vals = pairs[:, :, 0].flatten(1).int().view(torch.float32)
+    gathered_ids = pairs[:, :, 1].flatten(1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(

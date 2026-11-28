@@ -434,6 +434,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             )
 
     _resolve_dflash_draft_attention_backend(server_args)
+    _resolve_dflash_draft_kv_on_swa(server_args)
 
     if cfg.max_running_requests is None:
         declare_resolution(
@@ -984,6 +985,97 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         server_args,
         "_resolve_dflash_draft_attention_backend",
         speculative_draft_attention_backend=draft_backend,
+    )
+
+
+def _dflash_draft_window(server_args: ServerArgs) -> Optional[int]:
+    cfg = resolving_view(server_args)
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+        parse_dflash_draft_config,
+    )
+    from sglang.srt.utils.hf_transformers_utils import get_config
+
+    try:
+        draft_hf_config = get_config(
+            cfg.speculative_draft_model_path,
+            trust_remote_code=cfg.trust_remote_code,
+            revision=cfg.speculative_draft_model_revision,
+            model_override_args=json.loads(cfg.json_model_override_args),
+        )
+        draft_config = parse_dflash_draft_config(draft_hf_config=draft_hf_config)
+        layer_types = get_dflash_layer_types(draft_hf_config)
+        if not (
+            layer_types
+            and len(layer_types) == draft_config.num_hidden_layers
+            and set(layer_types) == {"sliding_attention"}
+        ):
+            return None
+        window_left = int(get_dflash_attention_sliding_window_size(draft_hf_config))
+    except Exception as e:  # noqa: BLE001
+        logger.info("DFLASH draft window unresolved (%s).", e)
+        return None
+    return window_left + 1 if window_left > 0 else None
+
+
+def _dflash_draft_kv_on_swa_blocker(server_args: ServerArgs) -> Optional[str]:
+    cfg = resolving_view(server_args)
+    if current_platform.is_out_of_tree() or not get_platform().is_cuda:
+        return "a non-CUDA platform"
+    backend = cfg.speculative_draft_attention_backend
+    if backend != "fa4":
+        return f"draft attention backend {backend!r}"
+    plain_dtypes = ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2")
+    for reason, applies in (
+        ("--disable-hybrid-swa-memory", cfg.disable_hybrid_swa_memory),
+        (
+            "--speculative-draft-window-size",
+            cfg.speculative_draft_window_size is not None,
+        ),
+        ("--enable-unified-memory", cfg.enable_unified_memory),
+        (
+            "a block-scaled KV cache dtype",
+            cfg.kv_cache_dtype not in plain_dtypes
+            or cfg.speculative_draft_kv_cache_dtype not in (None, *plain_dtypes),
+        ),
+        ("DP attention", attn_dp_enabled_of(cfg)),
+        ("context parallelism", (cfg.attn_cp_size or 1) > 1),
+        ("decode context parallelism", (cfg.dcp_size or 1) > 1),
+        ("PD disaggregation", cfg.disaggregation_mode != "null"),
+    ):
+        if applies:
+            return reason
+
+    from sglang.srt.configs.model_config import AttentionArch
+
+    target = model_config_of(server_args)
+    if not (
+        target.is_hybrid_swa
+        and target.full_attention_layer_ids
+        and target.attention_arch == AttentionArch.MHA
+        and not target.is_hybrid_swa_compress
+        and not getattr(target, "is_deepseek_v4_arch", False)
+    ):
+        return "a target without a plain hybrid-SWA pool"
+    draft_window = _dflash_draft_window(server_args)
+    if draft_window is None:
+        return "a draft that is not all sliding-window attention"
+    target_window = target.sliding_window_size
+    if not isinstance(target_window, int) or draft_window > target_window:
+        return f"draft window {draft_window} beyond the target window {target_window}"
+    return None
+
+
+def _resolve_dflash_draft_kv_on_swa(server_args: ServerArgs) -> None:
+    blocker = _dflash_draft_kv_on_swa_blocker(server_args)
+    if blocker is not None:
+        logger.info("DFLASH draft KV keeps a per-token pool: %s.", blocker)
+        return
+    declare_resolution(
+        server_args,
+        "_resolve_dflash_draft_kv_on_swa",
+        speculative_dflash_draft_kv_on_swa=True,
     )
 
 

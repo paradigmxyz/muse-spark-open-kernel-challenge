@@ -386,6 +386,25 @@ class FusedKVMaterializeHelper:
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
+    def prewarm(self, max_tokens: int) -> None:
+        """Run the projection GEMM once per row-count regime up to `max_tokens`.
+
+        The first GEMM that selects a cuBLAS kernel not yet used in the process
+        returns only once the device has drained. Mid-serving, that holds the
+        overlap scheduler's next launch behind a whole prefill forward, so pay it
+        at startup instead.
+        """
+        max_tokens = int(max_tokens)
+        if max_tokens <= 0:
+            return
+        weight = self.flat_kv_weight_t
+        x = torch.zeros((max_tokens, weight.shape[0]), dtype=weight.dtype, device=self.device)
+        out = torch.empty((max_tokens, weight.shape[1]), dtype=weight.dtype, device=self.device)
+        # cuBLAS switches kernels just past multiples of 8 and 16 rows.
+        for m in range(1, max_tokens + 1):
+            if m % 16 in ((0, 1, 8, 9) if m < 4096 else (0, 1)) or m == max_tokens:
+                torch.mm(x[:m], weight, out=out[:m])
+
     def materialize(
         self,
         ctx_hidden: torch.Tensor,

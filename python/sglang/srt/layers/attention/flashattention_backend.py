@@ -1370,6 +1370,17 @@ class FlashAttentionBackend(AttentionBackend):
 
         self.forward_metadata = metadata
 
+    def _get_layer_cache_loc(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        if self.use_sliding_window_kv_pool:
+            _, is_swa = self.token_to_kv_pool.layers_mapping[layer.layer_id]
+            if is_swa:
+                return self.forward_metadata.swa_out_cache_loc[
+                    : forward_batch.out_cache_loc.shape[0]
+                ]
+        return forward_batch.out_cache_loc
+
     def get_paged_mha_kv_cache(
         self,
         layer: RadixAttention,

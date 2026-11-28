@@ -8,6 +8,9 @@
  * gate: [num_tokens, num_groups, heads_per_group * head_dim] with arbitrary
  *       strides on the first two dims and a contiguous innermost dim; a flat
  *       [num_tokens, num_heads * head_dim] gate is the num_groups == 1 case.
+ *
+ * run_scatter writes y's values into every TP rank's full-width row-parallel
+ * GEMM input rows (NormGateParams::scatter_dst) instead.
  */
 
 #include <sgl_kernel/tensor.h>
@@ -48,6 +51,12 @@ struct NormGateParams {
   uint32_t num_heads;
   uint32_t heads_per_group;
   float eps;
+  void* const* scatter_dst;
+  int64_t scatter_pitch;  // in elements
+  int64_t scatter_col;    // in elements
+  uint32_t scatter_rows;
+  uint32_t scatter_ranks;
+  uint32_t scatter_rank;
 };
 
 /// \brief One kVecBytes vector per thread; a head_dim row spans kThreadsPerRow lanes.
@@ -74,7 +83,8 @@ template <
     bool kHasGate,
     bool kSingleGroup,
     bool kExact,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kScatter = false>
 // Worth ~5%; unconstrained, ptxas buys registers this kernel does not need.
 __global__ __launch_bounds__(
     kWarpsPerBlock* device::kWarpThreads,
@@ -115,7 +125,32 @@ __global__ __launch_bounds__(
 
   Storage wv, gv, yv;
 
-  for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
+  const uint32_t grid_tokens = kScatter ? params.scatter_ranks * params.scatter_rows : params.num_tokens;
+  for (uint32_t step = blockIdx.y; kExact ? step == blockIdx.y : step < grid_tokens; step += gridDim.y) {
+    uint32_t token = step;
+    T* out = nullptr;
+    if constexpr (kScatter) {
+      const uint32_t dst = (step % params.scatter_ranks + params.scatter_rank) % params.scatter_ranks;
+      const uint32_t dst_row = step / params.scatter_ranks;
+      token = dst * params.scatter_rows + dst_row;
+      out = static_cast<T*>(params.scatter_dst[dst]) + dst_row * params.scatter_pitch + params.scatter_col +
+            static_cast<int64_t>(safe_head) * kHeadDim;
+      if (token >= params.num_tokens) {
+        if (kExact || head < num_heads) {
+          fp32x2_t zero;
+          zero.x = 0.0f;
+          zero.y = 0.0f;
+#pragma unroll
+          for (int32_t p = 0; p < kPack; ++p) {
+            yv[p] = cast<Packed>(zero);
+          }
+          yv.store(out, lane);
+        }
+        continue;
+      }
+    } else {
+      out = y_row + token * row_pitch;
+    }
     Storage xv;
     xv.load(x_row + token * row_pitch, lane);
 
@@ -163,7 +198,7 @@ __global__ __launch_bounds__(
     }
 
     if (kExact || head < num_heads) {
-      yv.store(y_row + token * row_pitch, lane);
+      yv.store(out, lane);
     }
   }
 }
@@ -206,7 +241,19 @@ struct NormGateKernel {
   };
   static constexpr int32_t kNumConfigs = sizeof(kConfigs) / sizeof(NormGateConfig);
 
-  template <int32_t kConfig, bool kHasNorm, bool kHasWeight, bool kHasGate, bool kSingleGroup, bool kExact>
+  template <bool kScatter>
+  static uint32_t grid_tokens(const NormGateParams& params) {
+    return kScatter ? params.scatter_ranks * params.scatter_rows : params.num_tokens;
+  }
+
+  template <
+      int32_t kConfig,
+      bool kHasNorm,
+      bool kHasWeight,
+      bool kHasGate,
+      bool kSingleGroup,
+      bool kExact,
+      bool kScatter = false>
   static void launch(const NormGateParams& params, DLDevice device) {
     using Trait = NormGateTrait<T, kHeadDim, kConfigs[kConfig].vec_bytes>;
     if constexpr (Trait::kValid) {
@@ -221,24 +268,33 @@ struct NormGateKernel {
           kHasGate,
           kSingleGroup,
           kExact,
-          kUsePDL>;
+          kUsePDL,
+          kScatter>;
 
       constexpr uint32_t kRowsPerBlock = Trait::kRowsPerWarp * kCfg.warps_per_block;
       const uint32_t grid_x = host::div_ceil(params.num_heads, kRowsPerBlock);
       // gridDim.y is capped by the hardware limit; the kernel strides over tokens.
-      const uint32_t grid_y = std::min<uint32_t>(params.num_tokens, 65535u);
+      const uint32_t grid_y = std::min<uint32_t>(grid_tokens<kScatter>(params), 65535u);
       host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
           .enable_pdl(kUsePDL)(kernel, params);
     }
   }
 
-  template <int32_t kConfig, bool kHasNorm, bool kHasWeight, bool kHasGate, bool kSingleGroup, bool kExact>
+  template <
+      int32_t kConfig,
+      bool kHasNorm,
+      bool kHasWeight,
+      bool kHasGate,
+      bool kSingleGroup,
+      bool kExact,
+      bool kScatter = false>
   static void dispatch_config(const NormGateParams& params, DLDevice device, int32_t config) {
     if constexpr (kConfig < kNumConfigs) {
       if (config == kConfig) {
-        return launch<kConfig, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact>(params, device);
+        return launch<kConfig, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact, kScatter>(params, device);
       }
-      return dispatch_config<kConfig + 1, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact>(params, device, config);
+      return dispatch_config<kConfig + 1, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact, kScatter>(
+          params, device, config);
     }
   }
 
@@ -305,6 +361,52 @@ struct NormGateKernel {
       double eps,
       bool has_norm,
       int64_t config_override) {
+    run_impl<false>(x, gate, weight, y, num_heads, eps, has_norm, config_override, NormGateParams{});
+  }
+
+  static void run_scatter(
+      const tvm::ffi::TensorView x,                         // [num_tokens * num_heads, head_dim]
+      const tvm::ffi::TensorView gate,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> weight,  // [head_dim]
+      const tvm::ffi::TensorView local,
+      const tvm::ffi::TensorView dst,
+      int64_t num_heads,
+      double eps,
+      bool has_norm,
+      int64_t rank) {
+    using namespace host;
+    auto R = SymbolicSize{"rows_per_rank"};
+    auto P = SymbolicSize{"pitch"};
+    auto W = SymbolicSize{"ranks"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({R, P}).with_strides({P, 1}).with_dtype<T>().with_device(device).verify(local);
+    TensorMatcher({W}).with_strides({1}).with_dtype<int64_t>().with_device(device).verify(dst);
+    const int64_t ranks = W.unwrap();
+    const int64_t width = num_heads * kHeadDim;
+    RuntimeCheck(rank >= 0 && rank < ranks && P.unwrap() == ranks * width);
+    auto scatter = NormGateParams{};
+    scatter.scatter_dst = static_cast<void* const*>(dst.data_ptr());
+    scatter.scatter_pitch = P.unwrap();
+    scatter.scatter_col = rank * width;
+    scatter.scatter_rows = static_cast<uint32_t>(R.unwrap());
+    scatter.scatter_ranks = static_cast<uint32_t>(ranks);
+    scatter.scatter_rank = static_cast<uint32_t>(rank);
+    RuntimeCheck(scatter.scatter_col * sizeof(T) % 32 == 0 && scatter.scatter_pitch * sizeof(T) % 32 == 0);
+    run_impl<true>(x, gate, weight, local, num_heads, eps, has_norm, -1, scatter);
+  }
+
+  template <bool kScatter>
+  static void run_impl(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> gate,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> weight,
+      const tvm::ffi::TensorView y,
+      int64_t num_heads,
+      double eps,
+      bool has_norm,
+      int64_t config_override,
+      const NormGateParams& scatter) {
     using namespace host;
 
     auto N = SymbolicSize{"num_rows"};
@@ -313,7 +415,10 @@ struct NormGateKernel {
     D.set_value(kHeadDim);
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({N, D}).with_strides({D, 1}).with_dtype<T>().with_device(device).verify(x).verify(y);
+    TensorMatcher({N, D}).with_strides({D, 1}).with_dtype<T>().with_device(device).verify(x);
+    if constexpr (!kScatter) {
+      TensorMatcher({N, D}).with_strides({D, 1}).with_dtype<T>().with_device(device).verify(y);
+    }
     if (weight.has_value()) {
       TensorMatcher({D}).with_strides({1}).with_dtype<T>().with_device(device).verify(weight.value());
     }
@@ -334,6 +439,15 @@ struct NormGateKernel {
         .heads_per_group = static_cast<uint32_t>(num_heads),
         .eps = static_cast<float>(eps),
     };
+    if constexpr (kScatter) {
+      params.scatter_dst = scatter.scatter_dst;
+      params.scatter_pitch = scatter.scatter_pitch;
+      params.scatter_col = scatter.scatter_col;
+      params.scatter_rows = scatter.scatter_rows;
+      params.scatter_ranks = scatter.scatter_ranks;
+      params.scatter_rank = scatter.scatter_rank;
+      RuntimeCheck(static_cast<uint64_t>(params.scatter_rows) * params.scatter_ranks >= num_tokens);
+    }
 
     constexpr int64_t kWideBytes = 32;
     const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % kWideBytes == 0; };
@@ -380,19 +494,30 @@ struct NormGateKernel {
     // One token per block and a grid that never over-covers the head axis: drops
     // the grid-stride backedge, the safe_head clamp and the store predicate.
     const uint32_t rows_per_block = runtime_rows_per_block(kConfigs[config], vec32_ok);
-    const bool exact = num_tokens <= 65535 && params.num_heads % rows_per_block == 0;
+    const bool exact = grid_tokens<kScatter>(params) <= 65535 && params.num_heads % rows_per_block == 0;
 
-    SGL_NORM_GATE_DISPATCH_BOOL(has_norm, kHasNorm, [&] {
-      SGL_NORM_GATE_DISPATCH_BOOL(has_weight, kHasWeight, [&] {
-        SGL_NORM_GATE_DISPATCH_BOOL(has_gate, kHasGate, [&] {
-          SGL_NORM_GATE_DISPATCH_BOOL(single_group, kSingleGroup, [&] {
-            SGL_NORM_GATE_DISPATCH_BOOL(exact, kExact, [&] {
-              dispatch_config<0, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact>(params, dl_device, config);
+    if constexpr (kScatter) {
+      RuntimeCheck(has_gate && single_group, "norm_gate scatter needs a flat gate");
+      SGL_NORM_GATE_DISPATCH_BOOL(has_norm, kHasNorm, [&] {
+        SGL_NORM_GATE_DISPATCH_BOOL(has_weight, kHasWeight, [&] {
+          SGL_NORM_GATE_DISPATCH_BOOL(exact, kExact, [&] {
+            dispatch_config<0, kHasNorm, kHasWeight, true, true, kExact, true>(params, dl_device, config);
+          });
+        });
+      });
+    } else {
+      SGL_NORM_GATE_DISPATCH_BOOL(has_norm, kHasNorm, [&] {
+        SGL_NORM_GATE_DISPATCH_BOOL(has_weight, kHasWeight, [&] {
+          SGL_NORM_GATE_DISPATCH_BOOL(has_gate, kHasGate, [&] {
+            SGL_NORM_GATE_DISPATCH_BOOL(single_group, kSingleGroup, [&] {
+              SGL_NORM_GATE_DISPATCH_BOOL(exact, kExact, [&] {
+                dispatch_config<0, kHasNorm, kHasWeight, kHasGate, kSingleGroup, kExact>(params, dl_device, config);
+              });
             });
           });
         });
       });
-    });
+    }
   }
 };
 

@@ -351,7 +351,7 @@ def handle_data_parallelism(server_args: Any):
             clamped = {"max_bs": cfg.chunked_prefill_size}
             if (Phase.PREFILL, "bs") not in server_args._cuda_graph_config_locked:
                 clamped["bs"] = generate_prefill_cuda_graph_batch_sizes(
-                    clamped["max_bs"]
+                    clamped["max_bs"], cfg.cuda_graph_prefill_fine_steps
                 )
             declare_resolution(
                 server_args,

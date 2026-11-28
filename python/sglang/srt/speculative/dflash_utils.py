@@ -1105,6 +1105,24 @@ def build_speculative_verify_target_probs(
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
+def dflash_mixed_verify_eligible(batch) -> bool:
+    """Every request samples plain greedy, so a mixed step can verify the
+    decode requests' draft blocks with an argmax and nothing else."""
+    info = batch.sampling_info
+    penalizer = info.penalizer_orchestrator
+    return (
+        info.is_all_greedy
+        and not batch.has_grammar
+        and not batch.return_logprob
+        and not batch.return_hidden_states
+        and not info.has_custom_logit_processor
+        and info.logit_bias is None
+        and info.sampling_mask_batch_indices is None
+        and not getattr(info, "has_watermark_candidates", False)
+        and (penalizer is None or not penalizer.is_required)
+    )
+
+
 def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:
     if enable_overlap and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."

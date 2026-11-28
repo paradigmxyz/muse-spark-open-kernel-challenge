@@ -49,6 +49,7 @@ _EPILOGUE_TILE_M = 128
 _BLOCK_K_BYTES = 128
 
 _SWIGLU = 3
+_GROUPED_MIN_TOKENS = 2048
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
@@ -513,6 +514,25 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        if (
+            hidden_states.shape[0] >= _GROUPED_MIN_TOKENS
+            and torch.cuda.is_current_stream_capturing()
+            and self._grouped_ok(hidden_states, topk_ids, post_expert_norm)
+        ):
+            from sglang.kernels.ops.moe.muse_spark_chord import grouped_bf16_experts
+
+            weight, eps, _ = self._finalize_norm_params(post_expert_norm)
+            return grouped_bf16_experts(
+                hidden_states.contiguous(),
+                topk_ids.to(torch.int32).contiguous(),
+                topk_scores.contiguous(),
+                self.gate_up_proj,
+                self.down_proj,
+                weight,
+                eps,
+                self.local_expert_offset,
+            )
+
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
@@ -542,6 +562,23 @@ class MuseSpark1xBf16Experts(nn.Module):
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
         ).to(hidden_states.dtype)
+
+    def _grouped_ok(self, hidden_states, topk_ids, post_expert_norm) -> bool:
+        if post_expert_norm is None or hidden_states.dtype != torch.bfloat16:
+            return False
+        if topk_ids.shape[1] != 8 or self.num_local_experts != 32:
+            return False
+        weight, _, weight_first = self._finalize_norm_params(post_expert_norm)
+        if weight is None or not weight_first:
+            return False
+        ok = getattr(self, "_grouped_supported", None)
+        if ok is None:
+            ok = (
+                hasattr(torch, "_grouped_mm")
+                and torch.cuda.get_device_capability(hidden_states.device)[0] == 9
+            )
+            object.__setattr__(self, "_grouped_supported", ok)
+        return ok
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

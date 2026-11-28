@@ -71,6 +71,11 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_tree_verify: A[
+        bool,
+        "DFLASH with a candidate selector, greedy requests: verify the selector's likeliest "
+        "continuations as a tree in the block's rows, committing the longest confirmed path.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
@@ -141,6 +146,34 @@ class Spec(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    speculative_dflash_draft_kv_on_swa: A[
+        bool,
+        Arg(
+            help="Resolved: an all-sliding-window DFLASH draft keeps its KV on "
+            "the hybrid-SWA target's SWA slots.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = False
+    speculative_dflash_prompt_lookup_min_match: A[
+        int,
+        "DFLASH only. When a request's last N >= this many tokens (N up to 16) also "
+        "occur earlier in it, what followed them there replaces the draft. 0 or a "
+        "value above 16 turns this prompt lookup off.",
+    ] = 6
+    speculative_dflash_shard_context_proj: A[
+        bool,
+        Arg(
+            help="DFLASH with TP: ranks compute a column slice of the draft's fc and all-gather it.",
+        ),
+    ] = False
+    speculative_dflash_mixed_verify: A[
+        bool,
+        Arg(
+            help="DFLASH with --enable-mixed-chunk: in a mixed step each greedy decoding request "
+            "verifies a full draft block instead of one token, when the rows fit the prefill token budget.",
+        ),
+    ] = False
     speculative_dsa_topk_backend: A[
         str,
         Arg(
