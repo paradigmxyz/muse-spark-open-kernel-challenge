@@ -72,6 +72,15 @@ _current_stream_var: ContextVar[torch.Stream | None] = ContextVar(
 _forked_streams_var: ContextVar[set[torch.Stream] | None] = ContextVar(
     "forked_streams", default=None
 )
+_stop_var: ContextVar[list | None] = ContextVar("stop", default=None)
+
+
+def skip_to_last_segment() -> bool:
+    """From a break fn: replay only the last later segment (holds the output copies)."""
+    stop = _stop_var.get()
+    if stop is not None:
+        stop.append(True)
+    return stop is not None
 
 
 def get_current_stream(device: torch.device | None = None) -> torch.Stream:
@@ -332,12 +341,16 @@ class BreakableCUDAGraph:
     def replay(self) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
+        stop = _stop_var.set([])
         try:
             for i, seg in enumerate(self._segments):
+                if _stop_var.get() and i < len(self._segments) - 1:
+                    continue
                 seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
+            _stop_var.reset(stop)
             _current_stream_var.reset(token)
 
     def _append_segment(self, graph, needs_instantiate: bool) -> None:

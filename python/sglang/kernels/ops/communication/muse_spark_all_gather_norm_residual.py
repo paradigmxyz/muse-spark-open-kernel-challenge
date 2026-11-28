@@ -75,10 +75,11 @@ def all_gather_norm_residual_supported(
         or comm.world_size < 2
         or num_tokens <= 0
         or hidden_size % (comm.world_size * _VEC)
-        or num_tokens * hidden_size * 2 > comm.max_push_size
+        or num_tokens * hidden_size * 2 > comm.max_push_size * comm.world_size
     ):
         return False
-    if not _supports_clusters():
+    # H200 TP8: slower than gather + norm at 8 and 32 rows, faster from 65 (one CTA per row, as the split path).
+    if not _supports_clusters() and num_tokens <= 64:
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
@@ -93,7 +94,7 @@ def all_gather_norm_residual_supported(
 
 def all_gather_norm_residual(
     comm: CustomAllReduceV2,
-    local: torch.Tensor,
+    local: Optional[torch.Tensor],
     stream: torch.Tensor,
     post_eps: float,
     pre_eps: float,
@@ -122,7 +123,7 @@ def all_gather_norm_residual(
     )
     module.run(
         comm.obj,
-        local.contiguous(),
+        local,
         stream,
         output,
         new_stream,

@@ -2,15 +2,92 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
+import torch.distributed as dist
 
+from sglang.kernels.ops.moe import muse_spark_fused_moe_prefill as fused_moe_prefill
+from sglang.kernels.ops.moe import muse_spark_w4a16_moe as w4a16_moe
+from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark.muse_spark_layers import (
+    MuseSpark1xRMSNormWithInputScale,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import kernel_unavailable_reason, log_kernel_choice
+
+logger = logging.getLogger(__name__)
+REPACKED_SCALES = ("w4a16_gs13", "w4a16_gs2")
+
+
+def _fits_kernels(layer) -> bool:
+    shape = (layer.hidden_size, layer.intermediate_size_per_partition, layer.top_k)
+    return (
+        shape == (w4a16_moe.HIDDEN, w4a16_moe.INTERMEDIATE, w4a16_moe.TOP_K)
+        and layer.params_dtype == torch.bfloat16
+        and layer.quant_config.group_size == 16
+        and layer.moe_runner_config.is_gated
+        # NE: a power of two (tl.arange), at most MAX_LOCAL_EXPERTS.
+        and layer.num_local_experts in (1, 2, 4, 8, 16, 32)
+        and isinstance(layer.post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+        and w4a16_moe.scales_supported(
+            layer.gate_up_proj, layer.gate_up_proj_weight_scale
+        )
+        and w4a16_moe.scales_supported(layer.down_proj, layer.down_proj_weight_scale)
+    )
+
+
+def select_layers(layers: list) -> None:
+    """Set each layer's ``use_w4a16`` (False: Marlin), same on every TP rank."""
+    switch = envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE
+    reason = f"disabled by {switch.name}"
+    if switch.get():
+        reason = kernel_unavailable_reason("moe.muse_spark_w4a16_moe")
+    use = [False] * len(layers)
+    if reason is None:
+        supported = torch.tensor([_fits_kernels(x) for x in layers], dtype=torch.int32)
+        # Each rank checks its own experts' scales.
+        group = get_parallel().tp_group.cpu_group
+        dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=group)
+        use = supported.bool().tolist()
+        if not any(use):
+            reason = "no MoE layer has the kernels' shapes and scales"
+    on = f"on {sum(use)}/{len(use)} MoE layers"
+    log_kernel_choice(logger, "Muse Spark W4A16 MoE", reason, on=on)
+    if any(use):
+        fused_moe_prefill.load_module()  # Built at load time, not by the first prefill.
+    for layer, used in zip(layers, use):
+        layer.use_w4a16 = used
+
+
+def prepare_layer(layer) -> None:
+    for e in range(layer.gate_up_proj.shape[0]):
+        for name, gated in (("gate_up_proj", True), ("down_proj", False)):
+            scales = getattr(layer, name + "_weight_scale").data[e].view(torch.uint8)
+            w4a16_moe.repack_expert_(getattr(layer, name).data[e], scales, gated)
+    # As in Marlin, W13 takes gate's global scale: the post-expert norm cancels up's.
+    w13_gs = layer.gate_up_proj_weight_scale_2[:, 0]
+    for name, gs in zip(REPACKED_SCALES, (w13_gs, layer.down_proj_weight_scale_2)):
+        setattr(layer, name, (gs.data.float() * 2.0**14).contiguous())
+
+
+def experts_of(layer) -> w4a16_moe.W4A16Experts:
+    return w4a16_moe.W4A16Experts(
+        w13=layer.gate_up_proj.view(torch.int32),
+        s13=layer.gate_up_proj_weight_scale.view(torch.int32),
+        w2=layer.down_proj.view(torch.int32),
+        s2=layer.down_proj_weight_scale.view(torch.int32),
+        num_experts=layer.num_local_experts,
+        local_start=layer.local_expert_offset,
+        g13=layer.w4a16_gs13,
+        g2=layer.w4a16_gs2,
+    )
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +202,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if layer.use_w4a16:
+            # Repacked in place, into layouts Marlin cannot read.
+            prepare_layer(layer)
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported with the W4A16 MoE; restart "
+                f"with {envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE.name}=0."
+            )
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

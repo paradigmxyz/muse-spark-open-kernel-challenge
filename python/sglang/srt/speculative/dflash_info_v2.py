@@ -144,7 +144,8 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        # One commit's lag, then the next verify window (2 * block_size - 1 for a tree).
+        reserve = 2 * block_size + get_spec().speculative_dflash_tree * (block_size - 1)
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(

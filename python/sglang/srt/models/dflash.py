@@ -5,19 +5,23 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
+from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -104,6 +108,30 @@ def _project_candidate_logits(
     return logits
 
 
+def _reduce_in_place(layer: RowParallelLinear, x, forward_batch):
+    """Decode / verify: the multicast all-reduce workspace ``layer`` writes, or None."""
+    if (
+        forward_batch is None
+        or not forward_batch.forward_mode.is_target_verify()
+        or not layer.reduce_results
+        or getattr(layer.quant_method, "apply_into", None) is None
+    ):
+        return None
+    from sglang.srt.models.muse_spark import _ar_staging_view
+
+    comm = get_parallel().tp_group.ca_comm
+    return _ar_staging_view(comm, x.shape[0], layer.output_size, x.dtype)
+
+
+@cache
+def _candidate_gather():
+    # No entry barrier: the draft's all-reduces sit between calls. Built in graph warmup.
+    return triton_symm_mem_ag.MultimemAllGatherer(
+        triton_symm_mem_ag.recommended_max_tokens(include_prefill=False, floor=128),
+        skip_entry_sync=True,
+    )
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -143,6 +171,16 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    if lse is None and k % 2 == 0:
+        # [vals | ids] as 32-bit words in 16 B rows: one multimem gather of bf16 bits.
+        vals = vals.float().view(torch.int32)
+        ids = ids.int() + int(lm_head.shard_indices.org_vocab_start_index)
+        packed = torch.cat([vals, ids], dim=-1).view(torch.bfloat16)
+        gathered = _candidate_gather()(packed).view(torch.int32).view(ids.shape[0], -1, 2 * k)
+        # Stable sort (faster than topk's radix select here): ties keep gathered order.
+        vals = gathered[..., :k].flatten(1).view(torch.float32)
+        vals, sel = vals.sort(dim=-1, descending=True, stable=True)
+        return gathered[..., k:].flatten(1).gather(-1, sel[:, :k]).long(), vals[:, :k], None
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
@@ -152,6 +190,15 @@ def candidate_topk(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
     return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+
+
+def gemm_ag_linear(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """Multicast-gather linear(x), x equal on TP ranks; off in DP: idle ranks hang."""
+    if x.is_cuda and not get_parallel().attn_dp_enabled:
+        comm = get_parallel().tp_group.ca_comm
+        if gemm_ag_supported(comm, x, linear.weight):
+            return gemm_ag(comm, x, linear.weight)
+    return linear(x)
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -418,7 +465,9 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(
+            attn_output, output_tensor=_reduce_in_place(self.o_proj, attn_output, forward_batch)
+        )
         return output
 
     def apply_attention_output(
@@ -509,10 +558,10 @@ class DFlashMLP(nn.Module):
                 "Supported activations are silu and swigluoai."
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, forward_batch=None) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, output_tensor=_reduce_in_place(self.down_proj, x, forward_batch))
         return x
 
 
@@ -579,7 +628,8 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        # Normed residual stream: identical on all TP ranks.
+        coefficients = gemm_ag_linear(self.kernel_projection, hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -662,7 +712,7 @@ class DFlashDecoderLayer(nn.Module):
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, forward_batch)
         if mlp_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
@@ -773,6 +823,7 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        self.shard_fc = not self.quantizable and envs.SGLANG_ENABLE_DFLASH_SHARD_FC.get()
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -839,6 +890,12 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.shard_fc:
+            return self.hidden_norm(gemm_ag_linear(self.fc, target_hidden))
+        return self.project_rows(target_hidden)
+
+    def project_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Row-local projection: each output row reads only its own input row."""
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

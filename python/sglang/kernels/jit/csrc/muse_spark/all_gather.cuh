@@ -24,7 +24,7 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+constexpr uint32_t kBlock = 512;  // a 256-row gather takes 2 strides, not 8
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -52,7 +52,8 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   const auto bx = blockIdx.x;
   const auto tx = threadIdx.x;
   const uint32_t tid = bx * kBlock + tx;
-  PDLWaitPrimary<kUsePDL>();
+  // A null local only polls: fused gemm_ag's producer stored every slice, and its data carries the dependency.
+  if (params.local) PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = params.counter[bx].get() & 1;
   const uint32_t half_off = phase * params.half_bytes;
 
@@ -69,7 +70,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
 
   // Bound the grid to the existing AR counters; larger batches use a stride.
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
-  for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
+  for (uint32_t local_elem = tid * kVec; params.local && local_elem < params.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
@@ -142,7 +143,7 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
+    CHECK_HOST(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes) * kWorld)
         << "gathered rows exceed the push slot size " << push.slot_bytes;
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 

@@ -1,4 +1,54 @@
+from collections import deque
 from typing import Optional
+
+from sglang.srt.environ import envs
+
+
+class ExtendBatchingDelayer:
+    """Holds short prefills while B requests decode and (B + q) x rho covers the
+    queue's wait q x (a + 1) and q / arrival rate (q queued, a forwards waited)."""
+
+    # rho: decode steps saved per request merged into an extend (~1 measured on H200).
+    RATE_WINDOW_FORWARDS = 64  # The arrival rate counts receipts over ~1-2 s.
+    MAX_ROWS = 32  # rho holds for decode steps of up to 32 rows; larger steps slow.
+
+    def __init__(self, rho: float):
+        self.rho = rho
+        self._arrivals = deque()  # Forward counts of recent receipts.
+
+    @classmethod
+    def for_config(cls, cfg, min_free_slots: Optional[int], mlp_sync: bool):
+        # Held requests would take queue slots; DP attention idles them anyway.
+        if (cfg.enable_prefill_delayer or cfg.enable_priority_scheduling or mlp_sync
+                or cfg.max_queued_requests is not None):
+            return None
+        # Holds on top of min-free-slots, auto or explicit; rho 0 turns it off.
+        rho = envs.SGLANG_SPEC_EXTEND_BATCHING_RHO.get()
+        return cls(rho) if min_free_slots is not None and rho > 0 else None
+
+    def on_arrival(self, req, forward_ct: int, tree_cache) -> None:
+        req.arrival_forward_ct = forward_ct
+        req.arrival_uncached = req.seqlen - tree_cache.cached_prefix_len(req)
+        self._arrivals.append(forward_ct)
+        while self._arrivals[0] <= forward_ct - self.RATE_WINDOW_FORWARDS:
+            self._arrivals.popleft()
+
+    def should_delay(
+        self, *, running_bs, num_allocatable_reqs, forward_ct, queue, token_budget
+    ) -> bool:
+        q = len(queue)
+        # Set by on_arrival; a request queued another way has none.
+        arrivals = [getattr(req, "arrival_forward_ct", None) for req in queue]
+        if running_bs < 1 or q >= num_allocatable_reqs or None in arrivals:
+            return False  # A held pass must decode, and a partner needs a slot.
+        saving = (min(running_bs, self.MAX_ROWS) + q) * self.rho
+        start = forward_ct - self.RATE_WINDOW_FORWARDS
+        recent = sum(ct > start for ct in self._arrivals)
+        return (
+            q * (forward_ct - min(arrivals) + 1) <= saving
+            and recent / self.RATE_WINDOW_FORWARDS * saving >= q
+            and sum(req.arrival_uncached for req in queue) <= token_budget
+        )
 
 
 def resolve_min_free_slots(

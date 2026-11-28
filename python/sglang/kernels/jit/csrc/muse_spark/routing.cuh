@@ -88,6 +88,7 @@ struct RoutingParams {
   float router_output_multiplier;
   float route_scale;
   float division_eps;
+  const float* __restrict__ gating_addend;  // nullptr => none; rows laid out as gating_output's
 };
 
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
@@ -132,7 +133,15 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      // Logits split over two tensors are summed as they load: the caller's one fp32 add.
+      if (params.gating_addend != nullptr) {
+        const float* add_row = params.gating_addend + static_cast<int64_t>(token) * params.stride_gm;
+        const float4 a = *reinterpret_cast<const float4*>(add_row + base);
+        g = make_float4(g.x + a.x, g.y + a.y, g.z + a.z, g.w + a.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -285,17 +294,19 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
     double router_output_multiplier,
     double route_scale,
-    double division_eps) {
+    double division_eps,
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_addend) {  // [T, E] fp32, added to gating_output
   using namespace host;
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
   SymbolicSize T{"num_tokens"};
   SymbolicSize E{"num_experts"};
   SymbolicSize K{"topk"};
+  SymbolicSize S{"logit_row_stride"};  // rows may be a column slice of a wider GEMM output
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, E}).with_strides({S, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -347,6 +358,11 @@ void fused_muse_spark_routing(
     TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+  }
+
+  if (gating_addend.has_value()) {
+    TensorMatcher({T, E}).with_strides({S, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_addend.value());
+    params.gating_addend = static_cast<const float*>(gating_addend.value().data_ptr());
   }
 
   if (num_tokens == 0) return;

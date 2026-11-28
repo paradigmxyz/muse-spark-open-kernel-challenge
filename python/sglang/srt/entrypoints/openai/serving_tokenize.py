@@ -120,10 +120,10 @@ class OpenAIServingTokenize(OpenAIServingBase):
         )
 
         prompt_ids = processed_messages.prompt_ids
-        if isinstance(prompt_ids, list) and (
+        if not isinstance(prompt_ids, str) and (
             prompt_ids or not processed_messages.prompt
         ):
-            return prompt_ids
+            return list(prompt_ids)
         if isinstance(prompt_ids, str):
             return self.tokenizer_manager.tokenizer.encode(
                 prompt_ids, add_special_tokens=False

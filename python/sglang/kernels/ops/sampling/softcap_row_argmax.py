@@ -50,7 +50,31 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         valid_width,
         col_offset,
         final_logit_softcapping,
-        BLOCK_SIZE=4096,
-        num_warps=8,
+        BLOCK_SIZE=32768,
+        num_warps=32,
     )
+    return out
+
+
+@triton.jit
+def _rank_argmax_kernel(pairs_ptr, out_ptr, num_tokens, W: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = t < num_tokens
+    base = pairs_ptr + (t // 2) * (4 * W) + (t % 2) * 2
+    best = tl.load(base, mask=mask)
+    idx = tl.load(base + 1, mask=mask)
+    for r in tl.static_range(1, W):
+        m = tl.load(base + 4 * r, mask=mask)
+        # torch.argmax's order: NaN first, then the larger value; ties keep the lower rank.
+        take = (m > best) | ((m != m) & (best == best))
+        best = tl.where(take, m, best)
+        idx = tl.where(take, tl.load(base + 4 * r + 1, mask=mask), idx)
+    tl.store(out_ptr + t, idx.to(tl.int64), mask=mask)
+
+
+def rank_argmax(pairs, world_size):
+    """int64 token argmax from gathered ``softcap_row_argmax`` rows, [tokens // 2, world_size, 2, 2] fp32."""
+    num_tokens = pairs.numel() // (2 * world_size)
+    out = pairs.new_empty(num_tokens, dtype=torch.int64)
+    _rank_argmax_kernel[(triton.cdiv(num_tokens, 128),)](pairs, out, num_tokens, W=world_size, BLOCK=128)
     return out

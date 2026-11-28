@@ -747,6 +747,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ) -> bool:
         if not super().backend_eligible(
             backend, hidden_states, gating_output, topk, renormalize, want_packed
@@ -769,6 +770,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -780,7 +782,10 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
-        gating = gating_output.float().contiguous()
+        gating = gating_output.float()
+        # The kernel adds gating_addend, the logits' second fp32 half, as rows load.
+        if gating_addend is None:
+            gating = gating.contiguous()
         packed = (
             torch.empty(
                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
@@ -800,6 +805,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            gating_addend=gating_addend,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -812,8 +818,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """PyTorch reference implementation."""
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         assert renormalize, "MuseSpark routing requires renormalize=True"
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
@@ -883,6 +892,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """sgl-kernel sigmoid + biased top-k; the tail stays shared.
 
@@ -890,6 +900,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -912,8 +924,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """Fused Triton kernel implementation."""
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         assert renormalize, "MuseSpark routing requires renormalize=True"
         # Capture routing into the SoL buffer (the routing's own write is the capture
         # -- no copy). The decode-vs-prefill gate is upstream: MuseSparkMoE.forward only

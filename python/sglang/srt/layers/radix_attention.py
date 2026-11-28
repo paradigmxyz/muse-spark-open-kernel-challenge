@@ -58,6 +58,8 @@ class AttentionType(Enum):
 
 
 class RadixAttention(nn.Module):
+    read_rows = None  # the query rows a model reads (Muse Spark LastRows); None: all
+
     def __init__(
         self,
         num_heads: int,

@@ -156,6 +156,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();  // dependents wait before reading our output or the counters
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
@@ -243,6 +244,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto peer_len = get_chunk_len(peer);
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // reduce-scatter: my partial of the peer's chunk to its owner
@@ -361,6 +363,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -453,6 +456,8 @@ struct AllReduceKernel {
       };
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      static bool carved[2];  // smem-free: let a big-smem PDL dependent share our SMs
+      if (!std::exchange(carved[two_shot], true)) runtime::set_smem_carveout(kernel, cudaSharedmemCarveoutMaxShared);
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {
@@ -467,7 +472,7 @@ struct AllReduceKernel {
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
     // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const auto is_inplace = algo == "2shot_pull" && (use_graph || in.data_ptr() == pull.workspaces[pull.rank]);
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -482,6 +487,7 @@ struct AllReduceKernel {
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (dst == src) return;  // staged input (pull_staging_view)
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;

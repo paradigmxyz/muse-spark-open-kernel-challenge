@@ -103,6 +103,8 @@ def get_req_to_token_extra_context_len() -> int:
     """
     # FIXME(lsyin): temporary fix for the context length issue under spec decoding
     extra = 4 + (max_speculative_num_draft_tokens() or 0)
+    if get_spec().speculative_dflash_tree:
+        extra *= 2  # a DFLASH tree's verify window is 2 * block_size - 1 cols
     page_size = get_alloc_page_size()
     spec_algorithm = get_spec().speculative_algorithm
     if spec_algorithm is not None:

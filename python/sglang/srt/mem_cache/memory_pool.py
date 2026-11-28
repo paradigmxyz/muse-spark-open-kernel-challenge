@@ -156,6 +156,26 @@ def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     return np.prod(t.shape) * t.dtype.itemsize
 
 
+@triton.jit(do_not_specialize=["n"])
+def _cast_kv_kernel(k, v, k8, v8, n, ks, kc, vs, vc, ROW: tl.constexpr):
+    # Triton's e4m3 cast is torch's on CUDA: nearest even, saturated, NaN to 0x7F
+    i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    row, col, m = (i // ROW).to(tl.int64), i % ROW, i < n * ROW
+    tl.store(k8 + i, tl.load(k + row * ks + col * kc, m).to(tl.float8e4nv), m)
+    tl.store(v8 + i, tl.load(v + row * vs + col * vc, m).to(tl.float8e4nv), m)
+
+
+def _cast_kv(k: torch.Tensor, v: torch.Tensor, dtype: torch.dtype):
+    if not (_is_cuda and dtype == torch.float8_e4m3fn and k.shape == v.shape):
+        return k.to(dtype), v.to(dtype)
+    k2, v2 = k.flatten(1), v.flatten(1)
+    k8, v8 = k.new_empty(k.shape, dtype=dtype), v.new_empty(v.shape, dtype=dtype)
+    _cast_kv_kernel[(triton.cdiv(k2.numel(), 1024),)](
+        k2, v2, k8, v8, k2.shape[0], *k2.stride(), *v2.stride(), ROW=k2.shape[1]
+    )
+    return k8, v8
+
+
 def _set_kv_buffer_impl(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -2390,11 +2410,11 @@ class MHATokenToKVPool(KVCache):
         _KV_COPY_STRIDE_THRESHOLD_MEDIUM = 4096
         _KV_COPY_TILE_SIZE_LARGE = 512
         _KV_COPY_TILE_SIZE_MEDIUM = 256
-        _KV_COPY_TILE_SIZE_SMALL = 128
+        _KV_COPY_TILE_SIZE_SMALL = 32  # 256 locs x 32 B at 8 warps: 32 B per thread, no spill
         _KV_COPY_NUM_WARPS_LARGE_TILE = 8
-        _KV_COPY_NUM_WARPS_SMALL_TILE = 4
+        _KV_COPY_NUM_WARPS_SMALL_TILE = 8
 
-        stride_bytes = int(self.data_strides[0].item())
+        stride_bytes = int(self.data_strides.max().item())  # tiles span the widest slot
         if stride_bytes >= _KV_COPY_STRIDE_THRESHOLD_LARGE:
             bytes_per_tile = _KV_COPY_TILE_SIZE_LARGE
         elif stride_bytes >= _KV_COPY_STRIDE_THRESHOLD_MEDIUM:
@@ -2928,8 +2948,7 @@ class MHATokenToKVPool(KVCache):
                 cache_k.div_(k_scale)
             if v_scale is not None:
                 cache_v.div_(v_scale)
-            cache_k = cache_k.to(self.dtype)
-            cache_v = cache_v.to(self.dtype)
+            cache_k, cache_v = _cast_kv(cache_k, cache_v, self.dtype)
 
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)

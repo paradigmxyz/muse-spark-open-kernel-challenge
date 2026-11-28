@@ -350,3 +350,18 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+for _op, _target, _bk in [
+    ("w4a16_moe", "w4a16_moe:w4a16_moe_forward", KernelBackend.TRITON),
+    ("fused_moe_prefill", "fused_moe_prefill:forward", KernelBackend.JIT),
+]:
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_{_op}",
+            backend=_bk,
+            target=f"sglang.kernels.ops.moe.muse_spark_{_target}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+            ),
+        )
+    )
+del _op, _target, _bk

@@ -15,8 +15,15 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
+    SMALL_PROJECTION_MAX_TOKENS,
     all_gather,
+    projection_max_tokens,
+)
+from sglang.kernels.ops.gemm.muse_spark_wide_gemm import (
+    wide_gemm,
+    wide_gemm_ag,
+    wide_gemm_ag_splits,
+    wide_gemm_supported,
 )
 
 if TYPE_CHECKING:
@@ -42,18 +49,27 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        rows = projection_max_tokens(comm.world_size, n, comm.device)
+        # Only a bound past the small one needs bigger push slots: 1/world each.
+        if rows > SMALL_PROJECTION_MAX_TOKENS:
+            comm.reserve_push_capacity(rows * n * 2 // comm.world_size)
 
 
 def gemm_local(
-    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
-) -> torch.Tensor:
+    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor, push=False, prefetch=None, gather=False
+) -> Optional[torch.Tensor]:
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    # push: the GEMM's epilogue multicast-stores its rows (and returns them all if ``gather``).
+    if push and (splits := wide_gemm_ag_splits(x, w_slice)):
+        return wide_gemm_ag(comm, x, w_slice, weight.shape[0], splits, gather, prefetch)
+    if wide_gemm_supported(x, w_slice):
+        return wide_gemm(x, w_slice)
+    return bf16_gemm_dispatch(x, w_slice, None)
 
 
 def gemm_ag(
@@ -63,9 +79,13 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    prefetch: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
-    local = gemm_local(comm, x, weight)
+    fused = out is None and b is None and c is None
+    local = gemm_local(comm, x, weight, fused, prefetch, gather=True)
+    if fused and local.shape[1] == weight.shape[0]:  # gathered: no separate push
+        return local
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)

@@ -1477,7 +1477,7 @@ class AnthropicServing:
                 chat_request, is_multimodal
             )
 
-            if isinstance(processed.prompt_ids, list):
+            if not isinstance(processed.prompt_ids, str):
                 input_tokens = len(processed.prompt_ids)
             else:
                 # prompt_ids is a string (multimodal case) — tokenize it

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
@@ -46,6 +48,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.dflash_tree import tree_of
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
@@ -65,6 +68,21 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+
+@triton.jit(do_not_specialize=["n"])
+def _gather_kv_rows(
+    k, v, slots, k_out, v_out, n, k_stride, v_stride, ROW: tl.constexpr
+):
+    # k_out[i] = k[slots[i]], v_out[i] = v[slots[i]]: 8 KB of 2^k-byte rows a program.
+    BLOCK: tl.constexpr = 8192 // ROW
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
+    b = tl.arange(0, ROW)[None, :]
+    slot = tl.load(slots + i, i < n).to(tl.int64)
+    key = tl.load(k + slot * k_stride + b, i < n)
+    value = tl.load(v + slot * v_stride + b, i < n)
+    tl.store(k_out + i * ROW + b, key, i < n)
+    tl.store(v_out + i * ROW + b, value, i < n)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -89,6 +107,10 @@ class FlashAttentionMetadata:
     cu_seqlens_q: torch.Tensor = None
     # Cumulative sequence lengths for key
     cu_seqlens_k: torch.Tensor = None
+    # Eager extend: sum of seq lens (host) and their pool slots in key order.
+    num_kv_tokens: int = 0
+    dense_kv_slots: torch.Tensor = None
+    tree_anc: torch.Tensor = None
     # Dummy-tail varlen metadata for the fa_skip_kv_cache path under a piecewise
     # CUDA graph (built once per forward, reused across layers). See forward_extend.
     fa_skip_cu_seqlens_q: torch.Tensor = None
@@ -334,6 +356,21 @@ class FlashAttentionBackend(AttentionBackend):
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
+        self.num_sms = torch.cuda.get_device_properties(
+            model_runner.gpu_id
+        ).multi_processor_count
+        # K/V rows of one context for _dense_extend_kv (32 MiB at 128K tokens, 2 heads).
+        self.dense_kv = None
+        if (
+            fa_impl_ver == 3
+            and device_capability[0] == 9
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not (self.kv_cache_is_mxfp8 or self.is_draft_runner)
+            and self.head_dim == 64
+        ):
+            shape = (2, self.max_context_len, self.num_kv_heads * self.head_dim)
+            self.dense_kv = torch.empty(shape, dtype=torch.uint8, device=self.device)
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -405,6 +442,51 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _dense_extend_kv(
+        self, layer, forward_batch, rows, page_table, window_size, caches
+    ):
+        # Dense K/V (TMA) runs FA3 3-7 % faster than paged cp.async: the copy pays.
+        metadata = self.forward_metadata
+        n, row = metadata.num_kv_tokens, caches[0][0].nbytes
+        group = layer.tp_q_head_num // layer.tp_k_head_num
+        if (
+            self.dense_kv is None
+            or not 0 < n * row <= self.dense_kv[0].numel()
+            or 8192 % row  # _gather_kv_rows takes 2^k-byte rows up to 8K
+            or page_table is not metadata.page_table
+            or window_size != (-1, -1)
+            or rows * group < 80 * layer.head_dim
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return None
+        slots = metadata.dense_kv_slots
+        if slots is None:
+            cu_seqlens_k = metadata.cu_seqlens_k.long()
+            pos = torch.arange(n, device=self.device)
+            seq = torch.searchsorted(cu_seqlens_k, pos, right=True) - 1
+            slots = metadata.dense_kv_slots = page_table[seq, pos - cu_seqlens_k[seq]]
+        # K and V rows in key order, in the init-sized buffer.
+        out = self.dense_kv.view(2, -1)[:, : n * row]
+        k, v = (c.flatten(1).view(torch.uint8) for c in caches)
+        _gather_kv_rows[(triton.cdiv(n * row, 8192),)](
+            k, v, slots, out[0], out[1], n, k.stride(0), v.stride(0), row
+        )
+        return [o.view(c.dtype).view(n, *c.shape[-2:]) for o, c in zip(out, caches)]
+
+    def _extend_num_splits(self, rows, layer, window_size, forward_batch) -> int:
+        # FA3's split spills tiles: fill a wave at <= 4 splits, >= 2 past a wave (H200).
+        if (
+            self.num_splits
+            or window_size != (-1, -1)
+            or layer.head_dim != 64
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return self.num_splits
+        group = layer.tp_q_head_num // layer.tp_k_head_num
+        fill = self.num_sms // (layer.tp_k_head_num * -(-rows * group // 192))
+        cap = 4 if forward_batch.batch_size == 1 else 1
+        return max(2, fill) if fill <= cap else 0
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -1035,6 +1117,9 @@ class FlashAttentionBackend(AttentionBackend):
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
             if self.topk <= 1:
+                tree = tree_of(forward_batch.spec_info)
+                if tree is not None:
+                    metadata.tree_anc = tree.anc_bits.view(-1)
                 ragged_layout = getattr(
                     forward_batch.spec_info, "ragged_verify_layout", None
                 )
@@ -1186,6 +1271,8 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.cu_seqlens_k = torch.nn.functional.pad(
                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
             )
+            if self.dense_kv is not None and seq_lens_cpu is not None:
+                metadata.num_kv_tokens = int(seq_lens_cpu.sum())
 
             metadata.page_table = self.req_to_token_pool.req_to_token[
                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
@@ -1547,6 +1634,11 @@ class FlashAttentionBackend(AttentionBackend):
                         k_scale,
                         v_scale,
                     )
+                    rows = layer.read_rows
+                    out = getattr(forward_batch, "_attn_output", None)
+                    if rows and out is not None and not return_lse:
+                        if rows.end_at_kv():  # nothing reads this layer's output
+                            return out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
@@ -1683,6 +1775,8 @@ class FlashAttentionBackend(AttentionBackend):
             cache_seqlens = metadata.cache_seqlens_int32
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
+        if tree_of(forward_batch.spec_info) is not None:
+            raise NotImplementedError("A DFLASH tree verifies in fused attention only.")
 
         # Use Flash Attention for prefill
         if not self.use_mla:
@@ -1785,9 +1879,57 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif dense_kv := self._dense_extend_kv(
+                layer,
+                forward_batch,
+                len(q),
+                page_table,
+                window_size,
+                (key_cache, value_cache),
+            ):
+                # FA3's own split: the paged call's 2 cost 1-2.4 % here (H200).
+                rows = dict(
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    num_splits=self.num_splits,
+                )
+                # ``layer.read_rows.tails`` (set by a model that reads only those query
+                # rows) if attending from them keeps the full extend's bits: one split,
+                # FA3's choice once its tiles (192 packed rows at hd 64) fill 0.8 of the
+                # SMs (hopper/heuristics.h).
+                group = layer.tp_q_head_num // layer.tp_k_head_num
+                tiles = forward_batch.batch_size * layer.tp_k_head_num
+                tiles *= -(-max_seqlen_q * group // 192)
+                if (
+                    (tails := layer.read_rows and layer.read_rows.tails)
+                    and not return_lse
+                    and _fa_out is not None
+                    and layer.head_dim == 64
+                    and self.num_splits in (0, 1)
+                    and (self.num_splits or tiles >= 0.8 * self.num_sms)
+                ):
+                    _fa_out.zero_()  # rows nothing reads, like padding rows
+                    rows = dict(tails, num_splits=1)
+                result = flash_attn_varlen_func(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k=dense_kv[0],
+                    v=dense_kv[1],
+                    cu_seqlens_k=cu_seqlens_k,
+                    # The paged call's seqlen_k, so FA3 sizes its split the same way.
+                    max_seqlen_k=page_table.shape[1],
+                    softmax_scale=layer.scaling,
+                    causal=causal,
+                    softcap=layer.logit_cap,
+                    return_softmax_lse=return_lse,
+                    out=_fa_out,
+                    ver=self.fa_impl_ver,
+                    **rows,
+                    **kwargs,
+                )
             else:
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    # FA reads q's row stride: a qkv split needs no copy.
+                    q=q.reshape(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1800,7 +1942,9 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=self._extend_num_splits(
+                        q.shape[0], layer, window_size, forward_batch
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2570,6 +2714,12 @@ class FlashAttentionBackend(AttentionBackend):
                     0, self.max_context_len, self.page_size, device=self.device
                 ),
             }
+            if get_spec().speculative_dflash_tree and not self.is_draft_runner:
+                # Chain ancestor bits: 0..i for token i.
+                i = torch.arange(max_num_tokens, device=self.device)
+                i %= self.speculative_num_draft_tokens
+                self.chain_anc = ((2 << i) - 1).int()
+                self.target_verify_metadata["tree_anc"] = self.chain_anc.clone()
 
             # topk<=1 never extracts the mask; both metadata paths gate on topk > 1.
             self._verify_mask = maybe_create_verify_mask(
@@ -2840,6 +2990,9 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                         :num_tokens
                     ]
+                tree_anc = self.target_verify_metadata.get("tree_anc")
+                if tree_anc is not None:
+                    metadata.tree_anc = tree_anc[:num_tokens]
                 self.target_verify_metadata[bs] = metadata
             else:
                 # Target Verify topk>1: two (or three with SWA) metadata objects
@@ -3191,6 +3344,12 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                if metadata.tree_anc is not None:
+                    # Tree bits for its real rows, else chain bits for all rows.
+                    tree = spec_info.tree
+                    anc = self.chain_anc if tree is None else tree.anc_bits.view(-1)
+                    n = metadata.tree_anc.numel() if tree is None else anc.numel()
+                    metadata.tree_anc[:n].copy_(anc[:n])
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

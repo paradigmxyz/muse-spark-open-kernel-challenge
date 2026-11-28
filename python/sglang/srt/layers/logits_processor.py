@@ -33,7 +33,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_to_float32_logits,
 )
-from sglang.kernels.ops.sampling.softcap_row_argmax import softcap_row_argmax
+from sglang.kernels.ops.sampling.softcap_row_argmax import rank_argmax, softcap_row_argmax
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -521,6 +521,11 @@ class LogitsProcessor(nn.Module):
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
         )
+        self._max_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
+            max_tokens=self._logits_gatherer._max_tokens,
+            enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
+            skip_entry_sync=True,
+        )
 
         chunking_group = None
         if (
@@ -534,6 +539,25 @@ class LogitsProcessor(nn.Module):
             chunking_group = group.cpu_group
         self.input_logprob_processor = InputLogprobProcessor(
             self.vocab_size, chunking_group=chunking_group
+        )
+
+    def reads_last_rows_only(
+        self,
+        logits_metadata: LogitsMetadata,
+        has_aux: bool,
+        token_indices_to_pool,
+        multi_item_delimiter_indices,
+        hidden_states_before_norm=None,
+    ) -> bool:
+        """Whether this forward reads only each request's last final hidden row."""
+        return not (
+            logits_metadata.extend_return_logprob
+            or self.return_full_logits
+            or self.keep_last_hidden_states
+            or hidden_states_before_norm is not None
+            or token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None
+            or (logits_metadata.capture_hidden_mode.is_full() and not has_aux)
         )
 
     def forward(
@@ -566,6 +590,15 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm=hidden_states_before_norm,
             input_ids=input_ids,
             forward_mode=logits_metadata.forward_mode,
+            last_of=logits_metadata.extend_seq_lens
+            if self.reads_last_rows_only(
+                logits_metadata,
+                aux_hidden_states is not None,
+                token_indices_to_pool,
+                multi_item_delimiter_indices,
+                hidden_states_before_norm,
+            )
+            else None,
         )
 
         if self.expected_aux_hidden_states is not None:
@@ -760,6 +793,9 @@ class LogitsProcessor(nn.Module):
             input_logprob_indices_pt = 0
             input_logprob_indices = []
             pt, pruned_states_list, pruned_states_before_norm_list = 0, [], []
+            # Only a LAST-mode store reads pruned aux rows.
+            if not logits_metadata.capture_hidden_mode.is_last():
+                aux_hidden_states = None
             is_packed_aux_hidden_states = isinstance(aux_hidden_states, torch.Tensor)
             aux_pruned_states_lists = None
             if aux_hidden_states is not None:
@@ -1111,6 +1147,10 @@ class LogitsProcessor(nn.Module):
         local = softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
+        if num_tokens % 2 == 0:
+            # Two rows of (max, index) per 16 B unit through the multimem gather.
+            g = self._max_gatherer(local.view(torch.bfloat16).view(-1, 8))
+            return rank_argmax(g.view(torch.float32), group.world_size)
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )

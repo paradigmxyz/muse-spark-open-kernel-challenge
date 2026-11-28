@@ -600,8 +600,10 @@ def build_hybrid_swa_stack(
     if memory.hicache_size > 0 and not _uses_unified_page_envelope_host(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
-        kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
+        # Draft sidecars count against an explicit --hicache-size too.
+        kv_host_size, swa_host_size, *_ = _split_hicache_size(
+            memory.hicache_size,
+            (full_kv_pool, swa_kv_pool, *params.sidecar_draft_device_pools),
         )
 
     host_pool_group = build_hybrid_swa_group(
