@@ -1199,6 +1199,11 @@ class Scheduler(
         ):
             model_runner.post_capture_elastic_ep_recover()
 
+        prewarm_first_launches = getattr(self.draft_worker, "prewarm_first_launches", None)
+        if prewarm_first_launches is not None:
+            with device_module.stream(forward_stream):
+                prewarm_first_launches()
+
         # Dispatch the model worker
         if self.spec_algorithm.is_none() or self.draft_worker is None:
             # PP+spec: non-last stages have no draft worker; they run the
@@ -4162,7 +4167,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * self._mixed_tail_tokens(running_batch) if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4182,6 +4187,8 @@ class Scheduler(
                 self.page_size,
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            if adder.can_run_list:
+                adder.prefill_delayer_single_pass = None
 
         if self.enable_lora:
             running_loras = {
@@ -4392,7 +4399,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_tokens=self._mixed_tail_tokens(running_batch, new_batch))
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -4440,6 +4447,14 @@ class Scheduler(
             return self.tp_worker.model_runner.lora_manager.validate_lora_batch(
                 new_lora_set
             )
+
+    def _mixed_tail_tokens(self, running_batch: ScheduleBatch, new_batch: Optional[ScheduleBatch] = None) -> int:
+        if not self.enable_overlap or not self.spec_algorithm.is_dflash() or running_batch.is_empty():
+            return 1
+        tokens = self.model_worker.mixed_tail_tokens(running_batch)
+        if new_batch is not None and tokens > 1:
+            tokens = min(tokens, self.model_worker.mixed_tail_tokens(new_batch))
+        return tokens
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose queued result commits their last output by length."""

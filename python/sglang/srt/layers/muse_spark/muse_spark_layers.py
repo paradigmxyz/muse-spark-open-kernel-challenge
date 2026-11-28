@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.norm import _is_supported_rmsnorm_hidden_size, rmsnorm
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -17,9 +18,23 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.runtime_context import get_context, get_exec, get_schedule, get_spec
+from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+
+def _jit_rmsnorm_max_rows() -> int:
+    if not get_context().is_config_namespace_published("schedule"):
+        return 0
+    if get_exec().deterministic.enable_deterministic_inference:
+        return 0
+    spec = get_spec()
+    tokens_per_request = (spec.speculative_num_draft_tokens or 1) if spec.speculative_algorithm else 1
+    graph = get_exec().graph.cuda_graph_config
+    running_requests = get_schedule().max_running_requests or (graph.decode.max_bs if graph is not None else 0)
+    return (running_requests or 0) * tokens_per_request
 
 
 class GainCenterType(enum.Enum):
@@ -73,6 +88,7 @@ class MuseSpark1xRMSNorm(nn.Module):
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
+        self._jit_max_numel = _jit_rmsnorm_max_rows() * hidden_size if _is_cuda else 0
         self.gain_center = 1.0
         if residual_id is not None and is_post_norm:
             self.gain_center = calculate_gain_center(
@@ -97,7 +113,7 @@ class MuseSpark1xRMSNorm(nn.Module):
                 self, "_frozen_weight", (self.weight + self.gain_center).detach()
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         if x.numel() == 0:
             return x
         dtype = x.dtype
@@ -114,6 +130,13 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            _is_cuda and weight is not None and weight.dtype == x.dtype and x.dtype in (torch.bfloat16, torch.float16)
+            and x.numel() <= self._jit_max_numel and _is_supported_rmsnorm_hidden_size(self.hidden_size)):
+            x_2d = x.reshape(-1, self.hidden_size)
+            output = torch.empty_like(x_2d) if out is None else out.view(x_2d.shape)
+            rmsnorm(x_2d, weight, output, self.eps)
+            return output.view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

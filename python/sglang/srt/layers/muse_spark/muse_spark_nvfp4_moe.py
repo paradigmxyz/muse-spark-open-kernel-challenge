@@ -6,6 +6,8 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+    fp4_kperm_, fp4_kperm_codes_, marlin_fp4_canonical_scales_, marlin_fp4_slot_encode_, marlin_fp4_unit_major_)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -125,6 +127,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        for e in range(layer.gate_up_proj.shape[0] if layer.fp4_kperm else 0):
+            fp4_kperm_codes_(layer.gate_up_proj.data[e])
+            fp4_kperm_(layer.gate_up_proj.data[e])
+            fp4_kperm_(layer.gate_up_proj_weight_scale.data[e].view(torch.uint8))
+            fp4_kperm_codes_(layer.down_proj.data[e])
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +143,16 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if layer.params_dtype == torch.bfloat16:
+            if layer.fp4_kperm:
+                marlin_fp4_slot_encode_(layer.w13_weight.data)
+                marlin_fp4_slot_encode_(layer.w2_weight.data)
+                marlin_fp4_canonical_scales_(layer.w13_weight_scale.data)
+                marlin_fp4_canonical_scales_(layer.w2_weight_scale.data)
+                marlin_fp4_unit_major_(layer.w13_weight.data, layer.w13_weight_scale.data, gemm1=True)
+                marlin_fp4_unit_major_(layer.w2_weight.data, layer.w2_weight_scale.data, gemm1=False)
+                layer.fp4_unit_major = True
+            layer.enable_expert_offload()
         return result
 
     def process_weights_after_loading(self, layer):

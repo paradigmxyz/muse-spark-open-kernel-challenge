@@ -12,12 +12,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import sglang.srt.distributed.parallel_state as _ps
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -48,7 +50,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cuda, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -86,6 +88,42 @@ def _logical_linear_weight_shape(
     if logical_numel % output_features == 0:
         return (output_features, logical_numel // output_features)
     return (logical_numel,)
+
+
+def _push_gathered_linear(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    if get_parallel().tp_size == 1 or not is_cuda():
+        return None
+    from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+    from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+    comm = get_parallel().tp_group.ca_comm
+    return gemm_ag(comm, x, weight) if gemm_ag_supported(comm, x, weight) else None
+
+
+class _OutputShardedLinear(nn.Module):
+    def __init__(self, in_features: int, out_features: int, *, tp_rank: int, tp_size: int):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self._shard_rows = out_features // tp_size
+        self._shard_start = tp_rank * self._shard_rows
+        self.weight = nn.Parameter(torch.empty(out_features, in_features), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = _push_gathered_linear(x, self.weight)
+        if y is not None:
+            return y
+        weight = self.weight.narrow(0, self._shard_start, self._shard_rows)
+        return tensor_model_parallel_all_gather(F.linear(x, weight), dim=-1)
+
+
+def _context_projection(in_features: int, out_features: int) -> nn.Module:
+    tp_size = get_parallel().tp_size
+    if (
+        layernorm_sp.layernorm_sp_enabled() and in_features > out_features and tp_size > 1
+        and out_features % tp_size == 0):
+        return _OutputShardedLinear(in_features, out_features, tp_rank=get_parallel().tp_rank, tp_size=tp_size)
+    return nn.Linear(in_features, out_features, bias=False)
 
 
 def _project_candidate_logits(
@@ -144,8 +182,15 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if _ps.model_parallel_is_initialized():
+        group = _ps.get_tp_group()
+        slots = vals.new_zeros((vals.shape[0], 2, group.world_size, k), dtype=torch.float32)
+        slots[:, 0, group.rank_in_group] = vals
+        slots[:, 1, group.rank_in_group] = global_ids
+        gathered_vals, gathered_ids = (group.all_reduce(slots.flatten(1)).view(slots.shape) + 0.0).flatten(2).unbind(1)
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -418,7 +463,9 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        view = layernorm_sp.ar_pull_view(get_parallel().tp_group, (attn_output.shape[0], self.o_proj.output_size),
+                                          attn_output.dtype, forward_batch, self.o_proj)
+        output, _ = self.o_proj(attn_output) if view is None else self.o_proj(attn_output, output_tensor=view)
         return output
 
     def apply_attention_output(
@@ -509,10 +556,10 @@ class DFlashMLP(nn.Module):
                 "Supported activations are silu and swigluoai."
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, output_tensor=output_tensor)
         return x
 
 
@@ -579,7 +626,8 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _push_gathered_linear(hidden_states, self.kernel_projection.weight)
+        coefficients = (self.kernel_projection(hidden_states) if coefficients is None else coefficients).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -662,7 +710,12 @@ class DFlashDecoderLayer(nn.Module):
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        view = None
+        if mlp_kernel is not None and not _ps._TP_STATE_PATCHED:
+            view = layernorm_sp.ar_pull_view(
+                get_parallel().tp_group, tuple(hidden_states.shape), hidden_states.dtype, forward_batch,
+                self.mlp.down_proj)
+        hidden_states = self.mlp(hidden_states, view)
         if mlp_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
@@ -769,9 +822,10 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+            self.fc = _context_projection(
+                self.num_context_features * hidden_size, hidden_size
             )
+        self.context_projected_in_target = False
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -827,8 +881,17 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def project_context_in(self, target_model: nn.Module) -> None:
+        if (
+            isinstance(self.fc, _OutputShardedLinear)
+            and type(self).project_target_hidden is DFlashDraftModel.project_target_hidden):
+            target_model.set_dflash_context_projection(partial(F.linear, weight=self.fc.weight))
+            self.context_projected_in_target = True
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if self.context_projected_in_target and target_hidden.shape[-1] == self.fc.out_features:
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(

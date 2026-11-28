@@ -5,6 +5,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.prefill_fp8_paged import DECODE_MAX_Q_LEN as GQA_DECODE_MAX_Q_LEN
+from sglang.kernels.ops.attention.prefill_fp8_paged import (
+    prefill_fp8_decode, prefill_fp8_decode_supported, prefill_fp8_module, prefill_fp8_paged, reserve_decode_workspace)
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -65,6 +68,9 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+
+_GQA_DECODE_MAX_SWA_BATCH = 80
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -379,6 +385,19 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self.use_gqa_decode_fp8 = (
+            not deterministic and self.fa_impl_ver == 3 and not self.use_mla and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn and not self.kv_cache_is_mxfp8 and not self.fa_skip_kv_cache
+            and self.topk <= 1 and self._kv_shard_pool is None and not self.kv_index_translator.is_translating
+            and not self.has_softcap and self.attn_cp_size == 1 and prefill_fp8_decode_supported(
+                torch.cuda.current_device(), self.num_attention_heads, self.num_kv_heads, self.head_dim))
+        if self.use_gqa_decode_fp8:
+            prefill_fp8_module()
+            graph = get_exec().graph.cuda_graph_config
+            self._gqa_max_batch = min(
+                512, max(get_schedule().max_running_requests or 0, (graph.decode.max_bs if graph is not None else 0) or 0, 1)
+            )
+            reserve_decode_workspace(torch.device("cuda", torch.cuda.current_device()), self._gqa_max_batch)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1438,6 +1457,80 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def _gqa_decode_path(self, layer, fb, key_cache, max_q, causal, window_left, special) -> bool:
+        if not (
+            self.use_gqa_decode_fp8 and causal and not special
+            and not (layer.is_cross_attention or layer.logit_cap or layer.k_scale is not None)
+            and layer.v_head_dim == layer.head_dim and key_cache.is_contiguous()
+            and (layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim)
+            == (self.num_attention_heads, self.num_kv_heads, self.head_dim)):
+            return False
+        return fb.forward_mode.is_target_verify() and max_q <= GQA_DECODE_MAX_Q_LEN and (
+            fb.batch_size <= self._gqa_max_batch and (window_left < 0 or fb.batch_size <= _GQA_DECODE_MAX_SWA_BATCH))
+
+    def _gqa_decode(self, q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, layer, window_left, out,
+                    fold=None):
+        q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        if out is None:
+            out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        kw = {}
+        if fold:
+            kw = dict(gate=fold[0][: q.shape[0]], gate_eps=fold[1], gate_tokens=fold[0].shape[0])
+            fold.clear()
+        return prefill_fp8_decode(
+            q, key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+            value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim), page_table, cache_seqlens, cu_seqlens_q,
+            q.shape[0] // max(cache_seqlens.shape[0], 1), layer.scaling, window_left, out, **kw)
+
+    def _attend_logit_rows(self, q, key_cache, value_cache, page_table, seqlens, cu_q, layer, fb, metadata, plain, out):
+        if (mask := getattr(layer, "logit_row_mask", None)) is not None:
+            mask.fill_(True)
+        lens, tails = fb.extend_seq_lens_cpu, fb.mix_tails
+        block = fb.mix_tail_rows // tails if tails else 1
+        if not (
+            plain and getattr(layer, "logit_rows_only", 0) and self.use_gqa_decode_fp8 and lens
+            and fb.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED) and not fb.return_logprob
+            and metadata is not self.full_cg_prefill_metadata and len(lens) <= self._gqa_max_batch
+            and block <= GQA_DECODE_MAX_Q_LEN and key_cache.is_contiguous() and value_cache.is_contiguous()
+            and (out is None or out.dtype == torch.bfloat16)):
+            layer.logit_rows = None
+            return None
+        n, total = len(lens), sum(lens)
+        q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        rows = torch.cat([cu_q[1 : n - tails + 1].long() - 1, torch.arange(total - tails * block, total, device=q.device)])
+        cu = torch.arange(n + 1, device=q.device).int()
+        cu += (cu - (n - tails)).clamp(min=0) * (block - 1)
+        q_rows = q.view(torch.uint8)[rows].view(q.dtype)
+        o = prefill_fp8_decode(
+            q_rows, key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+            value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim), page_table[:n], seqlens[:n], cu, block,
+            layer.scaling, -1, torch.empty(q_rows.shape, dtype=torch.bfloat16, device=q.device))
+        if mask is not None and total <= mask.numel():
+            mask[:total].zero_()
+            mask.index_fill_(0, rows, True)
+        out = q.new_zeros(q.shape, dtype=torch.bfloat16) if out is None else out.zero_()
+        layer.logit_rows = rows
+        return out.index_copy_(0, rows, o)
+
+    def _prefill_fp8_takes(self, layer, q, key_cache, value_cache, batch: int, out) -> bool:
+        return (
+            self.use_gqa_decode_fp8 and not (layer.is_cross_attention or layer.logit_cap) and layer.k_scale is None
+            and q.dtype == key_cache.dtype == value_cache.dtype == torch.float8_e4m3fn
+            and layer.v_head_dim == layer.head_dim == 64
+            and layer.tp_q_head_num == 8 * layer.tp_k_head_num == 8 * layer.tp_v_head_num and batch <= 512
+            and key_cache.numel() < 1 << 32 and key_cache.is_contiguous() and value_cache.is_contiguous()
+            and (out is None or out.dtype == torch.bfloat16))
+
+    def _prefill_fp8(
+        self, layer, q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, window_left,
+        extend_lens, max_keys, out, keys=None) -> torch.Tensor:
+        return prefill_fp8_paged(
+            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+            value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, layer.scaling, window_left, out, extend_lens,
+            max_keys, keys)
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
@@ -1493,6 +1586,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        o_norm_gate: Optional[list] = None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1785,9 +1879,42 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (result := self._attend_logit_rows(q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, layer,
+                forward_batch, metadata, causal and not (is_swa_layer or use_local_attn or use_cascade_attn or return_lse or kwargs), _fa_out)) is not None:
+                pass
+            elif self._gqa_decode_path(
+                layer, forward_batch, key_cache, max_seqlen_q, causal, window_size[0],
+                use_local_attn or use_cascade_attn or return_lse or bool(kwargs)
+                or (is_swa_layer and metadata.swa_spec_metadata is not None),
+            ) and self._prefill_fp8_takes(layer, q, key_cache, value_cache, forward_batch.batch_size, _fa_out):
+                result = self._gqa_decode(
+                    q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, layer, window_size[0], _fa_out,
+                    o_norm_gate)
+            elif (
+                forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed() and causal
+                and not (use_local_attn or use_cascade_attn or return_lse or kwargs)
+                and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+                and self._prefill_fp8_takes(layer, q, key_cache, value_cache, cache_seqlens.shape[0], _fa_out)):
+                keys, lens, tails = forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu, forward_batch.mix_tails
+                n = len(lens) - tails if lens else 0
+                if (window_size[0] < 0 and tails and n and keys is not None and tails <= self._gqa_max_batch
+                        and forward_batch.mix_tail_rows // tails <= GQA_DECODE_MAX_Q_LEN):
+                    e, qc = sum(lens[:n]), q.contiguous().view(q.shape[0], layer.tp_q_head_num, layer.head_dim)
+                    out = torch.empty(qc.shape, dtype=torch.bfloat16, device=q.device) if _fa_out is None else _fa_out.view(qc.shape)
+                    self._prefill_fp8(
+                        layer, qc[:e], key_cache, value_cache, page_table[:n], cache_seqlens[:n], cu_seqlens_q[: n + 1],
+                        max(lens[:n]), -1, lens[:n], int(keys[:n].max()), out[:e], keys[:n])
+                    result = prefill_fp8_decode(
+                        qc, key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+                        value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim), page_table[n:], cache_seqlens[n:],
+                        cu_seqlens_q[n:], forward_batch.mix_tail_rows // tails, layer.scaling, -1, out)
+                else:
+                    result = self._prefill_fp8(
+                        layer, q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q,
+                        window_size[0], lens, 0 if keys is None else int(keys.max()), _fa_out, keys)
             else:
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q.reshape(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,

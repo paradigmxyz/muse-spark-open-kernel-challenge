@@ -91,6 +91,7 @@ class SWAComponent(TreeComponent):
         # This is the tree's required history, including widened draft reads;
         # it does not change the model's attention window.
         self.sliding_window_size = params.swa_retain_window
+        self.first_chunk_len = params.chunked_prefill_size or 0
         self.gates_prefix_match = params.swa_gates_prefix_match
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
@@ -1028,7 +1029,7 @@ class SWAComponent(TreeComponent):
         return effective_cache_len
 
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
-        if self.sliding_window_size is None:
+        if self.sliding_window_size is None or pre_len < self.first_chunk_len:
             return
         free_swa_out_of_window_slots(
             req,

@@ -79,6 +79,8 @@ struct RoutingParams {
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  const uint8_t* __restrict__ row_mask;
+  int lo_offset;
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
@@ -111,7 +113,8 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+  if (!params.row_mask && params.num_valid_tokens && token >= *params.num_valid_tokens) {
+    PDLWaitPrimary<kUsePDL>();
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
@@ -123,6 +126,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   }
 
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
+  const bool use_mask = params.row_mask != nullptr;
+  const bool drop =
+      (use_mask && params.row_mask[token]) | (use_mask && params.num_valid_tokens && token >= *params.num_valid_tokens);
 
   const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
   float score[kEPL];
@@ -133,6 +140,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
     if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (params.lo_offset != 0 && base < params.num_experts) {
+      const float4 l = *reinterpret_cast<const float4*>(row + params.lo_offset + base);
+      g = make_float4(g.x + l.x, g.y + l.y, g.z + l.z, g.w + l.w);
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -180,8 +191,6 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     biased[v * 4 + 3] = b.w;
   }
 
-  PDLTriggerSecondary<kUsePDL>();
-
   float key[kEPL];
 #pragma unroll
   for (int s = 0; s < kEPL; ++s) {
@@ -221,7 +230,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 #pragma unroll
   for (int k = 0; k < kTopK; ++k) {
+#if SGL_CUDA_ARCH >= 800 && SGL_CUDA_ARCH < 1000
+    const int raw = __float_as_int(key[0]);
+    const int top = __reduce_max_sync(warp::kFullMask, key[0] != key[0] ? INT32_MIN : raw ^ ((raw >> 31) & INT32_MAX));
+    const float round_max = __int_as_float(top ^ ((top >> 31) & INT32_MAX));
+#else
     const float round_max = warp::reduce_max(key[0]);
+#endif
     const bool is_head = key[0] == round_max;
 
     // Lowest expert id among the tied heads: within one kGroupExperts-wide
@@ -261,10 +276,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   score_sum += params.division_eps;
   const float inv_sum_scaled = div_full(params.route_scale, score_sum);
   if (lane < kTopK) {
-    const int32_t id =
-        (params.local_expert_mapping != nullptr) ? params.local_expert_mapping[out_id] : static_cast<int32_t>(out_id);
+    const int id =
+        (params.local_expert_mapping && out_id < params.num_experts) ? params.local_expert_mapping[out_id] : out_id;
     const float weight = out_score * inv_sum_scaled;
-    params.topk_ids[token * params.stride_im + lane] = id;
+    params.topk_ids[token * params.stride_im + lane] = drop ? -1 : id;
     params.topk_weights[token * params.stride_wm + lane] = weight;
     if (params.packed_topk_ids != nullptr) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
@@ -283,6 +298,8 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+    tvm::ffi::Optional<tvm::ffi::TensorView> row_mask,
+    bool halves,
     double router_output_multiplier,
     double route_scale,
     double division_eps) {
@@ -295,7 +312,7 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, E}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -347,6 +364,15 @@ void fused_muse_spark_routing(
     TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+  }
+  if (row_mask.has_value()) {
+    TensorMatcher({T}).with_dtype<uint8_t>().with_device(device_).verify(row_mask.value());
+    params.row_mask = static_cast<const uint8_t*>(row_mask.value().data_ptr());
+  }
+
+  if (halves) {
+    RuntimeCheck(gating_output.stride(0) >= 2 * num_experts, "gating_output");
+    params.lo_offset = num_experts;
   }
 
   if (num_tokens == 0) return;

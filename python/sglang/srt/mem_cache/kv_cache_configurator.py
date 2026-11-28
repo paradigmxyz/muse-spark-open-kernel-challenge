@@ -880,10 +880,7 @@ class KVCacheConfigurator:
         # The full sub-pool is page-aware (via `MultiEndedAllocator(page_size=...)`);
         # the mamba sub-pool stays page=1.
         assert self.page_size >= 1, f"page_size must be >= 1, got {self.page_size}"
-        # Mirror the non-shared path's extra_max_context_len computation.
-        extra_max_context_len = 4
-        if get_spec().speculative_num_draft_tokens is not None:
-            extra_max_context_len += get_spec().speculative_num_draft_tokens
+        extra_max_context_len = get_req_to_token_extra_context_len()
 
         mamba_layer_ids = [
             i
@@ -969,10 +966,7 @@ class KVCacheConfigurator:
         assert not self.use_mla_backend, (
             "unified tri-pool does not support an MLA full side yet"
         )
-        # Mirror the non-shared path's extra_max_context_len computation.
-        extra_max_context_len = 4
-        if get_spec().speculative_num_draft_tokens is not None:
-            extra_max_context_len += get_spec().speculative_num_draft_tokens
+        extra_max_context_len = get_req_to_token_extra_context_len()
 
         geometry = self._unified_swa_head_geometry()
 

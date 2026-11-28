@@ -134,8 +134,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             )
             if capacity_rows is None:
                 capacity_rows = size
+            template = self._alloc_full_buffer(warmup_out, 0)
+            if not self._debug_eager:
+                warmup_out = None
+            getattr(self._device_module, "empty_cache", lambda: None)()
             self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
+                template, capacity_rows
             )
         buffer = self._shared_output_buffer
         with (

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.jit.utils import cache_once, cuda_stubs_dir, load_jit
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -418,11 +419,46 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_DG_ROUTES = {(2304, 8192): (192, 3, 32), (512, 8192): (128, 8, 32), (1024, 4096): (128, 4, 48),
+              (8192, 1024): (128, 1, 64),
+              (256, 8192): (64, 8, 32), (1280, 8192): (64, 4, 64), (7168, 8192): (24, 1, 24)}
+_DG_PAIRS = {(512, 8192): (256, 6, 32, 4)}
+_DG_PUSH_ROWS = {(1024, 4096): 224}
+
+
+@cache_once
+def _decode_gemm_module():
+    return load_jit("decode_gemm_sm90", cuda_files=["gemm/decode_gemm_sm90.cuh"],
+                    cuda_wrappers=[("run", "sglang::DecodeGemmSm90::run")],
+                    extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"], extra_dependencies=["cutlass"])
+
+
+def decode_gemm(x, w, w2=None, push=None, out=None):
+    route, w2_ = (_DG_ROUTES if w2 is None else _DG_PAIRS).get(w.shape), w if w2 is None else w2
+    cap = route and (route[0] if push is None else _DG_PUSH_ROWS.get(w.shape, route[0]))
+    if not (route and x.dim() == 2 and 0 < x.shape[0] <= cap and x.is_cuda and x.shape[1] == w.shape[1]
+            and w2_.shape == w.shape
+            and all(t.dtype == torch.bfloat16 and t.stride(1) == 1 and t.stride(0) % 8 == 0 and t.data_ptr() % 16 == 0
+                    for t in (x, w, w2_))
+            and (out is None or out.is_contiguous() and out.shape == (x.shape[0], w.shape[0]) and out.dtype == x.dtype
+                 and out.data_ptr() % 16 == 0)
+            and torch.version.hip is None and torch.cuda.get_device_capability(x.device)[0] == 9
+            and not torch.compiler.is_compiling() and not is_batch_invariant_mode_enabled()):
+        return None
+    y = x.new_empty(x.shape[0], w.shape[0]) if out is None else out
+    y2 = y if w2 is None else torch.empty_like(y, dtype=torch.float32)
+    kg = 2 if x.shape[0] <= (route + (0,))[2] else 1
+    _decode_gemm_module().run(x, w, y, w2_, y2, route[3] if kg == 2 and len(route) > 3 else route[1], kg,
+                              push and push.obj)
+    return y if w2 is None else (y, y2)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
+    *, push: Optional[tuple] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
@@ -449,6 +485,11 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif addend is None and bias is None and (
+        output := decode_gemm(x, weight, push=push[0] if push else None)) is not None:
+        if push:
+            push[1].append(True)
+        return output
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -467,6 +508,14 @@ def bf16_gemm_dispatch(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     return _bf16_gemm_dispatch_impl(x, weight, bias)
+
+
+def bf16_gemm_dispatch_push(x: torch.Tensor, weight: torch.Tensor, comm) -> Tuple[torch.Tensor, bool]:
+    if torch.compiler.is_compiling():
+        return bf16_gemm_dispatch(x, weight, None), False
+    pushed = []
+    y = _bf16_gemm_dispatch_impl(x, weight, None, push=(comm, pushed))
+    return y, bool(pushed)
 
 
 def _can_accumulate_into_addend(
@@ -611,6 +660,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None and (output := decode_gemm(x, layer.weight)) is not None:
+            return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
@@ -678,6 +729,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
             return cutedsl_bf16_gemm_out(x, layer.weight, output, bias)
 
+        if bias is None and decode_gemm(x, layer.weight, out=output) is not None:
+            return output
         if x.ndim != 2:
             raise ValueError("caller-owned linear output currently requires a 2D input")
         if output.shape != (x.shape[0], layer.weight.shape[0]):

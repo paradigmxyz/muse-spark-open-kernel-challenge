@@ -81,6 +81,11 @@ def _select_expert_and_score(
     return max_idx, selected_score, new_selected_mask
 
 
+@triton.jit
+def _mapped(mapping_ptr, idx, num_experts):
+    return tl.load(mapping_ptr + idx, mask=idx < num_experts, other=idx)
+
+
 # =============================================================================
 # Specialized unrolled kernel for topk=8
 # =============================================================================
@@ -127,6 +132,8 @@ def fused_muse_spark_routing_kernel_topk8(
     if HAS_NUM_VALID:
         n_valid = tl.load(num_valid_tokens_ptr)
         if token_id >= n_valid:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
             pad_k = tl.arange(0, 8)
             tl.store(
                 topk_ids_ptr + token_id * stride_im + pad_k * stride_ik,
@@ -202,14 +209,14 @@ def fused_muse_spark_routing_kernel_topk8(
 
     # Apply local expert mapping if provided (EP global→local ID remapping)
     if HAS_LOCAL_EXPERT_MAPPING:
-        max_idx_0 = tl.load(local_expert_mapping_ptr + max_idx_0)
-        max_idx_1 = tl.load(local_expert_mapping_ptr + max_idx_1)
-        max_idx_2 = tl.load(local_expert_mapping_ptr + max_idx_2)
-        max_idx_3 = tl.load(local_expert_mapping_ptr + max_idx_3)
-        max_idx_4 = tl.load(local_expert_mapping_ptr + max_idx_4)
-        max_idx_5 = tl.load(local_expert_mapping_ptr + max_idx_5)
-        max_idx_6 = tl.load(local_expert_mapping_ptr + max_idx_6)
-        max_idx_7 = tl.load(local_expert_mapping_ptr + max_idx_7)
+        max_idx_0 = _mapped(local_expert_mapping_ptr, max_idx_0, num_experts)
+        max_idx_1 = _mapped(local_expert_mapping_ptr, max_idx_1, num_experts)
+        max_idx_2 = _mapped(local_expert_mapping_ptr, max_idx_2, num_experts)
+        max_idx_3 = _mapped(local_expert_mapping_ptr, max_idx_3, num_experts)
+        max_idx_4 = _mapped(local_expert_mapping_ptr, max_idx_4, num_experts)
+        max_idx_5 = _mapped(local_expert_mapping_ptr, max_idx_5, num_experts)
+        max_idx_6 = _mapped(local_expert_mapping_ptr, max_idx_6, num_experts)
+        max_idx_7 = _mapped(local_expert_mapping_ptr, max_idx_7, num_experts)
 
     # Store outputs
     out_weights_ptr = topk_weights_ptr + token_id * stride_wm
@@ -332,6 +339,8 @@ def fused_muse_spark_routing_kernel(
     if HAS_NUM_VALID:
         n_valid = tl.load(num_valid_tokens_ptr)
         if token_id >= n_valid:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
             pad_k = tl.arange(0, TOPK)
             tl.store(
                 topk_ids_ptr + token_id * stride_im + pad_k * stride_ik,
@@ -408,7 +417,7 @@ def fused_muse_spark_routing_kernel(
 
         # Apply local expert mapping if provided
         if HAS_LOCAL_EXPERT_MAPPING:
-            max_idx = tl.load(local_expert_mapping_ptr + max_idx)
+            max_idx = _mapped(local_expert_mapping_ptr, max_idx, num_experts)
 
         # Store the selected expert ID
         tl.store(out_ids_ptr + k * stride_ik, max_idx.to(tl.int32))
@@ -726,6 +735,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        self.row_mask: Optional[torch.Tensor] = None
+        self.halves = False
+
+    def _logits(self, g: torch.Tensor) -> torch.Tensor:
+        return g[:, : g.shape[1] // 2] + g[:, g.shape[1] // 2 :] if self.halves else g
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -758,7 +772,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # in routing.cuh that would otherwise fail at compile time.
         return (
             1 <= topk <= 32
-            and gating_output.shape[-1] % 4 == 0
+            and gating_output.shape[-1] // (2 if self.halves else 1) % 4 == 0
             and self.router_score_normalization in ("sigmoid", "softmax")
         )
 
@@ -780,7 +794,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
-        gating = gating_output.float().contiguous()
+        gating = gating_output[:, : gating_output.shape[1] // 2] if self.halves else gating_output.float().contiguous()
         packed = (
             torch.empty(
                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
@@ -800,6 +814,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            row_mask=self.row_mask, halves=self.halves,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -815,6 +830,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._logits(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -867,14 +883,16 @@ class FusedMuseSparkRouting(BaseFusedOp):
             topk_indices = torch.where(
                 pad_mask, torch.full_like(topk_indices, -1), topk_indices
             )
+        mask = self.row_mask
+        ids = topk_indices if mask is None else topk_indices.masked_fill(mask[: len(topk_indices), None], -1)
 
         if want_packed:
             return (
                 topk_scores,
-                topk_indices,
+                ids,
                 pack_topk_ids_native(topk_indices, topk_scores),
             )
-        return topk_scores, topk_indices
+        return topk_scores, ids
 
     def forward_cpu(
         self,
@@ -923,7 +941,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
         topk_weights, topk_ids, packed = fused_muse_spark_routing(
-            gating_output.float().contiguous(),
+            self._logits(gating_output).float().contiguous(),
             self.expert_bias,
             topk,
             self.route_scale,
@@ -935,6 +953,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
             num_valid_tokens=self.num_valid_tokens,
             want_packed=want_packed,
         )
+        if self.row_mask is not None:
+            topk_ids.masked_fill_(self.row_mask[: len(topk_ids), None], -1)
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids

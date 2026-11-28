@@ -71,6 +71,19 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup: A[
+        Optional[bool],
+        Arg(
+            help="DFLASH only. Also draft from the request's own earlier tokens: a suffix "
+            "match at least one draft block long replaces the block's DFlash drafts, and "
+            "while the verify graphs have room, requests whose drafted block repeats earlier "
+            "tokens also verify the block that followed them. Verification stays exact. By "
+            "default on where its Triton kernels run (CUDA, ROCm).",
+            action=argparse.BooleanOptionalAction,
+            resolvable=True,
+            fallback=False,
+        ),
+    ] = None
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

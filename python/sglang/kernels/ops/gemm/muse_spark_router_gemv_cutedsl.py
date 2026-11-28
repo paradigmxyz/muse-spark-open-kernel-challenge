@@ -16,6 +16,7 @@ from typing import Optional
 import torch
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.utils import is_cuda
 
 MAX_TOKENS = 8
 # GB300 sweep (cold weight, side stream): 512 threads; one expert per CTA at T = 1
@@ -33,12 +34,19 @@ def _is_sm100_family(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
+@cache
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] == 9
+
+
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 / SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
     server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
     only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    That is SM100; on SM90 that TF32 GEMM is an SM80 kernel (slow on the router
+    stream the MoE waits for), so every row count moves here, in FP32.
     """
     return (
         x.is_cuda
@@ -47,7 +55,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (x.shape[0] == 1 or _is_sm90(x.device.index) or torch.get_float32_matmul_precision() == "highest")
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +65,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and is_cuda() and (_is_sm90(x.device.index) or _is_sm100_family(x.device.index))
     )
 
 
@@ -117,6 +125,8 @@ def _kernel_type():
             self.iters = hidden // (_THREADS * _VEC)
             self.outputs = tokens * self.experts
             self.use_pdl = use_pdl
+            held = (self.experts + 1) * self.iters * _VEC + self.outputs
+            self.ctas_per_sm = 2 if held <= 64 else 1
 
         @cute.jit
         def __call__(self, mX: cute.Tensor, mW: cute.Tensor, mOut: cute.Tensor, stream):
@@ -124,6 +134,7 @@ def _kernel_type():
             self.kernel(mX, mW, mOut).launch(
                 grid=[mW.shape[0] // self.experts, 1, 1],
                 block=[_THREADS, 1, 1],
+                max_number_threads=[_THREADS, 1, 1], min_blocks_per_mp=self.ctas_per_sm,
                 smem=cute.size_in_bytes(Float32, red),
                 stream=stream,
                 use_pdl=self.use_pdl,

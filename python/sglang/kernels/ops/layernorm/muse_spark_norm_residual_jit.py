@@ -76,8 +76,22 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
+@cache_once
+def _deterministic_inference() -> bool:
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    return get_context().is_config_namespace_published("exec") and bool(
+        get_exec().deterministic.enable_deterministic_inference
+    )
+
+
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+    if torch.cuda.get_device_capability()[0] != 9:
+        cluster_size = cluster_size_for_num_tokens(num_tokens)
+    elif 0 < num_tokens <= 32 and not _deterministic_inference():
+        cluster_size = 8
+    else:
+        cluster_size = 1
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,7 +198,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16

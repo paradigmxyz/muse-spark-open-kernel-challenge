@@ -156,6 +156,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
@@ -206,7 +207,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -242,6 +242,9 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto group_stride = group_warps * kWarpThreads;
   const auto peer_len = get_chunk_len(peer);
 
+  // Dependents may launch before this wait, so no PDL successor may read, before its own wait, what an earlier
+  // kernel wrote. A decode GEMM loads only its weight there and streams it during this collective.
+  PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
@@ -315,7 +318,6 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.flip();
 }
@@ -328,6 +330,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   const auto num_vecs = params.num_vecs;
   const auto impl = Impl{params};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -344,7 +347,6 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
     vec.store(params.output, vid);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_relaxed(/*n=*/1);
 }
@@ -361,6 +363,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{
       params.ws.semaphores.data(),
       params.rank,
@@ -377,7 +380,6 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
     impl.store_multi(vec, vid);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_rel_acq(/*n=*/1);
 }
@@ -453,6 +455,13 @@ struct AllReduceKernel {
       };
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
                                    : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      [[maybe_unused]] static const bool carveout_set = [] {
+        host::runtime::set_smem_carveout(
+            all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>, cudaSharedmemCarveoutMaxShared);
+        host::runtime::set_smem_carveout(
+            all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>, cudaSharedmemCarveoutMaxShared);
+        return true;
+      }();
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {
@@ -466,8 +475,9 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
+    const auto in_workspace = !use_graph && algo == "2shot_pull" && in.data_ptr() == pull.workspaces[pull.rank];
     // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || in_workspace;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -516,7 +526,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !in_workspace) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +545,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !in_workspace) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

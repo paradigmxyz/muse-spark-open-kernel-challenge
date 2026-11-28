@@ -320,6 +320,8 @@ class LogitsMetadata:
     extend_token_ids_logprob: bool = False
     extend_seq_lens: Optional[torch.Tensor] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
+    mix_tail_rows: int = 0
+    mix_tails: int = 0
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None
     top_logprobs_nums: Optional[List[int]] = None
@@ -403,6 +405,7 @@ class LogitsMetadata:
             extend_token_ids_logprob=extend_token_ids_logprob,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            mix_tail_rows=forward_batch.mix_tail_rows, mix_tails=forward_batch.mix_tails,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
             extend_logprob_pruned_lens_cpu=extend_logprob_pruned_lens_cpu,
             top_logprobs_nums=forward_batch.top_logprobs_nums,
@@ -720,6 +723,10 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.mix_tail_rows:
+                rows = logits_metadata.mix_tail_rows
+                tail_rows = torch.arange(rows, device=last_index.device) + (last_index[-1] + 1 - rows)
+                last_index = torch.cat([last_index[: -logits_metadata.mix_tails], tail_rows])
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1011,9 +1018,8 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify() or logits_metadata.mix_tail_rows
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1114,7 +1120,8 @@ class LogitsProcessor(nn.Module):
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
-        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        gathered.zero_()[group.rank_in_group] = local
+        gathered = group.all_reduce(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 

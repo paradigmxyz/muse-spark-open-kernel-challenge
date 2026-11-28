@@ -24,6 +24,7 @@ struct Params {
   uint32_t num_rows;
   const bf16_t* local;  // [M, H / world]
   NormResidualParams norm;
+  uint32_t pushed;
 };
 
 inline constexpr uint32_t kVec = 8;  // bf16 per 16B
@@ -164,11 +165,14 @@ __global__ void __launch_bounds__(kNumThreads)
   }
   ptx::cluster_arrive_relaxed();
 
-  PDLWaitPrimary<kUsePDL>();
-  const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
-  const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
+  PDLWaitPrimary<kUsePDL>();
+  const uint32_t phase = params.counter[row].get() & 1;
+  for (uint32_t i = params.num_rows + threadIdx.x; blockIdx.x == 0 && i < params.num_counters; i += kNumThreads) {
+    params.counter[i].set(phase ^ 1);
+  }
+  const uint32_t half_off = phase * params.half_bytes;
+  if (!params.pushed) muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
   fp32x2_t values[kPacks][kPairs];
@@ -300,7 +304,7 @@ __global__ void __launch_bounds__(kNumThreads)
 
   // Every slot this block consumed was reset above; publish the next phase.
   __syncthreads();
-  if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
+  if (threadIdx.x == 0) params.counter[row].set(phase ^ 1);
 }
 
 // C == 1: persistent kernels, each owning rows bx, bx + grid, ...
@@ -343,7 +347,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  if (!params.pushed) muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -527,7 +531,8 @@ struct MuseSparkAllGatherNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
-      double pre_eps) {
+      double pre_eps,
+      bool pushed) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -573,7 +578,7 @@ struct MuseSparkAllGatherNormResidual {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);
     } else {
       RuntimeCheck(
-          int64_t(num_rows) * kClusterSize <= int64_t(push.num_blocks),
+          int64_t(num_rows) * (pushed ? 1 : kClusterSize) <= int64_t(push.num_blocks),
           "M * cluster_size exceeds the push plane's block counters");
     }
 
@@ -604,6 +609,7 @@ struct MuseSparkAllGatherNormResidual {
                 .has_pre_weight = pre_weight.has_value(),
                 .pre_norm_bf16 = false,
             },
+        .pushed = pushed,
     };
     const auto device = device_.unwrap();
     if constexpr (kClusterSize == 1) {
@@ -630,6 +636,7 @@ struct MuseSparkAllGatherNormResidual {
           kHasPostWeight,
           kHasGate>;
       [[maybe_unused]] static const bool cluster_configured = [kernel] {
+        host::runtime::set_smem_carveout(kernel, cudaSharedmemCarveoutMaxShared);
         if constexpr (kClusterSize > 8) {
           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         }

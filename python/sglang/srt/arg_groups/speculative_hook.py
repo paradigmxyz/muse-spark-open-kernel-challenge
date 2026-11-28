@@ -434,6 +434,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             )
 
     _resolve_dflash_draft_attention_backend(server_args)
+    _resolve_dflash_prompt_lookup(server_args)
 
     if cfg.max_running_requests is None:
         declare_resolution(
@@ -881,6 +882,15 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "scheduler, which is off under SGLANG_RAGGED_VERIFY_MODE=static; it "
             "will be a no-op."
         )
+
+
+def _resolve_dflash_prompt_lookup(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    supported = cfg.device.startswith("cuda")
+    if cfg.speculative_dflash_prompt_lookup is None:
+        declare_resolution(server_args, "_handle_dflash", speculative_dflash_prompt_lookup=supported)
+    elif cfg.speculative_dflash_prompt_lookup and not supported:
+        raise ValueError(f"--speculative-dflash-prompt-lookup needs CUDA / ROCm, got {cfg.device!r}")
 
 
 def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:

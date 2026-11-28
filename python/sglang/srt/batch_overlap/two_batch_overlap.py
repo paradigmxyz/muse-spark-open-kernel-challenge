@@ -443,6 +443,8 @@ class TboDPAttentionPreparer:
                 )
                 and enable_a2a_moe
                 and (resolved_deepep_mode.is_low_latency())
+            ) and not (
+                local_batch.mix_tail_tokens > 1 and local_batch.decoding_reqs
             )
         else:
             self.local_tbo_split_seq_index = 0
@@ -786,6 +788,7 @@ class TboForwardBatchPreparer:
             "reuse_dsa_topk_indices",  # forward-level flag, inherited by both child batches
         ]:
             output_dict[key] = getattr(batch, key)
+        output_dict["mix_tail_rows"] = output_dict["mix_tails"] = 0
 
         mrope_positions = getattr(batch, "mrope_positions")
         if mrope_positions is not None:

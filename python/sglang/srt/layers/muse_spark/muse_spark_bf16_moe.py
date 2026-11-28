@@ -52,6 +52,7 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+_TRITON_CHUNK_TOKENS = 16384
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -223,6 +224,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             apply_router_weight_on_input=False,
             inplace=False,
             no_combine=True,
+            no_combine_skip_inactive=True,
             gate_up_interleaved=False,
         )
 
@@ -396,9 +398,14 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
-            return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
-            )
+            step = self._triton_chunk_tokens(hidden_states)
+            parts = [
+                self._forward_triton(hidden_states[i : i + step], topk_scores[i : i + step], topk_ids[i : i + step],
+                                     post_expert_norm) for i in range(0, hidden_states.shape[0], step)]
+            output = parts[0] if len(parts) == 1 else torch.cat(parts)
+            if ar_workspace is not None:
+                torch.distributed.all_reduce(output, group=ar_workspace.group)
+            return output
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -503,6 +510,21 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(hidden_states.dtype)
 
+    def _triton_chunk_tokens(self, hidden_states: torch.Tensor) -> int:
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
+            get_config_dtype_str, try_get_optimal_moe_config)
+
+        def configs(n: int) -> list:
+            up, (down, _) = try_get_optimal_moe_config(
+                self.gate_up_proj.shape, (self.num_local_experts, *self.down_proj.shape[1:]), self.top_k,
+                get_config_dtype_str(hidden_states.dtype), n, return_down_config=True)
+            return [{k: v for k, v in (c or {}).items() if k != "num_stages"} for c in (up, down)]
+
+        m = hidden_states.shape[0]
+        chunks = -(-m // _TRITON_CHUNK_TOKENS)
+        step = -(-m // chunks)
+        return step if chunks > 1 and configs(m) == configs(step) == configs(m - (chunks - 1) * step) else m
+
     def _forward_triton(
         self,
         hidden_states: torch.Tensor,
@@ -541,6 +563,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

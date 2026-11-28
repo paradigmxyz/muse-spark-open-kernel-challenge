@@ -350,3 +350,11 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.expert_offload_plan",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.expert_offload:plan_expert_loans",
+        capabilities=CUDA_ONLY,
+    )
+)
