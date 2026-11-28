@@ -30,6 +30,33 @@ SGLANG_RINGBUFFER_WARNING_INTERVAL = int(
 logger = logging.getLogger(__name__)
 
 
+class SpinThenSleep:
+    """Poll loop pacing for shared-memory waits: yield the CPU between polls while the wait is
+    short (under ``spin_s``: microseconds), then sleep in growing steps of at most ``max_sleep_s``.
+    """
+
+    def __init__(
+        self,
+        spin_s: float = 10e-3,
+        min_sleep_s: float = 50e-6,
+        max_sleep_s: float = 500e-6,
+    ):
+        self.spin_s = spin_s
+        self.min_sleep_s = min_sleep_s
+        self.max_sleep_s = max_sleep_s
+        self.start = time.monotonic()
+        self.sleep_s = 0.0
+
+    def pause(self) -> None:
+        if self.sleep_s == 0.0:
+            if time.monotonic() - self.start < self.spin_s:
+                os.sched_yield()
+                return
+            self.sleep_s = self.min_sleep_s
+        time.sleep(self.sleep_s)
+        self.sleep_s = min(2 * self.sleep_s, self.max_sleep_s)
+
+
 class ShmRingBuffer:
     def __init__(
         self,
@@ -350,6 +377,7 @@ class MessageQueue:
         assert self._is_writer, "Only writers can acquire write"
         start_time = time.monotonic()
         n_warning = 1
+        backoff = SpinThenSleep()
         while True:
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                 read_count = sum(metadata_buffer[1:])
@@ -360,8 +388,8 @@ class MessageQueue:
                     # if this block is not ready to write,
                     # we need to wait until it is read by all readers
 
-                    # Release the processor to other threads
-                    os.sched_yield()
+                    # Yield the CPU; sleep once the wait is no longer short.
+                    backoff.pause()
 
                     # if we wait for a long time, we should warn the user
                     if (
@@ -403,6 +431,7 @@ class MessageQueue:
         assert self._is_local_reader, "Only readers can acquire read"
         start_time = time.monotonic()
         n_warning = 1
+        backoff = SpinThenSleep()
         while True:
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                 read_flag = metadata_buffer[self.local_reader_rank + 1]
@@ -416,8 +445,8 @@ class MessageQueue:
                     # if this block is not ready,
                     # we need to wait until it is written
 
-                    # Release the processor to other threads
-                    os.sched_yield()
+                    # Yield the CPU; sleep once the wait is no longer short.
+                    backoff.pause()
 
                     # if we wait for a long time, we should warn the user
                     if (

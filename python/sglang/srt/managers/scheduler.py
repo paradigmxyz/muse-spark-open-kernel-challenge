@@ -197,6 +197,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
+from sglang.srt.managers.mixed_verify import allows_mixed_verify
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -690,6 +691,7 @@ class Scheduler(
 
         # Init overlap schedule
         self.init_overlap()
+        self.init_mixed_verify()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -1355,6 +1357,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_max_tokens = (
+            get_schedule().prefill_decode_interval_max_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1422,8 +1427,17 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
+        if is_extend and not self._exceeds_interval_max_tokens(batch):
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
+
+    def _exceeds_interval_max_tokens(self, batch: ScheduleBatch) -> bool:
+        # A rank's token count is local, so DP attention ranks could disagree.
+        max_tokens = self.prefill_decode_interval_max_tokens
+        if max_tokens == 0 or self.require_mlp_sync:
+            return False
+        # A pending chunk means a long prefill is mid-flight: its remaining
+        # chunks run back to back instead of sharing the GPU with small decodes.
+        return self.chunked_req is not None or batch.extend_num_tokens > max_tokens
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -1660,6 +1674,28 @@ class Scheduler(
                 hf_config=self.model_config.hf_config,
                 scheduler=self,
             )
+
+    def init_mixed_verify(self):
+        """Largest prefill batch, verify blocks included, that the running requests verify in (0: none)."""
+        supported = (
+            self.spec_algorithm.is_dflash()
+            and self.enable_overlap
+            and not self.require_mlp_sync
+            and not self.enable_unified_memory
+            and not self.enable_lora
+            and not self.tp_worker.model_runner.prefill_aware_swa
+        )
+        self.mixed_verify_max_tokens = (
+            get_spec().speculative_mixed_verify_max_tokens if supported else 0
+        )
+        # When a full chunk may mix, it leaves room for the verify rows, as
+        # --enable-mixed-chunk does for decode tokens; else they never ride a chunk.
+        cps = self.chunked_prefill_size
+        self.mixed_verify_reserve_per_req = (
+            get_spec().speculative_num_draft_tokens
+            if cps and cps <= self.mixed_verify_max_tokens
+            else 0
+        )
 
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
@@ -3936,6 +3972,8 @@ class Scheduler(
             and last_batch
             and last_batch.forward_mode.is_extend()
         ):
+            # Per-step attachment; this batch may become the running batch below.
+            last_batch.spec_verify_batch = None
             if last_batch.chunked_req is not None:
                 # In the context pipeline parallelism, after the last chunk, the current microbatch still track outdated chunked_req.
                 # We need to discard it.
@@ -4162,7 +4200,11 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            (
+                running_bs
+                if self.is_mixed_chunk
+                else running_bs * self.mixed_verify_reserve_per_req
+            ),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4410,8 +4452,27 @@ class Scheduler(
                 )
         else:
             new_batch.decoding_reqs = None
+            if allows_mixed_verify(
+                new_batch, running_batch, max_tokens=self.mixed_verify_max_tokens
+            ):
+                self._mix_verify_into_prefill(new_batch, running_batch)
 
         return new_batch, running_batch
+
+    def _mix_verify_into_prefill(
+        self, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> None:
+        """Prepare the running batch's decode step and attach it to ``new_batch``."""
+        finishing_reqs = self._reqs_finishing_inflight(running_batch)
+        running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+        if finishing_reqs:
+            running_batch.batch_is_full = False
+        # Without KV room the running batch sits this step out; the next decode
+        # step retracts if it still has to.
+        if running_batch.is_empty() or not running_batch.check_decode_mem():
+            return
+        running_batch.prepare_for_decode()
+        new_batch.spec_verify_batch = running_batch
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
@@ -4447,7 +4508,10 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch = self.result_queue[0][0]
+        queued_reqs = set(queued_batch.reqs)
+        if queued_batch.spec_verify_batch is not None:
+            queued_reqs.update(queued_batch.spec_verify_batch.reqs)
         return [
             req
             for req in batch.reqs
@@ -4701,9 +4765,12 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
+                        forward = (
+                            self._forward_with_mixed_verify
+                            if batch.spec_verify_batch is not None
+                            else self.model_worker.forward_batch_generation
                         )
+                        batch_result = forward(batch, **fwd_kwargs)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4962,6 +5029,34 @@ class Scheduler(
             self.ipc_channels.send_to_tokenizer.send_output(pending)
             model_runner._pending_elastic_scale_update = None
 
+    def _forward_with_mixed_verify(
+        self, batch: ScheduleBatch, **fwd_kwargs
+    ) -> GenerationBatchResult:
+        """Run an extend forward that carries the running batch's verify blocks,
+        with that batch's decode-step resolve, relay and result copy around it."""
+        verify_batch = batch.spec_verify_batch
+        self.future_map.resolve_seq_lens_cpu(verify_batch)
+        resolve_forward_inputs(verify_batch, self.future_map)
+        future_indices = verify_batch.req_pool_indices
+        with self._forward_isolation(verify_batch, overlap=False):
+            # Pinned like the extend batch, in this step's slot.
+            self.batch_record_buf[self.batch_record_ct] += [
+                getattr(verify_batch, f.name) for f in dataclasses.fields(verify_batch)
+            ]
+            batch_result = self.model_worker.forward_batch_generation(
+                batch,
+                on_verify_publish=partial(self.future_map.publish, future_indices),
+                **fwd_kwargs,
+            )
+            verify_result = batch_result.spec_verify_result
+            verify_result.copy_done = self.device_module.Event()
+            self._relay_forward_payload(verify_batch, future_indices, verify_result)
+            self._copy_result_to_cpu(verify_result, verify_batch)
+        verify_batch.input_ids = None
+        verify_batch.spec_info = verify_result.next_draft_input
+        verify_batch.spec_info.future_indices = future_indices
+        return batch_result
+
     def _relay_forward_payload(
         self,
         batch: ScheduleBatch,
@@ -5097,6 +5192,10 @@ class Scheduler(
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+            if batch.spec_verify_batch is not None:
+                self.batch_result_processor.process_batch_result_decode(
+                    batch.spec_verify_batch, result.spec_verify_result
+                )
         elif batch.forward_mode.is_prebuilt():
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():

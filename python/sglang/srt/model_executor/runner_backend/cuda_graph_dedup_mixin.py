@@ -126,6 +126,9 @@ def graph_node_payload(node):
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
             params = checkCudaErrors(cuda_drv.cuGraphMemcpyNodeGetParams(node))
             payload = (int(params.srcMemoryType), int(params.dstMemoryType))
+            # cudaGraphExecUpdate rejects changed 2D/3D copies; never share their execs.
+            if int(params.Height) > 1 or int(params.Depth) > 1:
+                payload += (int(node),)
         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
             params = checkCudaErrors(cuda_drv.cuGraphMemsetNodeGetParams(node))
             payload = (int(params.elementSize),)

@@ -64,6 +64,10 @@ class Schedule(msgspec.Struct):
         int,
         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to always apply the interval.",
     ] = 0
+    prefill_decode_interval_max_tokens: A[
+        int,
+        "Start --prefill-decode-interval only after a prefill batch of at most this many new tokens that leaves no chunked request in progress. Short prefills that arrive during the interval are then admitted as one batch, while a long prefill still runs its chunks back to back. Not applied in data-parallel attention mode. Set to 0 to start the interval after every prefill batch.",
+    ] = 0
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",

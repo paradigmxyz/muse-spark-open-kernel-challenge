@@ -33,6 +33,27 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Where the sharded projection also pays above SMALL_PROJECTION_MAX_TOKENS:
+# measured on GB300 (SM103) and H200 (SM90) at TP8.
+_LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
+
+
+# On H200 (SM90) at TP8 the sharded projection still pays above MAX_TOKENS, up to
+# prefill-sized M (measured on 512-2048-token extends). The bound is on the gathered
+# bytes: a 4096-wide projection gathers up to 2048 rows, an 8192-wide one up to 1024.
+_SM90_LARGE_PROJECTION_MAX_BYTES = 16 * 1024 * 1024
+
+
+def large_projection_supported(device: torch.device) -> bool:
+    """Whether column-parallel projections above the small-M range run sharded here."""
+    return torch.cuda.get_device_capability(device) in _LARGE_PROJECTION_CAPABILITIES
+
+
+def large_projection_max_tokens(n: int, device: torch.device) -> int:
+    """Most rows of an ``[M, n]`` column-parallel projection that run sharded here."""
+    if torch.cuda.get_device_capability(device) == (9, 0):
+        return max(MAX_TOKENS, _SM90_LARGE_PROJECTION_MAX_BYTES // (2 * n))
+    return MAX_TOKENS
 
 
 @cache_once
@@ -66,13 +87,14 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_supported(x.device)
+                and m <= large_projection_max_tokens(n, x.device)
             )
         )
         and weight.shape[1] == k

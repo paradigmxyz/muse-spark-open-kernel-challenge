@@ -114,7 +114,27 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if _use_jit_rmsnorm(x, weight):
+            # One latency-bound launch at decode sizes (~1.1 vs ~4.2 us for [8, 4096] on H100); same FP32 math.
+            from sglang.kernels.ops.layernorm.norm import rmsnorm
+
+            x_2d = x.reshape(-1, self.hidden_size)
+            output = torch.empty_like(x_2d)
+            rmsnorm(x_2d, weight, output, self.eps)
+            return output.reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+
+
+def _use_jit_rmsnorm(x: torch.Tensor, weight: Optional[torch.Tensor]) -> bool:
+    if _is_cpu or not x.is_cuda or weight is None:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
+        return False
+    if not (x.is_contiguous() and weight.is_contiguous()):
+        return False
+    from sglang.kernels.ops.layernorm.norm import _is_supported_rmsnorm_hidden_size
+
+    return _is_supported_rmsnorm_hidden_size(x.shape[-1])
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

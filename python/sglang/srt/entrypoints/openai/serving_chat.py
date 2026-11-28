@@ -45,7 +45,6 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
     TypeError,
 ) + _MISTRAL_COMMON_ERRORS
 from fastapi.responses import ORJSONResponse, StreamingResponse
-from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import (
     chat_encoding,
@@ -105,6 +104,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
+    json_schema_error,
     normalize_json_schema_types,
     strip_structural_tag_excludes,
 )
@@ -468,9 +468,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        self._chat_template_cache: OrderedDict[bytes, tuple[int, ...]] = OrderedDict()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -736,9 +734,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
         Returns prompt_ids if handled, None to use default encoding.
         """
+        # The encoders get their own copy; the caller keeps using messages.
         if self._encoding_adapter is not None:
             return self._encoding_adapter.encode_messages(
-                messages=messages,
+                messages=copy.deepcopy(messages),
                 request=request,
                 tools=tools,
                 thinking=thinking_mode == ThinkingMode.THINKING,
@@ -746,7 +745,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         if self.chat_encoding_spec == "kimi_k3":
             messages, image_count, assistant_prefix = self._prepare_kimi_k3_messages(
-                messages, request
+                copy.deepcopy(messages), request
             )
             template_kwargs = dict(request.chat_template_kwargs or {})
             template_kwargs.pop("tokenize", None)
@@ -1168,13 +1167,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
-                Draft202012Validator.check_schema(tool.function.parameters)
-            except SchemaError as e:
-                return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
+                schema_error = json_schema_error(tool.function.parameters)
             except RecursionError:
                 return (
                     f"Tool {i} function 'parameters' schema is too deeply nested "
                     "or contains a cycle."
+                )
+            if schema_error is not None:
+                return (
+                    f"Tool {i} function has invalid 'parameters' schema: {schema_error}"
                 )
 
         max_output_tokens = request.max_completion_tokens or request.max_tokens
@@ -1244,7 +1245,12 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
-            return "text", processed_messages.prompt
+            prompt = processed_messages.prompt
+            if prompt is None:
+                prompt = self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
+            return "text", prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
@@ -2017,7 +2023,6 @@ class OpenAIServingChat(OpenAIServingBase):
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
-        decoded_prompt = None
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -2044,7 +2049,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
+            messages,
             request,
             thinking_mode,
             tools=tools,
@@ -2195,7 +2200,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 else {}
             )
             try:
-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                prompt_ids = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
@@ -2212,7 +2217,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                    prompt_ids = self._render_and_encode_chat_template(
                         openai_compatible_messages,
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
@@ -2231,15 +2236,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids = self._append_assistant_prefix_to_prompt_ids(
                     prompt_ids, assistant_prefix
                 )
-                # The cached decode corresponds to prompt_ids before the prefix.
-                decoded_prompt = None
 
             if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
-                )
+                # Decoded by _engine_prompt only if the text is sent (text-only requests go as prompt_ids).
+                prompt = None
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -2265,7 +2265,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> List[int]:
         cache_key = None
         if use_cache:
             try:
@@ -2291,8 +2291,7 @@ class OpenAIServingChat(OpenAIServingBase):
             cached = self._chat_template_cache.get(cache_key)
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
-                prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                return list(cached)
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2331,18 +2330,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids = parallel_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
-
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            self._chat_template_cache[cache_key] = tuple(prompt_ids)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
 
-        return prompt_ids, decoded_prompt
+        return prompt_ids
 
     def _apply_conversation_template(
         self,

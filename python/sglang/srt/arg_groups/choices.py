@@ -150,6 +150,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "marlin",
     "humming",
     "experimental_sgl_marlin",
+    "experimental_sgl_w4a16",  # NVFP4-weight W4A16 grouped GEMM, Muse Spark experts on SM90 only
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",

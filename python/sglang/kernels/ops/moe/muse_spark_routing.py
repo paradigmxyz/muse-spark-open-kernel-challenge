@@ -739,6 +739,16 @@ class FusedMuseSparkRouting(BaseFusedOp):
         """
         self.num_valid_tokens = num_valid_tokens
 
+    def _merged_logits(self, gating_output: torch.Tensor) -> torch.Tensor:
+        """``[T, 2E]`` split-precision halves (hi | lo) summed to ``[T, E]``.
+
+        The JIT kernel adds the halves as it reads them and does not come here.
+        """
+        num_experts = self.expert_bias.shape[0]
+        if gating_output.shape[-1] == 2 * num_experts:
+            return gating_output[:, :num_experts] + gating_output[:, num_experts:]
+        return gating_output
+
     def backend_eligible(
         self,
         backend: KernelBackend,
@@ -815,6 +825,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._merged_logits(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -890,6 +901,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._merged_logits(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -919,6 +931,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # -- no copy). The decode-vs-prefill gate is upstream: MuseSparkMoE.forward only
         # sets sol_topk_out on decode-class forwards (None for prefill). This
         # remaining shape check is just a buffer-capacity safety net.
+        gating_output = self._merged_logits(gating_output)
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None

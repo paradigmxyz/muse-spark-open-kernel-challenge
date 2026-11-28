@@ -2493,6 +2493,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # The running batch, while its speculative verify blocks ride this extend
+    # batch's target forward. Its requests stay in the running batch.
+    spec_verify_batch: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0
@@ -3364,6 +3367,52 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.is_prefill_only = False
 
+    def with_verify_rows(
+        self,
+        verify_batch: ScheduleBatch,
+        *,
+        draft_tokens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ) -> ScheduleBatch:
+        """A new extend batch: this one, then one row per ``verify_batch`` request holding its draft
+        block on top of its committed length. Committed lengths may live on the device only, so the
+        row lengths are device tensors and ``seq_lens_cpu`` is an upper bound.
+        """
+        bs = verify_batch.batch_size()
+        block = draft_tokens.numel() // bs
+        committed_lens = verify_batch.seq_lens
+        cat = torch.cat
+
+        def lens(values: List[int], tail: torch.Tensor) -> torch.Tensor:
+            head = torch.tensor(values, dtype=torch.int32, device=tail.device)
+            return cat([head, tail.to(torch.int32)])
+
+        return dataclasses.replace(
+            self,
+            reqs=self.reqs + verify_batch.reqs,
+            decoding_reqs=verify_batch.reqs,
+            spec_verify_batch=None,
+            input_ids=cat([self.input_ids, draft_tokens]),
+            req_pool_indices=cat(
+                [self.req_pool_indices, verify_batch.req_pool_indices]
+            ),
+            req_pool_indices_cpu=cat(
+                [self.req_pool_indices_cpu, verify_batch.req_pool_indices_cpu]
+            ),
+            seq_lens=cat([self.seq_lens, committed_lens + block]),
+            seq_lens_cpu=cat(
+                [self.seq_lens_cpu, verify_batch.spec_info.nxt_kv_lens_cpu]
+            ),
+            seq_lens_sum=None,
+            orig_seq_lens=cat([self.orig_seq_lens, verify_batch.orig_seq_lens]),
+            out_cache_loc=cat([self.out_cache_loc, out_cache_loc]),
+            prefix_lens=lens(self.prefix_lens, committed_lens),
+            extend_lens=lens(self.extend_lens, torch.full_like(committed_lens, block)),
+            extend_num_tokens=self.extend_num_tokens + block * bs,
+            extend_logprob_start_lens=self.extend_logprob_start_lens + [0] * bs,
+            multimodal_inputs=self.multimodal_inputs + [None] * bs,
+        )
+
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
         prefix, making this a plain extend (prefill) batch. Called after the
@@ -4010,6 +4059,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
+            spec_verify_batch=self.spec_verify_batch and self.spec_verify_batch.copy(),
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

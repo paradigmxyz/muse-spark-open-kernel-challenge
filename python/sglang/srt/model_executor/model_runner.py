@@ -1896,6 +1896,12 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if not self.is_draft_worker:
+            from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
+
+            if isinstance(self.model, MuseSparkTextForCausalLM):
+                # Rebalances experts across EP ranks; collective, so every TP rank calls it.
+                self.model.on_forward_pass_end(forward_batch)
 
         if dumper.may_enable:
             dumper.step()

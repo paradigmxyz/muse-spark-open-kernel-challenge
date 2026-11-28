@@ -1,4 +1,6 @@
 import ast
+import functools
+import json
 import threading
 import warnings
 from json import JSONDecodeError, JSONDecoder
@@ -7,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import orjson
 import partial_json_parser
+from jsonschema import Draft202012Validator, SchemaError
 from partial_json_parser.core.options import Allow
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
@@ -108,6 +111,36 @@ def _normalize_type_list(raw_items: List[Any]) -> List[Any]:
         if normalized_item not in normalized_items:
             normalized_items.append(normalized_item)
     return normalized_items
+
+
+def json_schema_error(schema: Any) -> Optional[str]:
+    """The ``SchemaError`` message ``Draft202012Validator.check_schema`` gives
+    for ``schema``, or None if it is a valid schema.
+
+    Memoized by the schema's exact JSON text when it is a plain JSON value; anything else is
+    checked directly. A schema nested too deeply raises ``RecursionError``.
+    """
+    try:
+        key = json.dumps(schema, allow_nan=False)
+        cacheable = json.loads(key) == schema
+    except (TypeError, ValueError):
+        cacheable = False
+    if cacheable:
+        return _cached_json_schema_error(key)
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as e:
+        return str(e)
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_json_schema_error(schema_json: str) -> Optional[str]:
+    try:
+        Draft202012Validator.check_schema(json.loads(schema_json))
+    except SchemaError as e:
+        return str(e)
+    return None
 
 
 def normalize_json_schema_types(schema: Any) -> None:

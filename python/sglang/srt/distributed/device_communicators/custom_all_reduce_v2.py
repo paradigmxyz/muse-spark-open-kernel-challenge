@@ -186,6 +186,9 @@ class CustomAllReduceV2:
             num_pull_blocks = max(min(num_pull_blocks, max_pull_blocks), 1)
         if max_push_blocks is not None:
             num_push_blocks = max(max_push_blocks, 1)
+        # Kept unclipped so reserve_pull_capacity can lift the pull crossovers.
+        self._tuned_config = base_config
+        self._clip_push_bytes = self.max_push_size
         self.config = base_config.clip(
             max_push_bytes=self.max_push_size,
             max_pull_bytes=self.max_pull_size,
@@ -247,6 +250,40 @@ class CustomAllReduceV2:
             return
         if _FORCE_PUSH_SIZE_KB is not None:
             return
+        self._check_reserve_before_capture()
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_push_size = _ceil_align(nbytes, _ALIGN_BYTES)
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        # Deliberately preserve self.config: capacity is not an AR crossover.
+        self._init_workspace()
+
+    def reserve_pull_capacity(self, nbytes: int) -> None:
+        """Grow the pull buffer so all-reduces up to ``nbytes`` can use it.
+
+        Re-clips the pull crossovers. Contract as ``reserve_push_capacity``: all ranks, same order,
+        during model construction, before CUDA graph capture.
+        """
+        if self.disabled or not self.pull_enabled or nbytes <= self.max_pull_size:
+            return
+        if _FORCE_PULL_SIZE_KB is not None:
+            return
+        self._check_reserve_before_capture()
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = _ceil_align(nbytes, _ALIGN_BYTES)
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        self.config = self._tuned_config.clip(
+            max_push_bytes=self._clip_push_bytes,
+            max_pull_bytes=self.max_pull_size,
+            world_size=self.world_size,
+        )._replace(
+            num_pull_blocks=self.config.num_pull_blocks,
+            num_push_blocks=self.config.num_push_blocks,
+        )
+        self._init_workspace()
+
+    def _check_reserve_before_capture(self) -> None:
         if (
             self._capture_started
             or self._graph_mode_allowed
@@ -254,13 +291,7 @@ class CustomAllReduceV2:
             or self._graph_inputs
             or torch.cuda.is_current_stream_capturing()
         ):
-            raise RuntimeError("Reserve push capacity before CUDA graph capture")
-        torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
-        self.max_push_size = _ceil_align(nbytes, _ALIGN_BYTES)
-        self.max_size = max(self.max_pull_size, self.max_push_size)
-        # Deliberately preserve self.config: capacity is not an AR crossover.
-        self._init_workspace()
+            raise RuntimeError("Reserve capacity before CUDA graph capture")
 
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.

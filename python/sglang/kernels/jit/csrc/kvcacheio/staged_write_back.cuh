@@ -61,6 +61,20 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Calls f(first_page, num_pages) for each maximal run of staged pages with consecutive destination
+// pages (one contiguous copy); a D2H copy per page would fill the driver queue and block the host.
+template <typename F>
+inline void for_each_contiguous_dst_run(const int64_t* dst_indices_ptr, int64_t num_pages, int64_t page_size, F&& f) {
+  int64_t run_begin = 0;
+  for (int64_t page_offset = 1; page_offset <= num_pages; ++page_offset) {
+    if (page_offset == num_pages ||
+        dst_indices_ptr[page_offset * page_size] != dst_indices_ptr[(page_offset - 1) * page_size] + page_size) {
+      f(run_begin, page_offset - run_begin);
+      run_begin = page_offset;
+    }
+  }
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,13 +95,14 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for_each_contiguous_dst_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run_pages) {
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
-    }
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run_pages), cudaMemcpyDeviceToHost, stream));
+    });
   }
 }
 

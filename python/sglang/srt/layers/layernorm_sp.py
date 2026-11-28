@@ -73,8 +73,15 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def set_sp_min_tokens(num_tokens: int) -> None:
+    """Run SP only for prefills of at least ``num_tokens`` tokens."""
+    get_flags().sp.min_tokens = num_tokens
+
+
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and at
+    least ``flags.sp.min_tokens`` tokens (``num_tokens``: the replicated,
+    unpadded count, required once a model sets a minimum).
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +89,14 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or forward_mode != ForwardMode.EXTEND:
+        return False
+    min_tokens = get_flags().sp.min_tokens
+    if min_tokens == 0:
+        return True
+    if num_tokens is None:
+        raise ValueError("runs_sp needs num_tokens when SP has a minimum size")
+    return num_tokens >= min_tokens
 
 
 class _SPForwardState:
@@ -156,7 +170,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, num_tokens=input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,13 +198,40 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def reserve_symm_mem_workspace(max_tokens: int, hidden_size: int) -> bool:
+    """Allocate the Torch symmetric-memory workspace of the fused SP linears up front.
+
+    The fused ops grow the workspace on demand, which fails inside CUDA graph capture and frees a
+    buffer captured graphs still use. Room for ``max_tokens`` tokens of a ``hidden_size`` bf16/fp16
+    activation: the all-gather stages one sequence shard, the reduce-scatter two. Collective.
+    """
+    import torch.distributed._symmetric_memory as symm_mem
+
+    tp_group = get_parallel().tp_group
+    shard_bytes = ceil_align(max_tokens, tp_group.world_size) // tp_group.world_size
+    shard_bytes *= hidden_size * 2
+    try:
+        symm_mem.get_symm_mem_workspace(
+            tp_group.device_group.group_name, min_size=2 * shard_bytes
+        )
+    except RuntimeError:
+        return False
+    return True
+
+
+def sp_fused_matmul_eligible(linear, num_tokens: Optional[int] = None) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
+    Muse Spark selects CUTLASS on Blackwell, else Torch symmetric memory up to
+    ``_sp_symm_mem_max_tokens``; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    depends only on layer properties and the token count, identical across TP ranks.
     """
+    if getattr(linear, "_sp_use_nccl", False):
+        return False
+    max_tokens = getattr(linear, "_sp_symm_mem_max_tokens", None)
+    if max_tokens is not None and (num_tokens is None or num_tokens > max_tokens):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -201,6 +242,18 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+def sp_gathered_weight(linear, num_tokens: int):
+    """The gathered-weight owner serving this row-parallel linear at ``num_tokens``, if any.
+
+    See ``layers/communication/sp_gathered_weight_matmul.py``; set only where the symmetric-memory
+    path runs.
+    """
+    owner = getattr(linear, "_sp_gathered_weight", None)
+    if owner is None or not sp_fused_matmul_eligible(linear, num_tokens):
+        return None
+    return owner
 
 
 def column_parallel_g_matmul(
@@ -214,7 +267,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    tp_size = get_parallel().tp_group.world_size
+    if sp_fused_matmul_eligible(linear, input_parallel.shape[0] * tp_size):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +310,10 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, padded):
+        gathered = sp_gathered_weight(linear, padded)
+        if gathered is not None:
+            return gathered.matmul(linear._sp_gathered_weight_index, x)
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

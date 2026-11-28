@@ -28,7 +28,12 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+@cache_once
+def _is_sm90() -> bool:
+    return torch.cuda.get_device_capability()[0] == 9
 
 
 @cache_once
@@ -82,7 +87,7 @@ def all_gather_norm_residual_supported(
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
+            hidden_size=hidden_size, num_tokens=num_tokens, sm90=_is_sm90()
         )
     except RuntimeError:
         return False
@@ -106,7 +111,9 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = norm_residual_launch_config(
+        hidden_size=hidden_size, num_tokens=num_tokens, sm90=_is_sm90()
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,8 +27,15 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.map_local_expert_ids import map_local_expert_ids
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
+)
+from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import (
+    MAX_LOCAL_EXPERTS,
+    SUPPORTED_HIDDEN,
+    nvfp4_w4a16_moe_sm90,
+    nvfp4_w4a16_moe_sm90_supported,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -49,12 +57,37 @@ if TYPE_CHECKING:
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
+logger = logging.getLogger(__name__)
+
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Expected local routes per token, as a multiple of the uniform share
+# top_k * num_local / num_experts. Picks the configuration only, never bounds the rows.
+_LOCAL_ROUTE_SKEW = 1.5
 
 
-def _resolve_moe_runner_backend():
+def _expected_local_rows(
+    num_tokens: int, top_k: int, num_local_experts: int, num_experts: int
+) -> int:
+    uniform = num_tokens * top_k * num_local_experts / num_experts
+    return max(1, int(uniform * _LOCAL_ROUTE_SKEW))
+
+
+def _resolve_moe_runner_backend(
+    hidden_size: int, intermediate_size: int, num_local_experts: int
+):
     backend = get_moe_runner_backend()
+    if backend.is_experimental_sgl_w4a16() and not nvfp4_w4a16_moe_sm90_supported(
+        hidden_size, intermediate_size, num_local_experts
+    ):
+        logger.warning(
+            "--moe-runner-backend experimental_sgl_w4a16 supports SM90 with hidden "
+            "size %d, a multiple of 2048 as intermediate size and at most %d local "
+            "experts; falling back to marlin.",
+            SUPPORTED_HIDDEN,
+            MAX_LOCAL_EXPERTS,
+        )
+        return MoeRunnerBackend.MARLIN
     if not backend.is_auto():
         return backend
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
@@ -109,7 +142,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.top_k = top_k
         self.params_dtype = params_dtype or torch.get_default_dtype()
         self.quant_config = quant_config
-        self.moe_runner_backend = _resolve_moe_runner_backend()
+        self.moe_runner_backend = _resolve_moe_runner_backend(
+            hidden_size, intermediate_size, num_local_experts
+        )
         # SwiGLU, and no routed_scaling here -- Muse folds its route_scale into
         # the topk weights before they reach us.
         self.moe_runner_config = MoeRunnerConfig(
@@ -131,8 +166,11 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_sgl_w4a16 = self.moe_runner_backend.is_experimental_sgl_w4a16()
+        # Both run the experts as W4A16 grouped GEMMs on SM80-SM90 instead of TRT-LLM FP4.
+        self.uses_w4a16 = self.use_marlin or self.use_sgl_w4a16
         self._sm_major = capability[0] if capability is not None else 0
-        if not self.use_marlin and capability is not None and capability < (10, 0):
+        if not self.uses_w4a16 and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
                 f"Blackwell (SM100+) device for packed NVFP4 experts, but this "
@@ -160,7 +198,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm_weight_first = True
         self._fused_finalize_op = (
             None
-            if self.use_marlin
+            if self.uses_w4a16
             else FusedPostExpertNormWeightedSumTRTLLM(
                 topk=top_k, hidden_dim=hidden_size, eps=1e-8, weight_first=False
             )
@@ -175,9 +213,23 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Routes per local expert slot from prefill-size calls; read and reset by
+        # MuseSparkExpertBalancer, which also rewrites _expert_map in place.
+        self.register_buffer(
+            "expert_route_counts",
+            (
+                torch.zeros(num_local_experts, dtype=torch.int64)
+                if expert_map is not None and self.use_sgl_w4a16
+                else None
+            ),
+            persistent=False,
+        )
+        # Set by MuseSparkExpertBalancer; expert_split splits hot experts across ranks.
+        self.expert_balancer = None
+        self.expert_split = None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
-        if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
+        if not self.uses_w4a16 and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
                 "which prepares the shuffled FP4 weights this forward reads. "
@@ -192,7 +244,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             params_dtype=self.params_dtype,
             extra_weight_attrs={},
         )
-        if self.use_marlin:
+        if self.uses_w4a16:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
 
@@ -377,6 +429,27 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def local_routing_map(self, num_tokens: int) -> Optional[torch.Tensor]:
+        """Global-to-local expert id table for a router that maps ids itself, or None.
+
+        Callers that route with it pass ``topk_ids_are_local=True`` to ``forward``. The balancer
+        rewrites it in place; the hot-expert split plans from global ids.
+        """
+        split = self.expert_split
+        if not self.use_sgl_w4a16 or (
+            split is not None and num_tokens >= split.min_tokens
+        ):
+            return None
+        return self._expert_map
+
+    def _local_topk_ids(
+        self, topk_ids: torch.Tensor, are_local: bool = False
+    ) -> torch.Tensor:
+        """Contiguous int32 local expert ids; -1 marks a route served by another rank."""
+        if self._expert_map is None or are_local:
+            return topk_ids.to(torch.int32).contiguous()
+        return map_local_expert_ids(topk_ids, self._expert_map)
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -517,17 +590,77 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
-    def _forward_marlin(
+    def _sgl_w4a16_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor, ids_are_local: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+
+        num_tokens, top_k = topk_ids.shape
+        split = self.expert_split
+        if split is not None and num_tokens >= split.min_tokens:
+            local_topk_ids, replica_ids, live_ids, receivers = split.plan(
+                self, topk_ids
+            )
+            route_counts = None  # the plan counts every route of the local experts
+        else:
+            local_topk_ids = live_ids = self._local_topk_ids(topk_ids, ids_are_local)
+            route_counts = self.expert_route_counts
+        rows = _expected_local_rows(
+            num_tokens, top_k, self.num_local_experts, self.global_num_experts
+        )
+        hidden_states = hidden_states.contiguous()
+        if live_ids is not local_topk_ids:
+            pull_stream = split.pull(self, receivers)
+        expert_outputs = nvfp4_w4a16_moe_sm90(
+            hidden_states,
+            local_topk_ids,
+            self.w13_sm90_weight,
+            self.w13_sm90_global_scale,
+            self.w2_sm90_weight,
+            self.w2_sm90_global_scale,
+            num_local_experts=self.num_local_experts,
+            intermediate_size=self.intermediate_size_per_partition,
+            exact_scales=self.sm90_exact_scales,
+            expected_local_rows=rows,
+            expert_route_counts=route_counts,
+        )
+        if live_ids is not local_topk_ids:
+            # The received expert's routes, same kernel and configuration as on its owner.
+            torch.cuda.current_stream().wait_stream(pull_stream)
+            nvfp4_w4a16_moe_sm90(
+                hidden_states,
+                local_topk_ids,
+                *split.staged,
+                num_local_experts=1,
+                intermediate_size=self.intermediate_size_per_partition,
+                exact_scales=self.sm90_exact_scales,
+                expected_local_rows=rows,
+                out=expert_outputs,
+                max_local_routes=split.max_routes(num_tokens),
+                routed=replica_ids,
+            )
+        return expert_outputs, live_ids
+
+    def balanced_expert_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The per-expert tensors that move with an expert, each with experts outermost."""
+        return (
+            self.w13_sm90_weight,
+            self.w2_sm90_weight,
+            self.w13_sm90_global_scale,
+            self.w2_sm90_global_scale,
+        )
+
+    def _forward_w4a16(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
-                "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
+                "The NVFP4 W4A16 path requires moe_use_post_expert_norm=True. "
                 "Marlin carries one NVFP4 global scale per expert, so "
                 "w13_weight_scale_2 is collapsed to its gate column and every "
                 "expert output picks up a constant gain 1/r with "
@@ -538,9 +671,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.use_sgl_w4a16:
+            expert_outputs, local_topk_ids = self._sgl_w4a16_expert_outputs(
+                hidden_states, topk_ids, topk_ids_are_local
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -643,15 +781,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
         ] = None,
         *,
+        topk_ids_are_local: bool = False,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
-        if self.use_marlin:
-            return self._forward_marlin(
+        if self.uses_w4a16:
+            return self._forward_w4a16(
                 hidden_states,
                 topk_scores,
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

@@ -22,6 +22,9 @@ import msgspec
 import torch
 
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.device_communicators.shm_cpu_all_reduce import (
+    cpu_all_reduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.mem_cache.allocator.page_interleave import (
@@ -356,10 +359,10 @@ class UnifiedRadixCache(BasePrefixCache):
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
+                cpu_all_reduce(tensor, op=op, group=group)
                 reduced = True
         if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+            cpu_all_reduce(tensor, op=op, group=self.tp_group)
 
     def _drain_async_work(self):
         """

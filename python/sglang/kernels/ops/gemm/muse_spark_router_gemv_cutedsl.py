@@ -33,12 +33,18 @@ def _is_sm100_family(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
+@cache
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
+
+
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 or SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
     server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
     only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    On SM90 every decode size does: the TF32 GEMM and its split-K reduce stall the experts.
     """
     return (
         x.is_cuda
@@ -47,7 +53,11 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (
+            x.shape[0] == 1
+            or torch.get_float32_matmul_precision() == "highest"
+            or _is_sm90(x.device.index)
+        )
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +67,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and (_is_sm90(x.device.index) or _is_sm100_family(x.device.index))
     )
 
 

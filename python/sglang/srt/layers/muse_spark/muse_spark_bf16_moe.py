@@ -125,7 +125,6 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
-        self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -156,11 +155,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         shard_id: str,
         expert_id: int,
     ) -> None:
-        if self.use_trtllm:
+        if self.use_trtllm or self.use_triton:
             raise RuntimeError(
                 f"Cannot load {weight_name}: BF16 expert weights are already "
-                "shuffled for TRT-LLM, and per-expert loading needs the "
-                "checkpoint layout"
+                "shuffled for the fused MoE kernel, and per-expert loading "
+                "needs the checkpoint layout"
             )
         local_id = expert_id - self.local_expert_offset
         if not 0 <= local_id < self.num_local_experts:
@@ -190,7 +189,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             return
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
-                self._triton_runner_config = self._build_triton_runner_config()
+                self._interleave_gate_up()
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -209,22 +208,13 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
 
-    def _build_triton_runner_config(self):
-        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-
-        return MoeRunnerConfig(
-            num_experts=self.num_experts,
-            num_local_experts=self.num_local_experts,
-            hidden_size=self.expert_hidden_size,
-            intermediate_size_per_partition=self.intermediate_size,
-            top_k=self.top_k,
-            activation="silu",
-            is_gated=True,
-            apply_router_weight_on_input=False,
-            inplace=False,
-            no_combine=True,
-            gate_up_interleaved=False,
-        )
+    def _interleave_gate_up(self) -> None:
+        """Reorder each expert's [w1; w3] rows to (w1[0], w3[0], w1[1], ...): the adjacent (gate, up)
+        output columns the Triton up GEMM's FUSE_SWIGLU epilogue pairs into silu(gate) * up.
+        """
+        half = self.intermediate_size
+        for weight in self.gate_up_proj.data:
+            weight.copy_(weight.view(2, half, -1).transpose(0, 1).reshape_as(weight))
 
     def _shuffle_weights(self) -> None:
         from flashinfer.fused_moe.core import (
@@ -510,9 +500,6 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
-        from sglang.srt.layers.moe.topk import StandardTopKOutput
-
         offset = self.local_expert_offset
         local_topk_ids = torch.where(
             (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
@@ -521,16 +508,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
+        expert_output = self._triton_local_expert_outputs(
+            hidden_states.contiguous(),
+            topk_scores.to(torch.float32).contiguous(),
+            local_topk_ids,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,7 +522,84 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            # Slots routed to other ranks hold no output; read local slots only.
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
+
+    def _triton_local_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-slot expert outputs ``[tokens, top_k, hidden]`` for local routes only.
+
+        Same rounding points as ``fused_experts(no_combine=True)``; other EP ranks' routes are
+        dropped when sorting, their slots left unwritten.
+        """
+        import triton.language as tl
+
+        from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+            invoke_fused_moe_kernel,
+            support_tensor_descriptor,
+        )
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            moe_align_block_size,
+            try_get_optimal_moe_config,
+        )
+
+        num_tokens = hidden_states.shape[0]
+        top_k = local_topk_ids.shape[1]
+        w1, w2 = self.gate_up_proj, self.down_proj
+        config = dict(
+            try_get_optimal_moe_config(w1.shape, w2.shape, top_k, None, num_tokens)
+        )
+        # USE_TMA loads the weight operand through a TMA descriptor. Both GEMMs share this config:
+        # they must share BLOCK_SIZE_M (one sort), and the best down-GEMM tile matches the up GEMM's.
+        b_use_tma = config.pop("USE_TMA", False) and support_tensor_descriptor()
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids,
+            config["BLOCK_SIZE_M"],
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+
+        def gemm(a, w, out, a_top_k, fuse_swiglu):
+            invoke_fused_moe_kernel(
+                a,
+                w,
+                None,
+                out,
+                None,
+                None,
+                None,
+                topk_weights,
+                local_topk_ids,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                False,
+                a_top_k,
+                config,
+                compute_type=tl.bfloat16,
+                use_fp8_w8a8=False,
+                use_int8_w8a8=False,
+                use_int8_w8a16=False,
+                use_int4_w4a16=False,
+                per_channel_quant=False,
+                b_use_tma=b_use_tma,
+                fuse_swiglu=fuse_swiglu,
+            )
+
+        # The up GEMM applies SiLU-and-mul in its epilogue (gate/up rows are
+        # interleaved at load), bit-matching the separate silu_and_mul kernel.
+        intermediate = hidden_states.new_empty(
+            (num_tokens * top_k, w1.shape[1] // 2)
+        )
+        gemm(hidden_states, w1, intermediate, top_k, fuse_swiglu=True)
+        output = hidden_states.new_empty((num_tokens, top_k, w2.shape[1]))
+        gemm(intermediate, w2, output, 1, fuse_swiglu=False)
+        return output
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):
