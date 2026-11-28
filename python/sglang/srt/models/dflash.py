@@ -29,7 +29,12 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
+    row_gather,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+from sglang.srt.layers.muse_spark.fused.glue import ar_out, row_split
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod, bf16_gemm_dispatch
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -56,6 +61,17 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
+
+_FC_ROW_SPLIT_MIN_TOKENS = 512
+
+
+def _gemm_ag(x, w):
+    c = get_parallel().tp_group.ca_comm
+    return gemm_ag(c, x, w) if gemm_ag_supported(c, x, w) else None
+
+def _ar_out(layer, x):
+    if isinstance(layer.quant_method, UnquantizedLinearMethod) and x.dtype == layer.weight.dtype == torch.bfloat16 and layer.reduce_results and not layer.use_dp_attention_reduce and layer.tp_group is get_parallel().tp_group:
+        return ar_out(x.shape[0], layer.output_size)
 
 try:
     from flashinfer import top_k as _flashinfer_top_k
@@ -143,9 +159,19 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    start = int(lm_head.shard_indices.org_vocab_start_index)
+    if vals.element_size() == 2:
+        (n, kk), dev = vals.shape, vals.device
+        rows = torch.empty((n, kk, 4), dtype=torch.float32, device=dev)
+        rows.view(vals.dtype)[..., 0] = vals
+        torch.add(ids, start, out=rows.view(torch.int32)[..., 2])
+        g = row_gather(get_parallel().tp_group).gather_stacked(rows.view(-1, 4)).view(-1, n, kk, 4).transpose(0, 1)
+        gathered_vals = torch.empty(g.shape[:3], dtype=torch.float32, device=dev).copy_(g.view(vals.dtype)[..., 0]).view(n, -1)
+        gathered_ids = torch.bitwise_and(g.view(torch.int32)[..., 2], 0x7FFFFFFF, out=torch.empty(g.shape[:3], dtype=torch.int64, device=dev)).view(n, -1)
+    else:
+        global_ids = ids.long() + start
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
@@ -418,7 +444,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, output_tensor=_ar_out(self.o_proj, attn_output))
         return output
 
     def apply_attention_output(
@@ -512,11 +538,11 @@ class DFlashMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        x, _ = self.down_proj(x, output_tensor=_ar_out(self.down_proj, x))
         return x
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu, options={"triton.enable_pdl": True} if get_compiler_backend() == "inductor" else None)
 def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size, taps):
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
@@ -579,7 +605,9 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _gemm_ag(hidden_states, self.kernel_projection.weight)
+        if coefficients is None: coefficients = bf16_gemm_dispatch(hidden_states, self.kernel_projection.weight, None)
+        coefficients = coefficients.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -830,6 +858,9 @@ class DFlashDraftModel(nn.Module):
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        hidden = self.config.hidden_size
+        if expected != hidden and target_hidden.ndim == 2 and target_hidden.shape[-1] == hidden:
+            return target_hidden
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +870,33 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        split = self._tp_split_fc(target_hidden)
+        if split is not None: return split
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+    @property
+    def projects_rows(self) -> bool:
+        return not self.quantizable and type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+
+    def project_target_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        return self.hidden_norm(F.linear(target_hidden, self.fc.weight))
+
+    def _tp_split_fc(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.quantizable or not x.is_cuda: return None
+        group, w = get_parallel().tp_group, self.fc.weight
+        tp, t, rank = group.world_size, x.shape[0], group.rank_in_group
+        if tp == 1 or w.shape[0] % tp or t == 0: return None
+        if t >= _FC_ROW_SPLIT_MIN_TOKENS: return row_split(group, x, self.project_target_rows)
+        out = _gemm_ag(x, w)
+        if out is not None: return self.hidden_norm(out)
+        n = w.shape[0] // tp
+        local = F.linear(x, w[rank * n : (rank + 1) * n])
+        out = local.new_empty((tp, t, n))
+        group.all_gather_into_tensor(out, local)
+        return self.hidden_norm(out.permute(1, 0, 2).reshape(t, tp * n))
 
     @torch.no_grad()
     def forward(
@@ -1185,7 +1239,7 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        hidden = bf16_gemm_dispatch(hidden_states, self.hidden_projection.weight, None)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)

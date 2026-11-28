@@ -150,7 +150,7 @@ SGL_DEVICE void st_multimem_16B(const V& x, void* mc_addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   const auto val = *reinterpret_cast<const float4*>(&x);
   mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
-  asm volatile("multimem.st.weak.global.v4.f32 [%4], {%0, %1, %2, %3};"
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
                :
                : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr));
 #else
@@ -195,6 +195,11 @@ SGL_DEVICE void red_add_release_sys(uint32_t* ptr, uint32_t val) {
 /// so a peer's acquire load of that flag also observes the payload.
 SGL_DEVICE void fence_release_sys() {
   asm volatile("fence.release.sys;" ::: "memory");
+}
+
+/// Orders this thread's accesses to one location through two of its aliases
+SGL_DEVICE void fence_proxy_alias() {
+  asm volatile("fence.proxy.alias;" ::: "memory");
 }
 
 /// Device-scope arrival counter. acq_rel so the winner of the count also

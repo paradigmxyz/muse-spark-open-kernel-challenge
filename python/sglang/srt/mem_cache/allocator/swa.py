@@ -2,7 +2,7 @@ import logging
 
 import torch
 
-from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
+from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages, get_and_clear_swa_pages_kernel
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -117,6 +117,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 torch.tensor([-1], dtype=torch.int64, device=device),
             ]
         )
+        if self.full_to_swa_index_mapping.is_cuda and not _is_npu:  # load the SWA-free kernel now, not at the first free (num_pages 0 masks every access)
+            m, b = self.full_to_swa_index_mapping, 1 << (self.page_size - 1).bit_length()
+            z = m.new_empty(1, dtype=torch.bool)
+            get_and_clear_swa_pages_kernel[(1,)](m, m, m, z, z, 0, self.page_size, self.page_size, False, max(1, 256 // b), b)
 
         self.need_sort = need_sort
         self.free_pages = None

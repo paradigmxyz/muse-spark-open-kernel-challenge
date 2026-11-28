@@ -1926,13 +1926,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
+        """The DSpark / DFlash target verify runner, whose verify batches are pre-planned by
         prepare_for_verify and then replayed from the same tensors."""
+        spec = self.model_runner.spec_algorithm
         return (
-            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
-            and not self.model_runner.is_draft_worker
+            not self.model_runner.is_draft_worker
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            and self.model_runner.spec_algorithm.is_dspark()
+            and (spec.is_dflash() or envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get() and spec.is_dspark())
         )
 
     def _glues_target_verify_metadata(self) -> bool:
@@ -2130,6 +2130,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ),
                 ragged_verify_layout=self._capture_ragged_verify_layout(num_tokens),
             )
+            if not self.model_runner.is_draft_worker:
+                from sglang.srt.speculative.dflash_tree import tree_buffers, tree_max_batch
+
+                # captured tree attention reads the static tree arrays
+                if num_tokens <= self.captured_req_width * tree_max_batch(self.model_runner):
+                    tree = tree_buffers(self.model_runner.device)
+                    spec_info.tree_anc, spec_info.tree_depth = tree.anc, tree.depth
 
         elif self.model_runner.spec_algorithm.is_ngram():
             from sglang.srt.speculative.ngram_info import NgramVerifyInput

@@ -40,6 +40,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
@@ -66,6 +67,20 @@ def initialize_layernorm_sp(*, model_config) -> None:
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+    ) or _muse_spark_hopper_default(architectures)
+
+
+def _muse_spark_hopper_default(architectures) -> bool:
+    if not (architectures and is_muse_spark_architecture(architectures[0])): return False
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    parallel = get_parallel()
+    graph = get_exec().graph.cuda_graph_config
+    return (
+        # a full prefill graph replays mixed batches through an extend body
+        (graph is None or graph.prefill.backend != Backend.FULL) and torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+        and (parallel.tp_size, parallel.moe_ep_size) in ((4, 4), (8, 8)) and parallel.moe_tp_size == 1
+        and parallel.attn_dp_size == 1 and parallel.attn_cp_size == 1 and parallel.pp_size == 1
     )
 
 
@@ -214,7 +229,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if num_tokens >= getattr(linear, "_sp_fused_min_tokens", 0) and sp_fused_matmul_eligible(linear):
+        if (ag := getattr(linear, "_sp_ag_matmul", None)) and (out := ag(linear, input_parallel.contiguous())) is not None: return out[:num_tokens]
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -235,8 +251,12 @@ def column_parallel_g_matmul(
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=False,
         )
         return mm_outputs[0][:num_tokens]
+    push = getattr(linear, "_sp_ag_push", None)
+    if push is not None and (gathered := push.push_all_gather(input_parallel.contiguous())) is not None:
+        return linear.quant_method.apply(linear, gathered[:num_tokens], bias)
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -256,7 +276,16 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    full_weight = getattr(linear, "_sp_full_weight", None)
+    if full_weight is not None and bias is None and num_tokens >= linear._sp_full_weight_min_tokens:
+        push = getattr(linear, "_sp_a2a_push", None)
+        if push is None or (full_input := push.push_all_to_all(x)) is None:
+            rows = x.shape[0] // tp_size
+            received = torch.empty_like(x)
+            get_parallel().tp_group.all_to_all_single(received.view(-1), x.view(-1))
+            full_input = received.view(tp_size, rows, -1).transpose(0, 1).reshape(rows, -1)
+        return torch.mm(full_input, full_weight.t())
+    if num_tokens >= getattr(linear, "_sp_fused_min_tokens", 0) and sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
@@ -282,4 +311,16 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
+def sp_reduce_scatter(partial: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1: return partial
+    partial = partial.contiguous()
+    padded = ceil_align(partial.shape[0], tp_size)
+    if padded != partial.shape[0]: partial = torch.nn.functional.pad(partial, (0, 0, 0, padded - partial.shape[0]))
+    output = partial.new_empty((padded // tp_size, *partial.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, partial)
     return output

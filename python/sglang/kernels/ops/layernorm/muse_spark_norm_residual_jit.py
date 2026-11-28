@@ -88,7 +88,9 @@ def norm_residual_launch_config(
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
     cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    if torch.cuda.get_device_capability()[0] < 10: cluster_size = 1
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
+    if torch.cuda.get_device_capability()[0] < 10 and hidden_size % (1024 * _VEC) == 0: threads, prefetch = 1024, True
     return cluster_size, threads, prefetch
 
 
@@ -123,6 +125,8 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        # Single-CTA kernels: 4 elements per thread so fp32 warp accesses are whole sectors.
+        4 if cluster_size == 1 else 8,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -193,6 +197,9 @@ def fused_norm_residual(
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
+    # The prefetching kernel fits one CTA per SM: past the SM count it takes two waves.
+    if prefetch_weights and m > torch.cuda.get_device_properties(branch.device).multi_processor_count:
+        num_threads, prefetch_weights = _launch_config(hidden_size, _SMALL_M)
     if cluster_size == 1:
         num_threads, prefetch_weights = launch_config or (
             num_threads,

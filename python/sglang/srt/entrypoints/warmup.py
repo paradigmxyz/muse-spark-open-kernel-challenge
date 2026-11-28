@@ -159,3 +159,20 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("concurrent_prefill")
+async def concurrent_prefill(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Warm up multi-sequence prefill and mixed steps."""
+    import asyncio
+
+    m, hi = tokenizer_manager.server_args.max_running_requests or 1, min(2**16, tokenizer_manager.model_config.vocab_size)
+
+    async def one(size):
+        req = GenerateReqInput(input_ids=np.random.randint(hi, size=min(size, tokenizer_manager.max_req_input_len - 8)).tolist(), sampling_params={"max_new_tokens": 8, "temperature": 0})
+        await tokenizer_manager.generate_request(req, None).__anext__()
+
+    for n in sorted({1, m // 8 or 1, m}):
+        await asyncio.gather(*(one(40000 // n + 37 * i + 1) for i in range(n)))
+    for k in (513, 512):  # input logprobs over a 16-aligned and an unaligned row count
+        await tokenizer_manager.generate_request(GenerateReqInput(input_ids=np.random.randint(hi, size=k).tolist(), sampling_params={"max_new_tokens": 8, "temperature": 0}, return_logprob=True, logprob_start_len=0), None).__anext__()

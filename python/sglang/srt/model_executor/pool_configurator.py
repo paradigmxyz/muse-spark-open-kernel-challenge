@@ -78,6 +78,7 @@ class MemoryPoolConfig:
     full_max_total_num_tokens: Optional[int] = None
     swa_max_total_num_tokens: Optional[int] = None
     unified_memory_pool_bytes: Optional[int] = None
+    draft_kv_in_swa: bool = False
 
     # DSV4 compressed-attention pool sizes (target only; draft workers leave at 0).
     c4_max_total_num_tokens: int = 0
@@ -759,6 +760,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        # a draft reading only the target's window costs per SWA slot
+        from sglang.srt.speculative.dflash_utils import dflash_draft_kv_fits_swa
+
+        self._draft_swa_cell = 0
+        if self._draft_cell_size and self._full_layers_num and not self._enable_unified_memory and dflash_draft_kv_fits_swa(
+            draft_hf_config=kvc.spec_aux_config.draft_model_config.hf_config,
+            target_window=self._sliding_window_size,
+        ):
+            self._draft_swa_cell, self._draft_cell_size = self._draft_cell_size, 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -781,7 +791,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num) + self._draft_swa_cell
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -902,6 +912,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 if self._enable_unified_memory
                 else None
             ),
+            draft_kv_in_swa=self._draft_swa_cell > 0,
         )
 
     def calculate_pool_sizes(

@@ -99,7 +99,7 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <typename Trait, bool kUsePDL, bool kSplit2 = false>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
@@ -132,7 +132,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts && kSplit2) {  // split2 router GEMM: per 8 experts, 8 hi then 8 lo
+      const float* p = row + base / 8 * 16 + base % 8;
+      const float4 h = *reinterpret_cast<const float4*>(p), l = *reinterpret_cast<const float4*>(p + 8);
+      g = make_float4(__fadd_rn(h.x, l.x), __fadd_rn(h.y, l.y), __fadd_rn(h.z, l.z), __fadd_rn(h.w, l.w));
+    } else if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -295,8 +301,11 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  SymbolicSize G{"gating_width"};
+  TensorMatcher({T, G}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
+  const bool split2 = G.unwrap() == 2 * E.unwrap() && E.unwrap() % 8 == 0;  // the split2 router GEMM's hi / lo partials
+  RuntimeCheck(split2 || G.unwrap() == E.unwrap(), "gating width");
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
 
@@ -353,7 +362,7 @@ void fused_muse_spark_routing(
 
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+      .enable_pdl(kUsePDL)(split2 ? muse_spark::routing_kernel<Trait, kUsePDL, true> : muse_spark::routing_kernel<Trait, kUsePDL>, params);
 }
 
 }  // namespace sglang

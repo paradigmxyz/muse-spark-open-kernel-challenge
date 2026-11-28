@@ -346,6 +346,7 @@ class CustomAllReduceV2:
                 self.config.num_mc_blocks is not None,
                 self.pull_enabled,
             )
+        self._pull_ws = slabs[self.rank][pull_offset:sem_offset]
         dist.barrier(group=self.group)
 
     # ------------------------------------------------------------------
@@ -452,6 +453,18 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def mc_out(self, m: int, n: int) -> Optional[torch.Tensor]:
+        """Pull workspace as a bf16 [m, n] graph multicast all-reduce input (reduced in place), or None."""
+        config = self._can_use_graph() and self._pick_config(m * n * 2, True)
+        if config and config.use_multicast: return self._pull_ws[: m * n * 2].view(torch.bfloat16).view(m, n)
+
+    def pull_reduce_scatter(self, output: torch.Tensor, input: torch.Tensor) -> bool:
+        nbytes = input.numel() * input.element_size()
+        if self.disabled or input.dtype not in (torch.bfloat16, torch.float16) or output.dtype != input.dtype or not (input.is_contiguous() and output.is_contiguous()) or not 0 < nbytes <= self.max_pull_size or (input.data_ptr() | output.data_ptr()) % 16 or output.numel() * self.world_size != input.numel() or nbytes % (16 * self.world_size):
+            return False
+        get_all_reduce_module(input.dtype, self.world_size).reduce_scatter(self.obj, input, output, self.config.num_mc_blocks is not None)
+        return True
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -142,7 +142,9 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["bonus_tokens_ptr", "prefix_lens_ptr", "req_pool_indices_ptr"]
+)
 def _prepare_dflash_draft_block_contig_kernel(
     bonus_tokens_ptr,
     prefix_lens_ptr,

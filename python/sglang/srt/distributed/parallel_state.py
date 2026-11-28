@@ -1118,6 +1118,8 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        pull_rs = getattr(self.ca_comm, "pull_reduce_scatter", None)
+        if pull_rs is not None and envs.SGLANG_CUSTOM_AR_PULL_REDUCE_SCATTER.get() and pull_rs(output, input): return output
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()

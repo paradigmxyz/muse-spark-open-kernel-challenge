@@ -2024,6 +2024,9 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_ENABLE_FINE_PREFILL_GRAPH_BUCKETS = EnvBool(False)
+    SGLANG_CUSTOM_AR_PULL_REDUCE_SCATTER = EnvBool(False)
+    SGLANG_HOPPER_SMALL_M_GEMV = EnvBool(False)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
