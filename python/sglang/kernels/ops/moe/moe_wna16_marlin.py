@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fp4_placed: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -31,6 +32,7 @@ def _jit_moe_wna16_marlin_module(
         expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count,
+        fp4_placed,
     )
     return load_jit(
         "moe_wna16_marlin",
@@ -82,6 +84,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fp4_placed: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,6 +98,9 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``fp4_placed`` says the NVFP4 weight words went through
+    ``place_fp4_marlin_words`` (bf16 activations only): the kernel then decodes a
+    word in 8 integer operations instead of 15.
     """
     device = a.device
 
@@ -171,6 +177,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        fp4_placed,
     )
     module.moe_wna16_marlin_gemm(
         a,

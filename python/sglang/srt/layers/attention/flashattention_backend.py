@@ -65,6 +65,14 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+from sglang.kernels.ops.attention.hopper_fp8_verify_attention import (
+    hopper_fp8_verify_attention,
+    hopper_fp8_verify_attention_supported,
+)
+from sglang.kernels.ops.kvcache.gather_kv_rows import (
+    can_gather_kv_rows,
+    gather_kv_rows,
+)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -127,6 +135,8 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    # Of the verify batch riding this extend batch (ForwardBatch.verify_ride)
+    verify_ride: Optional[FlashAttentionMetadata] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -190,6 +200,11 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
+        self._unit_kv_scale = (
+            torch.ones(1, dtype=torch.float32, device=self.device)
+            if self.kv_cache_dtype == torch.float8_e4m3fn
+            else None
+        )
         self.page_size = model_runner.page_size
         # Static page-table width (upper bound). The device-side page-table build
         # sizes to this constant, so no runtime host max is needed.
@@ -278,6 +293,7 @@ class FlashAttentionBackend(AttentionBackend):
         # Select version
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
+        self._fa3_tma_kv_loads = fa_impl_ver == 3 and device_capability[0] == 9
         if self.fa_impl_ver == 3:
             from sgl_kernel.flash_attn import (
                 flash_attn_varlen_func,
@@ -330,6 +346,9 @@ class FlashAttentionBackend(AttentionBackend):
         self.num_kv_heads = model_runner.model_config.get_num_kv_heads(
             attention_tp_size
         )
+        self.verify_tiles_per_sm = (
+            2 if getattr(get_parallel(), "enable_verify_attention_tile_pairs", False) else 1
+        )
         _softcapping = getattr(
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
@@ -369,6 +388,16 @@ class FlashAttentionBackend(AttentionBackend):
             and get_schedule().chunked_prefill_size == -1
             and get_memory().disable_radix_cache
             and not self.use_mla
+        )
+        # Plain paged MHA on FA3: per-row inputs are q, k and v only.
+        self.supports_verify_ride = self.fa_impl_ver == 3 and not (
+            self.use_mla
+            or self.fa_skip_kv_cache
+            or self.topk > 1
+            or (self.attn_cp_size or 1) > 1
+            or self.local_attn_builder is not None
+            or self._kv_shard_pool is not None
+            or self.kv_index_translator.is_translating
         )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
@@ -889,6 +918,10 @@ class FlashAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        ride = getattr(forward_batch, "verify_ride", None)
+        if ride is not None:
+            self.init_forward_metadata(ride)
+            ride = self.forward_metadata
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -1368,7 +1401,37 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        metadata.verify_ride = ride
         self.forward_metadata = metadata
+
+    def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
+        ride = getattr(forward_batch, "verify_ride", None)
+        if ride is None:
+            return super().forward(
+                q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+            )
+        # A verify batch rides this extend batch as its last rows: each batch
+        # attends and writes its KV as in a forward of its own (metadata,
+        # kernel, slots); only the output buffer is shared.
+        n = q.shape[0] - ride.input_ids.shape[0]
+        metadata, loc = self.forward_metadata, forward_batch.out_cache_loc
+        out = getattr(forward_batch, "_attn_output", None)
+        forward_batch.out_cache_loc = loc[:n]
+        if out is not None:
+            forward_batch._attn_output, ride._attn_output = out[:n], out[n:]
+        try:
+            head = super().forward(
+                q[:n], k[:n], v[:n], layer, forward_batch, save_kv_cache, **kwargs
+            )
+            self.forward_metadata = metadata.verify_ride
+            tail = super().forward(
+                q[n:], k[n:], v[n:], layer, ride, save_kv_cache, **kwargs
+            )
+        finally:
+            self.forward_metadata = metadata
+            forward_batch.out_cache_loc, forward_batch._attn_output = loc, out
+            ride._attn_output = None
+        return torch.cat([head, tail]) if out is None else out.view(-1, head.shape[1])
 
     def get_paged_mha_kv_cache(
         self,
@@ -1423,12 +1486,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_kv_dtype(layer, is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1496,68 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_query_to_kv_dtype(self, layer: RadixAttention, is_prefill: bool) -> bool:
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def _fused_fp8_kv_write(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        is_prefill: bool,
+    ) -> Optional[torch.Tensor]:
+        """Write a token-major FP8 pool with one kernel; None if it does not apply."""
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            k.dtype != torch.bfloat16
+            or v.dtype != k.dtype
+            or q.dtype != k.dtype
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+        ):
+            return None
+        kv_store = self.get_fused_kv_write_buffers(layer, forward_batch, fp8=True)
+        if kv_store is None:
+            return None
+        k_cache, v_cache, locations = kv_store
+        if (
+            k_cache.dtype != torch.float8_e4m3fn
+            or not (k_cache.is_contiguous() and v_cache.is_contiguous())
+            or locations.shape[0] != k.shape[0]
+        ):
+            return None
+        from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+            fused_fp8_qkv_kv_cache,
+        )
+
+        fused_q = fused_fp8_qkv_kv_cache(
+            q if self._casts_query_to_kv_dtype(layer, is_prefill) else None,
+            k,
+            v,
+            k_cache,
+            v_cache,
+            locations,
+            self._unit_kv_scale,
+            self._unit_kv_scale,
+        )
+        return q if fused_q is None else fused_q
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, fp8=False):
+        if (
+            not (
+                self.kv_cache_dtype == torch.bfloat16
+                or (
+                    fp8
+                    and self.kv_cache_dtype == torch.float8_e4m3fn
+                    and not self.kv_cache_is_mxfp8
+                )
+            )
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1472,6 +1589,39 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    # FA3's time grows with queries x rows and a contiguous copy of the rows saves a few
+    # percent of it; the copy costs its launches plus the rows.
+    _CONTIGUOUS_KV_MIN_PAIRS = 1 << 28
+    _CONTIGUOUS_KV_MAX_BYTES = 256 << 20
+
+    def _prefers_contiguous_kv(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: Optional[torch.Tensor],
+    ) -> bool:
+        """Whether a causal attention of these queries over the whole context in a
+        page-size-1 cache is faster on a contiguous copy of the rows in the page table.
+        """
+        if (
+            not self._fa3_tma_kv_loads
+            or page_table is None
+            or page_table.dim() != 2
+            or q.dtype != torch.float8_e4m3fn
+            or q.shape[-1] > 64
+        ):
+            return False
+        batch, rows = page_table.shape[0], page_table.numel()
+        row_bytes = sum(
+            t.shape[-2] * t.shape[-1] * t.element_size() for t in (key_cache, value_cache)
+        )
+        return (
+            q.shape[0] * rows >= self._CONTIGUOUS_KV_MIN_PAIRS * batch
+            and rows * row_bytes <= self._CONTIGUOUS_KV_MAX_BYTES
+            and can_gather_kv_rows(key_cache, value_cache)
+        )
 
     def forward_extend(
         self,
@@ -1532,6 +1682,12 @@ class FlashAttentionBackend(AttentionBackend):
                     cp_strategy.materialize_full_kv(
                         forward_batch, layer, k, v, swa_loc=swa_loc
                     )
+                elif (
+                    fused_q := self._fused_fp8_kv_write(
+                        q, k, v, layer, forward_batch, is_prefill=True
+                    )
+                ) is not None:
+                    q = fused_q
                 else:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
@@ -1786,25 +1942,61 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                q_fa = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                result = None
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and self.fa_impl_ver == 3
+                    and self.num_splits == 0
+                    and causal
+                    and not (use_cascade_attn or return_lse or use_local_attn or kwargs)
+                    and not layer.logit_cap
+                    and window_size[1] <= 0
+                    and hopper_fp8_verify_attention_supported(
+                        q_fa, key_cache, value_cache, max_seqlen_q
+                    )
+                ):
+                    result = hopper_fp8_verify_attention(
+                        q_fa,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        layer.scaling,
+                        window_left=window_size[0],
+                        out=_fa_out,
+                        tiles_per_sm=self.verify_tiles_per_sm,
+                    )
+                if result is None:
+                    if (
+                        causal
+                        and window_size[0] < 0
+                        and self._prefers_contiguous_kv(q_fa, key_cache, value_cache, page_table)
+                    ):
+                        key_cache, value_cache = gather_kv_rows(
+                            key_cache, value_cache, page_table
+                        )
+                        page_table = None
+                    result = flash_attn_with_kvcache(
+                        q=q_fa,
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2098,20 +2290,30 @@ class FlashAttentionBackend(AttentionBackend):
             assert v is not None
             if save_kv_cache:
                 if not self.use_mla:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
-                        k,
-                        v,
-                        k_scale,
-                        v_scale,
+                    fused_q = self._fused_fp8_kv_write(
+                        q, k, v, layer, forward_batch, is_prefill=False
                     )
+                    if fused_q is not None:
+                        q = fused_q
+                    else:
+                        k_scale = (
+                            k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
+                        )
+                        v_scale = (
+                            v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
+                        )
+                        self.token_to_kv_pool.set_kv_buffer(
+                            layer,
+                            KVWriteLoc.for_layer(
+                                forward_batch,
+                                layer,
+                                swa_loc=self.forward_metadata.swa_out_cache_loc,
+                            ),
+                            k,
+                            v,
+                            k_scale,
+                            v_scale,
+                        )
                 else:
                     self.token_to_kv_pool.set_mla_kv_buffer(
                         layer,

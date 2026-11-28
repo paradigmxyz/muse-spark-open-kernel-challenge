@@ -20,6 +20,55 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    if getattr(cfg, "enable_layernorm_sp_peer_copy", False) and not (
+        cfg.enable_layernorm_sp and cfg.moe_runner_backend == "marlin"
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-peer-copy requires --enable-layernorm-sp with "
+            "--moe-runner-backend marlin (the other runners fuse their "
+            "all-gathers with the GEMMs already)."
+        )
+    if getattr(cfg, "enable_layernorm_sp_exact_reduce_scatter", False) and not (
+        cfg.enable_layernorm_sp and cfg.moe_runner_backend == "marlin"
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-exact-reduce-scatter requires "
+            "--enable-layernorm-sp with --moe-runner-backend marlin."
+        )
+    if (
+        getattr(cfg, "enable_layernorm_sp_counter_barrier", False)
+        and not cfg.enable_layernorm_sp
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-counter-barrier requires --enable-layernorm-sp "
+            "(it synchronizes that path's peer-copy collectives)."
+        )
+    if (
+        getattr(cfg, "enable_layernorm_sp_short_router", False)
+        and not cfg.enable_layernorm_sp
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-short-router requires --enable-layernorm-sp."
+        )
+    if getattr(cfg, "enable_layernorm_sp_reduce_overlap", False) and not getattr(
+        cfg, "enable_layernorm_sp_exact_reduce_scatter", False
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-reduce-overlap requires "
+            "--enable-layernorm-sp-exact-reduce-scatter (it sends that "
+            "reduce-scatter's rows under the GEMM that produces them)."
+        )
+    if getattr(cfg, "enable_layernorm_sp_halves", False) and not (
+        getattr(cfg, "enable_layernorm_sp_peer_copy", False)
+        and getattr(cfg, "enable_layernorm_sp_reduce_overlap", False)
+        and getattr(cfg, "enable_layernorm_sp_counter_barrier", False)
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp-halves requires --enable-layernorm-sp-peer-copy, "
+            "--enable-layernorm-sp-reduce-overlap and "
+            "--enable-layernorm-sp-counter-barrier (its transfers are theirs, "
+            "cut in two halves of the shard)."
+        )
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
             raise ValueError(
@@ -98,6 +147,13 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            logger.info(
+                "Muse LayerNorm SP gathers expert inputs for the Marlin experts "
+                "(all-gather before, all-reduce after); decode is unchanged."
+            )
+            return
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -153,7 +209,14 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        if moe_runner_backend == "marlin":
+            if enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin gathers expert inputs over the TP group; it requires "
+                    "--moe-a2a-backend none and no --enable-megamoe-for-layernorm-sp."
+                )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -164,10 +227,10 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend not in ("flashinfer_trtllm", "marlin"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm, or marlin on SM80-SM90."
             )
     if attn_dp_enabled:
         raise ValueError(

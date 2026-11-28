@@ -20,6 +20,7 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _MIN_TOKENS_FOR_FUSED,
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
@@ -49,6 +50,18 @@ _EPILOGUE_TILE_M = 128
 _BLOCK_K_BYTES = 128
 
 _SWIGLU = 3
+# The Triton kernel's launch for a long (prefill) batch under expert
+# parallelism: wider tiles than the tuned files', which stop at 4096 tokens.
+# The sum over K is the same chain whatever the tiles: the same bits.
+_LONG_BATCH_TOKENS = 6144
+_LONG_BATCH_CONFIG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 16,
+    "num_warps": 8,
+    "num_stages": 4,
+}
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
@@ -125,6 +138,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         self.use_trtllm = False
         self.use_triton = False
+        # Under expert parallelism the Triton path launches long batches with
+        # _LONG_BATCH_CONFIG and neither stores nor reads other ranks' routes.
+        self.local_routes_only = False
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
@@ -192,6 +208,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                if self.local_routes_only:
+                    logger.info("Muse Spark bf16 experts: the local routes only.")
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -510,7 +528,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
+        import sglang.srt.layers.moe.moe_runner.triton_utils as triton_utils
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts, fused_moe
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
@@ -521,17 +540,36 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
-        expert_output = fused_experts(
-            hidden_states=hidden_states.contiguous(),
-            w1=self.gate_up_proj,
-            w2=self.down_proj,
-            topk_output=StandardTopKOutput(
-                topk_weights=topk_scores.to(torch.float32).contiguous(),
-                topk_ids=local_topk_ids,
-                router_logits=None,
-            ),
-            moe_runner_config=self._triton_runner_config,
+        # Under expert parallelism most routes are other ranks': the kernels
+        # store zeros for them. With local_routes_only they do not, the sum below
+        # reads the local routes only (adding a zero changes no bit of an FP32
+        # sum that starts at +0; below _MIN_TOKENS_FOR_FUSED rows the sum is
+        # torch's, in its own order), and a long batch gets its own launch.
+        tokens = hidden_states.shape[0]
+        local = (
+            self.local_routes_only
+            and self.num_local_experts < self.num_experts
+            and tokens >= _MIN_TOKENS_FOR_FUSED
         )
+        saved = triton_utils._config
+        if local and tokens >= _LONG_BATCH_TOKENS and saved is None:
+            triton_utils._config = _LONG_BATCH_CONFIG
+        fused_moe.inactive_routes_unread = local
+        try:
+            expert_output = fused_experts(
+                hidden_states=hidden_states.contiguous(),
+                w1=self.gate_up_proj,
+                w2=self.down_proj,
+                topk_output=StandardTopKOutput(
+                    topk_weights=topk_scores.to(torch.float32).contiguous(),
+                    topk_ids=local_topk_ids,
+                    router_logits=None,
+                ),
+                moe_runner_config=self._triton_runner_config,
+            )
+        finally:
+            triton_utils._config = saved
+            fused_moe.inactive_routes_unread = False
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
         return fused_post_expert_norm_weighted_sum(
@@ -541,6 +579,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids if local else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

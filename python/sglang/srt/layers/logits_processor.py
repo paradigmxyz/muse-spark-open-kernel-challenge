@@ -548,9 +548,11 @@ class LogitsProcessor(nn.Module):
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
+        verify_ride = None
         if isinstance(logits_metadata, ForwardBatch):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
+            verify_ride = logits_metadata.verify_ride
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
 
         # Autotune dummy run discards this output. `is False` not `not`: None
@@ -598,6 +600,20 @@ class LogitsProcessor(nn.Module):
         # Diffusion LLM only.
         if logits_metadata.forward_mode.is_dllm_extend():
             return self._get_dllm_logits(hidden_states, lm_head, logits_metadata)
+
+        if verify_ride is not None:
+            # The riding verify blocks are the last rows: each gets logits, as
+            # at the end of a target-verify forward.
+            n = sum(logits_metadata.extend_seq_lens_cpu)
+            verify_ride.ride_logits = self._get_logits(
+                hidden_states[n : n + verify_ride.input_ids.shape[0]],
+                lm_head,
+                dataclasses.replace(
+                    logits_metadata,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    next_token_logits_buffer=None,
+                ),
+            )
 
         # Get the last hidden states and last logits for the next token prediction
         (

@@ -827,8 +827,8 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    def project_context_features(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """The linear part of ``project_target_hidden``: one row in, one row out."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -842,7 +842,15 @@ class DFlashDraftModel(nn.Module):
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
-        return self.hidden_norm(projected)
+        return projected
+
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, features_projected: bool = False
+    ) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size."""
+        if not features_projected:
+            target_hidden = self.project_context_features(target_hidden)
+        return self.hidden_norm(target_hidden)
 
     @torch.no_grad()
     def forward(
@@ -1075,6 +1083,10 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
+
+    # The projection below normalizes each tap before the linear map; it is not
+    # offered to the target in pieces.
+    project_context_features = None
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(

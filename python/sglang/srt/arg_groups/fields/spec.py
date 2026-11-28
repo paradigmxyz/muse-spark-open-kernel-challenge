@@ -71,6 +71,13 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_verify_in_prefill: A[
+        bool,
+        "DFLASH only. A prefill batch that completes its requests also verifies "
+        "the decoding requests' next draft blocks, as its forward's last rows, "
+        "instead of a verify step of their own after it. FlashAttention (FA3) "
+        "backend, text batches without logprobs.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
@@ -122,6 +129,34 @@ class Spec(msgspec.Struct):
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
     ] = False
+    speculative_prompt_lookup: A[
+        bool,
+        "DFLASH, greedy requests: when a request's last tokens repeat an earlier "
+        "part of its own prompt or output, verify the tokens that followed it "
+        "instead of the draft model's block, up to "
+        "--speculative-prompt-lookup-max-tokens in one target forward. Outputs "
+        "stay the target's own.",
+    ] = False
+    speculative_prompt_lookup_min_match: A[
+        int,
+        "Shortest repeated suffix (tokens) --speculative-prompt-lookup acts on.",
+    ] = 8
+    speculative_prompt_lookup_max_tokens: A[
+        int,
+        "Widest verify window of --speculative-prompt-lookup: up to 4 draft blocks.",
+    ] = 32
+    speculative_prompt_lookup_agree: A[
+        int,
+        "--speculative-prompt-lookup: how many tokens a step verifies follows "
+        "from the request's own tokens only: the length of the repeat, and how "
+        "the request's other earlier occurrences of the repeated tokens continue. "
+        "Repeats of N tokens are followed. An occurrence that continues like the "
+        "followed one for a draft block starts the verify window below "
+        "--speculative-prompt-lookup-min-match and widens it to 2 or 4 blocks as "
+        "far as it agrees; one that repeats as much of the match and continues "
+        "otherwise ends the window with the block in which they part. "
+        "0: the length of the repeat alone.",
+    ] = 4
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",

@@ -1421,6 +1421,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # A riding verify batch needs the eager attention of a breakable graph.
+        if (
+            getattr(forward_batch, "verify_ride", None) is not None
+            and self.prefill_backend_name != Backend.BREAKABLE
+        ):
+            return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -2054,6 +2060,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_forward_batch.engram_history = forward_batch.engram_history
         # The engram lookup break reads the staged rows at replay.
         static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
+        # The eager attention and logits tail read the riding verify batch.
+        static_forward_batch.verify_ride = getattr(forward_batch, "verify_ride", None)
         # The encoder replay fold: a replay builds the same window floors and
         # compressor slots as an eager prefill.
         static_forward_batch.encoder_swa_replay = forward_batch.encoder_swa_replay

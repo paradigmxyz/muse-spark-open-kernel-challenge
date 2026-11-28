@@ -575,6 +575,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dimensions: Optional[list[int]] = None
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
+    # Target-verify batch whose blocks are this extend batch's last rows
+    # (--speculative-dflash-verify-in-prefill): they attend over its metadata
+    # and the logits processor leaves their logits in its `ride_logits`.
+    verify_ride: Optional[ForwardBatch] = None
+    ride_logits: Optional[torch.Tensor] = None
 
     # For DP attention
     is_extend_in_batch: bool = False

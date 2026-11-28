@@ -47,6 +47,10 @@ def _is_supported_rmsnorm_hidden_size(d: int) -> bool:
     )
 
 
+def is_supported_jit_rmsnorm_hidden_size(hidden_size: int) -> bool:
+    return _is_supported_rmsnorm_hidden_size(hidden_size)
+
+
 def _rmsnorm_kernel_class(hidden_size: int) -> str:
     if hidden_size in _RMSNORM_WARP_SIZES:
         return "RMSNormWarpKernel"

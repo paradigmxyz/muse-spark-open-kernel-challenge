@@ -318,7 +318,8 @@ bool is_valid_config(
         kHasBias,                                                                                                      \
         kExpertIdsAreSorted,                                                                                           \
         kZeroInactiveOutput,                                                                                           \
-        kHasInactivePrefixCount>;                                                                                      \
+        kHasInactivePrefixCount,                                                                                       \
+        kFp4Placed>;                                                                                                   \
   }
 
 // COMMON: cases for (group_blocks in [-1, 2, 4, 8] and is_zp_float == false)
@@ -449,7 +450,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kFp4Placed>
 MarlinFuncPtr get_marlin_kernel(
     const host::ScalarType q_type,
     int thread_m_blocks,
@@ -491,7 +493,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kFp4Placed>
 exec_config_t determine_exec_config(
     const host::ScalarType& q_type,
     int prob_m,
@@ -565,7 +568,7 @@ exec_config_t determine_exec_config(
     }
 
     auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kFp4Placed>(
             q_type,
             thread_m_blocks,
             th_config.thread_n / 16,
@@ -609,7 +612,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kFp4Placed>
 void marlin_mm(
     const void* A,
     const void* B,
@@ -755,7 +759,7 @@ void marlin_mm(
         kHasBias,
         kExpertIdsAreSorted,
         kZeroInactiveOutput,
-        kHasInactivePrefixCount>(
+        kHasInactivePrefixCount, kFp4Placed>(
         q_type,
         prob_m,
         prob_n,
@@ -828,7 +832,7 @@ void marlin_mm(
       max_shared_mem);
 
   auto kernel =
-      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kFp4Placed>(
           q_type,
           thread_m_blocks,
           thread_n_blocks,
@@ -885,7 +889,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kFp4Placed>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -928,6 +933,9 @@ void moe_wna16_marlin_gemm(
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
+  RuntimeCheck(
+      !kFp4Placed || (b_q_type == host::kFE2M1f && group_size == 16 && std::is_same<scalar_t, nv_bfloat16>::value),
+      "placed FP4 words are decoded for NVFP4 weights with bf16 activations only");
   int pack_factor = 32 / b_q_type.size_bits();
 
   if (moe_block_size != 8) {
@@ -1128,7 +1136,7 @@ void moe_wna16_marlin_gemm(
   if (size_m == 0) return;
 
   device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount, kFp4Placed>(
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),

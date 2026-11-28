@@ -1,3 +1,4 @@
+import copy
 import logging
 import math
 import os
@@ -69,6 +70,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.dflash_verify_ride import VerifyRideForward
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
     validate_domino_runtime,
@@ -91,6 +93,10 @@ from sglang.srt.speculative.lilicorr_utils import (
     publish_anchor,
     resolve_sampling_enabled,
     target_input_embeddings,
+)
+from sglang.srt.speculative.prompt_lookup import (
+    DFlashPromptLookup,
+    accept_lookup_rows,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
@@ -535,6 +541,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             mask_token_id=self._mask_token_id_override,
         )
         target_model = self._target_worker.model_runner.model
+        self._init_sharded_context_projection(target_model)
         self._noise_embed_scale = (
             float(target_model.get_dflash_noise_embedding_scale())
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
@@ -614,6 +621,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._prompt_lookup = self._maybe_build_prompt_lookup()
+
+    def _maybe_build_prompt_lookup(self) -> Optional[DFlashPromptLookup]:
+        spec = get_spec()
+        if not spec.speculative_prompt_lookup:
+            return None
+        if (
+            not is_cuda()
+            or get_parallel().attn_dp_enabled
+            or self.use_compact_draft_cache
+            or self.lilicorr is not None
+            or self.page_size != 1
+            or mambaish_config(self.model_runner.model_config) is not None
+        ):
+            logger.warning(
+                "--speculative-prompt-lookup needs CUDA, page size 1 and a plain "
+                "DFLASH draft (no dp attention, draft window or recurrent target)."
+            )
+            return None
+        return DFlashPromptLookup(block_size=int(self.block_size), device=self.device)
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -694,6 +721,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._prompt_lookup is not None:
+            from sglang.srt.layers.attention.flashattention_backend import (
+                FlashAttentionBackend,
+            )
+
+            if not isinstance(self.model_runner.attn_backend, FlashAttentionBackend):
+                logger.warning("--speculative-prompt-lookup needs an fa3 / fa4 target.")
+                self._prompt_lookup = None
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
@@ -1818,6 +1853,43 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _init_sharded_context_projection(self, target_model) -> None:
+        """Hand the draft's context projection to a target that can apply it to
+        sequence-sharded taps (see ``set_aux_hidden_states_projection``).
+        """
+        hidden_size = int(self.draft_model.config.hidden_size)
+        self._context_feature_dim = (
+            int(self.draft_model.num_context_features) * hidden_size
+        )
+        self._target_projects_context = False
+        register = getattr(target_model, "set_aux_hidden_states_projection", None)
+        if (
+            getattr(self.draft_model, "project_context_features", None) is None
+            or register is None
+        ):
+            return
+        if self._context_feature_dim == hidden_size:
+            return
+        self._target_projects_context = bool(
+            register(self._project_sharded_context)
+        )
+        if self._target_projects_context:
+            logger.info(
+                "DFLASH context projection runs on the target's sequence-sharded "
+                "taps in sequence-parallel prefills."
+            )
+
+    # A projection of fewer rows is a GEMM cuBLAS may run with split K, whose
+    # partial sums round differently from the projection of the gathered taps.
+    _SHARDED_CONTEXT_PROJECTION_MIN_ROWS = 512
+
+    def _project_sharded_context(
+        self, target_hidden: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        if target_hidden.shape[0] < self._SHARDED_CONTEXT_PROJECTION_MIN_ROWS:
+            return None
+        return self.draft_model.project_context_features(target_hidden)
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1926,7 +1998,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if (
+                getattr(self, "_target_projects_context", False)
+                and int(target_hidden.shape[-1]) != self._context_feature_dim
+            ):
+                ctx_hidden = self.draft_model.project_target_hidden(
+                    target_hidden, features_projected=True
+                )
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2284,6 +2364,138 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
 
+    def _verify_lookup_rows(
+        self,
+        *,
+        batch: ScheduleBatch,
+        plan,
+        draft_input: DFlashDraftInputV2,
+        draft_tokens: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        on_publish,
+    ) -> GenerationBatchResult:
+        """Verify a step in which some requests carry a prompt-lookup chain."""
+        block_size = int(self.block_size)
+        target_runner = self.target_worker.model_runner
+        row_req = plan.row_req
+        row_req_pool = batch.req_pool_indices[row_req]
+        row_prefix = prefix_lens[row_req] + plan.row_block * block_size
+        positions_2d = row_prefix.unsqueeze(1) + self._block_pos_offsets
+        cache_loc_2d = target_runner.req_to_token_pool.req_to_token[
+            row_req_pool.to(torch.int64).unsqueeze(1), positions_2d
+        ].to(torch.int64)
+        row_tokens = torch.where(
+            plan.row_is_lookup.unsqueeze(1), plan.row_tokens, draft_tokens[row_req]
+        )
+        row_tokens[plan.req_rows[:, 0], 0] = draft_tokens[:, 0]
+
+        row_req_cpu = plan.row_req_cpu
+        lens_cpu = draft_input.nxt_kv_lens_cpu
+        if lens_cpu is not None:
+            lens_cpu = (
+                lens_cpu[row_req_cpu] + torch.tensor(plan.row_block_cpu) * block_size
+            )
+
+        graph_runner = target_runner.decode_cuda_graph_runner
+        rows_per_forward = (
+            int(graph_runner.max_bs) if graph_runner is not None else len(batch.reqs)
+        )
+        target_lp = self._target_logits_processor
+        target_predict = torch.zeros_like(row_tokens)
+        batch.out_cache_loc = cache_loc_2d.reshape(-1)
+
+        for start in range(0, plan.num_rows, rows_per_forward):
+            stop = min(start + rows_per_forward, plan.num_rows)
+            rows = slice(start, stop)
+            cache_loc = cache_loc_2d[rows].reshape(-1)
+            positions = positions_2d[rows].reshape(-1)
+            kv_loc_plan = target_runner.kv_index_translator.plan(
+                req_pool_indices=row_req_pool[rows],
+                seq_lens=row_prefix[rows],
+                seq_lens_cpu=None if lens_cpu is None else lens_cpu[rows],
+                write_virtual=cache_loc,
+                read_extent=block_size,
+            )
+            verify_input = DFlashVerifyInput(
+                draft_token=row_tokens[rows].reshape(-1),
+                positions=positions,
+                draft_token_num=block_size,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                kv_loc_plan=kv_loc_plan,
+            )
+            row_batch = copy.copy(batch)
+            row_batch.reqs = [batch.reqs[i] for i in row_req_cpu[rows]]
+            row_batch.req_pool_indices = row_req_pool[rows]
+            row_batch.seq_lens = row_prefix[rows]
+            row_batch.out_cache_loc = cache_loc
+            if batch.orig_seq_lens is not None:
+                row_batch.orig_seq_lens = batch.orig_seq_lens[row_req[rows]]
+            if lens_cpu is not None:
+                row_batch.seq_lens_cpu = lens_cpu[rows]
+                row_batch.seq_lens_sum = int(lens_cpu[rows].sum())
+            # A riding step's first rows are verified in the prefill forward.
+            ride = getattr(batch, "verify_forward", None) if start == 0 else None
+            verify_forward_batch, _ = verify_input.prepare_for_verify(
+                row_batch, self.target_worker, defer_metadata_init=ride is not None
+            )
+            target_out = (ride or self.target_worker.forward_batch_generation)(
+                batch=None,
+                forward_batch=verify_forward_batch,
+                is_verify=True,
+                skip_attn_backend_init=True,
+            )
+            logits_output = target_out.logits_output
+            if target_lp is not None and target_lp.is_deferred_shard(
+                logits_output.next_token_logits
+            ):
+                predict = target_lp.deferred_argmax(logits_output.next_token_logits)
+            else:
+                predict = torch.argmax(logits_output.next_token_logits, dim=-1)
+            logits_output.next_token_logits = None
+            predict = predict.view(stop - start, block_size)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, predict)
+            target_predict[rows] = predict
+
+            commit_lens, bonus, out_tokens, new_seq_lens, row_commit_lens = (
+                accept_lookup_rows(
+                    plan, row_tokens, target_predict, prefix_lens, block_size
+                )
+            )
+            if stop == plan.num_rows:
+                self._prompt_lookup.note_step(
+                    batch, out_tokens, commit_lens, new_seq_lens
+                )
+                if on_publish is not None:
+                    on_publish(new_seq_lens)
+
+            hidden = logits_output.hidden_states
+            draft_loc = self._draft_write_ids(kv_loc_plan)
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden.view(-1, hidden.shape[-1]),
+                cache_loc=draft_loc,
+                cache_loc_2d=draft_loc.view(stop - start, block_size),
+                positions=positions,
+                commit_lens=row_commit_lens[rows],
+            )
+            logits_output.hidden_states = None
+
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=out_tokens.reshape(-1),
+            accept_lens=commit_lens,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            next_draft_input=self._make_next_draft_input_decode(
+                bonus_tokens=bonus,
+                new_seq_lens=new_seq_lens,
+            ),
+            speculative_num_draft_tokens=block_size,
+            speculative_output_stride=plan.max_width,
+            new_seq_lens=new_seq_lens,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+        )
+
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
         if sampling_info is None or sampling_info.is_all_greedy:
@@ -2344,8 +2556,11 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            target_forward = self.target_worker.forward_batch_generation
+            if getattr(batch, "verify_ride", None) is not None:
+                target_forward = VerifyRideForward(self.target_worker)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
-            batch_output = self.target_worker.forward_batch_generation(
+            batch_output = target_forward(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -2358,6 +2573,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch_output.next_token_ids,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.note_prefill(batch, next_token_ids)
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
@@ -2481,6 +2698,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.seq_lens.record_stream(
             torch.get_device_module(self.device).current_stream()
         )
+        if self._prompt_lookup is not None and draft_input.nxt_kv_lens_cpu is not None:
+            draft_input.nxt_kv_lens_cpu = self._prompt_lookup.length_bounds(batch)
+            draft_input.nxt_kv_lens_sum = int(draft_input.nxt_kv_lens_cpu.sum())
 
         bs = len(batch.seq_lens)
         device = self.device
@@ -2847,10 +3067,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
+        # A step riding a prefill forward: that forward plans the attention.
+        verify_forward = getattr(batch, "verify_forward", None)
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch,
             self.target_worker,
-            defer_metadata_init=get_parallel().attn_dp_enabled,
+            defer_metadata_init=get_parallel().attn_dp_enabled
+            or verify_forward is not None,
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
@@ -2872,7 +3095,28 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
-        target_out = self.target_worker.forward_batch_generation(
+        if self._prompt_lookup is not None:
+            try:
+                lookup_plan = self._prompt_lookup.plan_step(
+                    batch,
+                    eligible=SIMULATE_ACC_LEN <= 0
+                    and seq_lens_cpu_backup is None
+                    and self._can_skip_verify_logits(batch, sampling_info),
+                )
+            except Exception as e:
+                logger.warning("DFLASH prompt lookup failed and is now off: %s", e)
+                self._prompt_lookup = lookup_plan = None
+            if lookup_plan is not None:
+                return self._verify_lookup_rows(
+                    batch=batch,
+                    plan=lookup_plan,
+                    draft_input=draft_input,
+                    draft_tokens=draft_tokens,
+                    prefix_lens=prefix_lens,
+                    on_publish=on_publish,
+                )
+
+        target_out = (verify_forward or self.target_worker.forward_batch_generation)(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
@@ -2969,6 +3213,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.note_step(batch, out_tokens, commit_lens, new_seq_lens)
         if on_publish is not None:
             on_publish(new_seq_lens)
 

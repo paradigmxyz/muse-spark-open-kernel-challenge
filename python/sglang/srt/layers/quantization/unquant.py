@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.hopper_bf16_small_gemm import hopper_bf16_small_gemm
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -467,6 +468,23 @@ def bf16_gemm_dispatch(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     return _bf16_gemm_dispatch_impl(x, weight, bias)
+
+
+def bf16_weight_stream_gemm_dispatch(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``bf16_gemm_dispatch`` for a projection that, on the tokens of a decode or verify
+    step, is one read of a large weight beside kernels of another stream (a MoE pooler next
+    to its router): the small-batch kernel where it applies, the usual dispatch otherwise."""
+    if (
+        _is_cuda
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+        and get_bf16_gemm_backend().is_auto()
+    ):
+        x_2d = x.view(-1, x.shape[-1])
+        output = hopper_bf16_small_gemm(x_2d, weight)
+        if output is not None:
+            return output.view(*x.shape[:-1], -1)
+    return bf16_gemm_dispatch(x, weight, None)
 
 
 def _can_accumulate_into_addend(

@@ -321,6 +321,29 @@ def _repack_moe_fp4_weight_for_marlin(
     return torch.stack(tensor_list)
 
 
+# Left rotation -> mask of the bits of a Marlin-packed FP4 word that it moves into place.
+_FP4_PLACEMENT = (
+    (6, 0x00070007),
+    (12, 0x00080008),
+    (17, 0x07000700),
+    (19, 0x60006000),
+    (20, 0x80008000),
+    (23, 0x08000800),
+    (24, 0x10701070),
+    (30, 0x00800080),
+)
+
+
+def place_fp4_marlin_words(qweight: torch.Tensor) -> torch.Tensor:
+    """Move the code bits of Marlin-packed FP4 (E2M1) words to their bf16 fields."""
+    assert qweight.dtype == torch.int32
+    placed = torch.zeros_like(qweight)
+    for shift, mask in _FP4_PLACEMENT:
+        bits = qweight & (mask - (1 << 32) if mask >> 31 else mask)
+        placed |= (bits << shift) | ((bits >> (32 - shift)) & ((1 << shift) - 1))
+    return placed
+
+
 def _permute_moe_fp4_scales_for_marlin(
     scales: torch.Tensor,
     *,

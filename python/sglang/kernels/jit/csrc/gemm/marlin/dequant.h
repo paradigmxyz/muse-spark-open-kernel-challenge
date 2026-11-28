@@ -406,6 +406,22 @@ __device__ inline void dequant<nv_bfloat162, host::kFE2M1f.id(), true>(int q, nv
   frag_b[0] = *reinterpret_cast<const nv_bfloat162*>(&Out2);
 }
 
+// A packed word of eight FP4 (E2M1) values whose code bits were PLACED at load time where their
+// bf16 fields are (`place_fp4_marlin_words` in marlin_utils_fp4.py): the four registers that
+// `dequant<nv_bfloat162, kFE2M1f, true>` gives for `q << 8` (frag_b0) and for `q` (frag_b1) of
+// the canonical word.
+__device__ inline void dequant_fp4_placed(uint32_t q, nv_bfloat162* frag_b0, nv_bfloat162* frag_b1) {
+  constexpr uint32_t kFields = 0x81C081C0;  // per half: sign at bit 15, the code's e1 e0 m at bits 8..6
+  const uint32_t r0 = q & kFields;
+  const uint32_t r1 = __funnelshift_l(q, q, 10) & kFields;
+  const uint32_t r2 = __funnelshift_l(q, q, 13) & kFields;
+  const uint32_t r3 = ((q & 0x001B001B) * ((1u << 2) + (1u << 7) + (1u << 12))) & kFields;
+  frag_b0[0] = *reinterpret_cast<const nv_bfloat162*>(&r0);
+  frag_b0[1] = *reinterpret_cast<const nv_bfloat162*>(&r1);
+  frag_b1[0] = *reinterpret_cast<const nv_bfloat162*>(&r2);
+  frag_b1[1] = *reinterpret_cast<const nv_bfloat162*>(&r3);
+}
+
 template <>
 __device__ inline void dequant<nv_bfloat162, host::kFE2M1f.id(), false>(int q, nv_bfloat162* frag_b) {
   dequant<nv_bfloat162, host::kFE2M1f.id(), true>(q, frag_b);

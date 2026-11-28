@@ -128,6 +128,11 @@ def _validate_fused_swiglu_interleaved(
         )
 
 
+# Set around a ``no_combine`` call whose caller reads no output row of a route
+# with a filtered expert (id -1: another rank's): the GEMMs store no zeros there.
+inactive_routes_unread = False
+
+
 def _activation_row_filter(
     *,
     down_moe_use_tma: bool,
@@ -640,6 +645,20 @@ def _fused_moe_kernel_sequence(
         and (not use_int4_w4a16)
     )
 
+    # The plain gated SiLU below skips a filtered route's row (its row filter):
+    # the up GEMM's zeros there are read by nobody, the down GEMM's are the
+    # caller's to give up (inactive_routes_unread).
+    skip_inactive = bool(
+        inactive_routes_unread
+        and _is_cuda
+        and filter_expert
+        and no_combine
+        and not (hooks or down_moe_use_tma or fuse_swiglu_interleaved)
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is gemm1_limit is swiglu_limit is None
+    )
+
     if fuse_swiglu_interleaved:
         _validate_fused_swiglu_interleaved(
             activation=activation,
@@ -695,6 +714,7 @@ def _fused_moe_kernel_sequence(
         b_use_tma=up_moe_use_tma,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        skip_inactive=skip_inactive,
     )
 
     if hooks and hooks.after_gate_up:
@@ -945,6 +965,7 @@ def _fused_moe_kernel_sequence(
         filter_expert=filter_expert,
         fuse_sum_all_reduce=use_fused_moe_sum_all_reduce,
         router_topk=topk,
+        skip_inactive=skip_inactive,
     )
 
     if hooks and hooks.after_down:

@@ -332,6 +332,7 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dflash_verify_ride import verify_can_ride
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -461,6 +462,10 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # --speculative-dflash-verify-in-prefill; class-level defaults for a
+    # scheduler built without init_verify_ride.
+    enable_verify_ride: bool = False
+    _riding: bool = False
 
     def __init__(
         self,
@@ -690,6 +695,7 @@ class Scheduler(
 
         # Init overlap schedule
         self.init_overlap()
+        self.init_verify_ride()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -3992,6 +3998,7 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            self._maybe_ride_verify(new_batch, running_batch)
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -4441,13 +4448,77 @@ class Scheduler(
                 new_lora_set
             )
 
+    def init_verify_ride(self) -> None:
+        # --speculative-dflash-verify-in-prefill: plain text extends on one PP
+        # stage, on a backend whose extend can end with a verify batch's rows.
+        requested = get_spec().speculative_dflash_verify_in_prefill
+        runner = self.tp_worker.model_runner
+        self.enable_verify_ride = bool(
+            requested
+            and self.spec_algorithm.is_dflash()
+            and self.enable_overlap
+            and not self.require_mlp_sync
+            and get_parallel().pp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not (self.enable_hisparse or self.enable_lora)
+            and getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+            and not runner.prefill_aware_swa
+            and not get_exec().features.enable_encoder_swa_bounded_replay
+            and runner.attn_backend.supports_verify_ride
+        )
+        if requested:
+            logger.info(
+                "DFLASH verify-in-prefill: %s",
+                "on" if self.enable_verify_ride else "not supported here, off",
+            )
+
+    def _maybe_ride_verify(
+        self, prefill_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> None:
+        """Let the running batch's next verify ride ``prefill_batch``'s forward.
+        Only behind a prefill that leaves no chunked request: a decode step
+        would run next anyway, so no prefill is delayed or overtaken."""
+        if (
+            not self.enable_verify_ride
+            or self.chunked_req is not None
+            or not verify_can_ride(
+                prefill_batch,
+                running_batch,
+                get_spec().speculative_num_draft_tokens,
+                self.chunked_prefill_size or self.max_prefill_tokens,
+            )
+        ):
+            return
+        finishing_reqs = self._reqs_finishing_inflight(running_batch)
+        running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+        if finishing_reqs:
+            running_batch.batch_is_full = False
+        # Without KV room the decode rows sit this step out, as mixed chunks do.
+        if not running_batch.is_empty() and running_batch.check_decode_mem():
+            running_batch.prepare_for_decode()
+            prefill_batch.verify_ride = partial(self._run_verify_ride, running_batch)
+
+    def _run_verify_ride(self, batch: ScheduleBatch, verify_forward):
+        """The riding decode batch's step, inside the prefill batch's forward
+        (the worker calls it): it shares that forward's stream section and
+        batch record, and ``verify_forward`` is its target verify."""
+        self._riding, batch.verify_forward = True, verify_forward
+        try:
+            result = self.run_batch(batch)
+        finally:
+            self._riding, batch.verify_forward = False, None
+        return batch.copy(), result
+
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose queued result commits their last output by length."""
         if not self.enable_skip_finishing_decode or not self.result_queue:
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch, queued_result = self.result_queue[0]
+        queued_reqs = set(queued_batch.reqs)
+        if getattr(queued_result, "verify_ride_result", None) is not None:
+            queued_reqs.update(queued_result.verify_ride_result[0].reqs)
         return [
             req
             for req in batch.reqs
@@ -4561,6 +4632,11 @@ class Scheduler(
         attr_snapshot = [
             getattr(batch, f.name, None) for f in dataclasses.fields(batch)
         ]
+        if self._riding:
+            # The second batch of one forward shares its slot, so that the
+            # previous forward's batch stays pinned.
+            self.batch_record_buf[self.batch_record_ct] += [batch, attr_snapshot]
+            return
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
@@ -4668,7 +4744,7 @@ class Scheduler(
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
-                with self.forward_stream_ctx:
+                with nullcontext() if self._riding else self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
@@ -5116,6 +5192,10 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+
+        # The decode batch whose verify rode this prefill forward.
+        if getattr(result, "verify_ride_result", None) is not None:
+            self.process_batch_result(*result.verify_ride_result)
 
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
