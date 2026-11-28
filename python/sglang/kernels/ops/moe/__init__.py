@@ -257,6 +257,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="moe.moe_align_map",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_align_map:moe_align_map",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # One gather for a quantized activation and its group scales: replaces the pair
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
@@ -350,3 +359,24 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="moe.moe_wna16_wgmma_gemm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_wna16_wgmma:moe_wna16_wgmma_gemm",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+for _op in ("ep_live_choose", "ep_live_tick", "replica_local_ids"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_{_op}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.muse_spark_ep_live:{_op}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _op

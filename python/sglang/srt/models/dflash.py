@@ -759,6 +759,8 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self._fc_tp_size, self._fc_tp_rank = self._context_projection_split()
+        self._fc_full = None
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -827,6 +829,43 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _context_projection_split(self) -> Tuple[int, int]:
+        from sglang.srt.distributed.utils import divide
+        from sglang.srt.environ import envs
+
+        if (
+            self.quantizable
+            or not isinstance(self, DFlash2DraftModel)
+            or not envs.SGLANG_ENABLE_DFLASH_FC_TP_SPLIT.get()
+        ):
+            return 1, 0
+        parallel = get_parallel()
+        if parallel.tp_size <= 1:
+            return 1, 0
+        divide(int(self.config.hidden_size), int(parallel.tp_size))
+        return int(parallel.tp_size), int(parallel.tp_rank)
+
+    def post_load_weights(self) -> None:
+        from sglang.srt.layers import layernorm_sp
+
+        rows = int(self.config.hidden_size) // self._fc_tp_size
+        if self._fc_tp_size == 1 or self.fc.out_features == rows:
+            return
+        full = self.fc.weight.data
+        shard = full.narrow(0, self._fc_tp_rank * rows, rows)
+        if layernorm_sp.layernorm_sp_enabled():
+            self._fc_full = full
+        else:
+            shard = shard.clone()
+        self.fc.weight = nn.Parameter(shard, requires_grad=False)
+        self.fc.out_features = rows
+
+    def _narrow_fc_rows(self, param, loaded_weight):
+        rows = int(self.config.hidden_size) // self._fc_tp_size
+        if self._fc_tp_size == 1 or int(param.shape[0]) != rows:
+            return loaded_weight
+        return loaded_weight.narrow(0, self._fc_tp_rank * rows, rows)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -842,7 +881,18 @@ class DFlashDraftModel(nn.Module):
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        if self._fc_tp_size > 1:
+            projected = tensor_model_parallel_all_gather(projected, dim=-1)
         return self.hidden_norm(projected)
+
+    def projects_sharded_target_hidden(self) -> bool:
+        return not self.quantizable and (
+            self._fc_tp_size == 1 or self._fc_full is not None
+        )
+
+    def project_sharded_target_hidden(self, target_hidden, gather):
+        weight = self.fc.weight if self._fc_tp_size == 1 else self._fc_full
+        return self.hidden_norm(gather(F.linear(target_hidden, weight)))
 
     @torch.no_grad()
     def forward(
@@ -946,6 +996,7 @@ class DFlashDraftModel(nn.Module):
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
+                    loaded_weight = self._narrow_fc_rows(param, loaded_weight)
                     if self.is_nemotron_35_draft:
                         expected_shape = (
                             int(self.config.hidden_size),
@@ -997,6 +1048,7 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self.post_load_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1075,6 +1127,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
+
+    def projects_sharded_target_hidden(self) -> bool:
+        return False
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(

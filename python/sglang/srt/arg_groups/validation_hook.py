@@ -660,6 +660,10 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    if cfg.prefill_decode_interval_exempt_chunked and cfg.enable_dp_attention:
+        raise ValueError(
+            "--prefill-decode-interval-exempt-chunked: not with DP attention."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):

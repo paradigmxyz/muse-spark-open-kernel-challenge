@@ -11,6 +11,9 @@ from functools import lru_cache
 
 import torch
 
+from sglang.kernels.ops.kvcache.hicache import (
+    HOST_REGISTERED_RANGES_ATTR as _CUDA_HOST_REGISTERED_RANGES_ATTR,
+)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.runtime_context import get_memory
@@ -19,8 +22,6 @@ from sglang.srt.utils import is_hip
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
-
-_CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
 
 
 class HostTensorAllocator:

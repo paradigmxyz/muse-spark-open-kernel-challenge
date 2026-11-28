@@ -408,6 +408,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         pattern = mm_utils.MultiModalityDataPaddingPatternMultimodalTokens()
         return pattern.pad_input_tokens(input_ids, mm_inputs)
 
+    def precompile_kernels_after_loading(self) -> None:
+        if not self.encoder_only:
+            super().precompile_kernels_after_loading()
+
     def post_load_weights(self) -> None:
         if not self.encoder_only:
             return super().post_load_weights()

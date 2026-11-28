@@ -24,7 +24,12 @@ def _dflash_accept_bonus_contig_kernel(
     prefix_lens_stride,
     new_seq_lens_stride,
     block_size,
+    rows_ptr,
+    hist_ptr,
+    hist_count_ptr,
+    hist_stats_ptr,
     BLOCK_SIZE: tl.constexpr,
+    HIST_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -34,6 +39,11 @@ def _dflash_accept_bonus_contig_kernel(
     candidate_row_ptr = candidates_ptr + row * candidates_row_stride
     target_row_ptr = target_top1_ptr + row * target_row_stride
     candidate_tail = tl.load(candidate_row_ptr + cols + 1, mask=draft_mask, other=0)
+    if HIST_SIZE > 0:
+        r = tl.load(rows_ptr + row).to(tl.int64)
+        n = tl.load(hist_count_ptr + r)
+        stats = hist_stats_ptr + r * 4
+        steps, tokens = tl.load(stats), tl.load(stats + 1)
 
     accept_len = tl.full((), 0, tl.int32)
     prefix_live = tl.full((), 1, tl.int32)
@@ -60,6 +70,16 @@ def _dflash_accept_bonus_contig_kernel(
     tl.store(
         out_tokens_ptr + row * out_tokens_row_stride + cols, out_val, mask=row_mask
     )
+    if HIST_SIZE > 0:
+        hist_cols = (n + cols) % HIST_SIZE
+        tl.store(
+            hist_ptr + r * (HIST_SIZE + 1) + hist_cols,
+            out_val.to(tl.int32),
+            mask=cols < commit_len,
+        )
+        tl.store(hist_count_ptr + r, n + commit_len)
+        tl.store(stats, steps + 1.0)
+        tl.store(stats + 1, tokens + commit_len.to(tl.float32))
 
 
 def _pick_num_warps(block_size: int) -> int:
@@ -85,6 +105,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     out_tokens_out: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
+    history=None,
 ) -> None:
     batch_size, block_size = candidates.shape
     if batch_size == 0:
@@ -119,6 +140,7 @@ def _compute_dflash_accept_bonus_triton_unchecked(
 
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
+    rows, hist, count, stats = history or (candidates,) * 4
     _dflash_accept_bonus_contig_kernel[(batch_size,)](
         candidates,
         target_top1,
@@ -137,7 +159,12 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         prefix_lens.stride(0),
         new_seq_lens_out.stride(0),
         block_size,
+        rows,
+        hist,
+        count,
+        stats,
         BLOCK_SIZE=block,
+        HIST_SIZE=0 if history is None else hist.shape[1] - 1,
         num_warps=num_warps,
     )
 
@@ -399,3 +426,54 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def copy_extension_lookup_kernel(
+    rows_ptr,
+    drafts_ptr,
+    drafts_stride,
+    tokens_ptr,
+    count_ptr,
+    stats_ptr,
+    ext_ptr,
+    flags_ptr,
+    n_drafts,
+    SIZE: tl.constexpr,
+    SUFFIX: tl.constexpr,
+    EXT: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    i = tl.program_id(0)
+    r = tl.load(rows_ptr + i).to(tl.int64)
+    d = tl.arange(0, WIDTH)
+    on = d < n_drafts
+    draft = tl.load(drafts_ptr + i * drafts_stride + d, mask=on, other=0)
+    st = stats_ptr + r * 4
+    steps, tokens = tl.load(st), tl.load(st + 1)
+    fires, gain = tl.load(st + 2), tl.load(st + 3)
+    count = tl.load(count_ptr + r)
+    n = tl.minimum(count, SIZE).to(tl.int32)
+    first = ((count - n) % SIZE).to(tl.int32)
+    ring = tokens_ptr + r * (SIZE + 1)
+    p = tl.arange(0, SIZE)
+    hit = p < n - SUFFIX
+    for k in tl.static_range(SUFFIX):
+        want = tl.load(ring + (count + SIZE - SUFFIX + k) % SIZE)
+        got = tl.load(ring + (first + p + k) % SIZE, mask=hit, other=-1)
+        hit &= got == want
+    best = tl.max(tl.where(hit, p, -1))
+    begin = best + SUFFIX
+    seen = tl.load(
+        ring + (first + begin + d) % SIZE, mask=on & (begin + d < n), other=-1
+    )
+    agree = tl.sum((on & (seen != draft)).to(tl.int32)) == 0
+    e = tl.arange(0, WIDTH)
+    pos = begin + n_drafts + e
+    ext = tl.load(ring + (first + pos) % SIZE, mask=(e < EXT) & (pos < n), other=-1)
+    ext_len = tl.min(tl.where(ext < 0, e, EXT))
+    ext_len = tl.where((best >= 0) & agree, ext_len, 0)
+    tl.store(ext_ptr + i * EXT + e, tl.where(e < ext_len, ext, 0), mask=e < EXT)
+    benefit = tl.div_rn(tl.div_rn(gain, fires) * (steps + 1), tokens + 1)
+    tl.store(flags_ptr + i * 2, ext_len.to(tl.float32))
+    tl.store(flags_ptr + i * 2 + 1, benefit)

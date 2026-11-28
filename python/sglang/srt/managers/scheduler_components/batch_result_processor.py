@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -291,6 +291,19 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if batch.mixed_verify_bs:
+                p = len(batch.reqs) - batch.mixed_verify_bs
+                runs = self._resolve_spec_v2_tokens(
+                    replace(
+                        result,
+                        next_token_ids=result.next_token_ids[p:],
+                        accept_lens=result.accept_lens[p:],
+                    ),
+                    ScheduleBatch(
+                        reqs=batch.reqs[p:], spec_algorithm=batch.spec_algorithm
+                    ),
+                )
+                next_token_ids = next_token_ids[:p] + runs
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +373,10 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):
+                        req.output_ids.extend(next_token_id)
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -374,6 +391,7 @@ class SchedulerBatchResultProcessor:
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
+                        and not batch.mixed_verify_bs
                     ):
                         req.kv.kv_committed_len += 1
                     if req.finished():

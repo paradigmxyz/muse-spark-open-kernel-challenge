@@ -80,7 +80,15 @@ def _tensor(x):
     )
 
 
-def _check_inputs(x, weight, group):
+def all_gather_matmul_takes(weight: torch.Tensor, x: torch.Tensor) -> bool:
+    return (
+        weight.dtype == x.dtype in (torch.bfloat16, torch.float16)
+        and weight.shape[0] % _TILE_N == 0
+        and x.shape[-1] % 8 == 0
+    )
+
+
+def _check_inputs(x, weight, group, *, hopper_ok: bool = False):
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -96,8 +104,9 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
-        raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
+    major = torch.cuda.get_device_capability(x.device)[0]
+    if major != 10 and not (hopper_ok and major == 9):
+        raise ValueError("SP collectives require NVLink Blackwell (cuBLAS AG: Hopper)")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
         raise ValueError("CUTLASS SP collectives require 2, 4, or 8 ranks")
@@ -194,13 +203,14 @@ def all_gather_matmul(
 
     if backend not in ("auto", "cutlass", "cublas"):
         raise ValueError(f"Unknown SP AG backend: {backend}")
-    world, rank = _check_inputs(x, weight, group)
+    world, rank = _check_inputs(x, weight, group, hopper_ok=backend != "cutlass")
+    hopper = torch.cuda.get_device_capability(x.device)[0] == 9
     rows, k = x.shape
     n = weight.shape[0]
     if rows == 0:
         return x.new_empty((0, n))
     if backend == "auto":
-        backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
+        backend = "cublas" if hopper or _use_ag_cublas(x, world) else "cutlass"
     mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
     local = _pad_shards(x.contiguous(), 1, mma_m)
     padded = local.shape[0]

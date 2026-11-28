@@ -184,6 +184,21 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
+    def can_attend_rows(self, forward_batch: ForwardBatch) -> bool:
+        backend = get_attn_backend()
+        return bool(forward_batch.extend_num_tokens) and bool(
+            getattr(backend, "attends_rows", None)
+            and backend.attends_rows(self, forward_batch)
+        )
+
+    def attend_rows(
+        self,
+        q: torch.Tensor,
+        q_rows: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        return get_attn_backend().attend_rows(q, self, forward_batch, q_rows)
+
     @eager_on_graph
     def _eager_attention(
         self,

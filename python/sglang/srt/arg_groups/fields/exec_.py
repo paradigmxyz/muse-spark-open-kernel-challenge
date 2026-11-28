@@ -914,6 +914,11 @@ class ExecMoe(msgspec.Struct):
     ep_num_redundant_experts: A[
         int, "Allocate this number of redundant experts in expert parallel."
     ] = 0
+    enable_live_ep_replicas: A[
+        bool,
+        "One spare expert slot per EP rank per layer, refilled per long prefill chunk "
+        "(Muse Spark, SM90 Marlin, --enable-layernorm-sp, EP 8; not with EPLB).",
+    ] = False
     ep_dispatch_algorithm: A[
         Optional[Literal["static", "dynamic", "fake", "lp"]],
         "The algorithm to choose ranks for redundant experts in expert parallel.",

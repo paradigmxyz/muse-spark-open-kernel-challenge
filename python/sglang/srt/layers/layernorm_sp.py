@@ -29,17 +29,19 @@ Everything SP lives here so the feature stays decoupled from model code and from
   - the entry-scatter / exit-gather collectives, and
   - the fused matmul + collective fast-paths for the participant linears.
 
-SP runs for prefill (EXTEND) only and is off by default; with the flag off,
+SP runs for prefill (EXTEND / MIXED) only and is off by default; with the flag off,
 nothing in this module executes.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
@@ -73,8 +75,8 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: int) -> bool:
+    """Whether a forward runs SP: prefill above ``set_sp_above_tokens``.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +84,34 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and num_tokens > get_flags().sp.above_tokens
+    )
+
+
+def sp_local_rows(forward_mode, num_tokens: int) -> int:
+    if not runs_sp(forward_mode, num_tokens):
+        return num_tokens
+    return -(-num_tokens // get_parallel().tp_group.world_size)
+
+
+def use_plain_collectives(plain: bool) -> None:
+    get_flags().sp.plain_collectives = plain
+
+
+def set_sp_above_tokens(above_tokens: int) -> int:
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    cg = get_exec().graph.cuda_graph_config
+    buckets = []
+    if cg is not None and cg.prefill.backend != Backend.DISABLED:
+        buckets = cg.prefill.bs or []
+    get_flags().sp.above_tokens = min(
+        (b for b in buckets if b >= above_tokens), default=above_tokens
+    )
+    return get_flags().sp.above_tokens
 
 
 class _SPForwardState:
@@ -105,6 +134,102 @@ def set_sp_num_tokens(num_tokens: int) -> None:
 
 def sp_num_tokens() -> int:
     return _sp_state.num_tokens
+
+
+CE_GATHER_MIN_BYTES = 1 << 20
+CE_ALL_GATHER_MIN_BYTES = 32 << 20
+logger = logging.getLogger(__name__)
+_ce_gather = None
+_full_weights: dict = {}
+
+
+def use_ce_gather(row_bytes: int) -> None:
+    from sglang.srt.distributed.device_communicators.copy_engine_all_gather import (
+        CopyEngineAllGather,
+    )
+    from sglang.srt.runtime_context import get_schedule
+
+    global _ce_gather
+    tp, chunk = get_parallel().tp_group, get_schedule().chunked_prefill_size
+    n = max(-(-max(chunk, 1) // tp.world_size) * row_bytes, CE_GATHER_MIN_BYTES)
+    _ce_gather = CopyEngineAllGather(tp, n)
+
+
+def warm_up_ce_gather() -> None:
+    comm = _ce_gather
+    if comm is not None and comm.warm_up():
+        logger.info(
+            "Using the copy-engine all-gather for LayerNorm SP (%d B)", comm.max_bytes
+        )
+
+
+@torch.no_grad()
+def use_o_proj_replica(linears) -> int:
+    if _ce_gather is None or not get_parallel().enable_sp_o_proj_replica:
+        return 0
+    tp = get_parallel().tp_group
+    for linear in linears:
+        shard = linear.weight.contiguous()
+        parts = shard.new_empty(tp.world_size, *shard.shape)
+        tp.all_gather_into_tensor(parts, shard)
+        _full_weights[linear] = parts.permute(1, 0, 2).reshape(shard.shape[0], -1)
+    return len(_full_weights)
+
+
+def _ce_all_gather(output: torch.Tensor, shard: torch.Tensor) -> bool:
+    comm, nbytes = _ce_gather, shard.numel() * shard.element_size()
+    if (
+        comm is None
+        or nbytes < CE_ALL_GATHER_MIN_BYTES
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    return comm.all_gather(output, shard)
+
+
+_ag_pipelined: set = set()
+
+
+def pipeline_ag(linear) -> None:
+    _ag_pipelined.add(linear)
+
+
+def _ag_pipeline(linear, shard: torch.Tensor) -> bool:
+    from sglang.kernels.ops.communication.sp_collective_gemm import (
+        all_gather_matmul_takes,
+    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    comm = _ce_gather
+    return (
+        linear in _ag_pipelined
+        and get_flags().sp.plain_collectives
+        and comm is not None
+        and comm.capacity > 0
+        and shard.numel() * shard.element_size() >= CE_GATHER_MIN_BYTES
+        and not torch.compiler.is_compiling()
+        and linear.bias is None
+        and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        and all_gather_matmul_takes(linear.weight, shard)
+    )
+
+
+def _all_gather_matmul(linear, x: torch.Tensor, backend: str) -> torch.Tensor:
+    from sglang.kernels.ops.communication.sp_collective_gemm import all_gather_matmul
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+        sp_collective_gemm_workspace,
+    )
+
+    return all_gather_matmul(
+        x.contiguous(),
+        linear.weight,
+        get_parallel().tp_group.device_group,
+        workspace=sp_collective_gemm_workspace,
+        backend=backend,
+    )
+
+
+_ag_pipeline_logged = False
 
 
 # --- entry scatter / exit gather (once per forward, at the boundary) ----------
@@ -139,8 +264,25 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
-    tp_group.all_gather_into_tensor(output, hidden_states)
+    if not _ce_all_gather(output, hidden_states):
+        tp_group.all_gather_into_tensor(output, hidden_states)
     return output[:num_tokens]
+
+
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return hidden_states
+    num_tokens = hidden_states.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        hidden_states = torch.nn.functional.pad(
+            hidden_states, (0, 0, 0, padded - num_tokens)
+        )
+    output = hidden_states.new_empty((padded // tp_size, *hidden_states.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, hidden_states.contiguous())
+    return output
 
 
 def maybe_exit_gather(
@@ -156,7 +298,9 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
+        if input_ids is not None:
+            get_forward().set("sp_active", False)
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,10 +331,12 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
+    Muse Spark: CUTLASS on Blackwell, else ``use_plain_collectives``. Both require
+    an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if get_flags().sp.plain_collectives:
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -214,21 +360,15 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    if _ag_pipeline(linear, input_parallel):
+        global _ag_pipeline_logged
+        if not _ag_pipeline_logged and get_parallel().tp_rank == 0:
+            logger.info("LayerNorm SP: qkv's all-gather pipelined with its GEMM")
+        _ag_pipeline_logged = True
+        return _all_gather_matmul(linear, input_parallel, "cublas")[:num_tokens]
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
-            from sglang.kernels.ops.communication.sp_collective_gemm import (
-                all_gather_matmul,
-            )
-            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
-                sp_collective_gemm_workspace,
-            )
-
-            return all_gather_matmul(
-                input_parallel.contiguous(),
-                linear.weight,
-                get_parallel().tp_group.device_group,
-                workspace=sp_collective_gemm_workspace,
-            )[:num_tokens]
+            return _all_gather_matmul(linear, input_parallel, "auto")[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
@@ -256,6 +396,11 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    full = _full_weights.get(linear)
+    if full is not None and bias is None and not torch.compiler.is_compiling():
+        rows = _ce_gather.exchange_rows(x)
+        if rows is not None:
+            return torch.nn.functional.linear(rows, full)
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -279,7 +424,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))

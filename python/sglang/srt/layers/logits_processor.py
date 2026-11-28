@@ -221,6 +221,7 @@ class LogitsProcessorOutput:
     # The logits of the next tokens.       shape: [#seq, vocab_size]
     # Can be None for certain prefill-only requests (e.g., multi-item scoring) that don't need next token generation
     next_token_logits: Optional[torch.Tensor]
+    verify_logits: Optional[torch.Tensor] = None
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
@@ -309,9 +310,19 @@ class LogitsProcessorOutput:
                     sequences[i] = [row for span in spans for row in span.tolist()]
 
 
+def extend_logits_rows(batch) -> torch.Tensor:
+    rows = torch.cumsum(batch.extend_seq_lens, dim=0) - 1
+    if n := batch.mixed_verify_bs:
+        w = sum(batch.extend_seq_lens_cpu[-n:])
+        tail = torch.arange(1 - w, 1, device=rows.device) + rows[-1]
+        rows = torch.cat([rows[:-n], tail])
+    return rows
+
+
 @dataclasses.dataclass
 class LogitsMetadata:
     forward_mode: ForwardMode
+    mixed_verify_bs: int = 0
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
     next_token_logits_buffer: Optional[torch.Tensor] = None
 
@@ -419,6 +430,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            mixed_verify_bs=forward_batch.mixed_verify_bs,
         )
 
     def compute_dp_attention_metadata(self):
@@ -610,7 +622,11 @@ class LogitsProcessor(nn.Module):
         ) = self._get_pruned_states(
             hidden_states,
             hidden_states_before_norm,
-            aux_hidden_states,
+            (
+                aux_hidden_states
+                if logits_metadata.capture_hidden_mode.is_last()
+                else None
+            ),
             logits_metadata,
         )
 
@@ -635,10 +651,16 @@ class LogitsProcessor(nn.Module):
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
+            verify_logits, n = None, logits_metadata.mixed_verify_bs
+            if n:
+                w = logits_metadata.extend_seq_lens_cpu[-1]
+                verify_logits = logits[-n * w :]
+                sampled_logits = torch.cat([logits[: -n * w], verify_logits[::w]])
 
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
+                verify_logits=verify_logits,
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -719,7 +741,7 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = extend_logits_rows(logits_metadata)
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

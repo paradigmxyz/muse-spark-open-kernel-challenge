@@ -17,9 +17,16 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils import is_cpu, is_cuda, print_info_once
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+
+if _is_cuda:
+    from sgl_kernel import rmsnorm as _fused_rmsnorm
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 
 class GainCenterType(enum.Enum):
@@ -73,6 +80,9 @@ class MuseSpark1xRMSNorm(nn.Module):
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
+        self._fused_ok = _is_cuda and get_platform().is_sm90
+        if self._fused_ok:
+            print_info_once("Using sgl_kernel fused rmsnorm for MuseSpark1xRMSNorm")
         self.gain_center = 1.0
         if residual_id is not None and is_post_norm:
             self.gain_center = calculate_gain_center(
@@ -114,7 +124,22 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if self._takes_fused_rmsnorm(x, weight):
+            x_2d = x.reshape(-1, self.hidden_size)
+            return _fused_rmsnorm(x_2d, weight, self.eps).reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+
+    def _takes_fused_rmsnorm(
+        self, x: torch.Tensor, weight: Optional[torch.Tensor]
+    ) -> bool:
+        return (
+            self._fused_ok
+            and not is_batch_invariant_mode_enabled()
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight is not None
+            and weight.dtype == x.dtype
+            and x.stride(-1) == 1
+        )
 
 
 class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):

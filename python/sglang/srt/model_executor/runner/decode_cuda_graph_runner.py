@@ -118,6 +118,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.multiplex.pdmux_context import get_current_stream_idx, get_stream_groups
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.speculative import dflash_copy_extension as copy_ext
 from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.utils import (
     empty_context,
@@ -257,6 +258,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """
 
     _draft_glue_logged = 0
+    widens = False
 
     dllm_input_preparation = None
     dllm_attention = None
@@ -426,6 +428,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        self.widens = copy_ext.graph_widens(self)
+        if self.widens:
+            widest = copy_ext.widened_tokens(self.capture_bs, self.captured_req_width)
+            self.max_num_token = max(self.max_num_token, widest)
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
         # Init PDMux if needed
@@ -754,7 +760,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _resolve_lora_variant(self, forward_batch: ForwardBatch):
         if not self.record_nolora_graph:
-            return None
+            wide = copy_ext.graph_widened(self, forward_batch)
+            return f"copy-ext-{wide}" if wide else None
         if forward_batch.lora_ids is not None and any(
             uid is not None for uid in forward_batch.lora_ids
         ):
@@ -856,6 +863,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
+        if copy_ext.graph_widened(self, forward_batch):
+            return forward_batch.batch_size <= self.max_bs
 
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
@@ -1164,6 +1173,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             global_dp_buffer_len = None
 
         spec_info = self.get_spec_info(num_tokens)
+        if self.widens and num_tokens > bs * self.captured_req_width:
+            spec_info = copy_ext.capture_spec_info(
+                spec_info, num_tokens, bs, self.device
+            )
         self.capture_hidden_mode = get_required_capture_hidden_mode(
             self.capture_hidden_mode,
             spec_info,
@@ -1372,8 +1385,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         stream_idx: Optional[int] = None,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
+        wide=0,
     ):
-        num_tokens = size * self.captured_req_width
+        if not wide and self.widens:
+            for k in copy_ext.widened_ks(size, self.captured_req_width)[::-1]:
+                args = (size, forward, stream_idx, variant_label, attention_variant)
+                self.capture_one_shape(*args, wide=k)
+        num_tokens = size * self.captured_req_width + copy_ext.EXTENSION_ROWS * wide
+        variant_label = f"copy-ext-{wide}" if wide else variant_label
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
@@ -1620,13 +1639,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
+            wide = copy_ext.graph_widened(self, forward_batch)
             raw_num_token = raw_bs * self.captured_req_width
+            raw_num_token += copy_ext.EXTENSION_ROWS * wide
             if self.require_mlp_tp_gather:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
                 bs = self._pad_to_bucket(raw_bs, self.capture_bs)
-            padded_num_tokens = bs * self.captured_req_width
+            padded_num_tokens = raw_num_token + (bs - raw_bs) * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )

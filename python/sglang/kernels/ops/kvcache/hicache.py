@@ -406,6 +406,28 @@ def transfer_hicache_all_layer_mla(
     )
 
 
+HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
+
+
+def _staging_spans(
+    dst_pages: torch.Tensor, capacity: int, dsts, registered=None
+) -> list[tuple[int, int]]:
+    edges = {0, dst_pages.numel()}
+    for dst in dsts:
+        owner = dst if registered is None else registered
+        ranges = getattr(owner, HOST_REGISTERED_RANGES_ATTR, None) or []
+        if len(ranges) > 1:
+            (base, chunk), row = ranges[0], dst.stride(0) * dst.element_size()
+            ids = (dst.data_ptr() - base + dst_pages.cpu() * row) // chunk
+            edges.update((torch.nonzero(ids[1:] != ids[:-1]).flatten() + 1).tolist())
+    edges = sorted(edges)
+    return [
+        (b, min(capacity, end - b))
+        for begin, end in zip(edges[:-1], edges[1:])
+        for b in range(begin, end, capacity)
+    ]
+
+
 @debug_kernel_api
 def transfer_hicache_all_layer_staged_lf_pf(
     k_ptr_src: torch.Tensor,
@@ -418,6 +440,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     dst_v: torch.Tensor,
     *,
     page_size: int,
+    registered: torch.Tensor | None = None,
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
@@ -433,12 +456,14 @@ def transfer_hicache_all_layer_staged_lf_pf(
         block_quota=block_quota,
     )
     staging_page_capacity = staging_k.shape[0] // page_size
+    spans = _staging_spans(
+        dst_indices[::page_size], staging_page_capacity, (dst_k, dst_v), registered
+    )
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
+    for page_begin, chunk_pages in spans:
         chunk_tokens = chunk_pages * page_size
         module.launch_all_lf_pf_staged(
             dst_k,
@@ -479,10 +504,10 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
         block_quota=block_quota,
     )
     staging_page_capacity = staging.shape[0] // page_size
+    spans = _staging_spans(dst_indices[::page_size], staging_page_capacity, (dst,))
     staging = staging.view(staging.shape[0], staging.shape[1], -1)
     dst = dst.view(dst.shape[0], dst.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
+    for page_begin, chunk_pages in spans:
         chunk_tokens = chunk_pages * page_size
         module.launch_all_mla_lf_pf_staged(
             dst,
@@ -811,10 +836,11 @@ def _transfer_hicache_all_layer_staged_page_unified(
     module = _jit_page_unified_write_back(group_bytes, is_mla=is_mla)
     capacity = staging.shape[0]
     page_elements = staging[0].numel()
+    spans = _staging_spans(dst_pages, capacity, (dst,))
     staging_flat = staging.view(capacity, page_elements)
     dst_flat = dst.view(dst.shape[0], page_elements)
-    for begin in range(0, src_pages.numel(), capacity):
-        end = min(begin + capacity, src_pages.numel())
+    for begin, count in spans:
+        end = begin + count
         module.launch(
             dst_flat,
             staging_flat[: end - begin],

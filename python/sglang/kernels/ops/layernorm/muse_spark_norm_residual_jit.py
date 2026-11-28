@@ -18,6 +18,7 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    get_jit_cuda_arch,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
@@ -90,6 +91,15 @@ def norm_residual_launch_config(
     cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
+
+
+def _auto_cluster_size(major, hidden_size, num_tokens, pre_norm_bf16) -> int:
+    if pre_norm_bf16 or major < 9:
+        return 1
+    if major == 9:
+        fits = 0 < num_tokens <= 32 and hidden_size >= 4096
+        return 8 if fits and _cluster_num_threads(hidden_size, 8) else 1
+    return _cluster_size_for_shape(hidden_size, num_tokens)
 
 
 def _cluster_launch_config(
@@ -184,12 +194,8 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
-        cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
-        )
+        major = get_jit_cuda_arch().major
+        cluster_size = _auto_cluster_size(major, hidden_size, m, pre_norm_bf16)
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

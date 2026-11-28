@@ -927,6 +927,9 @@ class ModelRunner:
                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
             )
             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
+        from sglang.srt.speculative import dflash_copy_extension as ce
+
+        max_rows = ce.logits_rows(self, max_rows, capture_bs, num_tokens_per_req)
         return max_rows
 
     @property

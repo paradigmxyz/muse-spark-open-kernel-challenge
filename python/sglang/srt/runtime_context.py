@@ -616,6 +616,10 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # A prefill runs SP only above this many tokens (set_sp_above_tokens).
+    above_tokens: int = 0
+    # Plain all-gather / reduce-scatter, no fused matmul (use_plain_collectives).
+    plain_collectives: bool = False
 
 
 class Flags(_FlagGroupBase):

@@ -248,7 +248,7 @@ class Parallel(msgspec.Struct):
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "NVLink/NVSwitch; on SM90, Marlin with TP = EP in {2, 4, 8} also qualifies.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,
@@ -258,6 +258,11 @@ class Parallel(msgspec.Struct):
         "Requires --enable-layernorm-sp, DeepGEMM with post-expert normalization, "
         "and NVLink/NVSwitch. "
         "No FlashInfer A2A backend is required when enabled.",
+    ] = False
+    enable_sp_o_proj_replica: A[
+        bool,
+        "Muse Spark SM90 LayerNorm-SP prefill: a full o_proj per TP rank (one GEMM on "
+        "peers' head outputs, no reduce-scatter); its weights come from the KV pool.",
     ] = False
     disable_attn_tp_gather: A[
         bool,

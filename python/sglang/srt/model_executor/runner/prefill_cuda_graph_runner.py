@@ -54,6 +54,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -743,9 +744,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _uses_eager_prefill_tail(self) -> bool:
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        runner = self.model_runner
+        if runner.is_draft_worker or not layernorm_sp.layernorm_sp_enabled():
+            return None
+        return max(
+            layernorm_sp.sp_local_rows(self.capture_forward_mode, n)
+            for n in self.capture_num_tokens
+        )
+
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
-            return forward_batch.batch_size
+            n = forward_batch.mixed_verify_bs
+            w = forward_batch.extend_seq_lens_cpu[-1] if n else 1
+            return forward_batch.batch_size + n * (w - 1)
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
         )
@@ -2012,6 +2024,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             token_ids_logprobs=forward_batch.token_ids_logprobs,
             multi_item_delimiter_indices=forward_batch.multi_item_delimiter_indices,
             extend_num_tokens=forward_batch.extend_num_tokens,
+            mixed_verify_bs=forward_batch.mixed_verify_bs,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
             positions=positions,
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
@@ -2293,6 +2306,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if output.next_token_logits is not None
                 else None
             ),
+            verify_logits=output.verify_logits,
             hidden_states=(
                 output.hidden_states[: self.raw_num_tokens]
                 if output.hidden_states is not None

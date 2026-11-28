@@ -40,6 +40,10 @@ class Spec(msgspec.Struct):
             aliases=["--speculative-draft-model"],
         ),
     ] = None
+    speculative_dflash_verify_tree: A[
+        bool,
+        "DFLASH only: verify greedy DFlash2 blocks as a draft tree in their rows.",
+    ] = False
     speculative_boundary_reduction: A[
         Literal["ar", "rs", "rsv", "rs+rsv"],
         Arg(no_cli=True, resolvable=True),

@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -27,17 +27,20 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
         return
     architectures = model_config_of(server_args).hf_config.architectures
+    architecture = architectures[0] if architectures else None
+    runner = _muse_runner_backend(architecture, cfg.moe_runner_backend)
     validate_layernorm_sp(
-        architecture=architectures[0] if architectures else None,
+        architecture=architecture,
         tp_size=cfg.tp_size,
         ep_size=cfg.ep_size,
         quantization=cfg.quantization,
         moe_a2a_backend=cfg.moe_a2a_backend,
-        moe_runner_backend=cfg.moe_runner_backend,
+        moe_runner_backend=runner,
         attn_dp_enabled=attn_dp_enabled_of(cfg),
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        sm90=get_platform().is_sm90,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -98,12 +101,48 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if runner != "marlin" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
                 "BF16 activations and sizes its workspace for the BF16 payload."
             )
+
+
+def handle_muse_live_replicas(server_args: ServerArgs) -> None:
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    cfg = resolving_view(server_args)
+    architecture = (model_config_of(server_args).hf_config.architectures or [None])[0]
+    if not cfg.enable_live_ep_replicas or not is_muse_spark_architecture(architecture):
+        return
+    ep = cfg.ep_size
+    eplb = cfg.enable_eplb or cfg.init_expert_location != "trivial"
+    if eplb or cfg.ep_num_redundant_experts:
+        raise ValueError("Muse Spark's live EP replicas exclude EPLB placement.")
+    from sglang.srt.layers.muse_spark.muse_spark_ep_dynamic import live_replica_rule
+
+    runner = _muse_runner_backend(architecture, cfg.moe_runner_backend)
+    measured = live_replica_rule(get_platform().device_capability, ep) is not None
+    if cfg.enable_layernorm_sp and runner == "marlin" and measured:
+        if not cfg.enable_megamoe_for_layernorm_sp:
+            return
+    logger.warning("Muse Spark: --enable-live-ep-replicas needs SP Marlin, EP 8.")
+    declare_resolution(server_args, "muse_live_replicas", enable_live_ep_replicas=False)
+
+
+def _muse_runner_backend(architecture: Optional[str], moe_runner_backend: str) -> str:
+    from sglang.srt.arg_groups.muse_spark_hook import auto_runner_is_marlin
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    if not is_muse_spark_architecture(architecture) or moe_runner_backend != "auto":
+        return moe_runner_backend
+
+    platform = get_platform()
+    if platform.is_cuda and auto_runner_is_marlin(platform.device_capability):
+        return "marlin"
+    return moe_runner_backend
 
 
 def validate_layernorm_sp(
@@ -118,6 +157,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    sm90: bool = False,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -137,7 +177,22 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if is_muse_spark_architecture(architecture):
+    if is_muse_spark_architecture(architecture) and moe_runner_backend == "marlin":
+        if not (
+            sm90
+            and quantization == "modelopt_fp4"
+            and moe_a2a_backend == "none"
+            and tp_size == ep_size
+            and tp_size in (2, 4, 8)
+            and not attn_dp_enabled
+            and not enable_megamoe_for_layernorm_sp
+        ):
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp on Marlin requires SM90, "
+                "modelopt_fp4, TP = EP in {2, 4, 8}, a2a none, no attention DP and "
+                f"no MegaMoE; got TP{tp_size}/EP{ep_size}, {quantization}."
+            )
+    elif is_muse_spark_architecture(architecture):
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "

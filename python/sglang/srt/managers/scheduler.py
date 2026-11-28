@@ -1376,6 +1376,13 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        p, ex = get_parallel(), get_exec()
+        ride = self.spec_algorithm.is_dflash() and self.enable_overlap and not _is_npu
+        ride &= not (p.attn_dp_enabled or p.attn_cp_size > 1 or self.is_hybrid_ssm)
+        ride &= not ex.deterministic.enable_deterministic_inference
+        self.mixed_rows = get_spec().speculative_num_draft_tokens if ride else 1
+        if self.is_mixed_chunk and ride:
+            logger.info("Using DFLASH verify blocks for mixed chunked prefill steps.")
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1399,6 +1406,12 @@ class Scheduler(
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
+            return False
+
+        if (
+            self.chunked_req is not None
+            and get_schedule().prefill_decode_interval_exempt_chunked
+        ):
             return False
 
         # A small running batch admits prefill every round so it can grow;
@@ -3886,7 +3899,22 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
-            self.tree_cache.check_hicache_events()
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+            if (
+                type(self.tree_cache) is UnifiedRadixCache
+                and get_parallel().pp_size == 1
+            ):
+                must_sync = (
+                    self.last_batch is None
+                    or not self.last_batch.forward_mode.is_decode()
+                    or len(self.waiting_queue) > 0
+                )
+                self.tree_cache.check_hicache_events(
+                    forward_ct=self.forward_ct, must_sync=must_sync
+                )
+            else:
+                self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
@@ -4162,7 +4190,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * self.mixed_rows if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4393,6 +4421,10 @@ class Scheduler(
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
+                if self.mixed_rows > 1:
+                    ride = self.model_worker.can_ride
+                    if ride(running_batch, running_batch.sampling_info):
+                        new_batch.mixed_verify_bs = running_batch.batch_size()
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
