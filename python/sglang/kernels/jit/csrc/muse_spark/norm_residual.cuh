@@ -118,17 +118,9 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
-  float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
-#pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -148,6 +140,18 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kPairs; ++q)
         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
+  }
+  PDLWaitPrimary<kUsePDL>();
+  if constexpr (!SGL_ARCH_BLACKWELL_OR_GREATER) PDLTriggerSecondary<kUsePDL>();
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    BF16Vec branch_v;
+    branch_v.load(branch, idx);
+#pragma unroll
+    for (int j = 0; j < kFParts; ++j)
+      stream_v[p][j].load(stream, idx * kFParts + j);
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);
@@ -399,6 +403,16 @@ SGL_DEVICE void dsmem_reduce(
   value3 += total3;
 }
 
+template <int kNumThreads, int kClusterSize, int kNumWarps>
+SGL_DEVICE float cluster_sum_scalar(float value, ReductionStorage4<kClusterSize, kNumWarps>& storage, int cluster_rank) {
+  value = cta::reduce_sum<kNumThreads>(value, storage.warp_sums[0]);
+  if (threadIdx.x < kClusterSize && threadIdx.x != cluster_rank) {
+    ptx::st_async_remote4(&storage.partials[cluster_rank][0], value, 0.0f, 0.0f, 0.0f, &storage.barrier, threadIdx.x);
+  }
+  ptx::mbar_wait_parity_acquire_cluster(&storage.barrier);
+  const int slot = threadIdx.x & (kClusterSize - 1);
+  return warp::reduce_sum<kClusterSize>(slot == cluster_rank ? value : storage.partials[slot][0]);
+}
 }  // namespace device::norm_residual_cluster
 
 // Multiple CTAs per row exchange partial RMS statistics through DSM.
@@ -444,10 +458,12 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
 
-  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction, reduction2;
   if (threadIdx.x == 0) {
     ptx::mbar_init(&reduction.barrier, 1);
     ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    ptx::mbar_init(&reduction2.barrier, 1);
+    ptx::mbar_arrive_expect_tx(&reduction2.barrier, (kClusterSize - 1) * sizeof(float4));
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -456,6 +472,7 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
   fp32x2_t residual_terms[kPacks][kPairs];
   fp32x2_t beta_values[kPacks][kPairs];
+  fp32x2_t stream_terms[kPacks][kPairs], alpha_terms[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
@@ -537,6 +554,8 @@ __global__ void __launch_bounds__(kNumThreads)
       values[pack][pair] = value;
       residual_terms[pack][pair] = residual;
       beta_values[pack][pair] = beta_value;
+      stream_terms[pack][pair] = stream_value;
+      alpha_terms[pack][pair] = alpha_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
       residual_sum = fmaf(residual.x, residual.x, residual_sum);
@@ -550,12 +569,42 @@ __global__ void __launch_bounds__(kNumThreads)
   // ---- PDL: Trigger next kernel here to increase overlap
   PDLTriggerSecondary<kUsePDL>();
 
+#if SGL_CUDA_ARCH < 1000
+  ptx::cluster_wait();
+  const float post_rstd =
+      math::rsqrt(cluster_sum_scalar<kNumThreads>(branch_sum, reduction, cluster_rank) / kHidden + params.post_eps);
+  float pre_sum = 0.0f;
+#pragma unroll
+  for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+    for (int pair = 0; pair < kPairs; ++pair) {
+      auto normed = values[pack][pair];
+      normed.x *= post_rstd;
+      normed.y *= post_rstd;
+      if constexpr (!kPostNormIsInputScale && kPostWeight) {
+        normed.x *= post_w[pack][pair].x;
+        normed.y *= post_w[pack][pair].y;
+      }
+      normed = round_bf16(normed);
+      const auto alpha_value = alpha_terms[pack][pair];
+      const auto beta_value = beta_values[pack][pair];
+      auto& updated = stream_terms[pack][pair];
+      updated.x = fmaf(alpha_value.x, updated.x, beta_value.x * normed.x);
+      updated.y = fmaf(alpha_value.y, updated.y, beta_value.y * normed.y);
+      pre_sum = fmaf(updated.x, updated.x, pre_sum);
+      pre_sum = fmaf(updated.y, updated.y, pre_sum);
+    }
+  }
+  const float pre_rstd =
+      math::rsqrt(cluster_sum_scalar<kNumThreads>(pre_sum, reduction2, cluster_rank) / kHidden + params.pre_eps);
+#else
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();
   dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
   const float post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
   const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
   const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
+#endif
 
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
@@ -585,10 +634,14 @@ __global__ void __launch_bounds__(kNumThreads)
       normed = round_bf16(normed);
       const auto beta_value = beta_values[pack][pair];
       const auto residual = residual_terms[pack][pair];
+#if SGL_CUDA_ARCH < 1000
+      const fp32x2_t updated = stream_terms[pack][pair];
+#else
       const fp32x2_t updated = {
           fmaf(beta_value.x, normed.x, residual.x),
           fmaf(beta_value.y, normed.y, residual.y),
       };
+#endif
       new_stream_values[part][lane] = updated;
       fp32x2_t normalized = {updated.x * pre_rstd, updated.y * pre_rstd};
       if (has_pre_weight) {

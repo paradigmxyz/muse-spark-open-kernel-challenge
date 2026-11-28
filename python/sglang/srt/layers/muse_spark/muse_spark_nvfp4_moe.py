@@ -127,7 +127,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
+        from sglang.srt.layers.muse_spark import muse_spark_experts as experts
+        result = None if experts.repack(layer, self.quant_config.group_size) else super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
@@ -136,6 +137,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        from sglang.srt.layers.muse_spark import muse_spark_ep
+        muse_spark_ep.arm(layer)
         return result
 
     def process_weights_after_loading(self, layer):

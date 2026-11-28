@@ -554,11 +554,13 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        tail_len = batch.extend_lens[-1]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_len
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
+        out_cache_loc[-n * tail_len :] = self.req_to_token[
+            idx.long()[:, None], fresh.long()[:, None] + torch.arange(tail_len, device=fresh.device)].reshape(-1).to(
             out_cache_loc.dtype
         )
         batch.out_cache_loc = out_cache_loc
@@ -577,7 +579,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_len
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

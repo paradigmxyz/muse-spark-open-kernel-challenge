@@ -318,6 +318,11 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if (not cfg.enable_layernorm_sp and cfg.quantization == "modelopt_fp4" and cfg.moe_runner_backend == "marlin"
+            and cfg.moe_a2a_backend == "none" and cfg.tp_size in (4, 8) and cfg.ep_size == cfg.tp_size and cfg.nnodes == 1
+            and not attn_dp_enabled_of(cfg) and not (cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths))
+            and cfg.speculative_algorithm in (None, "DFLASH") and get_platform().is_sm90):
+        overrides["enable_layernorm_sp"] = True
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
@@ -1850,6 +1855,7 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
             prefill_cfg.backend == Backend.DISABLED
             or cfg.chunked_prefill_size <= 0
             or max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
+            and eager_prefill_activation_reserve_gb(server_args) <= 0
         ):
             return False
 
@@ -1860,6 +1866,14 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
 
     return True
+
+
+def eager_prefill_gap_tokens(server_args):
+    return max(0, max_prefill_buffer_tokens(server_args) - max(resolving_view(server_args).cuda_graph_config.prefill.bs or (0,)))
+
+
+def eager_prefill_activation_reserve_gb(server_args):
+    return 3.0 if any(a.startswith("MuseSpark") for a in model_config_of(server_args).hf_config.architectures or []) else 0.0
 
 
 def max_prefill_buffer_tokens(server_args: Any) -> int:

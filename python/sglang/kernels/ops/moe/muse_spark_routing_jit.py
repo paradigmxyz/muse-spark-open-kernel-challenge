@@ -39,6 +39,8 @@ def _warps_per_block(num_tokens: int) -> int:
 def _jit_module(
     topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
 ) -> Module:
+    if warps_per_block == 1:
+        _jit_module(topk, experts_per_lane, norm_mode, _warps_per_block(_LARGE_BATCH_TOKENS + 1))
     args = make_cpp_args(
         topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
     )

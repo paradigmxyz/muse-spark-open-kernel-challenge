@@ -392,7 +392,7 @@ class LogitsMetadata:
         if forward_batch.forward_mode.is_draft_extend_v2():
             draft_extend_select_index = forward_batch.spec_info.select_index
         else:
-            draft_extend_select_index = None
+            draft_extend_select_index = forward_batch.logits_select_index
 
         return cls(
             forward_mode=forward_mode,
@@ -719,7 +719,8 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = logits_metadata.draft_extend_select_index
+            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1 if last_index is None else last_index
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -849,6 +850,15 @@ class LogitsProcessor(nn.Module):
             input_logprob_indices,
             token_to_seq_idx,
         )
+
+    def hidden_rows_read(self, forward_batch, *, has_aux_hidden_states):
+        fb = forward_batch
+        if fb.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED) and not (
+            fb.return_logprob or self.return_full_logits or fb.token_indices_to_pool is not None
+            or fb.multi_item_delimiter_indices is not None
+            or fb.capture_hidden_mode.is_full() and (not has_aux_hidden_states or self.keep_last_hidden_states)
+        ):
+            return torch.cumsum(fb.extend_seq_lens, dim=0) - 1 if fb.logits_select_index is None else fb.logits_select_index
 
     def _get_hidden_states_to_store(
         self,
@@ -1011,9 +1021,9 @@ class LogitsProcessor(nn.Module):
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
-            if (
-                self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+            if self.defer_verify_gather and (
+                logits_metadata.forward_mode.is_target_verify()
+                or logits_metadata.draft_extend_select_index is not None
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1111,10 +1121,11 @@ class LogitsProcessor(nn.Module):
         local = softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
-        gathered = torch.empty(
+        gathered = torch.zeros(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
-        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        gathered[group.rank_in_group] = local
+        gathered = group.all_reduce(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 

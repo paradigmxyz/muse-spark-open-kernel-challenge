@@ -50,7 +50,7 @@ def get_alloc_len_per_decode() -> int:
         # UNO retains an additional clean-root position beside Q/F draft slots.
         return spec_tokens + 1
     if page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
-        return max(spec_steps * spec_topk, spec_tokens)
+        return max(spec_steps * spec_topk, spec_tokens) * (2 if spec_algo.is_dflash() else 1)
     else:
         # spec v2 tree (page>1, topk>1): worst-case page-aligned footprint per
         # topk branch is ceil((page_size-1 + num_steps) / page) pages, each branch
@@ -102,7 +102,7 @@ def get_req_to_token_extra_context_len() -> int:
     they cannot disagree after a post-publish override.
     """
     # FIXME(lsyin): temporary fix for the context length issue under spec decoding
-    extra = 4 + (max_speculative_num_draft_tokens() or 0)
+    extra = 4 + 3 * (max_speculative_num_draft_tokens() or 0)
     page_size = get_alloc_page_size()
     spec_algorithm = get_spec().speculative_algorithm
     if spec_algorithm is not None:

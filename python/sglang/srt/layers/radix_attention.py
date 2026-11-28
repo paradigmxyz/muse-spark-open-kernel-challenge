@@ -138,6 +138,8 @@ class RadixAttention(nn.Module):
             and forward_batch.forward_mode.is_extend()
             and (breakable_cg or full_cg)
         )
+        if use_eager_attention and breakable_cg and get_attn_backend().attends_in_prefill_segment(self):
+            return get_attn_backend().forward(q, k, v, self, forward_batch, save_kv_cache, **kwargs)
         if use_eager_attention:
             is_sparse = kwargs.get("idx_q") is not None
             output, idx_output = allocate_attention_outputs(

@@ -270,6 +270,15 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
 }
 
 
+_HOPPER_WARP_SPLITK_TUNED_TACTICS = {
+    **{(m, 8192, 1024): (32, 32, 128, 5, 2) for m in (24, 32)},
+    **{(m, 1024, 4096): (16, 16, 256, 7, 2) for m in (16, 24, 32)},
+    **{(m, 8192, 3584): (32, 32, 128, 4, 2) for m in (24, 32)},
+    **{(m, 1024, 4096): (16 if m <= 64 else 32, 32, 256, 6 if m <= 96 else 4, 2) for m in range(40, 129, 8)},
+    **{(m, 512, 8192): (16, 16, 256, 10, 2) for m in range(40, 65, 8)},
+}
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _BF16_WARP_SPLITK_TUNED_TACTICS
@@ -418,6 +427,35 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_HOPPER_KSPLIT = {(m, 2304, 8192): 2 for m in range(121, 129)}
+_HOPPER_KSPLIT.update({(m, 512, 8192): 4 for m in (248, 256, 384)})
+_HOPPER_KSPLIT[288, 1024, 4096] = 2
+
+
+def _hopper_warp_splitk_gemm(x, weight, bias):
+    shape = (x.shape[0], *weight.shape)
+    if (bias is not None or x.dim() != 2 or not x.dtype == weight.dtype == torch.bfloat16 or not get_platform().is_sm90
+            or not torch.cuda.is_current_stream_capturing() or weight.requires_grad):
+        return None
+    if (splits := _HOPPER_KSPLIT.get(shape)) and x.is_contiguous() and weight.is_contiguous():
+        from sglang.kernels.ops.gemm.splitk import splitk_gemm
+        return splitk_gemm(x, weight, splits)
+    if not (shape[0] <= 32 or shape in _HOPPER_WARP_SPLITK_TUNED_TACTICS):
+        return None
+    from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk as ws
+    out = x.new_empty(x.shape[0], weight.shape[0])
+    try:
+        m, n, k = ws.validate_inputs(x, weight.T, out)
+        tuned = _HOPPER_WARP_SPLITK_TUNED_TACTICS.get(shape)
+        tactic = ws.WarpSplitKTactic(*tuned) if tuned else ws.default_tactic(m, n, k)
+        ws.validate_tactic(tactic, m, n, k)
+    except ValueError:
+        return None
+    if m > 16 and n // tactic.output_tile * -(-m // tactic.token_tile) > 2 * torch.cuda.get_device_properties(x.device).multi_processor_count:
+        return None
+    return ws.run_warp_splitk_dense(x, weight.T, out, True, tactic)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -449,6 +487,8 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif addend is None and (out := _hopper_warp_splitk_gemm(x, weight, bias)) is not None:
+        return out
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -610,8 +650,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
-
-        return F.linear(x, layer.weight, bias)
+        out = _hopper_warp_splitk_gemm(x, layer.weight, bias)
+        return F.linear(x, layer.weight, bias) if out is None else out
 
     def apply_with_addend(
         self,

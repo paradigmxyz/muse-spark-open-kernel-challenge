@@ -818,6 +818,7 @@ class HiCacheController:
         self._stop_storage_threads()
 
         self.write_queue.clear()
+        self._write_fence_mark = None
         self.load_queue.clear()
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
@@ -882,15 +883,50 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
-    def start_writing(self) -> None:
+    _write_fence_mark = None
+
+    def mark_write_fence(self):
+        if not self.write_queue or self.write_fence_stream is None:
+            return
+        forward_done, current_done = device_module.Event(), device_module.Event()
+        forward_done.record(self.write_fence_stream)
+        current_done.record()
+        self._write_fence_mark = (len(self.write_queue), self.write_queue[-1], forward_done, current_done)
+
+    def start_writing(self, fence=True):
         if len(self.write_queue) == 0:
+            self._write_fence_mark = None
+            return
+        mark, self._write_fence_mark = self._write_fence_mark, None
+        if mark is not None and len(self.write_queue) >= mark[0] and self.write_queue[mark[0] - 1] is mark[1]:
+            late_ops = self.write_queue[mark[0]:]
+            del self.write_queue[mark[0]:]
+            stream = self.l2_transfer_engine.device_to_host_stream
+            stream.wait_event(mark[2])
+            stream.wait_event(mark[3])
+            for op in self.write_queue:
+                for t in (op.host_indices, op.device_indices, *[x for p in op.pool_transfers or () for x in (p.host_indices, p.device_indices)]):
+                    if t is not None and t.is_cuda:
+                        t.record_stream(stream)
+            with device_module.stream(stream):
+                self.start_writing(fence=False)
+            if late_ops:
+                self.write_queue.extend(late_ops)
+                self.start_writing()
+                late, ack = self.ack_write_queue.pop(), self.ack_write_queue.pop()
+                pools = dict(ack.num_tokens_by_pool or {})
+                for pool, n in (late.num_tokens_by_pool or {}).items():
+                    pools[pool] = pools.get(pool, 0) + n
+                self.ack_write_queue.append(ack._replace(
+                    finish_event=late.finish_event, node_ids=ack.node_ids + late.node_ids, num_tokens=ack.num_tokens + late.num_tokens,
+                    num_tokens_by_pool=pools, num_bytes=ack.num_bytes + late.num_bytes))
             return
 
         op = CacheOperation.merge_ops(self.write_queue)
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        if self.write_fence_stream is not None:
+        if fence and self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an

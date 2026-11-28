@@ -91,7 +91,7 @@ def prepare_hicache_staging(
         elif isinstance(pool, MHATokenToKVPool):
             # Ratio-based host pools can only shrink with post-capture KV sizing.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+            page_capacity = max(_WRITE_BACK_STAGING_PAGE_CHUNK, 4096 // page_size)
             if memory.hicache_size <= 0 and not sidecar:
                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
             staging = prepare_mha_write_back_staging(

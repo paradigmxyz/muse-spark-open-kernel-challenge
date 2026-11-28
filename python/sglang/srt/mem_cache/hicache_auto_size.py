@@ -88,8 +88,17 @@ def auto_size_hicache(
     Resolution nulls the fraction for an explicit --hicache-ratio/--hicache-size.
     """
     fraction = get_memory().hicache_host_memory_fraction
-    if not enabled or fraction is None:
+    if not enabled:
         yield
+        return
+    if fraction is None:
+        budget = host_memory_budget_bytes()
+        if torch.distributed.is_initialized():
+            t = torch.tensor([budget], dtype=torch.float64)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=get_parallel().world_group.cpu_group)
+            budget = int(t.item())
+        with host_memory_budget_scope(budget):
+            yield
         return
     requested = get_memory().hicache_ratio
     device_bytes = _estimate_hicache_bytes(params, draft_plan)

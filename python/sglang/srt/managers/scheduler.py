@@ -303,6 +303,7 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.model_runner_components import eager_forward_memory as efm
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
@@ -622,6 +623,11 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
+                from sglang.srt.managers.cache_controller import HiCacheController
+                if (isinstance(cache_controller, HiCacheController) and self.enable_overlap and not self.enable_unified_memory
+                        and "MuseSparkForConditionalGeneration" in (self.model_config.hf_config.architectures or ())):
+                    self._write_fence_controller = cache_controller
+                    cache_controller.l2_transfer_engine.prioritize_device_to_host()
                 if self.enable_unified_memory:
                     # Keep device rows stable until host transfers are acknowledged.
                     # Queue reads and relocation both run on the scheduler thread.
@@ -1230,9 +1236,9 @@ class Scheduler(
             self.max_running_requests,
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
         )
-        if min_free_slots is not None:
+        if min_free_slots is not None or self.spec_algorithm.is_dflash_family():
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
+                min_free_slots or 0, 2 if self.spec_algorithm.is_dflash_family() else 0, self
             )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -2106,6 +2112,8 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if self._write_fence_controller:
+                    self._write_fence_controller.mark_write_fence()
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
@@ -3491,6 +3499,8 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
+            if self.min_free_slots_delayer and not is_retracted:
+                self.min_free_slots_delayer.on_arrival()
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -4373,6 +4383,7 @@ class Scheduler(
         )
 
         # Mixed-style chunked prefill
+        fold = False
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
@@ -4381,7 +4392,8 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
-        ):
+        ) or (fold := self.enable_overlap and self.chunked_req is None and not running_batch.is_empty()
+              and self.model_worker.can_fold_verify(new_batch, running_batch)):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
@@ -4392,7 +4404,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, int(self.model_worker.block_size) if fold else 1)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -4467,6 +4479,11 @@ class Scheduler(
             return batch
 
         kv_full_retract_flag = not batch.check_decode_mem()
+        if kv_full_retract_flag and getattr(self, "enable_hierarchical_cache", False):
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+            if isinstance(self.tree_cache, UnifiedRadixCache) and self.tree_cache.buffer_pipeline is None:
+                self.tree_cache.writing_check(write_back=True)
+                kv_full_retract_flag = not batch.check_decode_mem()
         if kv_full_retract_flag and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
@@ -4610,7 +4627,10 @@ class Scheduler(
             else:
                 batch.sampling_info = sched_sampling_info
 
+    _write_fence_controller = None
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
+    @efm.eager_forward_memory_for_prefill
     def run_batch(
         self,
         batch: ScheduleBatch,
@@ -5095,6 +5115,8 @@ class Scheduler(
                 self.process_batch_result_dllm(batch, result)
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
+            elif batch.decoding_reqs and result.accept_lens is not None:
+                self.batch_result_processor.process_batch_result_folded_verify(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():
@@ -5934,6 +5956,7 @@ class Scheduler(
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+            efm.release_eager_forward_memory()
             torch.cuda.empty_cache()
             after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
             logger.info(
@@ -6321,6 +6344,7 @@ def run_scheduler_process(
 ):
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
+    report_setup_timeout = dp_rank is None
     dp_rank = resolve_spawn_dp_rank(dp_rank)
     # Placement is needed before publish(): TP/PP select a WORLD rank;
     # ordinary DP replicas have separate WORLDs and need an explicit DP rank.
@@ -6360,6 +6384,7 @@ def run_scheduler_process(
     scheduler = None
     try:
         scheduler = Scheduler(server_args, port_args)
+        efm.arm_eager_forward_memory(scheduler.model_config.hf_config.architectures)
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
@@ -6367,9 +6392,16 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
-    except Exception:
+    except Exception as e:
         traceback = get_exception_traceback()
         logger.error(f"Scheduler hit an exception: {traceback}")
+        from sglang.srt.distributed.parallel_state import CustomAllreduceSetupTimeout
+        error = e if report_setup_timeout and scheduler is None else None
+        while error is not None:
+            if isinstance(error, CustomAllreduceSetupTimeout):
+                pipe_writer.send({"status": "setup_timeout", "error": f"{e}"})
+                return
+            error = error.__cause__ or error.__context__
         parent_process.send_signal(signal.SIGQUIT)
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
         # of NCCL/TCPStore tracebacks before they finally die.

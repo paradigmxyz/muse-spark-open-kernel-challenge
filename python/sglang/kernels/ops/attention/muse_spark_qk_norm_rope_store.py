@@ -27,7 +27,7 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 FP8_E4M3_MAX = 448.0
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -49,11 +49,16 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    STORE_K_OUT: tl.constexpr = True,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    EARLY_PDL_TRIGGER: tl.constexpr = False,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
-    if USE_PDL:
+    if USE_PDL and EARLY_PDL_TRIGGER:
+        tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
+    elif USE_PDL:
         tl.extra.cuda.gdc_wait()
         # ---- PDL: Trigger next kernel here to increase overlap
         tl.extra.cuda.gdc_launch_dependents()
@@ -86,6 +91,16 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    if HAS_ROPE and D % 2 == 0 and BD <= 64:
+        qk_row = row_mask & (head < NUM_Q_HEADS + NUM_KV_HEADS)
+        pos = tl.load(POS + token, mask=qk_row, other=0).to(tl.int64)
+        half = tl.arange(0, BD // 2)
+        cs_mask = qk_row[:, None] & (half < D // 2)[None, :]
+        cos = tl.load(COS_SIN + pos[:, None] * D + half[None, :], mask=cs_mask, other=1.0)
+        sin = tl.load(COS_SIN + pos[:, None] * D + D // 2 + half[None, :], mask=cs_mask, other=0.0)
+        x0, x1 = tl.split(tl.reshape(x, [BLOCK_M, BD // 2, 2]))
+        x = tl.reshape(tl.join(x0 * cos - x1 * sin, x0 * sin + x1 * cos), [BLOCK_M, BD])
+    elif HAS_ROPE:
         partner_cols = cols ^ 1
         xp = tl.load(
             QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
@@ -107,7 +122,7 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            x = tl.minimum(tl.maximum(x, -FP8_MAX, propagate_nan=tl.PropagateNan.ALL), FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -121,8 +136,10 @@ def _qk_rms_norm_fwd_kernel(
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    if not STORE_K_OUT:
+        return
+    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
@@ -327,15 +344,20 @@ class FusedQKNorm(BaseFusedOp):
             dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
             device=qkv.device,
         )
+        store_k = kv_store is None or not getattr(self, "skip_k_out", False)
         k_out = torch.empty(
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
-        )
+        ) if store_k else None
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
+        if has_kv and getattr(self, "store_block_m_cap", None):
+            block_m = min(_triton_config(tokens * (heads - self._num_kv_heads))[0], self.store_block_m_cap)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+        if pdl and getattr(self, "early_pdl_trigger", False):
+            pdl["EARLY_PDL_TRIGGER"] = True
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
@@ -345,7 +367,7 @@ class FusedQKNorm(BaseFusedOp):
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,
-            k_out,
+            k_out if store_k else qkv,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
             k_cache if has_kv else qkv,
@@ -363,6 +385,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            STORE_K_OUT=store_k,
             num_warps=num_warps,
             **pdl,
         )

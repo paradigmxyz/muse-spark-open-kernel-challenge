@@ -50,6 +50,8 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    loc_ptr=None, commit_ptr=None, k_lay_ptr=None, v_lay_ptr=None, block_size=1,
+    MODE: tl.constexpr = 0,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -57,6 +59,14 @@ def _fused_norm_rope_kernel_stacked(
     layer_id = tl.program_id(2)
     if ctx_id >= total_ctx or layer_id >= n_layers:
         return
+    if MODE > 0:
+        if MODE > 1:
+            b = ctx_id // block_size
+            if ctx_id - b * block_size >= tl.load(commit_ptr + b):
+                return
+        row = tl.load(loc_ptr + ctx_id) - ctx_id
+        k_out_ptr += tl.load(k_lay_ptr + layer_id) + row * k_out_stride_ctx
+        v_out_ptr += tl.load(v_lay_ptr + layer_id) + row * v_out_stride_ctx
 
     position = tl.load(positions_ptr + ctx_id)
     eps = tl.load(eps_ptr + layer_id).to(tl.float32)

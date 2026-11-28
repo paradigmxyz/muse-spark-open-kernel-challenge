@@ -136,7 +136,7 @@ struct MultiCastImpl {
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kPushInput = true>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -159,6 +159,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
+  if constexpr (kPushInput) {
   void* push_ptrs[kWorldSize];
 #pragma unroll
   for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -173,6 +174,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
     }
+  }
   }
 
   // poll from local
@@ -215,7 +217,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
 /// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
 /// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
 /// the owner reads its own partial straight from the input.
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kPushInput = true>
 ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -246,7 +248,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // reduce-scatter: my partial of the peer's chunk to its owner
-  {
+  if constexpr (kPushInput) {
     const auto push_ptr = epoch.slot_ptr(/*dst=*/peer, /*src=*/r);
     for (auto j = group_tid; j < peer_len; j += group_stride) {
       vec_t vec;
@@ -421,11 +423,13 @@ struct AllReduceKernel {
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
-      const std::string algo,
+      std::string algo,
       const tvm::ffi::Optional<TensorView> graph_params_opt,
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
+    const bool poll = algo.ends_with("_poll");
+    if (poll) algo = algo.substr(0, 6) + "push";
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
@@ -451,8 +455,8 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      const auto kernel = two_shot ? (poll ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, false> : all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>)
+                                   : (poll ? all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false> : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>);
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {

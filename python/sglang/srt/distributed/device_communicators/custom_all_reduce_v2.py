@@ -44,6 +44,9 @@ from sglang.kernels.ops.communication.all_reduce import (
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.model_runner_components.eager_forward_memory import (
+    eager_forward_memory_armed,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -474,6 +477,8 @@ class CustomAllReduceV2:
             config = self._pick_config(nbytes, self._can_use_graph())
             assert config is not None, f"No config for {nbytes = }"
             algo, use_graph, use_multicast = config
+        if use_graph and eager_forward_memory_armed() and is_vmm_pointer(input.data_ptr()):
+            input = input.clone()
         graph_params = self._allocate_graph_row(input, nbytes) if use_graph else None
         return custom_all_reduce(
             self.obj,

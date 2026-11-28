@@ -29,6 +29,7 @@ import gc
 import logging
 import os
 import pickle
+import signal
 import sys
 import warnings
 import weakref
@@ -117,6 +118,36 @@ def get_torch_distributed_pg_options(group_name=None):
     )
     options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
     return options
+
+
+class CustomAllreduceSetupTimeout(RuntimeError):
+    pass
+
+
+def _bounded_rendezvous(rendezvous):
+    def run(*args, **kwargs):
+        pending = signal.alarm(180)
+        try:
+            return rendezvous(*args, **kwargs)
+        except torch.distributed.DistError:
+            signal.raise_signal(signal.SIGALRM)
+            raise
+        finally:
+            signal.alarm(pending)
+    return staticmethod(run)
+
+
+try:
+    from torch._C._distributed_c10d import _SymmetricMemory
+    _SymmetricMemory.rendezvous = _bounded_rendezvous(_SymmetricMemory.rendezvous)
+except (ImportError, AttributeError, TypeError):
+    pass
+
+
+def all_ranks_ok(cpu_group, ok):
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
+    return bool(flag.item())
 
 
 @dataclass
@@ -511,6 +542,11 @@ class GroupCoordinator:
                     device=self.device,
                 )
             except Exception as e:
+                if isinstance(e, torch.distributed.DistStoreError):
+                    logger.error(
+                        f"Setup Custom allreduce timed out waiting for its peers: {e}"
+                    )
+                    raise CustomAllreduceSetupTimeout(str(e)) from e
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     )
 
 
-def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
+def reserve_projection_workspace(comm, n, max_tokens=MAX_TOKENS):
     """Reserve shared push storage during model construction, before capture.
 
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
@@ -42,17 +42,19 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(max_tokens * n * 2)
 
 
 def gemm_local(
-    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
+    comm, x, weight, splits=0
 ) -> torch.Tensor:
-    """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+    if splits:
+        from sglang.kernels.ops.gemm.splitk import partials
+        return partials(x.contiguous(), w_slice, splits)
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
 
 
@@ -63,9 +65,9 @@ def gemm_ag(
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    splits=0,
 ) -> torch.Tensor:
-    """``x @ weight.T (+ b) (+ c)``; ``weight`` is the FULL replicated [N, K]."""
-    local = gemm_local(comm, x, weight)
+    local = gemm_local(comm, x, weight, splits)
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)

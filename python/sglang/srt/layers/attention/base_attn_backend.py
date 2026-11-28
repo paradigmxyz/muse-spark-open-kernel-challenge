@@ -404,6 +404,12 @@ class AttentionBackend(ABC):
         """Check if the current backend supports triton."""
         return True
 
+    def supports_segment_swa(self):
+        return False
+
+    def attends_in_prefill_segment(self, layer):
+        return False
+
     def get_indexer_metadata(
         self,
         layer_id: int,

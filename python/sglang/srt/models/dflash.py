@@ -12,7 +12,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.communication import muse_spark_all_gather as msag
+from sglang.kernels.ops.speculative.dflash import dflash_grouped_conv, selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -563,6 +564,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
+        return dflash_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size, self.taps)
         # Marked here, not inside: by the time the compiled function traces, the dim
         # is symbolic and the group index costs an integer div and mod per element.
         torch._dynamo.mark_static(hidden_states, 1)
@@ -830,6 +832,8 @@ class DFlashDraftModel(nn.Module):
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        if target_hidden.shape[-1] == self.config.hidden_size:
+            return target_hidden
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,6 +843,12 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        p, w = get_parallel(), self.fc.weight
+        cols = w.shape[0] // p.tp_size
+        local, comm = F.linear(target_hidden, w[p.tp_rank * cols : (p.tp_rank + 1) * cols]), p.tp_group.ca_comm
+        if msag.gemm_ag_supported(comm, target_hidden, w):
+            return self.hidden_norm(msag.all_gather(comm, local, local.new_empty((local.shape[0], w.shape[0]))))
+        return self.hidden_norm(p.tp_group.all_gather(local, dim=-1))
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

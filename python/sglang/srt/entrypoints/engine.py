@@ -898,6 +898,7 @@ class Engine(EngineScoreMixin, EngineBase):
         run_scheduler_process_func: Callable,
         *,
         placement_group=None,
+        setup_restarts=2,
     ) -> Tuple[SchedulerInitResult, Optional[List]]:
         """Launch scheduler processes using multiprocessing.
         Override in subclasses for different backends (e.g. Ray).
@@ -992,7 +993,27 @@ class Engine(EngineScoreMixin, EngineBase):
         scheduler_infos = []
 
         def wait_for_ready():
-            infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            try:
+                infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            except _SchedulerSetupTimeout as e:
+                for proc in scheduler_procs:
+                    kill_process_tree(proc.pid, wait_timeout=60)
+                if use_dp_controller or setup_restarts == 0 or get_parallel().nnodes > 1:
+                    raise
+                logger.error(f"{e}; starting the scheduler processes again.")
+                if setup_restarts == 1:
+                    os.environ["TORCH_SYMM_MEM_DISABLE_MULTICAST"] = "1"
+                from sglang.srt.utils.network import get_free_port_below_ephemeral
+                retry, retry_procs = cls._launch_scheduler_processes(
+                    server_args, dataclasses.replace(port_args, nccl_port=get_free_port_below_ephemeral()),
+                    run_scheduler_process_func, setup_restarts=setup_restarts - 1)
+                try:
+                    retry.wait_for_ready()
+                finally:
+                    scheduler_procs[:] = retry_procs
+                    all_child_pids[:] = retry.all_child_pids
+                scheduler_infos.extend(retry.scheduler_infos)
+                return
             if any("kv_event_sources" in info for info in infos):
                 # Both gRPC entrypoints consume the first scheduler info. Keep
                 # the sources from every local scheduler, not just the first.
@@ -1999,9 +2020,22 @@ def _set_envs_and_config(server_args: ServerArgs):
         gc.set_threshold(*gc_threshold)
 
 
+class _SchedulerSetupTimeout(RuntimeError):
+    pass
+
+
+def _check_scheduler_init_status(rank, data):
+    if data["status"] == "setup_timeout":
+        raise _SchedulerSetupTimeout(f"Rank {rank} scheduler set-up timed out waiting for its peers: {data['error']}")
+    if data["status"] != "ready":
+        raise RuntimeError("Initialization failed. Please see the error messages above.")
+
+
 def _scheduler_died_error(rank: int, proc) -> RuntimeError:
     """Build a descriptive error for a scheduler process that died during init."""
     proc.join(timeout=10)
+    if proc.exitcode == -signal.SIGALRM:
+        return _SchedulerSetupTimeout(f"Rank {rank} scheduler set-up hung in a symmetric-memory rendezvous")
     return RuntimeError(
         f"Rank {rank} scheduler died during initialization "
         f"(exit code: {proc.exitcode}). "
@@ -2027,6 +2061,7 @@ def _wait_for_scheduler_ready(
                     data = scheduler_pipe_readers[i].recv()
                 except EOFError:
                     raise _scheduler_died_error(i, scheduler_procs[i])
+                _check_scheduler_init_status(i, data)
                 if data["status"] != "ready":
                     raise RuntimeError(
                         "Initialization failed. Please see the error messages above."
@@ -2037,6 +2072,11 @@ def _wait_for_scheduler_ready(
             # Poll timed out — check all processes for early death
             for j in range(len(scheduler_procs)):
                 if not scheduler_procs[j].is_alive():
+                    try:
+                        if j < len(scheduler_pipe_readers) and scheduler_pipe_readers[j].poll():
+                            _check_scheduler_init_status(j, scheduler_pipe_readers[j].recv())
+                    except EOFError:
+                        pass
                     raise _scheduler_died_error(j, scheduler_procs[j])
 
     return scheduler_infos

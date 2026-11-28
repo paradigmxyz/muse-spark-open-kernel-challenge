@@ -39,12 +39,13 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, ceil_div, temp_set_env
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -67,13 +68,51 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    global _sp_comm, _sp_ag, _HAS_TORCH_SYMM_MEM_FUSED
+    _sp_comm = None
+    tp = get_parallel().tp_group
+    if not (
+        get_flags().sp.enabled
+        and is_muse_spark_architecture(architectures[0])
+        and torch.cuda.get_device_capability()[0] == 9
+        and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+    ):
+        return
+    from torch.distributed import _symmetric_memory as symm_mem
+    from sglang.srt.distributed.parallel_state import all_ranks_ok
+    from sglang.srt.layers.muse_spark import muse_spark_sp_dispatch
+    from sglang.srt.runtime_context import max_prefill_buffer_tokens
+    tokens, hidden = max_prefill_buffer_tokens(), model_config.hf_text_config.hidden_size
+    size = 2 * ceil_align(ceil_div(tokens, tp.world_size), _FUSED_RS_ROW_BUCKET) * hidden * model_config.dtype.itemsize
+    with temp_set_env(TORCH_SYMM_MEM_DISABLE_MULTICAST="1"):
+        try:
+            symm_mem.empty(size, dtype=torch.uint8, device="cuda")
+            ok = True
+        except Exception:
+            ok = False
+        if all_ranks_ok(tp.cpu_group, ok):
+            symm_mem.get_symm_mem_workspace(tp.device_group.group_name, min_size=size)
+        else:
+            _HAS_TORCH_SYMM_MEM_FUSED = False
+    _sp_ag = muse_spark_sp_dispatch.ag_matmul(tp, ceil_div(min(tokens, 8192), tp.world_size) * hidden, model_config.dtype)
+    if tp.pynccl_comm is not None and tp.pynccl_comm.available:
+        _sp_comm = tp.pynccl_comm
+
+
+def reserve_after_kv_pool(*, model_config):
+    if get_flags().sp.enabled and is_muse_spark_architecture(model_config.hf_config.architectures[0]):
+        from sglang.srt.layers.muse_spark import muse_spark_sp_dispatch
+        muse_spark_sp_dispatch.reserve(model_config)
+
+
+_sp_comm = _sp_ag = None
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens=None):
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,7 +121,9 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    return num_tokens is None or num_tokens >= get_flags().sp.min_tokens
 
 
 class _SPForwardState:
@@ -139,8 +180,45 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
-    tp_group.all_gather_into_tensor(output, hidden_states)
+    if _sp_comm is None:
+        tp_group.all_gather_into_tensor(output, hidden_states)
+    else:
+        _pynccl("all_gather", output, hidden_states)
     return output[:num_tokens]
+
+
+def _pynccl(op, output, input_):
+    with _sp_comm.change_state(enable=True):
+        getattr(_sp_comm, op)(output, input_)
+
+
+def sp_exit_gather_many(shards, num_tokens):
+    if _sp_comm is None:
+        return tuple(sp_exit_gather(shard, num_tokens=num_tokens) for shard in shards)
+    outputs = [shard.new_empty((shard.shape[0] * _sp_comm.world_size, *shard.shape[1:])) for shard in shards]
+    with _sp_comm.change_state(enable=True):
+        _sp_comm.group_start()
+        for output, shard in zip(outputs, shards):
+            _sp_comm.all_gather(output, shard.contiguous())
+        _sp_comm.group_end()
+    return tuple(output[:num_tokens] for output in outputs)
+
+
+def sp_reduce_scatter(partial):
+    tp_size = get_parallel().tp_group.world_size
+    padded = ceil_align(partial.shape[0], tp_size)
+    if padded != partial.shape[0]:
+        partial = torch.nn.functional.pad(partial, (0, 0, 0, padded - partial.shape[0]))
+    out = partial.new_empty((padded // tp_size, *partial.shape[1:]))
+    _reduce_scatter(out, partial.contiguous())
+    return out
+
+
+def _reduce_scatter(output, input_):
+    if _sp_comm is None:
+        get_parallel().tp_group.reduce_scatter_tensor(output, input_)
+    else:
+        _pynccl("reduce_scatter", output, input_)
 
 
 def maybe_exit_gather(
@@ -156,7 +234,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -194,6 +272,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+        or sp_num_tokens() < getattr(linear, "_sp_fused_min_tokens", 0)
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -235,10 +314,17 @@ def column_parallel_g_matmul(
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=input_parallel.shape[0] * get_parallel().tp_group.world_size <= 2048,
         )
         return mm_outputs[0][:num_tokens]
+    out = _sp_ag(input_parallel, linear) if _sp_ag is not None and bias is None else None
+    if out is not None:
+        return out[:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
+
+
+_FUSED_RS_ROW_BUCKET = 256
 
 
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
@@ -272,14 +358,21 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 workspace=sp_collective_gemm_workspace,
             )
         group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+        rows = padded // tp_size
+        bucket = ceil_align(rows, _FUSED_RS_ROW_BUCKET)
+        if bucket != rows:
+            x = torch.nn.functional.pad(
+                x.view(tp_size, rows, x.shape[1]), (0, 0, 0, bucket - rows)
+            ).view(tp_size * bucket, x.shape[1])
+        output = torch.ops.symm_mem.fused_matmul_reduce_scatter(
             x,
             linear.weight.t(),
             "sum",
             scatter_dim=0,
             group_name=group_name,
         )
+        return output[:rows]
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    _reduce_scatter(output, full)
     return output
