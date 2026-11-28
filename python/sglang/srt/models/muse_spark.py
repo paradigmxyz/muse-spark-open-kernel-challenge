@@ -1615,6 +1615,21 @@ class MuseSparkTextForCausalLM(nn.Module):
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
 
+    def prepare_fused_forward(self) -> None:
+        """Install the fused Hopper forward on the transformer body when this configuration supports it."""
+        if getattr(self, "_fused_forward_ready", False):
+            return
+        self._fused_forward_ready = True
+        from sglang.srt.distributed import get_tp_group
+
+        if not (self.nvfp4_checkpoint and torch.cuda.get_device_capability() == (9, 0)
+                and get_tp_group().world_size == 8):
+            return
+        from sglang.srt.layers.muse_spark import muse_spark_fused_forward
+
+        muse_spark_fused_forward.install(self.model)
+        logger.info("Installed the fused Muse Spark forward (Hopper, TP8)")
+
     @torch.no_grad()
     def post_load_weights(self) -> None:
         for layer in self.model.language_model.layers:

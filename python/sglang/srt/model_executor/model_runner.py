@@ -1189,6 +1189,8 @@ class ModelRunner:
         )
         if is_scale_joiner:
             self._validate_elastic_cuda_graph_recapture()
+        if not self.is_draft_worker and hasattr(self.model, "prepare_fused_forward"):
+            self.model.prepare_fused_forward()
         capture = capture_cuda_graphs(
             model_runner=self,
             capture_decode_cuda_graph=(
