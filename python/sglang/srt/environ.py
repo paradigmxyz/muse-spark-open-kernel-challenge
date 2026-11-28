@@ -1494,6 +1494,14 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 on SM90: attend the query blocks past the last whole round of SMs of a
+    # long-prefix prefill in further, key-split calls (flashattention_backend.py).
+    SGLANG_ENABLE_FA3_PREFILL_QUERY_SPLIT = EnvBool(False)
+    # FA3 on SM90: target verify runs muse_spark_verify_attention on full layers.
+    SGLANG_ENABLE_FA3_FUSED_VERIFY_ATTENTION = EnvBool(False)
+    # FA3: most K/V megabytes a large prefill batch may copy per layer to read its
+    # keys through the contiguous kernel (same output bits where compared); 0 = off.
+    SGLANG_FA3_PREFILL_KV_GATHER_MAX_MB = EnvInt(0)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1575,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH2 greedy rows draft from the request's own earlier tokens when their last
+    # MIN_MATCH tokens recur and the selector expects fewer correct drafts (0 = off).
+    SGLANG_DFLASH_LOOKUP_MIN_MATCH = EnvInt(0)
+    SGLANG_DFLASH_LOOKUP_MAX_EXPECTED_ACCEPT = EnvFloat(6.0)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2038,25 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # o_proj writes its partial sum into the all-reduce's pull workspace where the
+    # all-reduce would otherwise copy it in and the sum back out.
+    SGLANG_ENABLE_MUSE_SPARK_O_PROJ_REDUCE_IN_PLACE = EnvBool(True)
+    # The same for the routed experts' output and its all-reduce.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_REDUCE_IN_PLACE = EnvBool(True)
+    # Large prefill batches: the EP ranks split the routed pairs evenly, reading each
+    # other's NVFP4 experts over NVLink, and sum each SP token's expert outputs at its rank.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_PREFILL_SHARING = EnvBool(True)
+    # SP prefill: the routing rows are all-gathered on the push plane, not by NCCL's ring.
+    SGLANG_ENABLE_MUSE_SPARK_SP_ROUTING_PUSH = EnvBool(True)
+    # SM90, NVFP4 experts on the Marlin runner backend: run them with the W4A16 persistent
+    # kernel where it supports the layer shape. Off keeps the Marlin kernels.
+    SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    # Shared W4A16 experts: after this many decode chunks the ranks swap experts so that
+    # each rank is routed to about equally often (expert_placement.py); 0 = no swap.
+    SGLANG_MUSE_SPARK_EXPERT_PLACEMENT_STEPS = EnvInt(512)
+    # Sharded pooler: each TP rank computes 1 / tp of the experts' logits (router_gemm
+    # or the BF16 split), gathered on their own push plane; off: a full router per rank.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_SHARD = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

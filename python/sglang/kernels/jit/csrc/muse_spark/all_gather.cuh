@@ -2,6 +2,8 @@
 // through the CustomAllReduceV2 push workspace (same phase / Lamport protocol
 // as all_reduce_1shot_push). Each rank multicast-stores its slice into every
 // peer's workspace, then spins its full rows together. Any TP world size.
+// kFp32: the payload is fp32 words viewed as bf16 pairs, copied bit for bit
+// except +0.0f, the "not arrived" marker, which arrives as -0.0f.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -24,7 +26,9 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
+// Threads per block: the grid is bound by the AR counters, so large gathers widen the blocks instead.
 constexpr uint32_t kBlock = 128;
+constexpr uint32_t kMaxBlock = 1024;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -43,15 +47,15 @@ struct Params {
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
-template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
-__global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
+template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kFp32, bool kUsePDL>
+__global__ __launch_bounds__(kMaxBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
   constexpr uint32_t kNLocal = N / kWorld;
   static_assert(N % kVec == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
   const auto bx = blockIdx.x;
   const auto tx = threadIdx.x;
-  const uint32_t tid = bx * kBlock + tx;
+  const uint32_t tid = bx * blockDim.x + tx;
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = params.counter[bx].get() & 1;
   const uint32_t half_off = phase * params.half_bytes;
@@ -61,22 +65,27 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     [[unlikely]];
     PDLTriggerSecondary<kUsePDL>();
     __syncthreads();
-    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += kBlock) {
+    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += blockDim.x) {
       params.counter[i].set(phase ^ 1);
     }
     return void();
   }
 
   // Bound the grid to the existing AR counters; larger batches use a stride.
-  const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
+  const uint32_t stride = (gridDim.x - 1) * blockDim.x * kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
-      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
-      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
+      if constexpr (kFp32) {
+        // +0.0f is the only zero word, and the marker
+        if (w[j] == 0) w[j] = 0x80000000u;
+      } else {
+        if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
+        if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
+      }
     }
     const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
     ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
@@ -95,8 +104,9 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     uint4 raw;
     do {
       ptx::ld_relaxed_16B(raw, src, 0);
-    } while ((raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
-             (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0);
+    } while (kFp32 ? (raw.x == 0 || raw.y == 0 || raw.z == 0 || raw.w == 0)
+                   : ((raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
+                      (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0));
     const auto& gathered = *reinterpret_cast<const vec_t*>(&raw);
     vec_t out_vec;
 #pragma unroll
@@ -124,11 +134,17 @@ struct MuseSparkAllGather {
   using TensorView = tvm::ffi::TensorView;
   static constexpr uint32_t kNLocal = N / kWorld;
 
-  template <bool kHasB, bool kHasC>
-  static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
+  template <bool kHasB, bool kHasC, bool kFp32 = false>
+  static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kFp32, kUsePDL>;
 
+  /// \param fp32 local and out are bf16 views of fp32 tensors (no b, c): +0.0f arrives as -0.0f.
   static void
-  run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
+  run(CommunicatorRef ref,
+      TensorView local,
+      std::optional<TensorView> b,
+      std::optional<TensorView> c,
+      TensorView out,
+      bool fp32) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
 
@@ -141,6 +157,7 @@ struct MuseSparkAllGather {
     TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
+    CHECK_HOST(!fp32 || !(b.has_value() || c.has_value()));
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
     CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
         << "gathered rows exceed the push slot size " << push.slot_bytes;
@@ -161,10 +178,15 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
-    const auto fn =
-        b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+    // About one vector per thread: kBlock threads until the grid fills, then up to kMaxBlock.
+    uint32_t block = muse_all_gather::kBlock;
+    while (block < muse_all_gather::kMaxBlock && num_vecs > block * (push.num_blocks - 1))
+      block *= 2;
+    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, block), push.num_blocks - 1);
+    const auto fn = fp32            ? kernel<0, 0, 1>
+                    : b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>)
+                                    : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
+    host::LaunchKernel(num_work_blocks + 1, block, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };
 

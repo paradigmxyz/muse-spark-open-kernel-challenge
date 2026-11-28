@@ -29,8 +29,10 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_w4a16_moe as w4a16_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -195,6 +197,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # On SM90 the W4A16 kernel replaces Marlin where it supports the shape (weights
+        # repacked for it); w4a16_supported is the same on every rank. use_w4a16_kernel
+        # is cleared on a rank whose block scales it cannot hold (that layer: Marlin).
+        self.w4a16_supported = (
+            self.use_marlin
+            and envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE.get()
+            and w4a16_moe.is_supported(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+                group_size=quant_config.group_size,
+            )
+        )
+        self.use_w4a16_kernel = self.w4a16_supported
+        self.quant_method._use_w4a16_kernel = self.use_w4a16_kernel
+        self.w4a16_experts: Optional[w4a16_moe.W4A16Experts] = None
+        self._w4a16_norm_weight: Optional[torch.Tensor] = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -538,6 +558,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_w4a16_kernel:
+            return self._forward_w4a16(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +582,39 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        push: bool = False,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+            self._w4a16_norm_weight = None
+        if self._w4a16_norm_weight is None:
+            if not (
+                self._post_expert_norm_weight_first
+                and self._post_expert_norm_eps == w4a16_moe.POST_NORM_EPS
+            ):
+                raise ValueError(
+                    "The W4A16 MoE kernel fuses a weight-first post-expert RMSNorm "
+                    f"with eps={w4a16_moe.POST_NORM_EPS}"
+                )
+            self._w4a16_norm_weight = self._post_expert_norm_weight.to(
+                torch.float32
+            ).contiguous()
+        return self.w4a16_experts.forward(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self._w4a16_norm_weight,
+            push=push,
+            out=out,
         )
 
     def prepare_input(

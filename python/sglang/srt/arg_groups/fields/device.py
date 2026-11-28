@@ -72,6 +72,10 @@ class Device(msgspec.Struct):
         "Set soft watchdog timeout in seconds. If a forward batch takes longer than this, the server will dump information for debugging.",
     ] = None
     sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False
+    api_server_busy_poll: A[
+        bool,
+        "Keep the API server's event loop awake while requests are in flight instead of sleeping between events (one CPU core while serving, none when idle). Helps on hosts whose cores run slowly for a while after waking from sleep.",
+    ] = False
     use_ray: A[
         bool,
         "Use Ray actors for scheduler process management.",

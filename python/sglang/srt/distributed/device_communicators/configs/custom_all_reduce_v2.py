@@ -54,6 +54,10 @@ class Heuristic(NamedTuple):
     two_shot_pull_threshold: int
     mc: Range = Range(0, 0)  # default: multicast disabled in this context
     two_shot_push_threshold: int = 0  # default: 2shot_push disabled
+    # From this size a pull_input all-reduce runs multicast 2shot_pull in place (0:
+    # where mc applies); below mc.min_bytes the switch's reduction order then replaces
+    # a push algo's rank-order fp32 sum, which can round the last bit differently.
+    mc_in_place_min: int = 0
 
     def max_push_bytes(self, world_size: int) -> int:
         """Per-slot push plane bytes this heuristic needs."""
@@ -84,6 +88,7 @@ class Heuristic(NamedTuple):
                 self.two_shot_push_threshold,
                 two_shot_push_max_bytes(max_push_bytes, world_size),
             ),
+            mc_in_place_min=self.mc_in_place_min,
         )
 
 
@@ -261,12 +266,23 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     }
 
 
-# SM90 (Hopper, H100/H200). Tuned on H200.
+# SM90 (Hopper, H100/H200). Tuned on H200; the world-8 2shot_push and in-place rows
+# under CUDA graphs (o_proj-like GEMM + all-reduce, 16 KB - 8 MB).
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+    def config(
+        world_size: int,
+        *,
+        graph: tuple,
+        eager: tuple,
+        graph_two_shot_push: int = 0,
+        graph_mc_in_place: int = 0,
+    ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
+            graph=_pack_heuristic(*graph)._replace(
+                two_shot_push_threshold=graph_two_shot_push,
+                mc_in_place_min=graph_mc_in_place,
+            ),
             eager=_pack_heuristic(*eager),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
@@ -306,8 +322,10 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            graph=(64.00 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph_two_shot_push=2 * MB,
+            graph_mc_in_place=2 * MB,
         ),
     }
 

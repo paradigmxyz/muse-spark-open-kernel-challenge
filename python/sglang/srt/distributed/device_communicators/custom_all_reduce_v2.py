@@ -320,11 +320,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_workspace = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -453,8 +456,40 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    def pull_input(self, nbytes: int) -> Optional[torch.Tensor]:
+        """This rank's pull workspace head if an all-reduce of ``nbytes`` should be
+        produced there, else None (rank-invariant: size, config, capture state);
+        ``custom_all_reduce`` reduces it in place (multicast 2shot_pull, no staging
+        copies) and returns the same view, valid until the next pull all-reduce here."""
+        if (
+            self.disabled
+            or self._pull_workspace is None
+            or self.config.num_mc_blocks is None
+            or self.override_algo is not None
+            or nbytes % 16
+            or not 0 < nbytes <= self.max_pull_size
+        ):
+            return None
+        can_use_graph = self._can_use_graph()
+        heuristic = self.config.graph if can_use_graph else self.config.eager
+        config = self._pick_config(nbytes, can_use_graph)
+        if not (
+            0 < heuristic.mc_in_place_min <= nbytes
+            or (config is not None and config.use_multicast)
+        ):
+            return None
+        return self._pull_workspace[:nbytes]
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
+        if (
+            self._pull_workspace is not None
+            and input.data_ptr() == self._pull_workspace.data_ptr()
+        ):
+            # A pull_input view: reduced where it lies.
+            return custom_all_reduce(
+                self.obj, input, algo=AllReduceAlgo.TWO_SHOT_PULL, use_multicast=True
+            )
         if (
             self.override_algo is None
             and not self._graph_mode_allowed

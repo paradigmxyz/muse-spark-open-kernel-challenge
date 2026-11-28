@@ -47,26 +47,35 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
-def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+def all_gather_supported(
+    comm: Optional[CustomAllReduceV2], num_tokens: int, n: int
 ) -> bool:
+    """Whether ``all_gather`` can assemble ``[num_tokens, n]`` from bf16 slices."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
-    if (
-        not isinstance(comm, CustomAllReduceV2)
-        or comm.disabled
-        or not comm.has_multicast
-        or comm.world_size < 2
-    ):
-        return False
+    return (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and 1 <= num_tokens <= MAX_TOKENS
+        and n % (comm.world_size * _VEC) == 0
+        and num_tokens * n * 2 <= comm.max_push_size
+        and comm.config.num_push_blocks >= 2
+    )
+
+
+def gemm_ag_supported(
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+) -> bool:
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        all_gather_supported(comm, num_tokens=m, n=n)
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
@@ -76,9 +85,6 @@ def gemm_ag_supported(
             )
         )
         and weight.shape[1] == k
-        and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
-        and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )
 
@@ -92,6 +98,21 @@ def all_gather(
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
-        comm.obj, local.contiguous(), b, c, out
+        comm.obj, local.contiguous(), b, c, out, False
+    )
+    return out
+
+
+def all_gather_fp32(comm: CustomAllReduceV2, local: torch.Tensor) -> torch.Tensor:
+    """Gather fp32 ``[M, A / world]`` slices into ``[M, A]``: bit copies, except that
+    +0.0 arrives as -0.0. Sizes as ``all_gather_supported(comm, M, 2 * A)``."""
+    out = local.new_empty(local.shape[0], local.shape[1] * comm.world_size)
+    _jit_module(2 * out.shape[1], comm.world_size).run(
+        comm.obj,
+        local.contiguous().view(torch.bfloat16),
+        None,
+        None,
+        out.view(torch.bfloat16),
+        True,
     )
     return out

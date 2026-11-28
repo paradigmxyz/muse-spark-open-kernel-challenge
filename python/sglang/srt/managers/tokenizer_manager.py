@@ -711,6 +711,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
+        self.busy_poll_task: Optional[asyncio.Task] = None
         # Keep pending LoRA release tasks alive.
         self._lora_release_tasks = set()
 
@@ -892,12 +893,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    async def _busy_poll(self):
+        # A process that sleeps between events runs slowly for tens of ms after
+        # each wake-up; 0.3 s (arbitrary) bridges a client's pause between turns.
+        last_busy = real_time()
+        while real_time() - last_busy < 0.3:
+            await asyncio.sleep(0)
+            if self.rid_to_state:
+                last_busy = real_time()
+        self.busy_poll_task = None
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        if get_device().api_server_busy_poll and self.busy_poll_task is None:
+            self.busy_poll_task = asyncio.create_task(self._busy_poll())
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
