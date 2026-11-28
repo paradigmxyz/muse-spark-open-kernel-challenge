@@ -128,6 +128,7 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_muse_dense = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -305,6 +306,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _muse_dense
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -374,6 +376,23 @@ def initialize_bf16_gemm_config() -> None:
 
     _BF16_GEMM_BACKEND = backend
 
+    _muse_dense = None
+    if _is_cuda and backend.is_auto():
+        from sglang.kernels.jit.utils.nvrtc import is_sm90
+
+        if is_sm90():
+            from sglang.srt.layers.muse_sm90.dense import muse_dense
+
+            _muse_dense = muse_dense
+
+
+def _muse_spark_bf16_linear(x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
+    # Muse Spark's bias-free BF16 projections on SM90: tuned GEMMs at the verify steps' token counts.
+    if (_muse_dense is None or x.dim() != 2 or not x.is_cuda or x.device != weight.device
+            or weight.requires_grad or is_batch_invariant_mode_enabled()):
+        return None
+    return _muse_dense(x, weight, out)
+
 
 def _bf16_gemm_dispatch_fake(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
@@ -425,6 +444,10 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    if bias is None and addend is None:
+        output = _muse_spark_bf16_linear(x, weight)
+        if output is not None:
+            return output
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -575,6 +598,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _muse_dense is not None and bias is None and not torch.compiler.is_compiling():
+            output = _muse_spark_bf16_linear(x, layer.weight)
+            if output is not None:
+                return output
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
@@ -640,6 +667,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if (_muse_dense is not None and bias is None and not torch.compiler.is_compiling()
+                and _muse_spark_bf16_linear(x, layer.weight, output) is not None):
+            return output
         if (
             _enable_bf16_splitk_gemm
             and bias is None

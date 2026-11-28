@@ -1510,7 +1510,8 @@ class Envs:
     # (see sanitize_nan_logits).
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
     SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
-    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
+    # Rows per logprob chunk: 1024 is small enough to borrow the CUDA graph pool.
+    SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(1024)
     # Compute input logprobs from logits via per-row logsumexp instead of
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
@@ -2029,6 +2030,14 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Comma-separated fast paths that fall back to the stock path ("all": every
+    # one); the names are STOCK_PATH_TOKENS in srt/layers/muse_sm90/common.py.
+    SGLANG_MUSE_SPARK_STOCK_PATHS = EnvStr("")
+    # Largest token count the SM90 BF16 expert kernels take.
+    SGLANG_MUSE_SPARK_BF16_EXPERTS_MAX_TOKENS = EnvInt(16384)
+    # Token-sharded prefill: reduce-scatter the expert output. Same precision as
+    # the all-reduce, reordered sum, not bit-identical.
+    SGLANG_MUSE_SPARK_TOKEN_SHARD_REDUCE_SCATTER = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

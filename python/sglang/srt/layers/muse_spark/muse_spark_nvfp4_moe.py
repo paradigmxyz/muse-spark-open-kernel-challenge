@@ -125,6 +125,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_sm90 import expert_bank
+
+        layer.muse_banks = expert_bank.build_banks(layer)
+        if layer.muse_banks:
+            # The banks are the only resident copy: free the native tensors, no Marlin repack.
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                layer._parameters.pop(native, None)
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
