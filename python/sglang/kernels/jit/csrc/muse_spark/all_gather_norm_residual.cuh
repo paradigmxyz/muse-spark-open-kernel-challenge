@@ -566,8 +566,9 @@ struct MuseSparkAllGatherNormResidual {
     RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
     RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
+    // The gathered rows are dense from the start of a phase half, which is world_size slots.
     RuntimeCheck(
-        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes) * kWorld, "gathered rows exceed the push phase");
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
       grid = std::min<uint32_t>(num_rows, push.num_blocks);

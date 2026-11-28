@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.fa3_split_schedule import balanced_split_metadata
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -47,7 +48,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import RaggedVerifyMode, build_ragged_target_verify_geometry, read_ragged_verify_mode
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -69,6 +70,62 @@ from sglang.kernels.ops.attention.flash_attention import (
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
+
+
+import ctypes as C
+import logging
+
+_QCAST_MODS, _QCAST_CAP, _FP8, _CU = {}, {}, torch.float8_e4m3fn, torch.cuda
+
+
+class _QCastParamsC(C.Structure):
+    _fields_ = [("src", C.c_void_p), ("dst", C.c_void_p), ("n8", C.c_int32), ("pad", C.c_int32)]
+
+
+# bf16 -> FP8 e4m3 query cast for the FP8 KV-cache path: 8 values per thread, cvt.rn.satfinite.
+# Equal to q.to(fp8) except for |x| >= 480, where q.to(fp8) gives NaN and this saturates to +-448.
+_QCAST_SRC = r"""struct QCastParams{const unsigned int*src;unsigned int*dst;int n8;int pad;};
+__device__ __forceinline__ unsigned _q(unsigned u){
+  float a=__int_as_float(u<<16),b=__int_as_float(u&0xffff0000u);unsigned short r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;":"=h"(r):"f"(b),"f"(a));return r;}
+extern "C" __global__ void qcast_bf16_fp8(QCastParams p){
+  for(int i=blockIdx.x*256+threadIdx.x;i<p.n8;i+=gridDim.x*256){
+    uint4 v=__ldg((const uint4*)p.src+i);
+    ((uint2*)p.dst)[i]=uint2{_q(v.x)|(_q(v.y)<<16),_q(v.z)|(_q(v.w)<<16)};}}"""
+
+
+def _get_qcast_mod(di):
+    if (e := _QCAST_MODS.get(di)) is None:
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe_stream_kernel import _Cuda
+
+        with _CU.device(di):
+            m = _Cuda(_QCAST_SRC)
+            fn = m.func("qcast_bf16_fp8")
+        p = _QCastParamsC()
+        a = (C.c_void_p * 1)(C.addressof(p))
+        e = _QCAST_MODS[di] = (m, fn, p, a, C.addressof(a))
+    return e
+
+
+def _fast_bf16_to_fp8(q):
+    """q.to(float8_e4m3fn) for contiguous bf16 q on SM90 with the kernel above."""
+    if (q.dtype == torch.bfloat16 and q.is_cuda and not torch.compiler.is_compiling()
+        and q.is_contiguous() and (n := q.numel()) > 0 and not n & 7 and not q.data_ptr() & 15):
+        d = q.get_device()
+        c = _QCAST_CAP.get(d) or _QCAST_CAP.setdefault(d, get_device_capability(d))
+        if c == (9, 0):
+            if (e := _QCAST_MODS.get(d)) is None and not _CU.is_current_stream_capturing():
+                try:
+                    e = _get_qcast_mod(d)
+                except Exception as err:  # e.g. no cuda-python or NVRTC: keep q.to(fp8)
+                    logging.getLogger(__name__).warning("FP8 query-cast kernel disabled: %s", err)
+                    e = _QCAST_MODS[d] = False
+            if e and not (o := q.new_empty(q.shape, dtype=_FP8)).data_ptr() & 7:
+                m, fn, p, _a, aa = e
+                p.src, p.dst, p.n8 = q.data_ptr(), o.data_ptr(), n >> 3
+                m.launch_fn(fn, min((p.n8 + 255) >> 8, 528), 256, 0, aa)
+                return o
+    return q.to(_FP8)
 
 
 @dataclass
@@ -108,6 +165,9 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # (layer_id of the first full-attention verify layer, scheduler_metadata, num_splits) of this pass;
+    # (layer_id,) when FA3's own schedule is kept
+    verify_split_metadata: Optional[tuple] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -208,6 +268,11 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        spec_algorithm = getattr(model_runner, "spec_algorithm", None)
+        self._is_dflash_family_draft = bool(model_runner.is_draft_worker and spec_algorithm is not None and spec_algorithm.is_dflash_family())
+        self._draft_glue_deterministic = bool(get_exec().deterministic.enable_deterministic_inference)
+        self.draft_metadata_glued = False
+        self.target_verify_metadata_glued = False
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
@@ -560,6 +625,56 @@ class FlashAttentionBackend(AttentionBackend):
             or self.token_to_kv_pool.full_to_swa_index_mapping is not None
         )
 
+    def _common_metadata_glue_reason(self) -> str:
+        if self.fa_impl_ver not in (3, 4):
+            return f"unsupported fa_impl_ver={self.fa_impl_ver}"
+        if self._draft_glue_deterministic:
+            return "deterministic inference enabled"
+        if self._kv_shard_pool is not None:
+            return "KV shard pool requires host prep"
+        if self.needs_cpu_seq_lens:
+            return "backend requires CPU seq_lens"
+        if self.topk > 1:
+            return f"topk={self.topk} > 1 requires host prep"
+        if self.speculative_num_draft_tokens is None or self.speculative_num_draft_tokens <= 0:
+            return "speculative_num_draft_tokens is unset"
+        if self.is_encoder_decoder:
+            return "encoder-decoder requires host prep"
+        if self.use_mla:
+            return "MLA requires host prep"
+        if self.attn_cp_size != 1:
+            return "context parallel requires host prep"
+        if self.has_local_attention:
+            return "local attention requires host prep"
+        if self.is_prefill_aware_swa:
+            return "prefill-aware SWA requires host prep"
+        if self.kv_index_translator.reads_are_translated and self.fa_impl_ver != 4:
+            return "translated KV reads require FA4 unified verify metadata"
+        if self.kv_index_translator.is_translating and self.use_sliding_window_kv_pool:
+            return "translating SWA write ids require host prep"
+        return ""
+    def glue_draft_metadata(self) -> str:
+        if not self.is_draft_runner:
+            return "not a draft runner"
+        if not self._is_dflash_family_draft:
+            return "draft algorithm is not DFlash family"
+        reason = self._common_metadata_glue_reason()
+        if reason:
+            return reason
+        self.draft_metadata_glued = True
+        return ""
+    def glue_target_verify_metadata(self) -> str:
+        if self.is_draft_runner:
+            return "draft runner is not target verify"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return "ragged verify"
+        reason = self._common_metadata_glue_reason()
+        if reason:
+            return reason
+        if self.use_sliding_window_kv_pool and not self.kv_index_translator.is_translating and getattr(self.token_to_kv_pool, "full_to_swa_index_mapping", None) is None:
+            return "sliding window pool missing full_to_swa_index_mapping"
+        self.target_verify_metadata_glued = True
+        return ""
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -613,7 +728,10 @@ class FlashAttentionBackend(AttentionBackend):
         # Refill the SWA write-target buffer (bound as a metadata view in
         # _bind_metadata_buffers) from the live out_cache_loc before replay.
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
-            swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
+            if (self.draft_metadata_glued or self.target_verify_metadata_glued) and not in_capture and not self.kv_index_translator.is_translating:
+                swa_out_cache_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
+            else:
+                swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
             n = swa_out_cache_loc.shape[0]
             assert_buffer_fits(
                 n,
@@ -1433,9 +1551,10 @@ class FlashAttentionBackend(AttentionBackend):
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
                 v_descale = layer.v_scale.expand(descale_shape)
-            q = q.to(self.kv_cache_dtype)
-            q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
-            k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
+            cast = _fast_bf16_to_fp8 if self.kv_cache_dtype == _FP8 else lambda t: t.to(self.kv_cache_dtype)
+            q = cast(q)
+            q_rope = None if q_rope is None else cast(q_rope)
+            k_rope = None if k_rope is None else cast(k_rope)
         return q, q_rope, k_rope, k_descale, v_descale
 
     def get_fused_kv_write_buffers(self, layer, forward_batch):
@@ -1472,6 +1591,18 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def _extend_num_splits(self, total_q, layer, forward_batch, metadata):
+        # FA3 sizes varlen splits for ~1.1 waves of (query block x split) tiles: a short extend over a long cached
+        # prefix often spills a nearly empty second wave. Use the most splits that fit one wave instead
+        # (SM90 query block: 192 rows for head_dim <= 96, else 128; GQA heads are packed).
+        mode = forward_batch.forward_mode
+        if self.num_splits or self.fa_impl_ver != 3 or not mode.is_extend() or mode.is_target_verify() or layer.sliding_window_size > -1 or layer.v_head_dim != layer.head_dim:
+            return self.num_splits
+        g, hk = layer.tp_q_head_num // layer.tp_k_head_num, layer.tp_k_head_num
+        m_blocks = (-(-total_q * g // (192 if layer.head_dim <= 96 else 128)) + forward_batch.batch_size - 1) * hk
+        n_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
+        return min(128, n_sm // m_blocks) if 8 <= m_blocks < n_sm and metadata.max_seq_len_k >= 4 * total_q else 0
 
     def forward_extend(
         self,
@@ -1786,7 +1917,31 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                num_splits = self._extend_num_splits(q.shape[0], layer, forward_batch, metadata)
+                # Verify: requests of unequal length share one wave. Balance FA3's split-KV tiles across them
+                # (fa3_split_schedule.py) unless splits are pinned (deterministic mode) or the layout differs.
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and self.fa_impl_ver == 3
+                    and not num_splits
+                    and causal
+                    and not (is_swa_layer or use_local_attn or use_cascade_attn)
+                ):
+                    # The first such layer rebuilds it on every pass: CUDA-graph warmups and capture share this
+                    # metadata object, and the captured graph must contain the build.
+                    split = metadata.verify_split_metadata
+                    if split is None or split[0] == layer.layer_id:
+                        split = (layer.layer_id,) + (balanced_split_metadata(
+                            cache_seqlens,
+                            max_seqlen_q,
+                            layer.tp_q_head_num,
+                            layer.tp_k_head_num,
+                            torch.cuda.get_device_properties(self.device).multi_processor_count,
+                        ) or ())
+                        metadata.verify_split_metadata = split
+                    if len(split) > 1:
+                        kwargs["scheduler_metadata"], num_splits = split[1:]
+                result = self.flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
@@ -1800,7 +1955,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

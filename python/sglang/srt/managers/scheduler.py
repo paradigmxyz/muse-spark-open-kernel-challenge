@@ -3886,9 +3886,17 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
-            self.tree_cache.check_hicache_events()
+            if not self._should_skip_hicache_event_sync():
+                self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+
+    def _should_skip_hicache_event_sync(self) -> bool:
+        if (not self.enable_hierarchical_cache or self.enable_hicache_storage or get_memory().enable_flexkv
+                or self.enable_unified_cache_external_linker or self.enable_lmcache or get_parallel().pp_size > 1):
+            return False
+        can_skip = getattr(self.tree_cache, "can_skip_hicache_event_sync", None)
+        return callable(can_skip) and bool(can_skip())
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(

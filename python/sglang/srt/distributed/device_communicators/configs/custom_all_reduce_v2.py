@@ -114,11 +114,13 @@ class AllReduceConfig(NamedTuple):
     num_push_blocks: int
     num_pull_blocks: int
     num_mc_blocks: Optional[int]
+    min_push_bytes: int = 0
 
     def max_push_bytes(self, world_size: int) -> int:
         return max(
             self.graph.max_push_bytes(world_size),
             self.eager.max_push_bytes(world_size),
+            self.min_push_bytes,
         )
 
     @property
@@ -264,13 +266,15 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 # SM90 (Hopper, H100/H200). Tuned on H200.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+    def config(world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int = 0, min_push: int = 0
+    ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
-            eager=_pack_heuristic(*eager),
+            graph=_pack_heuristic(*graph)._replace(two_shot_push_threshold=two_shot_push),
+            eager=_pack_heuristic(*eager)._replace(two_shot_push_threshold=two_shot_push),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
+            min_push_bytes=min_push,
         )
 
     return {
@@ -308,6 +312,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             8,
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            two_shot_push=4 * MB,
+            min_push=8 * MB,
         ),
     }
 

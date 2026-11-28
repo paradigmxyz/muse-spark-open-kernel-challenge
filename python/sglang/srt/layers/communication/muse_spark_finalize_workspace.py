@@ -70,6 +70,7 @@ class FinalizePushWorkspace:
         push through 384 tokens when its allocated slot fits, even if ordinary
         CUDA-graph AR would select pull above its 288-token crossover (H=4096),
         but not where the standalone AR would pick 2shot_push.
+        On SM90 multicast (Muse: TP8 if supported), both push checks are bypassed.
         No standalone AR thresholds or buffer allocations are changed.
         """
         if (
@@ -79,9 +80,10 @@ class FinalizePushWorkspace:
             or not 0 < num_tokens <= self.max_tokens
         ):
             return False
-        if self.world_size > 4 and not self.uses_one_shot_push(num_tokens):
+        sm90_mc = self.multicast and self.device.type == "cuda" and torch.cuda.get_device_capability(self.device) == (9, 0)
+        if self.world_size > 4 and not sm90_mc and not self.uses_one_shot_push(num_tokens):
             return False
-        if self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
+        if not sm90_mc and self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
             return False
         output = (
             self.peers[self.rank]

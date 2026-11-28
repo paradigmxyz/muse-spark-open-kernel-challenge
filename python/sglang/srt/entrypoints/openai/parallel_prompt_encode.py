@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -445,3 +446,115 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+_PREFIX_CACHE_MAX_ENTRIES = 64
+_PREFIX_CACHE_MAX_TOKENS = 1 << 23
+_prefix_caches = weakref.WeakKeyDictionary()
+
+
+class _PrefixCache:
+    """Recently encoded prompts, each as chunks that end at an added-token match.
+
+    The backend splits text at added-token matches before anything else runs,
+    so the ids of a prompt are those of its chunks concatenated (as relied on
+    by ``parallel_prompt_encode``). The leading chunks of an entry keep their
+    ids in any prompt that starts with the same text and still agrees with the
+    entry for the length of the longest added token past them: matching is
+    leftmost-longest, so no match starting before that cut can then reach text
+    where the two prompts differ.
+    """
+
+    def __init__(self, plan):
+        self.backend, self.specials_added, self.pattern = plan[:3]
+        # Extra split points (normalized added tokens, pre-token boundaries)
+        # are used to encode long chunks in parallel, never as reusable cuts.
+        self.subsplit = plan[2:] if plan[3] or plan[4] else None
+        added = self.backend.get_added_tokens_decoder().values()
+        self.margin = max(len(t.content) for t in added)
+        self.lock = threading.Lock()
+        # (chunks, ids, id count after each chunk), oldest first; never mutated.
+        self.entries = []
+
+    def _reusable(self, text, chunks):
+        """(reusable leading chunks, their chars, text starts with all chunks,
+        chars of the chunks the text starts with)."""
+        pos = matched = 0
+        for chunk in chunks:
+            if not text.startswith(chunk, pos):
+                break
+            pos += len(chunk)
+            matched += 1
+        keep, guard = matched, 0
+        while keep and guard < self.margin:
+            keep -= 1
+            guard += len(chunks[keep])
+        return keep, pos - guard, matched == len(chunks), pos
+
+    def encode(self, text):
+        best, found = None, (0, 0, False, 0)
+        with self.lock:
+            for entry in self.entries:
+                hit = self._reusable(text, entry[0])
+                if (hit[1], hit[3]) > (found[1], found[3]):
+                    best, found = entry, hit
+        keep, chars, extends = found[:3]
+        chunks, ids, ends = [], array("i"), []
+        tail = split_prompt(text[chars:], self.pattern, None)
+        if best is not None:
+            # The chunks inside the guard are split again above. Those that come
+            # out unchanged keep their ids: a chunk's ids depend on its text alone.
+            for chunk, cached in zip(tail, best[0][keep:]):
+                if chunk != cached:
+                    break
+                keep += 1
+            del tail[: keep - found[0]]
+            chunks, ends = best[0][:keep], best[2][:keep]
+            ids = best[1][: ends[-1] if ends else 0]
+        pieces = [split_prompt(chunk, *self.subsplit) if self.subsplit else [chunk] for chunk in tail]
+        encodings = iter(self.backend.encode_batch(list(chain.from_iterable(pieces)), add_special_tokens=False))
+        for parts in pieces:
+            for _ in parts:
+                ids.extend(next(encodings).ids)
+            ends.append(len(ids))
+        with self.lock:
+            # A prompt that extends an entry (the next turn) replaces it.
+            entries = [e for e in self.entries if not (extends and e is best)]
+            entries.append((chunks + tail, ids, ends))
+            while entries and (
+                len(entries) > _PREFIX_CACHE_MAX_ENTRIES or sum(len(e[1]) for e in entries) > _PREFIX_CACHE_MAX_TOKENS):
+                del entries[0]
+            self.entries = entries
+        return ids.tolist()
+
+
+def _prefix_cache_for(tokenizer):
+    try:
+        return _prefix_caches[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    plan = _plan_for(tokenizer)
+    cache = None if plan is None or plan[2] is None else _PrefixCache(plan)
+    _prefix_caches[tokenizer] = cache
+    return cache
+
+
+def cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that encodes only the text after the longest prefix shared with an earlier
+    prompt. Thread-safe; anything ``parallel_prompt_encode`` would not split
+    is passed on to it unchanged.
+    """
+    encode_kwargs = encode_kwargs or {}
+    cache = None
+    if (envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        and not set(encode_kwargs) - {"add_special_tokens"}):
+        cache = _prefix_cache_for(tokenizer)
+    if (cache is None or (encode_kwargs.get("add_special_tokens", True) and cache.specials_added)
+        or cache.backend.truncation is not None or cache.backend.padding is not None
+        or cache.backend.encode_special_tokens):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    return cache.encode(text)

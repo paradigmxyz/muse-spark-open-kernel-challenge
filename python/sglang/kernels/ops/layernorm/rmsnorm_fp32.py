@@ -16,13 +16,13 @@ def _rmsnorm_fp32_kernel(X, W, Y, D: tl.constexpr, EPS: tl.constexpr, B: tl.cons
     tl.store(Y + row * D + col, normalized * weight, col < D)
 
 
-def rmsnorm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def rmsnorm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor | None = None) -> torch.Tensor:
     """Match ``weight * (x.float() * rsqrt(mean(x.float()**2) + eps))``."""
     assert x.is_cuda and x.is_contiguous() and weight.is_contiguous()
     assert x.dtype in (torch.bfloat16, torch.float32)
     assert weight.dtype in (torch.bfloat16, torch.float32)
     assert x.device == weight.device and weight.shape == (x.shape[-1],)
-    output = torch.empty_like(x)
+    output = torch.empty_like(x) if out is None else out
     dim = x.shape[-1]
     rows = x.numel() // dim
     if rows:

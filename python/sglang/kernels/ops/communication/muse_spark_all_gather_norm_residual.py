@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -28,7 +29,12 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
+def _ag_norm_launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    if torch.cuda.get_device_capability()[0] == 9:
+        threads, prefetch = _launch_config(hidden_size, num_tokens)
+        return 1, threads, prefetch
+    return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
 
 
 @cache_once
@@ -81,7 +87,7 @@ def all_gather_norm_residual_supported(
     if not _supports_clusters():
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
+        cluster_size, _, _ = _ag_norm_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
         )
     except RuntimeError:
@@ -103,14 +109,16 @@ def all_gather_norm_residual(
     pre_weight: Optional[torch.Tensor] = None,
     alpha: Optional[torch.Tensor] = None,
     beta: Optional[torch.Tensor] = None,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
-    output = torch.empty(
-        num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
-    )
-    new_stream = torch.empty_like(stream)
+    config = _ag_norm_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    if out is not None:
+        output, new_stream = out
+    else:
+        output = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device)
+        new_stream = torch.empty_like(stream)
 
     module = _jit_module(
         hidden_size,

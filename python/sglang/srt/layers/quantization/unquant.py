@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+import sglang.srt.batch_invariant_ops.batch_invariant_ops as _bi_ops
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -373,6 +374,19 @@ def initialize_bf16_gemm_config() -> None:
         _enable_bf16_splitk_gemm = True
 
     _BF16_GEMM_BACKEND = backend
+    _init_fast_cuda_linear()
+
+
+_c_linear = torch._C._nn.linear
+_is_compiling = torch.compiler.is_compiling
+_FAST_CUDA_LINEAR: Optional[bool] = None
+
+
+def _init_fast_cuda_linear() -> bool:
+    """Cache fast CUDA linear eligibility."""
+    global _FAST_CUDA_LINEAR
+    _FAST_CUDA_LINEAR = _is_cuda and not _is_cpu and not _use_aiter and not get_platform().is_sm100 and get_bf16_gemm_backend() in (Bf16GemmBackend.AUTO, Bf16GemmBackend.TORCH)
+    return _FAST_CUDA_LINEAR
 
 
 def _bf16_gemm_dispatch_fake(
@@ -462,11 +476,21 @@ def _bf16_gemm_dispatch_impl(
     return output
 
 
-@register_custom_op(fake_impl=_bf16_gemm_dispatch_fake)
-def bf16_gemm_dispatch(
+@register_custom_op(op_name="bf16_gemm_dispatch", fake_impl=_bf16_gemm_dispatch_fake)
+def _bf16_gemm_dispatch_op(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     return _bf16_gemm_dispatch_impl(x, weight, bias)
+
+
+def bf16_gemm_dispatch(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+    if (fast_cuda := _FAST_CUDA_LINEAR) is None: fast_cuda = _init_fast_cuda_linear()
+    if fast_cuda and not _bi_ops._batch_invariant_MODE and not _is_compiling():
+        return _c_linear(x, weight, bias)
+    if (not _enable_bf16_splitk_gemm and _use_hopper_bf16_gemv is None and _use_cutedsl_bf16_gemm is None
+        and not _is_compiling()):
+        return _c_linear(x, weight, bias)
+    return _bf16_gemm_dispatch_op(x, weight, bias)
 
 
 def _can_accumulate_into_addend(
@@ -575,6 +599,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (fast_cuda := _FAST_CUDA_LINEAR) is None: fast_cuda = _init_fast_cuda_linear()
+        if fast_cuda and not _bi_ops._batch_invariant_MODE and not _is_compiling():
+            return _c_linear(x, layer.weight, bias)
+
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

@@ -614,6 +614,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._draft_embed_folded: bool = False
+        self._verify_inputs_ready: Optional[torch.cuda.Event] = (torch.cuda.Event() if is_cuda() else None)
+        self._ctx_proj_stream = None
+        self._target_hidden_ready_event = None
+        self._accept_done_event = None
+        self._draft_kv_done_event = None
+        if (is_cuda() or is_hip()) and torch.cuda.is_available() and torch.device(self.device).type == "cuda":
+            device_mod = torch.get_device_module(self.device)
+            self._ctx_proj_stream = device_mod.Stream(device=self.device)
+            self._target_hidden_ready_event = device_mod.Event()
+            self._accept_done_event = device_mod.Event()
+            self._draft_kv_done_event = device_mod.Event()
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -739,6 +751,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         available_mem,
                     )
             if capture_decode_cuda_graph:
+                self._maybe_register_draft_embed_hook()
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
                 if self._draft_sampler is not None:
@@ -751,6 +764,122 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
 
+    def _maybe_register_draft_embed_hook(self) -> None:
+        if hasattr(self.draft_model, "forward_embed") or get_parallel().attn_dp_enabled or self.draft_parallel_layout.tp_group is not None or self.draft_model_runner.lora_manager is not None:
+            return
+        target_model = self._target_worker.model_runner.model
+        embed_module = unwrap_lora_layer(_resolve_dflash_embedding_module(self.draft_model, target_model))
+        scale = float(self._noise_embed_scale)
+        def _embed_capture_hook(runner, fb) -> None:
+            if runner.buffers.input_embeds is None:
+                return
+            emb = embed_module(fb.input_ids)
+            if scale != 1.0:
+                emb = emb * scale
+            runner.buffers.input_embeds[: fb.input_ids.shape[0]].copy_(emb)
+        self.draft_model_runner.capture_head_hooks.append(_embed_capture_hook)
+        self._draft_embed_folded = True
+    def _ctx_proj_may_use_nccl(self, target_hidden: torch.Tensor) -> bool:
+        fc_mod = getattr(self.draft_model, "fc", None)
+        if getattr(self.draft_model, "_fc_sharded", False):
+            can_muse_ag = getattr(self.draft_model, "_can_muse_all_gather_fc", None)
+            fc_weight = getattr(fc_mod, "weight", None)
+            if callable(can_muse_ag) and target_hidden.is_cuda and target_hidden.dtype == torch.bfloat16 and fc_weight is not None and fc_weight.dtype == torch.bfloat16:
+                with draft_tp_context(self.draft_parallel_layout):
+                    ca_comm = getattr(get_parallel().tp_group, "ca_comm", None)
+                    hidden_size = int(self.draft_model.config.hidden_size)
+                    num_tokens = int(target_hidden.shape[0])
+                    if can_muse_ag(ca_comm, target_hidden, num_tokens, hidden_size):
+                        return False
+            return True
+        return getattr(fc_mod, "tp_size", 1) > 1 and (getattr(fc_mod, "gather_output", False) or getattr(fc_mod, "reduce_results", False))
+    def _prepare_target_hidden_kv_async(self, *, hidden: Optional[torch.Tensor], positions: torch.Tensor, expected_tokens: int) -> Optional[tuple]:
+        if self._ctx_proj_stream is None or hidden is None or hidden.numel() == 0 or expected_tokens <= 0:
+            return None
+        target_hidden = hidden.reshape(-1, hidden.shape[-1])
+        num_tokens = int(target_hidden.shape[0])
+        if num_tokens > expected_tokens:
+            if not getattr(self, "_logged_padding_trim", False):
+                logger.warning("DFLASH target_hidden has %d trailing padding row(s); trimming "
+                    "to cache_loc length=%d (target_hidden=%d). Logged once per worker.",
+                    num_tokens - expected_tokens, expected_tokens, num_tokens,)
+                self._logged_padding_trim = True
+            target_hidden = target_hidden[:expected_tokens]
+            num_tokens = expected_tokens
+        if num_tokens != expected_tokens or int(positions.numel()) != expected_tokens:
+            return None
+        device = self.model_runner.device
+        device_mod = torch.get_device_module(device)
+        main_stream = device_mod.current_stream()
+        target_hidden = target_hidden.to(device, non_blocking=True)
+        positions = positions.to(device, torch.int64, non_blocking=True)
+        nccl_guard = self._ctx_proj_may_use_nccl(target_hidden)
+        ctx_hidden = None
+        if nccl_guard:
+            with (torch.inference_mode(), draft_tp_context(self.draft_parallel_layout),):
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+        self._target_hidden_ready_event.record(main_stream)
+        if ctx_hidden is not None:
+            ctx_hidden.record_stream(self._ctx_proj_stream)
+        else:
+            target_hidden.record_stream(self._ctx_proj_stream)
+        positions.record_stream(self._ctx_proj_stream)
+        with (device_mod.stream(self._ctx_proj_stream), torch.inference_mode(), draft_tp_context(self.draft_parallel_layout),):
+            self._ctx_proj_stream.wait_event(self._target_hidden_ready_event)
+            if ctx_hidden is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            prepared = None
+            if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
+                try:
+                    cache_k, cache_v = self._fused_kv_helper.prepare_kv(ctx_hidden, positions)
+                    prepared = ("fused", ctx_hidden, cache_k, cache_v)
+                except Exception as e:
+                    logger.warning("DFLASH fused prefix-direct KV prepare failed; falling back to per-layer path: %s", e)
+                    self._use_fused_kv_materialize = False
+                    self._fused_kv_helper = None
+            if prepared is None:
+                layer_kvs = []
+                for layer in self.draft_model.layers:
+                    attn = layer.self_attn
+                    layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(layer, ctx_hidden)
+                    k, v = attn.kv_proj_only(layer_ctx_hidden)
+                    k = attn.apply_k_norm(k)
+                    k = attn.apply_k_rope(positions, k)
+                    k = k.view(-1, attn.num_kv_heads, attn.head_dim)
+                    v = v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    layer_kvs.append((attn.attn, k, v))
+                prepared = ("seq", ctx_hidden, layer_kvs)
+            self._draft_kv_done_event.record(self._ctx_proj_stream)
+        return prepared
+    def _commit_prepared_target_hidden_kv(self, *, prepared_kv: tuple, cache_loc: torch.Tensor, cache_loc_2d: torch.Tensor, commit_lens: torch.Tensor) -> None:
+        assert self._ctx_proj_stream is not None
+        assert self._accept_done_event is not None
+        assert self._draft_kv_done_event is not None
+        device = self.model_runner.device
+        device_mod = torch.get_device_module(device)
+        main_stream = device_mod.current_stream()
+        cache_loc.record_stream(self._ctx_proj_stream)
+        cache_loc_2d.record_stream(self._ctx_proj_stream)
+        commit_lens.record_stream(self._ctx_proj_stream)
+        kind = prepared_kv[0]
+        ctx_hidden = prepared_kv[1]
+        token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
+        with (device_mod.stream(self._ctx_proj_stream), torch.inference_mode(), draft_tp_context(self.draft_parallel_layout),):
+            self._ctx_proj_stream.wait_event(self._accept_done_event)
+            cache_loc_2d = cache_loc_2d.to(device, torch.int64, non_blocking=True)
+            commit_lens = commit_lens.to(device, torch.int32, non_blocking=True)
+            if self.lilicorr is not None:
+                self._lilicorr_anchor = publish_anchor(draft_sampler=self._draft_sampler, ctx_hidden=ctx_hidden, commit_lens=commit_lens)
+            if kind == "fused":
+                cache_k, cache_v = prepared_kv[2], prepared_kv[3]
+                for layer_idx, layer in enumerate(self.draft_model.layers):
+                    attn = layer.self_attn.attn
+                    token_to_kv_pool.set_kv_buffer_prefix_valid(attn, cache_loc_2d, commit_lens, cache_k[layer_idx], cache_v[layer_idx], attn.k_scale, attn.v_scale)
+            else:
+                for attn, k, v in prepared_kv[2]:
+                    token_to_kv_pool.set_kv_buffer_prefix_valid(attn, cache_loc_2d, commit_lens, k, v, attn.k_scale, attn.v_scale)
+            self._draft_kv_done_event.record(self._ctx_proj_stream)
+        main_stream.wait_event(self._draft_kv_done_event)
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
         hidden = torch.zeros(
@@ -2569,18 +2698,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
-        else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
-
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
         # The iteration's window -- the draft block, the verify and the
@@ -2646,7 +2763,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
             positions=positions,
-            input_embeds=input_embeds,
+            input_embeds=None,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
@@ -2681,11 +2798,35 @@ class DFlashWorkerV2(BaseSpecWorker):
                     bs=bs, sampling_info=batch.sampling_info
                 )
 
+        draft_cg_runner = getattr(self.draft_model_runner, "decode_cuda_graph_runner", None)
+        can_fold_embed = (self._draft_embed_folded and self._full_embed_gpu is None and batch.can_run_decode_cuda_graph
+            and forward_batch.forward_mode.is_cuda_graph() and draft_cg_runner is not None
+            and draft_cg_runner.can_run_graph(forward_batch))
+        if not can_fold_embed:
+            if self._full_embed_gpu is not None:
+                noise_embedding = torch.nn.functional.embedding(block_ids, self._full_embed_gpu)
+            else:
+                noise_embedding = embed_module(block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            forward_batch.input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        early_stage_active = target_runner is not None and self._verify_inputs_ready is not None and target_runner._early_verify_metadata is not None
+        target_verify_out_cache_loc = verify_out_cache_loc
+        if early_stage_active:
+            target_verify_out_cache_loc = kv_loc_plan.write_ids(self.target_worker.model_runner.kv_index_translator)
+            self._verify_inputs_ready.record()
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
             draft_out = self.draft_model_runner.forward(forward_batch)
+        if early_stage_active:
+            host_seq_lens = batch.seq_lens_cpu
+            max_seq_len = int(host_seq_lens.max()) if host_seq_lens is not None and host_seq_lens.numel() > 0 else None
+            target_runner.stage_verify_metadata_early(seq_lens=batch.seq_lens, req_pool_indices=batch.req_pool_indices,
+                out_cache_loc=target_verify_out_cache_loc, positions=positions, max_seq_len=max_seq_len,
+                after=self._verify_inputs_ready)
         draft_logits_output = draft_out.logits_output
 
         if (
@@ -2839,10 +2980,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
-            # Verify host bound = committed prefix + one verify block (matches draft).
-            verify_host_seq_lens = seq_lens_cpu_backup + block_size
-            batch.seq_lens_cpu = verify_host_seq_lens
-            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+            if not self.use_compact_draft_cache:
+                batch.seq_lens_cpu = seq_lens_cpu
+                batch.seq_lens_sum = draft_seq_lens_sum
+            else:
+                verify_host_seq_lens = seq_lens_cpu_backup + block_size
+                batch.seq_lens_cpu = verify_host_seq_lens
+                batch.seq_lens_sum = int(verify_host_seq_lens.sum())
         elif draft_input.nxt_kv_lens_cpu is not None:
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
@@ -2882,6 +3026,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        cache_loc = None
+        prepared_ctx_kv = None
+        if logits_output.hidden_states is not None:
+            cache_loc = self._draft_write_ids(kv_loc_plan)
+            prepared_ctx_kv = self._prepare_target_hidden_kv_async(hidden=logits_output.hidden_states, positions=positions, expected_tokens=int(cache_loc.numel()))
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
@@ -2934,6 +3083,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if prepared_ctx_kv is not None:
+            self._accept_done_event.record(torch.get_device_module(self.device).current_stream())
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -2973,23 +3124,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             on_publish(new_seq_lens)
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden = logits_output.hidden_states
-        if hidden is None:
-            raise RuntimeError(
-                "DFLASH verify requires target hidden states, but got None."
+        if prepared_ctx_kv is not None:
+            self._commit_prepared_target_hidden_kv(
+                prepared_kv=prepared_ctx_kv,
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+                commit_lens=commit_lens,
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
-        # Consume in this step: every decode graph size shares one aux output,
-        # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        cache_loc = self._draft_write_ids(kv_loc_plan)
-        self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
-            cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
-            positions=positions,
-            commit_lens=commit_lens,
-        )
+        else:
+            hidden = logits_output.hidden_states
+            if hidden is None:
+                raise RuntimeError("DFLASH verify requires target hidden states, but got None.")
+            hidden = hidden.view(bs, int(self.block_size), -1)
+            self._append_target_hidden_to_draft_kv_by_loc(target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+                cache_loc=cache_loc, cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape), positions=positions,
+                commit_lens=commit_lens,)
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

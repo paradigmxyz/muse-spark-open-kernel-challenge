@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import abc
 import copy
+import ctypes
 import dataclasses
 import logging
 import math
 import os
+import struct
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
@@ -156,6 +158,64 @@ def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     return np.prod(t.shape) * t.dtype.itemsize
 
 
+T, i32, i64, _is_compiling = torch.Tensor, torch.int32, torch.int64, torch.compiler.is_compiling
+_KVSTORE_MODS, _KVSTORE_CAPS = {}, {}
+
+
+_KVSTORE_PACK = struct.Struct("<6Q2q2i").pack_into
+_KVSTORE_CUDA_SRC = r"""// kvstore_16b: copy one token's k and v rows (row_bytes, a multiple of 16) into the cache at slot idx[item * idx_stride],
+// one warp per token; slot 0 (CUDA-graph padding) and slots >= size_limit are skipped.
+struct KVStoreParams {
+  const char *k, *v;
+  char *kc, *vc;
+  const long long* idx64;  // int64 or int32 slot index (the other is null)
+  const int* idx32;
+  long long idx_stride, size_limit;
+  int batch_size, row_bytes;
+};
+extern "C" __global__ void __launch_bounds__(128) kvstore_16b(KVStoreParams p) {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  int item = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+  if (item < p.batch_size) {
+    long long slot = p.idx64 ? p.idx64[item * p.idx_stride] : (long long)p.idx32[item * p.idx_stride];
+    if (slot > 0 && slot < p.size_limit) {
+      int lane = (int)threadIdx.x & 31, n16 = p.row_bytes >> 4;
+      unsigned long long so = (unsigned long long)(unsigned int)item * (unsigned long long)(unsigned int)p.row_bytes;
+      unsigned long long doff = (unsigned long long)slot * (unsigned long long)(unsigned int)p.row_bytes;
+      const uint4* __restrict__ kp = (const uint4*)(p.k + so);
+      const uint4* __restrict__ vp = (const uint4*)(p.v + so);
+      uint4* __restrict__ kd = (uint4*)(p.kc + doff);
+      uint4* __restrict__ vd = (uint4*)(p.vc + doff);
+      for (int i = lane; i < n16; i += 32) {
+        kd[i] = __ldg(kp + i);
+        vd[i] = __ldg(vp + i);
+      }
+    }
+  }
+#if __CUDA_ARCH__ >= 900
+  __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+"""
+
+
+def _get_kvstore_mod(di: int):
+    entry = _KVSTORE_MODS.get(di)
+    if entry is None:
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe_stream_kernel import _Cuda
+        with torch.cuda.device(di):
+            mod = _Cuda(_KVSTORE_CUDA_SRC)
+            fn = mod.func("kvstore_16b", 0)
+        params = (ctypes.c_uint64 * 9)()  # the 72-byte KVStoreParams, filled by _KVSTORE_PACK
+        argv = (ctypes.c_void_p * 1)(ctypes.addressof(params))
+        entry = (mod.launch_pdl, fn, params, argv, ctypes.addressof(argv))
+        _KVSTORE_MODS[di] = entry
+    return entry
+
+
 def _set_kv_buffer_impl(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -169,6 +229,37 @@ def _set_kv_buffer_impl(
     alt_stream: Optional[torch.cuda.Stream] = None,
     v_row_dim: Optional[int] = None,  # head_num * v_head_dim; defaults to row_dim
 ) -> None:
+    if _is_cuda and not _is_compiling() and (v_row_dim is None or v_row_dim == row_dim):
+        item_sz = store_dtype.itemsize
+        row_bytes = row_dim * item_sz
+        if 16 <= row_bytes <= 8192 and (row_bytes & 15) == 0 and isinstance(indices, T) and indices.ndim == 1 and (indices.dtype == i32 or indices.dtype == i64) and (di := indices.get_device()) >= 0:
+            if (batch_size := indices.shape[0]) == 0: return None
+            if (isinstance(k, T) and isinstance(v, T) and isinstance(k_cache, T) and isinstance(v_cache, T)
+                and k.get_device() == di and v.get_device() == di and k_cache.get_device() == di and v_cache.get_device() == di
+                and k.element_size() == item_sz and v.element_size() == item_sz and k_cache.element_size() == item_sz and v_cache.element_size() == item_sz
+                and ((k.ndim == 2 and k.shape == (batch_size, row_dim) and k.stride() == (row_dim, 1)) or (k.numel() == batch_size * row_dim and k.is_contiguous()))
+                and ((v.ndim == 2 and v.shape == (batch_size, row_dim) and v.stride() == (row_dim, 1)) or (v.numel() == batch_size * row_dim and v.is_contiguous()))
+                and k_cache.ndim >= 2 and (k_cap := k_cache.shape[0]) > 0
+                and ((k_cache.ndim == 2 and k_cache.shape[1] == row_dim and k_cache.stride() == (row_dim, 1)) or (k_cache.numel() == k_cap * row_dim and k_cache.is_contiguous()))
+                and v_cache.shape == k_cache.shape and ((v_cache.ndim == 2 and v_cache.stride() == (row_dim, 1)) or v_cache.is_contiguous())):
+                kp, vp, kcp, vcp = k.data_ptr(), v.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr()
+                if ((kp | vp | kcp | vcp) & 15) == 0:
+                    entry = _KVSTORE_MODS.get(di)
+                    if entry is None:
+                        cap = _KVSTORE_CAPS.get(di) or _KVSTORE_CAPS.setdefault(di, torch.cuda.get_device_capability(di))
+                        if cap[0] >= 8 and not torch.cuda.is_current_stream_capturing():
+                            try:
+                                entry = _get_kvstore_mod(di)
+                            except Exception as e:
+                                logger.warning("KV-store kernel disabled, using store_cache: %s", e)
+                                entry = _KVSTORE_MODS[di] = False
+                    if entry:
+                        lfn, fn, params, _argv, argv_addr = entry
+                        ip = indices.data_ptr()
+                        ip64, ip32 = (ip, 0) if indices.dtype == i64 else (0, ip)
+                        _KVSTORE_PACK(params, 0, kp, vp, kcp, vcp, ip64, ip32, indices.stride(0), size_limit if size_limit > 0 else k_cap, batch_size, row_bytes)
+                        lfn(fn, (batch_size + 3) >> 2, 128, 0, argv_addr)
+                        return None
     v_row_dim = row_dim if v_row_dim is None else v_row_dim
     row_bytes = row_dim * store_dtype.itemsize
     v_row_bytes = v_row_dim * store_dtype.itemsize
@@ -2316,6 +2407,17 @@ class MHATokenToKVPool(KVCache):
         self.model_layer_ids = tuple(
             range(self.start_layer, self.start_layer + self.layer_num)
         )
+        if _is_cuda and self.v_row_dim == self.row_dim:
+            try:
+                rb = self.row_dim * self.store_dtype.itemsize
+                if 16 <= rb <= 8192 and (rb & 15) == 0 and not torch.cuda.is_current_stream_capturing():
+                    dev = torch.device(self.device)
+                    di = dev.index if dev.index is not None else torch.cuda.current_device()
+                    cap = _KVSTORE_CAPS.get(di) or _KVSTORE_CAPS.setdefault(di, torch.cuda.get_device_capability(di))
+                    if cap[0] >= 8 and di not in _KVSTORE_MODS:
+                        _get_kvstore_mod(di)
+            except Exception:
+                pass
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         """Describe persistent KV buffers for host assembly without allocating."""

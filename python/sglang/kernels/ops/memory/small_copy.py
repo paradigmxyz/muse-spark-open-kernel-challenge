@@ -2,11 +2,19 @@ import torch
 import triton
 import triton.language as tl
 
+# Triton specialises each tuple element on its value (1, multiple of 16) and on
+# 16-byte alignment, do_not_specialize or not (before Triton 8d81295), so new
+# sizes, strides and addresses compiled new variants while serving. Elements are
+# passed as 16 * v + _B instead: their class never changes; _get recovers v.
+_B = (1 << 40) + 3
 
-@triton.jit(
-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
-)
+
+@triton.jit
+def _get(x):
+    return (x >> 4) - (1 << 36)
+
+
+@triton.jit
 def _small_copy_kernel(
     sources,
     destinations,
@@ -22,15 +30,15 @@ def _small_copy_kernel(
     for i in tl.static_range(len(BIT_WIDTHS)):
         if field == i:
             src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
+                offsets // _get(cols[i]) * _get(source_strides[i][0])
+                + offsets % _get(cols[i]) * _get(source_strides[i][1])
             )
             dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
+                offsets // _get(cols[i]) * _get(dest_strides[i][0])
+                + offsets % _get(cols[i]) * _get(dest_strides[i][1])
             )
-            src = sources[i]
-            dst = destinations[i]
+            src = _get(sources[i])
+            dst = _get(destinations[i])
             if BIT_WIDTHS[i] == 8:
                 src = src.to(tl.pointer_type(tl.uint8))
                 dst = dst.to(tl.pointer_type(tl.uint8))
@@ -43,8 +51,14 @@ def _small_copy_kernel(
             elif BIT_WIDTHS[i] == 64:
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            elif BIT_WIDTHS[i] == -32:  # int32 -> int64
+                src = src.to(tl.pointer_type(tl.int32))
+                dst = dst.to(tl.pointer_type(tl.int64))
+            else:  # int64 -> int32
+                src = src.to(tl.pointer_type(tl.int64))
+                dst = dst.to(tl.pointer_type(tl.int32))
+            values = tl.load(src + src_offset, offsets < _get(sizes[i]), other=0)
+            tl.store(dst + dst_offset, values, offsets < _get(sizes[i]))
 
 
 def try_small_copy(dsts, srcs):
@@ -95,10 +109,14 @@ def try_small_copy(dsts, srcs):
         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
             return False
         sizes.append(n)
-        cols.append(c)
-        src_strides.append(ss)
-        dst_strides.append(ds)
-        bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
+        cols.append(16 * c + _B)
+        src_strides.append((16 * ss[0] + _B, 16 * ss[1] + _B))
+        dst_strides.append((16 * ds[0] + _B, 16 * ds[1] + _B))
+        bit_widths.append(
+            dst.element_size() * 8
+            if same_dtype
+            else (-32 if src.dtype == torch.int32 else -64)
+        )
         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
             first = tensor.data_ptr()
             extent = (
@@ -124,9 +142,9 @@ def try_small_copy(dsts, srcs):
     largest = max(sizes)
     if largest:
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
-            tuple(srcs),
-            tuple(dsts),
-            tuple(sizes),
+            tuple(16 * first + _B for first, _ in src_ranges),
+            tuple(16 * first + _B for first, _ in dst_ranges),
+            tuple(16 * n + _B for n in sizes),
             tuple(cols),
             tuple(src_strides),
             tuple(dst_strides),
