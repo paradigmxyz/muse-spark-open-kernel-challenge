@@ -76,7 +76,8 @@ def write_cache_indices(
             pin_memory=is_pin_memory_available(req_to_token_pool.device),
         ).to(req_to_token_pool.device, non_blocking=True)
         # TODO: some tensors can be reused for ForwardBatchInfo (e.g., extend_lens, cumsum_start)
-        write_req_to_token_pool_triton[(req_pool_indices_tensor.shape[0],)](
+        kernel = (write_req_to_token_pool_one_variant if not _is_cpu else write_req_to_token_pool_triton)
+        kernel[(req_pool_indices_tensor.shape[0],)](
             req_to_token_pool.req_to_token,
             req_pool_indices_tensor,
             prefix_pointers,
@@ -723,6 +724,13 @@ def assign_req_to_token_pool(
         load_offset += BLOCK_SIZE
 
 
+_ASSIGN_BS_UPPER_FLOOR = 64
+assign_req_to_token_pool_one_variant = triton.jit(do_not_specialize=["out_cache_loc"])(assign_req_to_token_pool.fn)
+
+
+write_req_to_token_pool_one_variant = triton.jit(do_not_specialize=["out_cache_loc"])(write_req_to_token_pool_triton.fn)
+
+
 ALLOC_FOR_DECODE_FUNCS = defaultdict(lambda: alloc_for_decode_default)
 
 
@@ -752,14 +760,14 @@ def assign_req_to_token_pool_func(
             req_to_token.shape[1],
         )
         return
-    assign_req_to_token_pool[(batch_size,)](
+    assign_req_to_token_pool_one_variant[(batch_size,)](
         req_pool_indices,
         req_to_token,
         start_offset,
         end_offset,
         out_cache_loc,
         req_to_token.shape[1],
-        next_power_of_2(batch_size),
+        max(_ASSIGN_BS_UPPER_FLOOR, next_power_of_2(batch_size)),
     )
 
 

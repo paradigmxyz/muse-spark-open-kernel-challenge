@@ -1,0 +1,12 @@
+{
+  "stock": "triton_3_7_1",
+  "3072 4096 8192 16384": {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 8,
+    "num_warps": 8,
+    "num_stages": 3,
+    "USE_TMA": true
+  }
+}

@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,6 +27,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_fp4_experts import MuseSparkFp4Experts
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -195,6 +197,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._fp4_layout = 0
+        self.fp4_experts = MuseSparkFp4Experts(self)
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -394,8 +398,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
+        if self._fp4_layout:
+            moe_wna16_marlin_gemm = functools.partial(moe_wna16_marlin_gemm, fp4_repacked=self._fp4_layout)
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
+        if self._fp4_layout == 2:
+            x6 = hidden_states.view(num_tokens, size_k // 64, 4, 4, 2, 2)
+            hidden_states = x6.permute(0, 1, 3, 4, 2, 5).reshape(num_tokens, size_k)
         topk = topk_ids.shape[1]
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
@@ -536,8 +545,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+        op = self.fp4_experts
+        return (op if op._tile_fit else op.forward_cuda)(self, hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm)
+
+    def _forward_marlin_chain(self, hidden_states, topk_scores, topk_ids, post_expert_norm):
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

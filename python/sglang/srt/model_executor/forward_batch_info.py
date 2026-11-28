@@ -647,6 +647,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     full_prefill_cuda_graph_capture: bool = False
     # For hidden states before normal
     return_hidden_states_before_norm: bool = False
+    prompt_rows_after: Optional[List[int]] = None
+    draft_taps_cut: bool = False
 
     # Gate for reusing the first MTP draft step's indexer topk across steps;
     # the carried topk lives on spec_info (see EagleDraftInput.dsa_topk_indices).
@@ -954,6 +956,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 
+    next_token_logits_unread = False
+
+    @staticmethod
+    def _next_token_logits_unread(batch, model_runner, contains_last_prefill_chunk):
+        si = batch.sampling_info
+        return bool(
+            get_flags().muse_spark_sm90
+            and batch.forward_mode == ForwardMode.EXTEND
+            and batch.reqs
+            and not (contains_last_prefill_chunk or batch.decoding_reqs or batch.is_prefill_only)
+            and not batch.return_hidden_states
+            and not (batch.return_logprob and any(start < rows for start, rows in zip(batch.extend_logprob_start_lens, batch.extend_lens)))
+            and si is not None
+            and si.is_all_greedy
+            and si.grammars is None
+            and not (si.has_custom_logit_processor or si.has_watermark_candidates)
+            and model_runner.sampling_observer is None
+            and not model_runner.ngram_embedding_manager.enabled
+            and (batch.spec_algorithm is None or batch.spec_algorithm.is_none() or batch.spec_algorithm.is_dflash())
+        )
+
     @classmethod
     def init_new(
         cls,
@@ -1028,6 +1051,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
+        from sglang.srt.mem_cache.draft_kv_window import prompt_rows_after
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
@@ -1036,7 +1060,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if isinstance(model_runner, ModelRunner)
             else None
         )
-        ret = cls(
+        ret = (UnreadLogitsForwardBatch if cls._next_token_logits_unread(batch, model_runner, contains_last_prefill_chunk) else cls)(
             # Required core inputs
             forward_mode=batch.forward_mode,
             batch_size=len(batch.seq_lens),
@@ -1115,6 +1139,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
+            prompt_rows_after=prompt_rows_after(batch),
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,
@@ -2266,6 +2291,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     @property
     def can_run_tbo(self):
         return self.tbo_split_seq_index is not None
+
+
+@dataclass
+class UnreadLogitsForwardBatch(ForwardBatch):
+    next_token_logits_unread: bool = True
 
 
 def enable_num_token_non_padded():

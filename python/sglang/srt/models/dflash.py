@@ -668,6 +668,21 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _fc_slice_plane(n):
+    from sglang.kernels.ops.communication.muse_spark_all_gather import (_jit_module, tp8_multicast_plane)
+    from sglang.srt.runtime_context import get_flags
+
+    parallel = get_parallel()
+    if (parallel.tp_group is None or parallel.attn_dp_enabled or not get_flags().muse_spark_sm90 or n % 64):
+        return None
+    comm = parallel.tp_group.ca_comm
+    if not (tp8_multicast_plane(comm) and comm.config.num_push_blocks >= 2):
+        return None
+    _jit_module(n, 8)
+    _jit_module(n, 8, True)
+    return comm
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -772,6 +787,7 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        self.fc_plane = None if self.quantizable else _fc_slice_plane(hidden_size)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,7 +855,17 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        plane, m = self.fc_plane, target_hidden.shape[0]
+        w = self.fc.weight if plane is not None else None
+        if (plane is not None and 0 < m * w.shape[0] * 2 <= plane.max_push_size and target_hidden.dtype == w.dtype == torch.bfloat16):
+            # A rank's eighth of the rows by cuBLAS (FP32 sums, one rounding, as nn.Linear), then one gather.
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (all_gather,)
+
+            n = w.shape[0] // 8
+            local = F.linear(target_hidden, w[plane.rank * n : plane.rank * n + n])
+            projected = all_gather(plane, local, local.new_empty((m, 8 * n)))
+        else:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)

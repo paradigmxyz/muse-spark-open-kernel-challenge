@@ -26,6 +26,10 @@
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
 
+#ifdef MUSE_SPARK_FP4_REPACK
+#include "../../muse_spark/fp4_repack.cuh"
+#endif
+
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)                                        \
   static_assert(                                                                         \
       std::is_same<scalar_t, half>::value || std::is_same<scalar_t, nv_bfloat16>::value, \
@@ -326,7 +330,8 @@ template <
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
     const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
-    >
+		,
+		const bool kFp4LayoutA>
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
@@ -1121,6 +1126,9 @@ __global__ void Marlin(
           cur_k += k_iter_size * (k % b_sh_wr_iters);
           int k_blocks = cur_k / 16;
           int cur_group_id = k_blocks / group_blocks;
+#ifdef MUSE_SPARK_FP4_REPACK
+					if constexpr (kFp4LayoutA) cur_group_id = (cur_group_id & ~3) | (threadIdx.x & 3);
+#endif
 
           int4* sh_s_stage = sh_s + s_sh_stage * pipe;
 
@@ -1356,6 +1364,17 @@ __global__ void Marlin(
 
       dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
       dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+#ifdef MUSE_SPARK_FP4_REPACK
+			if constexpr (kFp4LayoutA) {
+				static_assert(w_type_id == host::kFE2M1f.id() && s_type_id == host::kFE4M3fn.id());
+				muse_spark_fp4::dec(
+						(uint32_t)b_quant_1,
+						((uint32_t*)&frag_b0)[0],
+						((uint32_t*)&frag_b0)[1],
+						((uint32_t*)&frag_b1)[0],
+						((uint32_t*)&frag_b1)[1]);
+			}
+#endif
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);

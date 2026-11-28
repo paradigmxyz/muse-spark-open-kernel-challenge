@@ -204,7 +204,7 @@ def compute_post_capture_kv_resize(
             "Post-capture KV sizing: draft KV cache allocated. dtype: %s, "
             "#tokens: %d, KV size: %.2f GB",
             draft_pool.dtype,
-            draft_pool.size,
+            getattr(draft_pool, "size_swa", draft_pool.size),
             draft_pool.post_capture_backed_bytes / (1 << 30),
         )
     return PostCaptureKVResize(

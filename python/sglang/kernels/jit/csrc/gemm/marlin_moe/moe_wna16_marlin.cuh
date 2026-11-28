@@ -318,7 +318,8 @@ bool is_valid_config(
         kHasBias,                                                                                                      \
         kExpertIdsAreSorted,                                                                                           \
         kZeroInactiveOutput,                                                                                           \
-        kHasInactivePrefixCount>;                                                                                      \
+        kHasInactivePrefixCount,                                                                                       \
+        kDecodeA>;                                                                                                     \
   }
 
 // COMMON: cases for (group_blocks in [-1, 2, 4, 8] and is_zp_float == false)
@@ -449,7 +450,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+		bool kHasInactivePrefixCount,
+		bool kDecodeA = false>
 MarlinFuncPtr get_marlin_kernel(
     const host::ScalarType q_type,
     int thread_m_blocks,
@@ -466,6 +468,10 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#ifdef MUSE_SPARK_FP4_REPACK
+	// Layout-A build: NVFP4 kernels only; the config choice reads the stock-decode instance (stock's config, same bits).
+	NVFP4_GET_IF(host::kFE2M1f)
+#else
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
@@ -481,6 +487,7 @@ MarlinFuncPtr get_marlin_kernel(
     }
     MXFP4_GET_IF(host::kFE2M1f)
   }
+#endif
 
   return kernel;
 }
@@ -827,6 +834,26 @@ void marlin_mm(
       ", max_shared_mem = ",
       max_shared_mem);
 
+#ifdef MUSE_SPARK_FP4_REPACK
+	auto kernel = get_marlin_kernel<
+			scalar_t,
+			kIsEP,
+			kHasBias,
+			kExpertIdsAreSorted,
+			kZeroInactiveOutput,
+			kHasInactivePrefixCount,
+			true>(
+			q_type,
+			thread_m_blocks,
+			thread_n_blocks,
+			thread_k_blocks,
+			m_block_size_8,
+			has_act_order,
+			has_zp,
+			group_blocks,
+			num_threads,
+			is_zp_float);
+#else
   auto kernel =
       get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
           q_type,
@@ -839,6 +866,7 @@ void marlin_mm(
           group_blocks,
           num_threads,
           is_zp_float);
+#endif
 
   if (kernel == MarlinDefault) {
     host::Panic(

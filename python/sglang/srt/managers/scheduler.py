@@ -35,6 +35,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_flags,
     get_lora,
     get_memory,
     get_mm,
@@ -45,6 +46,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     publish,
+    set_muse_spark_sm90,
     spawn_world_rank,
 )
 
@@ -299,6 +301,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     discard_kv_cache_backup,
+    match_kv_cache,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -388,6 +391,14 @@ else:
 
 logger = logging.getLogger(__name__)
 
+import copy
+
+from sglang.srt.managers.scheduler_components import pass_yield
+from sglang.srt.sampling.penaltylib import BatchedMinNewTokensPenalizer
+
+# fmt: off
+# fmt: on
+
 
 def _prewarm_hccl_group(device, group, device_module):
     warmup_tensor = torch.zeros(1, dtype=torch.int32, device=device)
@@ -444,6 +455,15 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _history_penalty_prepared(batch):
+    sampling = batch.sampling_info
+    orchestrator = sampling.penalizer_orchestrator if sampling is not None else None
+    return any(
+        kind is not BatchedMinNewTokensPenalizer and penalizer.is_prepared()
+        for kind, penalizer in (orchestrator.penalizers.items() if orchestrator else ())
+    )
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -456,6 +476,8 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    _last_pass_held_chunk: bool = False
+    _pass_yield_whole_only: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -792,6 +814,7 @@ class Scheduler(
 
     def init_model_config(self):
         self.model_config = ModelConfig.from_server_args(self.server_args)
+        set_muse_spark_sm90(self.model_config.hf_config.architectures, get_device().gpu_id)
         if _is_npu:
             # make sure the page size is not larger than block_size and chunked_prefill_size on NPU backend
             # the npu backend request the defined page size to be no larger than block_size and chunked_prefill_size
@@ -2067,12 +2090,24 @@ class Scheduler(
 
         def pop_and_process():
             # Process the results of the last batch
+            if resolved:
+                return
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        resolved = was_solo = False
         while True:
             if self.gracefully_exit:
                 break
+
+            last = self.last_batch
+            solo = (last is not None and last.forward_mode.is_extend() and last.chunked_req is not None and len(last.reqs) == 1)
+            yielded = last is not None and last.chunk_yield_pass
+            if yielded:
+                last.chunk_yield_pass = False
+            if (not resolved and self.result_queue and (yielded or (solo and not was_solo)) and get_flags().muse_spark_sm90):
+                pop_and_process()
+                resolved = True
 
             # Receive requests
             self.ingest_requests()
@@ -2106,7 +2141,10 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if pass_yield.armable(self, batch):
+                    pass_yield.arm(self)
                 batch_result = self.run_batch(batch)
+                resolved = pass_yield.finish(self) or resolved
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
@@ -2128,6 +2166,7 @@ class Scheduler(
                 self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch
+            was_solo, resolved = solo, False
             self.last_batch = batch
 
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
@@ -2221,9 +2260,10 @@ class Scheduler(
         return recv_reqs
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
-    def process_input_requests(self, recv_reqs: List):
+    def process_input_requests(self, recv_reqs, reap_sessions=True):
         now = time.monotonic()
-        self.session_controller.maybe_reap(now)
+        if reap_sessions:
+            self.session_controller.maybe_reap(now)
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -4146,6 +4186,9 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
+        if self._pass_yield_whole_only and self._chunk_blocks(self.waiting_queue, chunked_prefill_size):
+            return None, running_batch
+
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -4162,7 +4205,9 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs
+            if self.is_mixed_chunk and not self._verify_rider(running_batch)
+            else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4173,15 +4218,18 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
-        if self.chunked_req is not None:
-            self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                self.chunked_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-            )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        budget = adder.rem_chunk_tokens or 0
+        may_hold = (budget > 0 and not self._last_pass_held_chunk and not self.enable_priority_scheduling and bool(get_flags().muse_spark_sm90))
+        hold_chunk = (
+            may_hold
+            and self.chunked_req is not None
+            and self._fits_whole(self.waiting_queue, budget)
+            and not self._chunk_blocks(self.waiting_queue, budget)
+        )
+        adder.whole_only = hold_chunk or self._pass_yield_whole_only
+        if self.chunked_req is not None and not hold_chunk:
+            self._resume_chunk(adder)
+        resumed = len(adder.can_run_list)
 
         if self.enable_lora:
             running_loras = {
@@ -4205,6 +4253,8 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
+                break
+            if self._pass_yield_whole_only and (req.return_logprob or req.input_embeds is not None or req.multimodal_inputs is not None):
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
@@ -4267,13 +4317,25 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
+            if adder.whole_only and SchedulePolicy._shortest_prefill_work(req) > (adder.rem_chunk_tokens or 0):
+                break
+            hold_new = (
+                may_hold
+                and SchedulePolicy._shortest_prefill_work(req) > adder.rem_chunk_tokens
+                and (
+                    adder.whole_only
+                    or len(adder.can_run_list) > resumed
+                    or self._fits_whole(self.waiting_queue[self.waiting_queue.index(req) + 1 :], adder.rem_chunk_tokens)
+                )
+                and not self._chunk_blocks(self.waiting_queue, budget, req)
             )
+            if hold_new:
+                adder.whole_only = True
+                res = AddReqResult.OTHER
+            else:
+                res = adder.add_one_req(req, has_chunked_req=self.chunked_req is not None, truncation_align_size=self.truncation_align_size)
 
-            if self.enable_lora:
+            if self.enable_lora and not hold_new:
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
@@ -4297,10 +4359,15 @@ class Scheduler(
                             req.kv.mamba_pool_idx.unsqueeze(-1)
                         )
                         req.kv.mamba_pool_idx = None
-                break
+                if not (hold_new or adder.whole_only and adder.refused_whole_only is req):
+                    break
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        if hold_chunk and not adder.can_run_list:
+            hold_chunk = adder.whole_only = False
+            self._resume_chunk(adder)
+        self._last_pass_held_chunk = adder.whole_only
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -4326,7 +4393,7 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        if self.chunked_req is not None:
+        if self.chunked_req is not None and not hold_chunk:
             self.chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -4340,12 +4407,13 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=None if hold_chunk else self.chunked_req,
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            self.chunked_req is None or hold_chunk or len(can_run_list) != 1
         )
+        new_batch.chunk_yield_pass = self._last_pass_held_chunk
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
@@ -4382,16 +4450,24 @@ class Scheduler(
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
         ):
+            rider_rule = self._verify_rider(running_batch)
+            if rider_rule and not rider_rule(new_batch, running_batch):
+                return new_batch, running_batch
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
                 running_batch.batch_is_full = False
+                if (rider_rule and not running_batch.is_empty() and not rider_rule(new_batch, running_batch)):
+                    return new_batch, running_batch
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
+                if rider_rule:
+                    new_batch.rider = running_batch
+                    return new_batch, running_batch
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
@@ -4412,6 +4488,27 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    def _resume_chunk(self, adder):
+        self.chunked_req.init_next_round_input()
+        adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(self.chunked_req, self.waiting_queue, adder.rem_chunk_tokens or 0, self.page_size)
+        self.chunked_req = adder.add_chunked_req(self.chunked_req)
+
+    def _fit_scan(self, reqs, budget, other_than=None, rematch_all=False):
+        for req in reqs:
+            if req is other_than:
+                continue
+            if rematch_all or SchedulePolicy._shortest_prefill_work(req) > budget:
+                match_kv_cache(req, self.tree_cache)
+                yield SchedulePolicy._shortest_prefill_work(req) <= budget
+            else:
+                yield True
+
+    def _chunk_blocks(self, reqs, budget, other_than=None):
+        return not all(self._fit_scan(reqs, budget, other_than)) and not (next(self._fit_scan(reqs, budget, other_than), False))
+
+    def _fits_whole(self, reqs, budget):
+        return any(self._fit_scan(reqs, budget, rematch_all=True))
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
@@ -4441,6 +4538,23 @@ class Scheduler(
                 new_lora_set
             )
 
+    def _verify_rider(self, running_batch):
+        if get_flags().muse_spark_sm90 and self.spec_algorithm.is_dflash():
+            from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+            worker = self.draft_worker
+            if isinstance(worker, DFlashWorkerV2) and not _history_penalty_prepared(running_batch):
+                return worker.verify_rider_rows
+        return None
+
+    def _resolve_rider_seq_lens_cpu(self, rider):
+        host_mirror = self.future_map.needs_cpu_seq_lens
+        self.future_map.needs_cpu_seq_lens = True
+        try:
+            self.future_map.resolve_seq_lens_cpu(rider)
+        finally:
+            self.future_map.needs_cpu_seq_lens = host_mirror
+
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose queued result commits their last output by length."""
         if not self.enable_skip_finishing_decode or not self.result_queue:
@@ -4448,6 +4562,8 @@ class Scheduler(
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
         queued_reqs = set(self.result_queue[0][0].reqs)
+        if self.is_generation and (rider := self.result_queue[0][1].rider_batch):
+            queued_reqs.update(rider.reqs)
         return [
             req
             for req in batch.reqs
@@ -4667,6 +4783,9 @@ class Scheduler(
                     self.future_map.resolve_seq_lens_cpu(batch)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
+                rider = batch.rider
+                if rider is not None:
+                    self._resolve_rider_seq_lens_cpu(rider)
 
                 with self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
@@ -4679,9 +4798,16 @@ class Scheduler(
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
+                    if rider is not None:
+                        resolve_forward_inputs(rider, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
+                        if rider is not None:
+                            rider_forward = copy.copy(rider)
+                            if rider.sampling_info is not None:
+                                rider_forward.sampling_info = (rider.sampling_info.copy_for_forward())
+                            self.batch_record_buf[self.batch_record_ct] += [getattr(rider_forward, f.name) for f in dataclasses.fields(rider)]
 
                         # Spec_v2 fires on_publish mid-worker (between verify and
                         # draft_extend) so schedule prep can overlap with draft_extend.
@@ -4700,6 +4826,8 @@ class Scheduler(
                                     self._advance_pending_grammar
                                 )
 
+                        if rider is not None:
+                            fwd_kwargs["rider"] = (rider_forward, partial(self.future_map.publish, rider.req_pool_indices))
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
@@ -4744,6 +4872,12 @@ class Scheduler(
                                 self._copy_result_to_cpu(batch_result, batch)
                         else:
                             batch_result.future_indices = future_indices
+                        if rider is not None:
+                            rider_result = batch_result.rider_result
+                            self.batch_record_buf[self.batch_record_ct].extend(rider_result.extra_keep_alive_refs or ())
+                            rider_result.copy_done = self.device_module.Event()
+                            self._relay_forward_payload(rider, rider.req_pool_indices, rider_result)
+                            self._copy_result_to_cpu(rider_result, rider)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
@@ -4754,6 +4888,16 @@ class Scheduler(
                         batch.spec_info.dsa_topk_indices is not None
                     )
                     batch.spec_info.future_indices = future_indices
+                if rider is not None:
+                    rider.input_ids = None
+                    rider.spec_info = draft_input = rider_result.next_draft_input
+                    draft_input.future_dsa_topk_indices_available = (draft_input.dsa_topk_indices is not None)
+                    draft_input.future_indices = rider.req_pool_indices
+                    rider.forward_iter = batch.forward_iter
+                    rider.launch_ts = batch.launch_ts
+                    batch_result.rider_batch = rider.copy()
+                    batch.rider = None
+                    self.model_worker.last_shared_read_runner.shared_read_done_event = (None)
             elif self.enable_pdmux and batch.forward_mode.is_split_prefill():
                 resolve_forward_inputs(batch, self.future_map)
                 batch_result = self.tp_worker.forward_batch_split_prefill(batch)
@@ -5088,6 +5232,10 @@ class Scheduler(
             snapshot=snapshot,
         )
 
+        if self.is_generation and (rider := result.rider_batch):
+            rider_result = result.rider_result
+            self.batch_result_processor.process_batch_result_decode(rider, rider_result)
+            self.metrics_reporter.log_batch_result_stats(rider, rider_result)
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
@@ -5348,6 +5496,7 @@ class Scheduler(
             and (self.last_batch is None or self.last_batch.is_empty())
             and (not self.enable_overlap or len(self.result_queue) == 0)
             and self._pp_microbatches_drained()
+            and not pass_yield.long_pass_live()
         )
 
         # Waiting queues: waiting + bootstrapping + preallocation + kv transfer (decode)
@@ -5830,7 +5979,7 @@ class Scheduler(
                 self._pause_started_at = time.monotonic()
             return
 
-        if self.enable_overlap and self.last_batch:
+        if self.enable_overlap and self.last_batch and self.result_queue:
             if (
                 self.disaggregation_mode == DisaggregationMode.PREFILL
                 and (req := self.chunked_req) is not None

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import triton
 
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_flags
 from sglang.srt.utils import get_device_name, is_hip
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,20 @@ def get_moe_configs(
     config_dir = os.environ.get(
         "SGLANG_MOE_CONFIG_DIR", os.path.dirname(os.path.realpath(__file__))
     )
+    if get_flags().muse_spark_sm90:
+        own_file = json_file_name.replace("_down.json", ".json")
+        path = os.path.join(config_dir, "configs", "muse_spark_sm90", own_file)
+        if os.path.exists(path):
+            with open(path) as f:
+                own = json.load(f)
+            stock = own.pop("stock", None)
+            if stock is None:
+                return {int(key): val for key, val in own.items()}
+            with open(os.path.join(config_dir, "configs", stock, json_file_name)) as f:
+                rows = {int(key): val for key, val in json.load(f).items()}
+            for ms, row in own.items():
+                rows.update((int(m), dict(row)) for m in ms.split())
+            return dict(sorted(rows.items()))
 
     triton_version = triton.__version__
     version_dir = f"triton_{triton_version.replace('.', '_')}"

@@ -155,6 +155,9 @@ class GenerationBatchResult:
 
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
 
+    rider_result = None
+    rider_batch = None
+
     @property
     def has_sampled_token_ids(self) -> bool:
         """True when this iter sampled token ids; False when none were produced

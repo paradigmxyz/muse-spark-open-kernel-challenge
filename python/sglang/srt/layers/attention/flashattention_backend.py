@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.metadata import (
     prepare_swa_spec_page_table_triton,
 )
 from sglang.kernels.ops.attention.pa_page_table import _build_pa_page_table
+from sglang.kernels.ops.attention.prefix_attention_fp32 import prefix_attention_fp32
 from sglang.kernels.ops.attention.suffix_attention_merge import (
     can_use_fused_suffix_attention_merge,
     merge_suffix_attention_in_place,
@@ -20,6 +21,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention import fa3_dense_kv
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -40,6 +42,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_memory,
     get_model,
     get_parallel,
@@ -127,6 +130,8 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    rider_split: Optional[tuple] = None
+    fa3_dense_plan = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -153,6 +158,9 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    verify_tail_rows: int = 0
+    _copy_swa_write_loc = staticmethod(lambda swa_out_cache_loc: None)
+    dflash_token_tree = None
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -190,6 +198,11 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
+        if get_flags().muse_spark_sm90:
+            from sglang.srt.layers.muse_spark.muse_spark_attention_prologue import (copy_swa_write_loc,)
+
+            if not model_runner.is_draft_worker:
+                self._copy_swa_write_loc = copy_swa_write_loc
         self.page_size = model_runner.page_size
         # Static page-table width (upper bound). The device-side page-table build
         # sizes to this constant, so no runtime host max is needed.
@@ -379,6 +392,16 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        # After KV sizing: the dense-K/V stage and its start check (fa3_dense_kv).
+        if (
+            get_flags().muse_spark_sm90
+            and not self.is_draft_runner
+            and self.fa_impl_ver == 3
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not (self.kv_cache_is_mxfp8 or self.use_mla)
+        ):
+            fa3_dense_kv.prepare(self.device, self.num_kv_heads, self.head_dim)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -1368,7 +1391,86 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        self._copy_swa_write_loc(metadata.swa_out_cache_loc)
+        if (get_flags().muse_spark_sm90 and forward_batch.forward_mode.is_target_verify()):
+            self._build_token_tree_metadata(metadata, forward_batch.batch_size, forward_batch.spec_info, forward_batch.seq_lens)
+        if self.verify_tail_rows and forward_batch.forward_mode == ForwardMode.EXTEND:
+            metadata.rider_split = self._rider_split(forward_batch)
+        if forward_batch.forward_mode == ForwardMode.EXTEND:
+            metadata.fa3_dense_plan = fa3_dense_kv.plan(self, forward_batch, metadata)
+
         self.forward_metadata = metadata
+
+    def _build_token_tree_metadata(self, metadata, bs, spec_info, seq_lens):
+        tree = self.dflash_token_tree
+        if tree is None:
+            return
+        tree.build_suffix_tables(
+            bs=bs, active=spec_info is not None and spec_info.token_tree_active, seq_lens=seq_lens, page_table=metadata.page_table,
+            window_table=(metadata.swa_page_table if self.use_sliding_window_kv_pool else metadata.page_table),
+        )
+
+    def _token_tree_attention(self, q, key_cache, value_cache, page_table, layer, sliding, out, kwargs, lse):
+        if kwargs:
+            raise NotImplementedError(f"DFLASH token tree verify takes no {sorted(kwargs)}.")
+        tree = self.dflash_token_tree
+        rows = tree.rows
+        window = (layer.sliding_window_size - rows, rows - 1) if sliding else (-1, -1)
+        args = (q, key_cache, value_cache, page_table, tree.prefix_lens[: q.shape[0] // rows], window, layer.scaling, layer.logit_cap)
+        norm_gate = None if lse else getattr(layer, "out_norm_gate", None)
+        result = prefix_attention_fp32(*args, suffix=tree.suffix(sliding, q.shape[0]), out=out, return_lse=lse, norm_gate=norm_gate)
+        if norm_gate is not None:
+            layer.out_norm_gate_applied = True
+        return result
+
+    def _rider_split(self, forward_batch):
+        block = int(self.speculative_num_draft_tokens or 0)
+        rows = self.verify_tail_rows
+        riders = rows // block if block else 0
+        carriers = forward_batch.batch_size - riders
+        lens = forward_batch.extend_seq_lens_cpu
+        if (
+            riders < 1
+            or carriers < 1
+            or rows != riders * block
+            or self.fa_impl_ver != 3
+            or self.use_mla
+            or self.fa_skip_kv_cache
+            or self.topk > 1
+            or self.local_attn_builder is not None
+            or lens is None
+            or any(n != block for n in lens[carriers:])
+        ):
+            return None
+        rider_cu = torch.arange(0, rows + 1, block, dtype=torch.int32, device=self.device)
+        return sum(lens[:carriers]), carriers, riders, rider_cu
+
+    def _rider_split_attention(
+        self, q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, causal, window_size, layer, out, kwargs, split,
+    ):
+        prefill_rows, carriers, riders, rider_cu = split
+        block = int(self.speculative_num_draft_tokens)
+        rows = prefill_rows + riders * block
+        q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        if out is None:
+            dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+            out = q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim), dtype=dtype)
+        for lo, hi, req_lo, req_hi, cu, max_q in (
+            (0, prefill_rows, 0, carriers, cu_seqlens_q[: carriers + 1], max_seqlen_q), (prefill_rows, rows, carriers, carriers + riders, rider_cu, block),
+        ):
+            call_kwargs = dict(kwargs)
+            for key in ("k_descale", "v_descale"):
+                if call_kwargs.get(key) is not None:
+                    call_kwargs[key] = call_kwargs[key][req_lo:req_hi]
+            part_out = out[lo:hi]
+            part = flash_attn_with_kvcache(
+                q=q[lo:hi], k_cache=key_cache, v_cache=value_cache, page_table=page_table[req_lo:req_hi], cache_seqlens=cache_seqlens[req_lo:req_hi],
+                cu_seqlens_q=cu, max_seqlen_q=max_q, softmax_scale=layer.scaling, causal=causal, window_size=window_size, softcap=layer.logit_cap,
+                num_splits=self.num_splits, out=part_out, ver=self.fa_impl_ver, **call_kwargs,
+            )
+            if part.data_ptr() != part_out.data_ptr():
+                part_out.copy_(part)
+        return out
 
     def get_paged_mha_kv_cache(
         self,
@@ -1785,7 +1887,27 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                metadata.rider_split is not None
+                and not use_cascade_attn
+                and not use_local_attn
+                and not return_lse
+                and metadata.swa_spec_metadata is None
+                and isinstance(max_seqlen_q, int)
+                and set(kwargs) <= {"k_descale", "v_descale"}
+            ):
+                result = self._rider_split_attention(
+                    q, key_cache, value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q, causal, window_size, layer, _fa_out, kwargs,
+                    metadata.rider_split,
+                )
+            elif (get_flags().muse_spark_sm90 and self.dflash_token_tree is not None and forward_batch.forward_mode.is_target_verify()):
+                result = self._token_tree_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim), key_cache, value_cache, page_table, layer, is_swa_layer, _fa_out, kwargs,
+                    return_lse,
+                )
             else:
+                if metadata.fa3_dense_plan is not None and not use_cascade_attn:
+                    key_cache, value_cache, page_table = metadata.fa3_dense_plan.apply(key_cache, value_cache, page_table, window_size[0])
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -3386,6 +3508,8 @@ class FlashAttentionBackend(AttentionBackend):
             metadata.page_table[:bs, :text_max].copy_(
                 self.req_to_token[text_row, text_col]
             )
+        if get_flags().muse_spark_sm90 and forward_mode.is_target_verify():
+            self._build_token_tree_metadata(metadata, bs, spec_info, seq_lens)
 
         self.forward_metadata = metadata
         self.forward_metadata_spec_decode_expand = metadata_expand

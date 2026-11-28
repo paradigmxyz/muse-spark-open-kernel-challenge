@@ -318,6 +318,9 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if (cfg.bf16_gemm_backend == "auto" and get_platform().is_sm90 and not cfg.enable_deterministic_inference):
+        logger.info("Use the gemv BF16 GEMM backend by default for Muse Spark on SM90")
+        overrides["bf16_gemm_backend"] = "gemv"
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.

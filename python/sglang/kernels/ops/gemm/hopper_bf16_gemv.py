@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from typing import TYPE_CHECKING
 
 import torch
@@ -56,6 +58,8 @@ def _jit_hopper_bf16_gemv_module(n: int, k: int) -> Module:
 
 
 def use_hopper_bf16_gemv(m: int, n: int, k: int) -> bool:
+    if _failed and (n, k) in _failed:
+        return False
     if _is_sm12x():
         # SM12x: kUnroll==1 needs only 16B-aligned K (128 for margin);
         # 12288 <= N < 32768 stays on cuBLAS, which already saturates DRAM there.
@@ -84,6 +88,37 @@ def use_hopper_bf16_gemv(m: int, n: int, k: int) -> bool:
     # concentrate where its tiling underutilizes DRAM (small/odd N) and very
     # wide N. Measured on H200 against cuBLAS 12.x.
     return n < 12288 or n >= 32768
+
+
+logger = logging.getLogger(__name__)
+_prebuilt: set[tuple[int, int]] = set()
+_failed: set[tuple[int, int]] = set()
+
+
+def _prebuild_hopper_bf16_gemv(weights):
+    shapes = {(w.shape[0], w.shape[1]) for w in weights if w.dim() == 2 and w.dtype == torch.bfloat16 and use_hopper_bf16_gemv(1, w.shape[0], w.shape[1])}
+    shapes = sorted(shapes - _prebuilt)
+    if not shapes:
+        return 0
+    device, start, errors = torch.cuda.current_device(), time.perf_counter(), {}
+    first = device % len(shapes)
+    for n, k in shapes[first:] + shapes[:first]:
+        try:
+            _jit_hopper_bf16_gemv_module(n, k)
+            _prebuilt.add((n, k))
+        except Exception as exc:
+            _failed.add((n, k))
+            errors[f"{n}x{k}"] = exc
+    built = [f"{n}x{k}" for n, k in shapes if (n, k) in _prebuilt]
+    verdict = "enabled"
+    if errors:
+        exc = next(iter(errors.values()))
+        verdict = (f"stock for {', '.join(errors)} (build raised {type(exc).__name__}: {exc})")
+    (logger.warning if errors else logger.info)(
+        "gemm.hopper_bf16_gemv on cuda:%s: %s; %d M=1 modules built in %.1f s: %s", device, verdict, len(built), time.perf_counter() - start,
+        ", ".join(built) or "none",
+    )
+    return len(built)
 
 
 def hopper_bf16_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:

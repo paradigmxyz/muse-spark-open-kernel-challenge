@@ -711,6 +711,7 @@ class TpModelWorker(BaseTpWorker):
 
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 
+            no_logits = (forward_batch.next_token_logits_unread and logits_output.next_token_logits is None)
             if is_verify:
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
                 return batch_result
@@ -720,6 +721,7 @@ class TpModelWorker(BaseTpWorker):
             if (
                 self.enable_overlap
                 and not self.enable_spec
+                and not no_logits
                 and (
                     forward_batch.sampling_info.grammars is not None
                     or (
@@ -739,7 +741,7 @@ class TpModelWorker(BaseTpWorker):
                 batch_result.delay_sample_func = sample_batch_func
                 return batch_result
 
-            if not forward_batch.is_prefill_only:
+            if not (forward_batch.is_prefill_only or no_logits):
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch

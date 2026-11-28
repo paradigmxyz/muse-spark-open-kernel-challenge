@@ -38,7 +38,8 @@ template <
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
     const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
-    >
+		,
+		const bool kFp4LayoutA>
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 
 }  // namespace device::marlin_moe

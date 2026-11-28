@@ -56,6 +56,7 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`KVLocPlan.write_ids`).
     kv_loc_plan: Optional[KVLocPlan] = None
     kv_loc_cols: Optional[Cols] = None
+    token_tree_active: bool = False
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)

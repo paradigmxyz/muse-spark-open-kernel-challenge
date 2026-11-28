@@ -43,7 +43,7 @@ struct Params {
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
-template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
+template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL, uint32_t kBlock, uint32_t kPoll>
 __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
@@ -84,6 +84,60 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   PDLTriggerSecondary<kUsePDL>();
 
   // Every producer finishes its local pushes before polling output vectors.
+	if constexpr (kPoll > 0) {
+		const auto base = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+		const uint32_t total = params.num_rows * N;
+		for (uint32_t elem0 = tid * kVec; elem0 < total; elem0 += stride * kPoll) {
+			uint4 raw[kPoll];
+			bf16_t* src[kPoll];
+#pragma unroll
+			for (uint32_t u = 0; u < kPoll; ++u) {
+				const uint32_t elem = elem0 + u * stride;
+				if (elem < total) {
+					const auto row = elem / N;
+					const auto col = elem % N;
+					src[u] = base + ((col / kNLocal) * params.num_rows + row) * kNLocal + col % kNLocal;
+					ptx::ld_relaxed_16B(raw[u], src[u], 0);
+				}
+			}
+			bool pending = true;
+			while (pending) {
+				pending = false;
+#pragma unroll
+				for (uint32_t u = 0; u < kPoll; ++u) {
+					const auto& r = raw[u];
+					if (elem0 + u * stride < total &&
+							((r.x & 0xffffu) == 0 || (r.x >> 16) == 0 || (r.y & 0xffffu) == 0 || (r.y >> 16) == 0 ||
+							 (r.z & 0xffffu) == 0 || (r.z >> 16) == 0 || (r.w & 0xffffu) == 0 || (r.w >> 16) == 0)) {
+						pending = true;
+						ptx::ld_relaxed_16B(raw[u], src[u], 0);
+					}
+				}
+			}
+#pragma unroll
+			for (uint32_t u = 0; u < kPoll; ++u) {
+				const uint32_t elem = elem0 + u * stride;
+				if (elem >= total) continue;
+				vec_t b_vec, c_vec;
+				if constexpr (kHasB) b_vec.load(params.b + elem);
+				if constexpr (kHasC) c_vec.load(params.c + elem);
+				const auto& gathered = *reinterpret_cast<const vec_t*>(&raw[u]);
+				vec_t out_vec;
+#pragma unroll
+				for (uint32_t j = 0; j < kVec / 2; ++j) {
+					using Trait = DTypeTrait<bf16x2_t>;
+					out_vec[j] = gathered[j];
+					if constexpr (kHasB) out_vec[j] = Trait::add(out_vec[j], b_vec[j]);
+					if constexpr (kHasC) out_vec[j] = Trait::add(out_vec[j], c_vec[j]);
+				}
+				out_vec.store(params.out + elem);
+				AlignedVector<uint32_t, 4> zero;
+				zero.fill(0);
+				zero.store(src[u]);
+			}
+		}
+		// clang-format off
+	} else
   for (uint32_t elem = tid * kVec; elem < params.num_rows * N; elem += stride) {
     const auto row = elem / N;
     const auto col = elem % N;
@@ -111,6 +165,7 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
     zero.fill(0);
     zero.store(src);
   }
+	// clang-format on
   __syncthreads();
   if (tx == 0) params.counter[bx].set(phase ^ 1);
 }
@@ -119,13 +174,17 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
 
 using host::distributed::CommunicatorRef;
 
-template <uint32_t N, uint32_t kWorld, bool kUsePDL>
+// kPoll 0: stock's gather (128-thread blocks, one vector polled at a time); kPoll > 0: kThreads-thread blocks,
+// kPoll vectors polled together.
+template <uint32_t N, uint32_t kWorld, bool kUsePDL, uint32_t kThreads = 128, uint32_t kPoll = 0>
 struct MuseSparkAllGather {
   using TensorView = tvm::ffi::TensorView;
   static constexpr uint32_t kNLocal = N / kWorld;
+	static constexpr uint32_t kBlockThreads = kPoll == 0 ? muse_all_gather::kBlock : kThreads;
 
   template <bool kHasB, bool kHasC>
-  static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
+	static constexpr auto kernel =
+			muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL, kBlockThreads, kPoll>;
 
   static void
   run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
@@ -161,10 +220,11 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
+		const auto vecs_per_block = kBlockThreads * (kPoll == 0 ? 1u : kPoll);
+		const auto num_work_blocks = std::min(host::div_ceil(num_vecs, vecs_per_block), push.num_blocks - 1);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+		host::LaunchKernel(num_work_blocks + 1, kBlockThreads, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };
 

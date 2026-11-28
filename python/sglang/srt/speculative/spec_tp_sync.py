@@ -6,6 +6,7 @@ from enum import IntEnum
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.utils import get_available_gpu_memory
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,8 @@ class SpecTpSync:
         # Parsed even on a single rank so a typo fails on every deployment.
         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
         self._sites = sites if tp_group.world_size > 1 else frozenset()
+        if get_flags().muse_spark_sm90:
+            self._explicit = envs.SGLANG_SPEC_TP_SYNC.is_set()
         if sites != _ALL and tp_group.world_size > 1 and tp_group.rank_in_group == 0:
             logger.warning(
                 "Speculative TP sync limited to %s.",
@@ -132,8 +135,10 @@ class SpecTpSync:
     def enabled(self, site: SpecTpSyncSite) -> bool:
         return site in self._sites
 
-    def sync(self, site: SpecTpSyncSite, values: torch.Tensor) -> torch.Tensor:
-        if site in self._sites:
+    _explicit = True
+
+    def sync(self, site, values: torch.Tensor, *, known_equal=False) -> torch.Tensor:
+        if site in self._sites and not (known_equal and not self._explicit):
             self._tp_group.broadcast(values, src=0)
         return values
 

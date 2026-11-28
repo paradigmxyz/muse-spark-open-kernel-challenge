@@ -34,6 +34,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_lora,
     get_platform,
 )
@@ -128,6 +129,9 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_bf16_splitk = None
+_use_hopper_bf16_splitk = None
+_hopper_bf16_cublaslt = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -328,6 +332,12 @@ def initialize_bf16_gemm_config() -> None:
 
         _hopper_bf16_gemv = hopper_bf16_gemv
         _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+        if (get_flags().muse_spark_sm90 and not get_exec().deterministic.enable_deterministic_inference):
+            global _hopper_bf16_splitk, _use_hopper_bf16_splitk
+            from sglang.kernels.ops.gemm.hopper_bf16_splitk import (hopper_bf16_splitk, use_hopper_bf16_splitk)
+
+            _hopper_bf16_splitk = hopper_bf16_splitk
+            _use_hopper_bf16_splitk = use_hopper_bf16_splitk
     elif backend.is_cutedsl():
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
@@ -432,6 +442,8 @@ def _bf16_gemm_dispatch_impl(
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None
+        and addend is None
+        and not (x.is_neg() or weight.is_neg())
         and _use_hopper_bf16_gemv(m, weight.shape[0], weight.shape[1])
         # The GEMV reads x and weight with 16-byte vector loads;
         # other layouts take the cuBLAS routes below.
@@ -443,12 +455,17 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
+    elif (_use_hopper_bf16_splitk is not None and bias is None and addend is None and _use_hopper_bf16_splitk(x, weight)):
+        output = _hopper_bf16_splitk(x.view(-1, x.shape[-1]), weight).view(*x.shape[:-1], -1)
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (_hopper_bf16_cublaslt is not None and bias is None and addend is None and (output := _hopper_bf16_cublaslt(x, weight)) is not None):
+        # A cuBLASLt config checked at this (M, N, K): stock's bits.
+        return output
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -467,6 +484,26 @@ def bf16_gemm_dispatch(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     return _bf16_gemm_dispatch_impl(x, weight, bias)
+
+
+def prebuild_bf16_gemv(gemms):
+    if _use_hopper_bf16_gemv is None:
+        return
+    from sglang.kernels.ops.gemm.hopper_bf16_gemv import _prebuild_hopper_bf16_gemv
+    from sglang.srt.layers.linear import LinearBase
+
+    try:
+        modules, weights = gemms()
+        linears = [
+            module.weight
+            for module in modules
+            if isinstance(module, LinearBase)
+            and isinstance(module.quant_method, UnquantizedLinearMethod)
+            and module.bias is None
+        ]
+        _prebuild_hopper_bf16_gemv([*weights, *linears])
+    except Exception as exc:
+        logger.warning("gemm.hopper_bf16_gemv: no M=1 prebuild, the first one-row calls " "build: %s: %s", type(exc).__name__, exc)
 
 
 def _can_accumulate_into_addend(

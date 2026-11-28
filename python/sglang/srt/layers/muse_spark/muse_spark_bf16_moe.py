@@ -72,6 +72,9 @@ def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
     return True
 
 
+_TRITON_ROWS = 4096
+
+
 def _triton_bf16_moe_supported(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
@@ -509,6 +512,18 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        if rows <= _TRITON_ROWS:
+            return self._forward_triton_rows(hidden_states, topk_scores, topk_ids, post_expert_norm)
+        out = hidden_states.new_empty(hidden_states.shape)
+        for a in range(0, rows, _TRITON_ROWS):
+            b = a + _TRITON_ROWS
+            out[a:b] = self._forward_triton_rows(hidden_states[a:b], topk_scores[a:b], topk_ids[a:b], post_expert_norm)
+        return out
+
+    def _forward_triton_rows(
+        self, hidden_states, topk_scores, topk_ids, post_expert_norm
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput

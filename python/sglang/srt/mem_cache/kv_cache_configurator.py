@@ -530,7 +530,7 @@ class KVCacheConfigurator:
         max_running_requests = config.max_running_requests
         full_max_total_num_tokens = None
         swa_max_total_num_tokens = None
-        if self.is_hybrid_swa:
+        if self.is_hybrid_swa or self._draft_kv_swa_ids():
             full_max_total_num_tokens = config.full_max_total_num_tokens
             swa_max_total_num_tokens = config.swa_max_total_num_tokens
 
@@ -1881,7 +1881,7 @@ class KVCacheConfigurator:
                     mla_pool_class=mla_pool_class,
                 )
         else:
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa or self._draft_kv_swa_ids():
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2523,6 +2523,13 @@ class KVCacheConfigurator:
         )
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
+        draft = self._draft_kv_swa_ids()
+        if draft:
+            if swa_pool_class is not mha_pool_class or is_float4_e2m1fn_x2(self.kv_cache_dtype):
+                raise ValueError("DFLASH draft KV on SWA ids needs an unquantized draft KV cache.")
+            swa_attention_layer_ids = list(range(self.layer_info.start_layer, self.layer_info.end_layer))
+            full_attention_layer_ids = []
+            kwargs.update(v_head_dim=self.model_config.v_head_dim, enable_alt_stream=not get_disagg().enable_pdmux)
         # The draft SWA ring must cover the target allocator's full token capacity.
         size_swa = (
             full_max_total_num_tokens
@@ -2547,7 +2554,14 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             **kwargs,
         )
+        token_to_kv_pool.draft_kv_swa_ids = draft
         return token_to_kv_pool
+
+    def _draft_kv_swa_ids(self):
+        if not self.is_draft_worker or not self.spec_algorithm.is_dflash():
+            return False
+        config = self.memory_pool_config
+        return config is not None and config.draft_kv_swa_ids
 
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
         from sglang.srt.configs.model_config import (
@@ -2985,6 +2999,11 @@ class KVCacheConfigurator:
                     token_to_kv_pool.register_mapping(
                         swa_allocator.full_to_swa_index_mapping
                     )
+            elif self._draft_kv_swa_ids():
+                alloc = token_to_kv_pool_allocator
+                if type(alloc) is not SWATokenToKVPoolAllocator or is_swa_req_ring(alloc):
+                    raise ValueError(f"DFLASH draft KV on SWA ids needs the paged SWA allocator, got {type(alloc).__name__}.")
+                token_to_kv_pool.register_mapping(alloc.full_to_swa_index_mapping)
         return token_to_kv_pool_allocator
 
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
