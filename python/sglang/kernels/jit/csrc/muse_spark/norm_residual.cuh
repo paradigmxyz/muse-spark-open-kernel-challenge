@@ -60,6 +60,9 @@ inline constexpr int kFParts = kVec / kFVec;
 inline constexpr int kPairs = kVec / 2;
 inline constexpr int kFPairs = kFVec / 2;
 
+// Row count up to which the one-CTA-per-row kernel triggers its dependents early.
+inline constexpr unsigned kEarlyTriggerRows = 32;
+
 // Triton's `.to(tl.bfloat16).to(tl.float32)` round-trip; load-bearing for parity.
 SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
@@ -118,6 +121,12 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
+  // A launch of a few rows (decode / verify) lets its dependent start now: the
+  // projection that follows streams its weight tiles while this kernel waits
+  // and runs, and orders itself against our stores with its own
+  // PDLWaitPrimary. Larger grids keep only the trigger at the end, so the
+  // dependent's CTAs do not take SMs from this kernel's rows.
+  if (gridDim.x <= kEarlyTriggerRows) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;

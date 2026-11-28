@@ -57,6 +57,9 @@ if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
 
+# Smallest projected context (bytes, BF16) that splits the fc by token rows.
+_FC_ROW_SPLIT_MIN_BYTES = 16 * 1024 * 1024
+
 try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
@@ -827,8 +830,12 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, rows_local: bool = False
+    ) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size.
+        ``rows_local``: ``target_hidden`` holds this rank's token rows of a batch
+        split by rows across TP; the result still covers every rank's rows."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +846,60 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        tp_group = get_parallel().tp_group
+        world = tp_group.world_size
+        num_tokens = int(target_hidden.shape[0])
+        # The replicated fc + norm is row-wise: on large (prefill) batches each
+        # rank projects its own token rows and the rows are all-gathered.
+        row_split = rows_local or (
+            world > 1
+            and num_tokens % world == 0
+            and num_tokens * int(self.config.hidden_size) * 2 > _FC_ROW_SPLIT_MIN_BYTES
+        )
+        if rows_local:
+            num_tokens *= world
+        elif row_split:
+            rows = num_tokens // world
+            start = tp_group.rank_in_group * rows
+            target_hidden = target_hidden[start : start + rows]
+        projected = None
+        if not row_split and world > 1:
+            projected = self._column_split_fc(tp_group, target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
+        projected = self.hidden_norm(projected)
+        if row_split:
+            gathered = projected.new_empty((num_tokens, projected.shape[-1]))
+            tp_group.all_gather_into_tensor(gathered, projected.contiguous())
+            projected = gathered
+        return projected
+
+    def _column_split_fc(self, tp_group, target_hidden: torch.Tensor):
+        """Decode-sized batches: each rank computes its N / TP output columns of
+        the replicated bf16 fc (reading 1 / TP of its weight) and the column
+        slices are multicast all-gathered; None where that path does not apply."""
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        weight = getattr(self.fc, "weight", None)
+        if (
+            weight is None
+            or getattr(self.fc, "bias", None) is not None
+            or (
+                self.quantizable
+                and not isinstance(self.fc.quant_method, UnquantizedLinearMethod)
+            )
+        ):
+            return None
+        comm = getattr(tp_group, "ca_comm", None)
+        if not gemm_ag_supported(comm, target_hidden, weight):
+            return None
+        return gemm_ag(comm, target_hidden, weight)
 
     @torch.no_grad()
     def forward(

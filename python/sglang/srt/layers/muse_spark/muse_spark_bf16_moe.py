@@ -49,6 +49,11 @@ _EPILOGUE_TILE_M = 128
 _BLOCK_K_BYTES = 128
 
 _SWIGLU = 3
+# Token count from which the Triton path's finalize skips the masked (non-local)
+# route slots by id instead of reading their zero rows: the same sum bit for bit
+# (a skipped slot added +0). Measured on H200 (EP8, 7 of 8 slots masked): no
+# slower from 1024 tokens, 5% of the layer's expert time at 16384.
+_FINALIZE_ACTIVE_SLOTS_MIN_TOKENS = 1024
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
@@ -541,6 +546,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=(
+                local_topk_ids
+                if self.num_local_experts < self.num_experts
+                and hidden_states.shape[0] >= _FINALIZE_ACTIVE_SLOTS_MIN_TOKENS
+                else None
+            ),
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

@@ -1567,6 +1567,12 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # With --enable-mixed-chunk: greedy DFLASH requests that ride a prefill chunk
+    # take a full draft + verify step in that forward, not one decode token.
+    SGLANG_DFLASH_MIXED_VERIFY = EnvBool(True)
+    # Muse Spark with expert parallelism: place experts over the ranks by router-row
+    # similarity when the weights load (layers/muse_spark/expert_placement.py).
+    SGLANG_MUSE_SPARK_EXPERT_PLACEMENT = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2032,9 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Row-sharded prefill: o_proj with the full weight (prefetched from the TP
+    # peers) on each rank's token rows instead of a reduce-scatter.
+    SGLANG_MUSE_SPARK_GATHERED_O_PROJ = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

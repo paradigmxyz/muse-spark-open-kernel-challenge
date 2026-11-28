@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
+    ForwardMode,
     get_required_capture_hidden_mode,
     get_server_return_hidden_states_mode,
 )
@@ -513,6 +514,54 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def process_batch_result_mixed_verify(
+        self,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ):
+        """Settle a mixed forward whose decode tails ran a full verify step.
+
+        The prefill requests lead the batch and hold one sampled token each; the
+        ``result.mixed_verify_rows`` trailing requests hold a padded accept run
+        each, like the rows of a decode result. Each part takes its own path.
+        """
+        if result.copy_done is not None:
+            result.copy_done.synchronize()
+        num_prefill = len(batch.reqs) - result.mixed_verify_rows
+        self.process_batch_result_prefill(
+            replace(
+                batch,
+                reqs=batch.reqs[:num_prefill],
+                prefix_lens=batch.prefix_lens[:num_prefill],
+                extend_lens=batch.extend_lens[:num_prefill],
+                decoding_reqs=None,
+            ),
+            replace(
+                result,
+                next_token_ids=result.next_token_ids[:num_prefill],
+                accept_lens=None,
+            ),
+        )
+        self.process_batch_result_decode(
+            replace(
+                batch,
+                reqs=batch.reqs[num_prefill:],
+                forward_mode=ForwardMode.DECODE,
+                decoding_reqs=None,
+                has_grammar=False,
+                prefill_stats=None,
+            ),
+            # The logits output and the capture outputs describe the prefill rows.
+            replace(
+                result,
+                logits_output=None,
+                next_token_ids=result.next_token_ids[num_prefill:],
+                routed_experts_output=None,
+                indexer_topk_output=None,
+                auxiliary_host_output=None,
+            ),
+        )
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

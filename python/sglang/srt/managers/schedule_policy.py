@@ -407,10 +407,13 @@ class SchedulePolicy:
         waiting_queue: List[Req], temporary_deprioritized: Set[int]
     ) -> None:
         # Prioritize short uncached prefills while deferring duplicate prefixes.
+        # Equal prefill work: the larger reply budget first (as the lof policy
+        # orders), so the longest replies of a group start earliest.
         waiting_queue.sort(
             key=lambda r: (
                 r.rid in temporary_deprioritized,
                 SchedulePolicy._shortest_prefill_work(r),
+                -(r.sampling_params.max_new_tokens or 0),
                 r.time_stats.wait_queue_entry_time,
             )
         )

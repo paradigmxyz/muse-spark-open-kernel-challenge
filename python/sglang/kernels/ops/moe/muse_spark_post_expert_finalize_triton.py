@@ -5,6 +5,20 @@ import triton
 import triton.language as tl
 
 _MIN_TOKENS_FOR_FUSED = 32
+# Devices measured to run the fused kernel faster than the op chain at every
+# token count (H200: 4.7 us against 27-33 us at 8-24 tokens).
+_FUSED_FROM_ONE_TOKEN = {(9, 0)}
+_min_tokens_cache = {}
+
+
+def _min_tokens_for_fused(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    threshold = _min_tokens_cache.get(index)
+    if threshold is None:
+        capability = torch.cuda.get_device_capability(index)
+        threshold = 1 if capability in _FUSED_FROM_ONE_TOKEN else _MIN_TOKENS_FOR_FUSED
+        _min_tokens_cache[index] = threshold
+    return threshold
 
 
 @triton.jit
@@ -84,7 +98,11 @@ def fused_post_expert_norm_weighted_sum(
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
+    if (
+        tokens < _min_tokens_for_fused(x.device)
+        and slot_expert_ids is None
+        and not round_product
+    ):
         y = x
         if apply_norm:
             f = y.float()
