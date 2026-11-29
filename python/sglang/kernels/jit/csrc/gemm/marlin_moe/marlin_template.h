@@ -34,6 +34,25 @@
 namespace sglang {
 
 namespace device::marlin_moe {
+
+// silu(gate) * up of four BF16 (gate, up) pairs with the activation module's arithmetic. That module is
+// built with --use_fast_math (flush to zero, approximate exp2 and reciprocal); this one is not: hence PTX.
+__device__ __forceinline__ uint64_t swiglu_pairs_bf16(const int4& pairs) {
+  const uint16_t* in = reinterpret_cast<const uint16_t*>(&pairs);
+  uint64_t out = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float gate = __uint_as_float(uint32_t{in[2 * i]} << 16), up = __uint_as_float(uint32_t{in[2 * i + 1]} << 16);
+    float y;  // 0fBFB8AA3B: -log2(e)
+    asm("{.reg .f32 t; mul.ftz.f32 t, %1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; add.ftz.f32 t, t, 0f3F800000; "
+        "rcp.approx.ftz.f32 t, t; mul.ftz.f32 t, %1, t; mul.ftz.f32 %0, %2, t;}"
+        : "=f"(y)
+        : "f"(gate), "f"(up));
+    out |= uint64_t{__bfloat16_as_ushort(__float2bfloat16(y))} << (16 * i);
+  }
+  return out;
+}
+
 using namespace device::marlin;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -58,9 +77,11 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kPackedFp4Bits  // lossless NVFP4 bit placement
     >
 __global__ void Marlin(
+    bool swiglu_output,
     const int4* __restrict__ A,                              // fp16 input matrix of shape mxk
     const int4* __restrict__ B,                              // 4bit quantized weight matrix of shape kxn
     int4* __restrict__ C,                                    // fp16 output buffer of shape mxn
@@ -325,9 +346,11 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kPackedFp4Bits  // lossless NVFP4 bit placement
     >
 __global__ void Marlin(
+    bool swiglu_output,          // C = silu(gate) * up of (gate, up) column pairs
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
     int4* __restrict__ C,        // fp16 output buffer of shape mxn
@@ -512,6 +535,16 @@ __global__ void Marlin(
   scalar_t2* sh_block_topk_weights = reinterpret_cast<scalar_t2*>(sh_block_topk_weights_int4);
 
   int32_t block_num_valid_tokens = 0;
+  // The constant top bit of the BF16 block scales of the packed layout (see the scale conversion in matmul),
+  // read back from the padding behind the top-k weights so that it stays in a register: the conversion's mask
+  // and this OR are then one instruction.
+  uint32_t scale_top = 0x40004000u;
+  if constexpr (kPackedFp4Bits && std::is_same_v<scalar_t, nv_bfloat16> && s_type == host::kFE4M3fn) {
+    volatile uint32_t* slot = reinterpret_cast<uint32_t*>(sh_block_topk_weights_int4 + moe_block_size / 4);
+    *slot = scale_top;
+    __syncthreads();
+    scale_top = *slot;
+  }
   int32_t locks_off = 0;
 
   // We can easily implement parallel problem execution by just remapping
@@ -533,6 +566,7 @@ __global__ void Marlin(
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
   auto read_moe_block_data = [&](int block_id) {
     block_num_valid_tokens = moe_block_size;
+
 
     cp_async4_pred(
         sh_block_sorted_ids_int4 + threadIdx.x,
@@ -885,6 +919,31 @@ __global__ void Marlin(
   for (int i = 0; i < b_sh_wr_iters; i++)
     B_ptr[i] = B + b_gl_rd_delta_i * i + b_gl_rd;
 
+  // Lean fetch of the packed NVFP4 kernels for row blocks of up to 32 rows: the thread's activation rows,
+  // whether they hold a route, and the expert's offset (in B_ptr) are computed per slice, not per stage.
+  // Same copies and order as the ordinary fetch below, which the other instantiations keep: the ordinary
+  // kernels to hold their register counts, larger packed row blocks for lack of registers.
+  constexpr bool kLeanFetch = kPackedFp4Bits && thread_m_blocks <= 2;
+  const int4* a_row_ptr[a_sh_wr_iters];
+  int a_row_live[a_sh_wr_iters];
+  int64_t b_expert_off_applied = 0;
+  auto refresh_block_pointers = [&]() {
+    if constexpr (kLeanFetch) {
+#pragma unroll
+      for (int i = 0; i < a_sh_wr_iters; i++) {
+        int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
+        int64_t sorted_row = 0;
+        if (!m_block_size_8 || row < 8) sorted_row = sh_rd_block_sorted_ids[row];
+        a_row_ptr[i] = A + sorted_row * a_gl_stride;
+        a_row_live[i] = row < block_num_valid_tokens ? 1 : 0;
+      }
+#pragma unroll
+      for (int i = 0; i < b_sh_wr_iters; i++)
+        B_ptr[i] += B_expert_off - b_expert_off_applied;
+      b_expert_off_applied = B_expert_off;
+    }
+  };
+
   // Shared memory storage for global fetch pipelines.
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks;
   constexpr int sh_b_size = stages * b_sh_stage;
@@ -974,13 +1033,30 @@ __global__ void Marlin(
     if (pred) {
       if (should_load_a) {
         int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe_a;
+        if constexpr (kLeanFetch) {
+          const int a_col = a_gl_rd_col + a_gl_rd_delta_o * a_off;
 #pragma unroll
-        for (int i = 0; i < a_sh_wr_iters; i++) {
-          int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
-          int64_t sorted_row = 0;
-          if (!m_block_size_8 || row < 8) sorted_row = sh_rd_block_sorted_ids[row];
-          int64_t true_idx = sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
-          cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx], row < block_num_valid_tokens);
+          for (int i = 0; i < a_sh_wr_iters; i++) {
+            // cp_async4_pred with the row's flag as the predicate
+            const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(&sh_a_stage[a_sh_wr_trans[i]]));
+            asm volatile(
+                "{\n"
+                "   .reg .pred p;\n"
+                "   setp.ne.b32 p, %0, 0;\n"
+                "   @p cp.async.cg.shared.global [%1], [%2], 16;\n"
+                "}\n" ::"r"(a_row_live[i]),
+                "r"(smem),
+                "l"(a_row_ptr[i] + a_col));
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < a_sh_wr_iters; i++) {
+            int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
+            int64_t sorted_row = 0;
+            if (!m_block_size_8 || row < 8) sorted_row = sh_rd_block_sorted_ids[row];
+            int64_t true_idx = sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
+            cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx], row < block_num_valid_tokens);
+          }
         }
       }
 
@@ -989,7 +1065,11 @@ __global__ void Marlin(
       for (int i = 0; i < b_sh_wr_iters; i++) {
 #pragma unroll
         for (int j = 0; j < b_thread_vecs; j++) {
-          cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j], B_ptr[i] + j + B_expert_off);
+          if constexpr (kLeanFetch) {
+            cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j], B_ptr[i] + j);
+          } else {
+            cp_async4(&sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j], B_ptr[i] + j + B_expert_off);
+          }
         }
 
         B_ptr[i] += b_gl_rd_delta_o;
@@ -1329,8 +1409,20 @@ __global__ void Marlin(
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+      if constexpr (kPackedFp4Bits && std::is_same_v<scalar_t, nv_bfloat16> && s_type == host::kFE4M3fn) {
+        // The packed layout is certified only where every scale byte has its top bit set (a block scale of at
+        // least 1/64). dequant_fp8_scales moves that bit to BF16 bit 14, so it is a constant here and one
+        // shift and one mask per pair of scales give the same BF16 scales.
+        uint32_t* s_out = reinterpret_cast<uint32_t*>(frag_s[k2]);
+        const uint32_t q0 = s_quant_0, q1 = s_quant_1;
+        s_out[0] = ((q0 << 4) & 0x07F007F0u) | scale_top;
+        s_out[1] = ((q0 >> 4) & 0x07F007F0u) | scale_top;
+        s_out[2] = ((q1 << 4) & 0x07F007F0u) | scale_top;
+        s_out[3] = ((q1 >> 4) & 0x07F007F0u) | scale_top;
+      } else {
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+      }
     }
 
 // We have the m dimension as the inner loop in order to encourage overlapping
@@ -1341,21 +1433,36 @@ __global__ void Marlin(
       FragB frag_b1;
       int b_quant_0, b_quant_1;
 
-      if constexpr (w_type_id == host::kFE2M1f.id()) {
-        b_quant_1 = frag_b_quant[k2][0][j];
-        b_quant_0 = b_quant_1 << 8;
-      } else if constexpr (w_type.size_bits() == 4) {
-        b_quant_0 = frag_b_quant[k2][0][j];
-        b_quant_1 = b_quant_0 >> 8;
+      if constexpr (kPackedFp4Bits && std::is_same_v<scalar_t, nv_bfloat16> &&
+                    w_type == host::kFE2M1f && s_type == host::kFE4M3fn) {
+        // Same BF16x2 bit patterns as the ordinary decoder, before scaling.
+        // Weight preparation moves bits only; no codes or scales are rounded.
+        const uint32_t q = frag_b_quant[k2][0][j];
+        constexpr uint32_t mask = 0x81c081c0u;
+        uint32_t rot10, rot14;
+        asm volatile("shf.l.wrap.b32 %0, %1, %1, 10;" : "=r"(rot10) : "r"(q));
+        asm volatile("shf.l.wrap.b32 %0, %1, %1, 14;" : "=r"(rot14) : "r"(q));
+        reinterpret_cast<uint32_t*>(&frag_b0)[0] = q & mask;
+        reinterpret_cast<uint32_t*>(&frag_b0)[1] = (q << 4) & mask;
+        reinterpret_cast<uint32_t*>(&frag_b1)[0] = rot10 & mask;
+        reinterpret_cast<uint32_t*>(&frag_b1)[1] = ((q << 6) & 0x80c080c0u) | (rot14 & 0x01000100u);
       } else {
-        static_assert(w_type.size_bits() == 8);
-        int* frag_b_quant_ptr = reinterpret_cast<int*>(frag_b_quant[k2]);
-        b_quant_0 = frag_b_quant_ptr[j * 2 + 0];
-        b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
-      }
+        if constexpr (w_type_id == host::kFE2M1f.id()) {
+          b_quant_1 = frag_b_quant[k2][0][j];
+          b_quant_0 = b_quant_1 << 8;
+        } else if constexpr (w_type.size_bits() == 4) {
+          b_quant_0 = frag_b_quant[k2][0][j];
+          b_quant_1 = b_quant_0 >> 8;
+        } else {
+          static_assert(w_type.size_bits() == 8);
+          int* frag_b_quant_ptr = reinterpret_cast<int*>(frag_b_quant[k2]);
+          b_quant_0 = frag_b_quant_ptr[j * 2 + 0];
+          b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
+        }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);
@@ -1725,6 +1832,8 @@ __global__ void Marlin(
               C_half2[a] = res;
             };
           }
+        } else if (swiglu_output) {
+          reinterpret_cast<uint64_t*>(C)[true_idx] = swiglu_pairs_bf16(sh_red[c_sh_rd]);
         } else {
           C[true_idx] = sh_red[c_sh_rd];
         }
@@ -1771,6 +1880,7 @@ __global__ void Marlin(
     }
   };
   if (slice_iters) {
+    refresh_block_pointers();
     start_pipes();
   }
 
@@ -1981,6 +2091,7 @@ __global__ void Marlin(
                        zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;
           }
         }
+        refresh_block_pointers();
         start_pipes();
       }
     }

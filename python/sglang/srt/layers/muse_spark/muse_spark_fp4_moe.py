@@ -51,6 +51,33 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Under expert parallelism: largest share of a row block that the expected rows
+# of a local expert may fill (routing is concentrated on few experts: on SM90
+# with EP8 the 16-row block is the fastest up to about 6 expected rows per expert).
+_MARLIN_EP_BLOCK_FILL = 0.45
+# Decode tables take the one-launch aligner; beyond this stock's kernels are faster.
+_ALIGN_LOCAL_MAX_ROUTES = 2048
+# Expected routes per expert from which the wgmma tiles (up to 256 rows of one
+# expert) beat Marlin's row blocks on SM90 (the measured crossover).
+_WGMMA_MIN_ROUTES_PER_EXPERT = 20
+# Expected routes per expert up to which the wgmma kernel takes its short tiles
+# (192 rows x 192 features): few rows are bound by the weight decode.
+_WGMMA_SHORT_BLOCK_MAX_ROUTES_PER_EXPERT = 48
+# Small batches of the wgmma path: experts with at most this many routes cost
+# less on Marlin row blocks of this size; the rest stay on the tiles. Both
+# write the same per-route rows.
+_WGMMA_HYBRID_MAX_ROUTES = 32
+_WGMMA_HYBRID_BLOCK = 16
+# Largest batch of that split, in expected routes per expert (the largest size
+# measured, about 2,300 rows on SM90).
+_WGMMA_HYBRID_MAX_BATCH = 72
+# Kernel costs in 0.1 us (H200) that weigh recorded passes for expert placement:
+# a Marlin pass of a row block over an expert's weights, by row block; a wgmma
+# routing block of an expert, plus each 64 rows in it.
+_MARLIN_PASS_COST = {8: 95, 16: 102, 32: 134, 48: 181, 64: 218}
+_WGMMA_BLOCK_COST = 151
+_WGMMA_SHORT_BLOCK_COST = 124
+_WGMMA_ROWS_64_COST = 52
 
 
 def _resolve_moe_runner_backend():
@@ -377,18 +404,322 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_block_size(self, num_tokens: int, topk: int) -> int:
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                break
+        if (
+            self._expert_map is not None
+            and block_size_m > _MARLIN_BLOCK_SIZE_M_CANDIDATES[0]
+        ):
+            # The rule above counts every route as local, but a rank sees only
+            # the routes of its own experts, 1 / ep_size of them.
+            expected_rows = num_tokens * topk / self.global_num_experts
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES[1:]:
+                if expected_rows / block_size_m < _MARLIN_EP_BLOCK_FILL:
+                    break
+        return block_size_m
+
+    def expert_pass_cost(self, num_tokens: int, topk: int) -> tuple[int, int, int, int]:
+        """``(rows, cost, block_rows, block_cost)`` of a batch for the load window."""
+        if (
+            getattr(self, "_marlin_wgmma", False)
+            and num_tokens * topk
+            >= _WGMMA_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        ):
+            from sglang.kernels.ops.moe.moe_wna16_marlin import WGMMA_BLOCK_SIZE
+
+            block_rows = self._wgmma_block_rows(num_tokens, topk)
+            block_cost = (
+                _WGMMA_BLOCK_COST
+                if block_rows == WGMMA_BLOCK_SIZE
+                else _WGMMA_SHORT_BLOCK_COST
+            )
+            return 64, _WGMMA_ROWS_64_COST, block_rows, block_cost
+        block_size_m = self._marlin_block_size(num_tokens, topk)
+        return block_size_m, _MARLIN_PASS_COST[block_size_m], block_size_m, 0
+
+    def _hybrid_tables(self, local_topk_ids: torch.Tensor) -> Optional[tuple]:
+        """Routing of a small wgmma batch split by expert size; None for other batches.
+
+        ``(Marlin tables of the small experts (3), ids for the tiles, ids for
+        Marlin, wgmma tables of the other experts (3))``.
+        """
+        num_tokens, topk = local_topk_ids.shape
+        if (
+            not getattr(self, "_marlin_wgmma", False)
+            or self._expert_map is None
+            or self.num_local_experts > 63
+            or num_tokens * topk > _WGMMA_HYBRID_MAX_BATCH * self.global_num_experts
+        ):
+            return None
+        ids = local_topk_ids.view(-1)
+        slot = ids.bitwise_and(63)  # a route of another rank (-1) counts in slot 63
+        counts = torch.zeros(64, dtype=torch.int32, device=ids.device)
+        counts.index_add_(0, slot, torch.ones_like(slot))
+        small = counts.index_select(0, slot) <= _WGMMA_HYBRID_MAX_ROUTES
+        small = (small & (ids >= 0)).view_as(local_topk_ids)
+        wgmma_ids = torch.where(small, -1, local_topk_ids)
+        marlin_ids = torch.where(small, local_topk_ids, -1)
+        return (
+            self._align_block_size(marlin_ids, _WGMMA_HYBRID_BLOCK)
+            + (wgmma_ids, marlin_ids)
+            + self._wgmma_align(wgmma_ids, self._wgmma_block_rows(num_tokens, topk))
+        )
+
+    def _wgmma_block_rows(self, num_tokens: int, topk: int) -> int:
+        """Routing block, and with it the tile geometry, of the wgmma kernel."""
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            WGMMA_BLOCK_SIZE,
+            WGMMA_SHORT_BLOCK_SIZE,
+        )
+
+        if (
+            num_tokens * topk
+            <= _WGMMA_SHORT_BLOCK_MAX_ROUTES_PER_EXPERT * self.global_num_experts
+        ):
+            return WGMMA_SHORT_BLOCK_SIZE
+        return WGMMA_BLOCK_SIZE
+
+    def _use_wgmma(self, hidden_states: torch.Tensor, topk: int) -> bool:
+        """Large routed batches on SM90 take the wgmma GEMMs instead of Marlin.
+
+        Only the batch size decides, so a captured graph keeps its choice.
+        """
+        if not getattr(self, "_marlin_wgmma", False):
+            return False
+        num_tokens = hidden_states.shape[0]
+        return (
+            hidden_states.dtype == torch.bfloat16
+            and num_tokens * topk
+            >= _WGMMA_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+            and hidden_states.data_ptr() % 16 == 0
+        )
+
+    def _wgmma_align(self, local_topk_ids: torch.Tensor, block_rows: int):
+        """Routing tables of the wgmma path: one row block per ``block_rows`` routes."""
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        return moe_align_block_size(
+            local_topk_ids,
+            block_rows,
+            self.global_num_experts,
+            ignore_invalid_expert=True,
+        )
+
+    def sp_local_routes(
+        self,
+        topk_ids: torch.Tensor,
+        placement: Optional[torch.Tensor] = None,
+        counts: Optional[torch.Tensor] = None,
+    ) -> tuple[Optional[torch.Tensor], Optional[tuple]]:
+        """Local ids and wgmma routing tables of a gathered sequence-parallel batch.
+
+        The tables are None for a batch of the Marlin kernels; both are None where
+        the expert path maps the ids itself. ``counts`` takes every expert's routes.
+        """
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        expert_map = self._expert_map
+        if (
+            not getattr(self, "use_marlin", False)
+            or expert_map is None
+            or not topk_ids.is_cuda
+        ):
+            return None, None
+        ids = topk_ids.to(torch.int32).contiguous()
+        if counts is not None:
+            from sglang.kernels.ops.moe.moe_wna16_marlin import moe_map_count
+
+            local_topk_ids = moe_map_count(ids, expert_map, placement, counts)
+        else:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                ids, expert_map, placement
+            ).contiguous()
+        num_tokens, topk = local_topk_ids.shape
+        if not (
+            getattr(self, "_marlin_wgmma", False)
+            and num_tokens * topk
+            >= _WGMMA_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        ):
+            return local_topk_ids, None
+        block_rows = self._wgmma_block_rows(num_tokens, topk)
+        return local_topk_ids, self._wgmma_align(local_topk_ids, block_rows)
+
+    def sp_counts_routes(
+        self, topk_ids: torch.Tensor, placement: Optional[torch.Tensor]
+    ) -> bool:
+        """Whether ``sp_local_routes`` can also count every expert's routes."""
+        expert_map = self._expert_map
+        return (
+            getattr(self, "_marlin_wgmma", False)
+            and expert_map is not None
+            and topk_ids.is_cuda
+            and expert_map.dtype == torch.int32
+            and expert_map.numel() <= 1024
+            and (
+                placement is None
+                or (placement.dtype == torch.int64 and placement.is_contiguous())
+            )
+        )
+
+    def _wgmma_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        wgmma_tables: Optional[tuple] = None,
+    ) -> torch.Tensor:
+        """Gate/up GEMM, SwiGLU and down GEMM on row blocks of one expert."""
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            moe_wna16_wgmma_gather,
+            moe_wna16_wgmma_gemm,
+            moe_wna16_wgmma_swiglu,
+            wgmma_stage_rows,
+        )
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        num_routes = num_tokens * topk
+        block_rows = self._wgmma_block_rows(num_tokens, topk)
+        sorted_token_ids, expert_ids, num_tokens_post_padded = (
+            wgmma_tables or self._wgmma_align(local_topk_ids, block_rows)
+        )
+        # Non-local routes are dropped by the aligner, so the table holds at
+        # most every route plus one partial block per local expert.
+        rows = wgmma_stage_rows(num_routes, self.num_local_experts, block_rows)
+        sorted_token_ids = sorted_token_ids[:rows]
+
+        device, dtype = hidden_states.device, hidden_states.dtype
+        # Stage-ordered GEMM inputs: the gathered rows, then the SwiGLU output.
+        staged = torch.empty((rows * max(size_k, size_n),), device=device, dtype=dtype)
+        # Gate/up rows in table order; reused for the per-route outputs.
+        gate_up = torch.empty((rows * gemm1_n,), device=device, dtype=dtype)
+        x_staged = staged[: rows * size_k].view(rows, size_k)
+        act_staged = staged[: rows * size_n].view(rows, size_n)
+        expert_outputs = gate_up[: num_routes * size_k].view(num_routes, size_k)
+        gate_up = gate_up.view(rows, gemm1_n)
+
+        moe_wna16_wgmma_gather(
+            hidden_states,
+            x_staged,
+            sorted_token_ids,
+            num_tokens_post_padded,
+            topk,
+            num_routes,
+            block_rows,
+        )
+        moe_wna16_wgmma_gemm(
+            x_staged,
+            gate_up,
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            num_routes,
+            gemm1_n,
+            size_k,
+            compact_output=True,
+            block_rows=block_rows,
+        )
+        moe_wna16_wgmma_swiglu(
+            gate_up,
+            act_staged,
+            sorted_token_ids,
+            num_tokens_post_padded,
+            num_routes,
+            block_rows,
+        )
+        moe_wna16_wgmma_gemm(
+            act_staged,
+            expert_outputs,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            num_routes,
+            size_k,
+            size_n,
+            compact_output=False,
+            block_rows=block_rows,
+        )
+        return expert_outputs.view(num_tokens, topk, size_k)
+
+    def align_local_routes(
+        self, local_topk_ids: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Routing tables of the Marlin path for the router's local ids.
+
+        Called on the router stream so the tables exist when the main stream joins.
+        None without expert parallelism and for a batch of the wgmma path.
+        """
+        num_tokens, topk = local_topk_ids.shape
+        if (
+            not getattr(self, "use_marlin", False)
+            or self._expert_map is None
+            or not local_topk_ids.is_cuda
+            or local_topk_ids.dtype != torch.int32
+            or not local_topk_ids.is_contiguous()
+        ):
+            return None
+        if num_tokens * topk >= _WGMMA_MIN_ROUTES_PER_EXPERT * self.global_num_experts:
+            return self._hybrid_tables(local_topk_ids)
+        return self._align_block_size(
+            local_topk_ids, self._marlin_block_size(num_tokens, topk)
+        )
+
+    def _align_block_size(self, local_topk_ids: torch.Tensor, block_size_m: int):
+        from sglang.kernels.ops.moe.moe_align_small_numel import SMALL_NUMEL_LIMIT
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            MOE_ALIGN_LOCAL_EXPERTS,
+            moe_align_local,
+        )
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        expert_map = self._expert_map
+        if (
+            getattr(self, "_marlin_wgmma", False)  # Hopper: the stage module is loaded
+            and self.num_local_experts <= MOE_ALIGN_LOCAL_EXPERTS
+            and block_size_m & (block_size_m - 1) == 0
+            and local_topk_ids.numel() <= _ALIGN_LOCAL_MAX_ROUTES
+        ):
+            # One launch behind the routing kernel: the first expert GEMM waits for it.
+            return moe_align_local(local_topk_ids, block_size_m)
+        return moe_align_block_size(
+            local_topk_ids,
+            block_size_m,
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts,
+            # Preserve the existing single-launch producer for tiny tables.
+            ignore_invalid_expert=(
+                expert_map is not None and local_topk_ids.numel() > SMALL_NUMEL_LIMIT
+            ),
+            return_inactive_prefix_count=expert_map is None,
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        placement: Optional[torch.Tensor] = None,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        route_tables: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        wgmma_tables: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
@@ -401,15 +732,40 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+        if local_topk_ids is None or expert_map is None:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids.contiguous(), expert_map, placement
+                )
+            elif placement is not None:
+                local_topk_ids = placement[local_topk_ids.long(), 0].to(torch.int32)
         local_topk_ids = local_topk_ids.contiguous()
+        marlin_ids, hybrid_rows = local_topk_ids, None
+        if self._use_wgmma(hidden_states, topk):
+            if wgmma_tables is None and route_tables is None:
+                route_tables = self._hybrid_tables(local_topk_ids)
+            if wgmma_tables is not None or route_tables is None:
+                return (
+                    self._wgmma_expert_outputs(hidden_states, local_topk_ids, wgmma_tables),
+                    local_topk_ids,
+                )
+            # The tiles of the larger experts first; the small experts follow on
+            # Marlin, into the rows of their routes.
+            wgmma_ids, marlin_ids = route_tables[3:5]
+            hybrid_rows = self._wgmma_expert_outputs(
+                hidden_states, wgmma_ids, route_tables[5:]
+            ).view(-1, size_k)
+            route_tables = route_tables[:3]
+        elif route_tables is not None and len(route_tables) != 3:
+            route_tables = None  # prepared for the tiles, which this call cannot take
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = (
+            _WGMMA_HYBRID_BLOCK
+            if hybrid_rows is not None
+            else self._marlin_block_size(num_tokens, topk)
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -422,21 +778,20 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
+            if route_tables is not None:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = route_tables
+            else:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    self._align_block_size(local_topk_ids, block_size_m)
+                )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = getattr(self, "_marlin_workspace", None)
+        if workspace is None or workspace.device != hidden_states.device:
+            workspace = marlin_make_workspace(
+                hidden_states.device, max_blocks_per_sm=4
+            )
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -448,7 +803,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             dtype=hidden_states.dtype,
         )
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
+        # With interleaved gate/up rows the gate/up GEMM writes the SwiGLU result itself.
+        fused = getattr(self, "_marlin_gate_up_pairs", False)
+        if fused:
+            cache1 = cache2
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+        if hybrid_rows is not None:
+            cache3 = hybrid_rows
 
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
@@ -479,11 +840,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            packed_fp4_bits=getattr(self, "_marlin_fp4_bit_layout", False),
         )
-        silu_and_mul(
+        fused or silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
-            expert_ids=local_topk_ids.view(-1),
+            expert_ids=marlin_ids.view(-1),
             expert_step=1,
         )
         return moe_wna16_marlin_gemm(
@@ -515,6 +877,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            packed_fp4_bits=getattr(self, "_marlin_fp4_bit_layout", False),
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
@@ -524,6 +887,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        placement: Optional[torch.Tensor] = None,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        route_tables: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        wgmma_tables: Optional[tuple] = None,
+        finalize_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +907,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            placement,
+            local_topk_ids,
+            route_tables,
+            wgmma_tables,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -551,6 +925,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=finalize_out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +1019,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        placement: Optional[torch.Tensor] = None,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        route_tables: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        wgmma_tables: Optional[tuple] = None,
+        finalize_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,7 +1032,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                placement=placement,
+                local_topk_ids=local_topk_ids,
+                route_tables=route_tables,
+                wgmma_tables=wgmma_tables,
+                finalize_out=finalize_out,
             )
+        if placement is not None:
+            raise ValueError("Expert placement is folded only into the Marlin mapping.")
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 

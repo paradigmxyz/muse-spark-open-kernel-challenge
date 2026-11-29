@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -127,6 +130,17 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        # Hopper EP layers interleave the gate and up rows (g0, u0, g1, u1, ...): the Marlin
+        # gate/up GEMM then applies the SwiGLU itself and the wgmma SwiGLU stage reads pairs.
+        layer._marlin_gate_up_pairs = hopper_ep = (
+            layer.params_dtype == torch.bfloat16
+            and getattr(layer, "_sm_major", 0) == 9
+            and getattr(layer, "_expert_map", None) is not None
+            and layer.w13_weight.is_cuda
+        )
+        if hopper_ep:
+            for rows in (layer.w13_weight, layer.w13_weight_scale):
+                rows.data = rows.data.unflatten(1, (2, -1)).transpose(1, 2).reshape(rows.shape)
         result = super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
@@ -136,7 +150,76 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        layer._marlin_fp4_bit_layout = False
+        layer._marlin_wgmma = False
+        # The Marlin kernel's lock words: zero on entry and on exit, so one set
+        # per layer, zeroed here, serves every call (a fresh one per call is a
+        # fill kernel per layer in a captured graph).
+        layer._marlin_workspace = None
+        if layer.w13_weight.is_cuda:
+            from sglang.srt.layers.quantization.marlin_utils import (
+                marlin_make_workspace,
+            )
+
+            layer._marlin_workspace = marlin_make_workspace(
+                layer.w13_weight.device, max_blocks_per_sm=4
+            )
+        if hopper_ep:
+            from sglang.kernels.ops.moe.marlin_fp4_layout import repack_marlin_fp4_bits
+            from sglang.kernels.ops.moe.moe_wna16_marlin import marlin_fp4_bit_layout_supported
+
+            # The kernels of this layout take the top bit of every Marlin scale byte
+            # as set (a block scale of at least 1/64, where the FP8 -> BF16 scale
+            # conversion is exact); a layer with a smaller scale keeps the ordinary
+            # layout and kernels.
+            scales_fit = all(
+                scale.dtype == torch.float8_e4m3fn
+                and int(scale.contiguous().view(torch.uint8).min()) >= 0x80
+                for scale in (layer.w13_weight_scale, layer.w2_weight_scale)
+            )
+            if scales_fit and marlin_fp4_bit_layout_supported(
+                layer.w13_weight.device.index
+            ):
+                for name in ("w13_weight", "w2_weight"):
+                    weight = getattr(layer, name)
+                    weight.data = repack_marlin_fp4_bits(weight.data)
+                layer._marlin_fp4_bit_layout = True
+                layer._marlin_wgmma = self._wgmma_usable(layer)
+                if layer._marlin_wgmma and not MuseSparkNvFp4FusedMoEMethod._wgmma_logged:
+                    MuseSparkNvFp4FusedMoEMethod._wgmma_logged = True
+                    logger.info(
+                        "NVFP4 experts: SM90 wgmma GEMMs enabled for large routed batches."
+                    )
         return result
+
+    _wgmma_logged = False
+
+    @staticmethod
+    def _wgmma_usable(layer) -> bool:
+        """SM90 wgmma GEMMs for large routed batches; they read the packed bits.
+
+        Loads both JIT modules here: nothing is compiled while serving.
+        """
+        from sglang.kernels.ops.moe.moe_wna16_marlin import (
+            WGMMA_TILE_FEATURES,
+            moe_wna16_wgmma_supported,
+            preload_moe_wna16_wgmma,
+        )
+
+        hidden = layer.hidden_size
+        intermediate = layer.intermediate_size_per_partition
+        # K (either size) in whole rounds of the kernel's four 64-wide stage slots.
+        if (
+            hidden % 256
+            or intermediate % 256
+            or min(hidden, intermediate) < 2 * WGMMA_TILE_FEATURES
+            or hidden > 2 * intermediate
+            or not moe_wna16_wgmma_supported(layer.w13_weight.device.index)
+        ):
+            return False
+        with torch.cuda.device(layer.w13_weight.device):
+            preload_moe_wna16_wgmma()
+        return True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

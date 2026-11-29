@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 from typing import Sequence
 
 import torch
@@ -43,6 +44,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    _CUDA_HOST_REGISTERED_RANGES_ATTR,
     _cuda_host_unregister,
     get_allocator_from_storage,
     make_kernel_ptr_table,
@@ -111,7 +113,15 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    if page_capacity >= _WRITE_BACK_STAGING_PAGE_CHUNK:
+        # A full pair is sized by bytes (32 MiB of pages, its GPU memory; at most 4096, at least the chunk): with
+        # small pages the chunk alone makes a write-back of N tokens N / 64 launches.
+        page_bytes = page_size * layer_num * head_num * buffer_info.dtype.itemsize
+        page_bytes *= buffer_info.head_dim + buffer_info.v_head_dim
+        page_capacity = max(
+            _WRITE_BACK_STAGING_PAGE_CHUNK, min(4096, (32 << 20) // page_bytes)
+        )
+    token_capacity = page_capacity * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -286,6 +296,105 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
+        self._init_write_back_registered_ranges()
+
+    @staticmethod
+    def _write_back_owner_signature(owner):
+        return (
+            owner.data_ptr(),
+            owner.numel() * owner.element_size(),
+            owner.dtype,
+            tuple(owner.shape),
+            tuple(owner.stride()),
+            owner.storage_offset(),
+        )
+
+    def _init_write_back_registered_ranges(self) -> None:
+        self._write_back_registered_ranges = None
+        self._write_back_registration_owner = None
+        self._write_back_registration_signature = None
+        self._write_back_registration_records = None
+        self._write_back_registration_values = None
+        owner = self.kv_buffer
+        if not (
+            _is_cuda
+            and not _is_hip
+            and type(self) is MHATokenToKVPoolHost
+            and self.layout == "page_first"
+            and self.can_use_write_back_jit
+            and self.pin_memory
+            and isinstance(owner, torch.Tensor)
+            and owner.device.type == "cpu"
+            and owner.is_contiguous()
+        ):
+            return
+        records = getattr(owner, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+        if not isinstance(records, list) or not records:
+            return
+        signature = self._write_back_owner_signature(owner)
+        base, size = signature[:2]
+        if base <= 0 or size <= 0 or base > (1 << 64) - 1 - size:
+            return
+        end = base + size
+        cursor = base
+        intervals = []
+        for record in records:
+            if not (
+                isinstance(record, tuple)
+                and len(record) == 2
+                and type(record[0]) is int
+                and type(record[1]) is int
+            ):
+                return
+            start, length = record
+            if start != cursor or length <= 0 or length > end - start:
+                return
+            cursor = start + length
+            intervals.append((start, cursor))
+        if cursor != end:
+            return
+        # The owner carries exact successful cudaHostRegister ranges. Keep only
+        # a weak reference so HostKVCache.destroy() can release the large pool.
+        self._write_back_registered_ranges = torch.tensor(
+            intervals, dtype=torch.uint64, device="cpu"
+        )
+        self._write_back_registration_owner = weakref.ref(owner)
+        self._write_back_registration_signature = signature
+        self._write_back_registration_records = records
+        self._write_back_registration_values = tuple(records)
+
+    def _get_write_back_registered_ranges(self):
+        table = getattr(self, "_write_back_registered_ranges", None)
+        if (
+            table is None
+            or type(self) is not MHATokenToKVPoolHost
+            or getattr(self, "_destroyed", False)
+        ):
+            return None
+        owner = self.kv_buffer
+        if self._write_back_registration_owner() is not owner:
+            return None
+        records = getattr(owner, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+        if (
+            records is not self._write_back_registration_records
+            or tuple(records) != self._write_back_registration_values
+            or self._write_back_owner_signature(owner)
+            != self._write_back_registration_signature
+        ):
+            return None
+        base, size = self._write_back_registration_signature[:2]
+        end = base + size
+        for view in (self.k_buffer, self.v_buffer):
+            start = view.data_ptr()
+            length = view.numel() * view.element_size()
+            if not (
+                view.device.type == "cpu"
+                and view.is_contiguous()
+                and base <= start <= end
+                and length <= end - start
+            ):
+                return None
+        return table
 
     def get_size_per_token(self):
         return (
@@ -383,6 +492,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         if staging is None:
             return
         self.can_use_write_back_jit = True
+        page_capacity = min(self.page_num, staging[0].shape[0] // self.page_size)
         self.staging_page_capacity = page_capacity
         self.staging_token_capacity = page_capacity * self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
@@ -626,6 +736,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        registered_dst_ranges=self._get_write_back_registered_ranges(),
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

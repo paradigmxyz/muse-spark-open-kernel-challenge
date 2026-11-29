@@ -84,6 +84,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_input_v2,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dflash_context_projection import DFlashContextProjector
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
@@ -439,6 +440,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # The context projection runs in shards of the group: per rank's tokens inside the target's
+        # sequence-parallel prefill (the target model calls it), per rank's output features elsewhere.
+        self._context_projector = DFlashContextProjector.create(self.draft_model)
+        if self._context_projector is not None:
+            set_projector = getattr(
+                target_worker.model_runner.model, "set_dflash_context_projector", None
+            )
+            if set_projector is not None:
+                set_projector(self._context_projector.project_rows)
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -1926,7 +1936,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            projector = self._context_projector
+            if projector is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            elif projector.is_projected(target_hidden):
+                # The target projected its sequence-parallel shards before gathering them.
+                ctx_hidden = target_hidden
+            else:
+                ctx_hidden = projector.project_columns(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,

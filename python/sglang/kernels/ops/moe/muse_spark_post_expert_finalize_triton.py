@@ -23,6 +23,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -37,7 +38,10 @@ def _post_expert_norm_weighted_sum_kernel(
         base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
-            live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+            slot = tl.load(ids_ptr + tok * TOPK + k)
+            live = slot >= 0
+            if ROWS:  # the id is the row of x that holds this slot
+                base = slot.to(tl.int64) * H
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -73,15 +77,26 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    slot_rows: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
-    when combining an already normalized low-precision tensor.
+    when combining an already normalized low-precision tensor. The kernel writes
+    into ``out`` if it is a [tokens, hidden] tensor of the input's dtype; the
+    small-batch path does not, so callers take the returned tensor.
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if slot_rows is not None:
+        # x holds [rows, hidden] in any order: slot k of token t is row
+        # slot_rows[t, k], or absent (-1).
+        (tokens, topk), hidden = topk_scores.shape, x.shape[-1]
+        slot_expert_ids = slot_rows
+    else:
+        tokens, topk, hidden = x.shape
+    if out is None or out.shape != (tokens, hidden) or out.dtype != x.dtype:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
@@ -118,6 +133,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        ROWS=slot_rows is not None,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
     )

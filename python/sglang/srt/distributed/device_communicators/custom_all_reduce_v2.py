@@ -311,6 +311,7 @@ class CustomAllReduceV2:
             (cfg.num_push_blocks,), dtype=torch.uint32, device=self.device
         )
         self._push_workspaces = slice_all([push_num_slots, self.max_push_size], 0)
+        self._pull_local = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         self._push_multicast_ptr = mc_at(0)
         push_plane = PushPlane(
             self.rank,
@@ -413,6 +414,32 @@ class CustomAllReduceV2:
         if not self._graph_mode_allowed:
             return self._eager_plan(inp_size, inp.dtype) is not None
         return self._pick_config(inp_size, self._can_use_graph()) is not None
+
+    def staging_view(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as a tensor of ``shape`` if an all-reduce of that size
+        stages its input there (the two-shot pull over the workspaces), else None. An
+        all-reduce of the view copies nothing and returns it, valid until its next use."""
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if (
+            self.disabled
+            or self.override_algo is not None
+            or not self.pull_enabled
+            or nbytes <= 0
+            or nbytes % 16
+            or nbytes > self.max_pull_size
+        ):
+            return None
+        can_use_graph = self._graph_mode_allowed and self._can_use_graph()
+        config = self._pick_config(nbytes, can_use_graph)
+        if (
+            config is None
+            or config.algo != AllReduceAlgo.TWO_SHOT_PULL
+            or config.use_graph
+        ):
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(*shape)
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""

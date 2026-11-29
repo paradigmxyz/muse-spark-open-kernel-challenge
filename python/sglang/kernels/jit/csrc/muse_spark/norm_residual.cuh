@@ -119,6 +119,8 @@ __global__ void __launch_bounds__(kNumThreads)
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
+  // ---- PDL: Trigger next kernel here to increase overlap
+  PDLTriggerSecondary<kUsePDL>();
 
   float sum_sq = 0.0f;
 #pragma unroll
@@ -267,8 +269,6 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
-
-  PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.

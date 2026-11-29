@@ -39,7 +39,11 @@ _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
+    # Hopper fits one block of the small variant per SM: past one wave of rows (one per SM)
+    # 512 threads win, 5.5-5.9 against 6.5-6.8 us at 138-186 rows on H200.
     small = num_tokens < _SMALL_M
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        small = num_tokens <= torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     for threads in _SMALL_M_THREAD_CHOICES if small else _THREAD_CHOICES[1:]:
         if hidden_size % (threads * _VEC) == 0:
             return threads, small
@@ -83,11 +87,22 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     return cluster_size
 
 
+@cache_once
+def supports_clusters() -> bool:
+    """Whether the measured thread-block-cluster policy applies to this device."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
 def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
-    """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    """Return (cluster size, threads, prefetch) for the automatic shape policy.
+
+    Devices without the cluster policy run one thread block per row.
+    """
+    cluster_size = (
+        _cluster_size_for_shape(hidden_size, num_tokens) if supports_clusters() else 1
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 

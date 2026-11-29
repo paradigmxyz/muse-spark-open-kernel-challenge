@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 import torch
@@ -73,8 +74,12 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and a
+    batch of at least ``flags.sp.min_tokens`` tokens.
+
+    Every caller of one forward must pass the same ``num_tokens`` (the rows of
+    the replicated batch), so the entry scatter and the exit gathers agree.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +87,9 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or forward_mode != ForwardMode.EXTEND:
+        return False
+    return num_tokens is None or num_tokens >= get_flags().sp.min_tokens
 
 
 class _SPForwardState:
@@ -108,6 +115,13 @@ def sp_num_tokens() -> int:
 
 
 # --- entry scatter / exit gather (once per forward, at the boundary) ----------
+def _join_shipped_prefetch() -> None:
+    """Join the weight fetch a shipped row-parallel matmul left running (see sp_shipped_matmul)."""
+    module = sys.modules.get("sglang.srt.layers.communication.sp_shipped_matmul")
+    if module is not None:
+        module.join_shipped_prefetch()
+
+
 def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     """Shard the replicated ``[M, h]`` hidden states along the token dim.
 
@@ -135,6 +149,7 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     tp_size = tp_group.world_size
     if tp_size == 1:
         return hidden_states[:num_tokens]
+    _join_shipped_prefetch()
     hidden_states = hidden_states.contiguous()
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
@@ -156,7 +171,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -214,6 +229,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    _join_shipped_prefetch()
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -229,12 +245,24 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
-        group_name = get_parallel().tp_group.device_group.group_name
+        device_group = get_parallel().tp_group.device_group
+        if getattr(linear, "_sp_gather_operands", False) and input_parallel.dim() == 2:
+            # Same GEMMs as the fused op below, with two barriers per call
+            # instead of one per step.
+            from sglang.srt.layers.communication.sp_shipped_matmul import (
+                gathered_matmul,
+                sp_gathered_matmul_workspace,
+            )
+
+            x = input_parallel.contiguous()
+            workspace = sp_gathered_matmul_workspace(device_group, x.shape[0], x)
+            if workspace is not None:
+                return gathered_matmul(x, linear.weight, workspace)[:num_tokens]
         _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
             input_parallel.contiguous(),
             [linear.weight.t()],
             gather_dim=0,
-            group_name=group_name,
+            group_name=device_group.group_name,
         )
         return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
@@ -271,13 +299,39 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
+        device_group = get_parallel().tp_group.device_group
+        if getattr(linear, "_sp_ship_operands", False):
+            # Wide outputs: fetch the peers' weight slices and inputs instead of
+            # reduce-scattering the partial products (same GEMMs, same sum).
+            from sglang.srt.layers.communication.sp_shipped_matmul import (
+                shipped_matmul_reduce_scatter,
+                shipping_pays,
+                sp_shipped_matmul_workspace,
+            )
+
+            out_features, in_features = linear.weight.shape
+            if shipping_pays(padded, tp_size, in_features, out_features):
+                workspace = sp_shipped_matmul_workspace(
+                    device_group, padded, linear.weight
+                )
+                if workspace is not None:
+                    (following,) = getattr(linear, "_sp_next_shipped", (None,))
+                    next_weight = None
+                    if (
+                        following is not None
+                        and following.weight.shape == linear.weight.shape
+                        and following.weight.dtype == linear.weight.dtype
+                    ):
+                        next_weight = following.weight
+                    return shipped_matmul_reduce_scatter(
+                        x, linear.weight, workspace, next_weight=next_weight
+                    )
         return torch.ops.symm_mem.fused_matmul_reduce_scatter(
             x,
             linear.weight.t(),
             "sum",
             scatter_dim=0,
-            group_name=group_name,
+            group_name=device_group.group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))

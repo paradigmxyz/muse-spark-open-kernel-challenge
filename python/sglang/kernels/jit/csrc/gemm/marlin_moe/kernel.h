@@ -5,6 +5,7 @@
 #include "../marlin/marlin_dtypes.cuh"
 
 #define MARLIN_KERNEL_PARAMS                                                                                         \
+  bool swiglu_output,                                                                                                \
   const int4 *__restrict__ A, const int4 *__restrict__ B, int4 *__restrict__ C, int4 *__restrict__ C_tmp,            \
       const int4 *__restrict__ b_bias_ptr, const int4 *__restrict__ scales_ptr,                                      \
       const uint16_t *__restrict__ scale2_ptr, const int4 *__restrict__ zp_ptr, const int *__restrict__ g_idx,       \
@@ -37,7 +38,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kPackedFp4Bits = false  // lossless NVFP4 bit placement
     >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 

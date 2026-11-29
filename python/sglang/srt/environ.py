@@ -1567,6 +1567,17 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # FA3 target verify (any model): compute the tile schedule once per pass and kind of layer.
+    SGLANG_FA3_VERIFY_SCHEDULE_ONCE = EnvBool(True)
+    # Target verify on SM90, e4m3 KV cache (any model; run with Muse Spark): the paged FP8 kernel where a call fits it, else FA3.
+    SGLANG_FA_PAGED_FP8_VERIFY = EnvBool(True)
+    # Row-parallel linears write their output into the staging buffer of the all-reduce that follows.
+    SGLANG_ALL_REDUCE_IN_STAGING = EnvBool(True)
+    # SP experts: send a row of the expert input only to the ranks that hold one of its experts.
+    SGLANG_SP_EXPERT_ROWS = EnvBool(True)
+    # DFLASH, any draft with a plain bias-free fc (else unsharded): the context projection in shards of the
+    # tensor-parallel group, the same dot products in the same precision.
+    SGLANG_DFLASH_SHARDED_CONTEXT_PROJECTION = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1651,6 +1662,8 @@ class Envs:
     # Mint capture's measured footprint as one span so the graph pool is carved
     # out of a single contiguous region instead of grown segment by segment.
     SGLANG_ENABLE_GRAPH_POOL_PRECARVE = EnvBool(False)
+    # Carve at most this multiple of what the measured warm-up held at once; 0 carves its reserved growth.
+    SGLANG_GRAPH_POOL_PRECARVE_PACKING = EnvFloat(0.0)
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)
@@ -2026,6 +2039,9 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Sequence-parallel o_proj: fetch the peers' weight slices and inputs instead of
+    # reduce-scattering the tp_size times wider partial products.
+    SGLANG_ENABLE_MUSE_SPARK_SP_SHIPPED_O_PROJ = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

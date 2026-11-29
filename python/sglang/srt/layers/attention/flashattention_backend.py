@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -37,6 +38,7 @@ from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -67,6 +69,9 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -83,6 +88,8 @@ class FlashAttentionMetadata:
     cache_seqlens_int32: torch.Tensor = None
     # Maximum sequence length for query
     max_seq_len_q: int = 1
+    # Trailing sequences of an extend batch that each add one row (0 unless there are at least two)
+    one_row_tail: int = 0
     # Maximum sequence length for key
     max_seq_len_k: int = 0
     # Cumulative sequence lengths for query
@@ -379,6 +386,103 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        # Target-verify passes: one FA3 tile schedule per kind of layer instead of one per layer.
+        self._verify_schedule_once = (
+            envs.SGLANG_FA3_VERIFY_SCHEDULE_ONCE.get()
+            and self.fa_impl_ver == 3
+            and self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+        )
+        # Target-verify passes on SM90 over an e4m3 KV cache: the paged FP8 verify attention kernel.
+        self._paged_fp8_verify = self._init_paged_fp8_verify()
+
+    def _init_paged_fp8_verify(self) -> bool:
+        if not (
+            envs.SGLANG_FA_PAGED_FP8_VERIFY.get()
+            and self.fa_impl_ver == 3
+            and not self.use_mla
+            and not self.kv_cache_is_mxfp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(self.device)[0] == 9
+        ):
+            return False
+        try:
+            from sglang.kernels.ops.attention import paged_fp8_verify_sm90
+
+            paged_fp8_verify_sm90.warm_up()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Paged FP8 verify attention is unavailable, FlashAttention stays in use: %s",
+                e,
+            )
+            return False
+        logger.info("Paged FP8 verify attention: enabled for target-verify passes")
+        return True
+
+    def _paged_fp8_verify_args(
+        self,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_q: int,
+        window_size,
+    ):
+        """(splits, tile plan) if a plain causal target-verify call fits the paged FP8 kernel, else None.
+
+        The kernel takes at most 64 packed rows per request and KV head (rows x query heads of the KV
+        head) with head dimension 64. The tile plan depends on the page table only, so it is computed
+        once per pass and table.
+        """
+        from sglang.kernels.ops.attention import paged_fp8_verify_sm90 as paged_fp8
+
+        kv_heads = int(layer.tp_k_head_num)
+        if not (
+            kv_heads >= 1
+            and layer.tp_v_head_num == kv_heads
+            and layer.tp_q_head_num % kv_heads == 0
+            and layer.head_dim == paged_fp8.HEAD_DIM
+            and layer.v_head_dim == paged_fp8.HEAD_DIM
+            and int(max_seqlen_q) * (layer.tp_q_head_num // kv_heads)
+            <= paged_fp8.BLOCK_ROWS
+            and float(layer.logit_cap) == 0.0
+            and window_size[1] <= 0
+            and q.dtype == torch.float8_e4m3fn
+            and paged_fp8.cache_layout_fits(key_cache)
+            and paged_fp8.cache_layout_fits(value_cache)
+            and page_table.dtype == torch.int32
+            and page_table.is_contiguous()
+        ):
+            return None
+        splits = paged_fp8.choose_splits(
+            int(cache_seqlens.shape[0]), kv_heads, window_size[0] >= 0, q.device
+        )
+        if splits == 0:
+            return None
+        plans = getattr(forward_batch, "_paged_fp8_tile_plans", None)
+        if plans is None:
+            plans = forward_batch._paged_fp8_tile_plans = {}
+        key = (
+            # A plan computed by a warm-up run must not stand in for the one a capture records.
+            torch.cuda.is_current_stream_capturing(),
+            page_table.data_ptr(),
+            tuple(page_table.shape),
+            cache_seqlens.data_ptr(),
+            splits,
+        )
+        entry = plans.get(key)
+        if entry is None:
+            tile_plan = paged_fp8.paged_fp8_tile_plan(
+                page_table, cache_seqlens, self.page_size, splits
+            )
+            # The entry keeps the two tensors alive, so their addresses name them for the whole pass.
+            entry = plans[key] = (tile_plan, page_table, cache_seqlens)
+        return splits, entry[0]
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -434,6 +538,63 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _verify_scheduler_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        causal: bool,
+        window_size,
+    ):
+        """FA3 tile schedule of a target-verify pass, computed once per kind of layer.
+
+        Every layer of a pass attends over the same sequences, so the schedule that FA3's
+        ``prepare_varlen_num_blocks`` kernel derives inside each call is the same for all layers that
+        share a window. Like the decode path, compute it once with the arguments of the call and hand
+        it to every layer; the attention itself is unchanged.
+        """
+        cache = getattr(forward_batch, "_fa_verify_schedules", None)
+        if cache is None:
+            cache = forward_batch._fa_verify_schedules = {}
+        key = (
+            # A schedule computed by a warm-up run must not stand in for the one a capture records.
+            torch.cuda.is_current_stream_capturing(),
+            tuple(window_size),
+            causal,
+            int(layer.tp_q_head_num),
+            int(layer.tp_k_head_num),
+            int(layer.head_dim),
+            int(layer.v_head_dim),
+            float(layer.logit_cap),
+            int(page_table.shape[1]),
+        )
+        schedule = cache.get(key)
+        if schedule is None:
+            schedule = cache[key] = self._get_scheduler_metadata(
+                batch_size=int(cu_seqlens_q.shape[0]) - 1,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=int(page_table.shape[1]) * self.page_size,
+                num_heads=layer.tp_q_head_num,
+                num_heads_k=layer.tp_k_head_num,
+                headdim=layer.head_dim,
+                headdim_v=layer.v_head_dim,
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=q.dtype,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k_new=cu_seqlens_k,
+                page_size=self.page_size,
+                causal=causal,
+                window_size=window_size,
+                has_softcap=layer.logit_cap > 0.0,
+                num_splits=self.num_splits,
+            )
+        return schedule
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1217,6 +1378,13 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
 
+            lens = forward_batch.extend_seq_lens_cpu
+            if self._paged_fp8_verify and lens is not None:
+                tail = 0
+                while tail < len(lens) - 1 and lens[-1 - tail] == 1:
+                    tail += 1
+                metadata.one_row_tail = tail if tail >= 2 else 0
+
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
@@ -1786,25 +1954,151 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
+                q_fa = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                verify_schedule = None
+                plain_verify = (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not return_lse
+                    and not layer.is_cross_attention
+                    and not kwargs
                 )
+                paged_fp8_args = None
+                if self._paged_fp8_verify and plain_verify and causal:
+                    paged_fp8_args = self._paged_fp8_verify_args(
+                        forward_batch,
+                        layer,
+                        q_fa,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        max_seqlen_q,
+                        window_size,
+                    )
+                if self._verify_schedule_once and plain_verify and paged_fp8_args is None:
+                    verify_schedule = self._verify_scheduler_metadata(
+                        forward_batch,
+                        layer,
+                        q_fa,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        cu_seqlens_k,
+                        max_seqlen_q,
+                        causal,
+                        window_size,
+                    )
+                # One-row sequences behind longer ones (running requests mixed into a prefill batch):
+                # FlashAttention tiles every sequence of a call together, and two such rows already
+                # cost it a second wave of tiles. The paged FP8 kernel serves them; the rest keeps
+                # its FlashAttention call. Same precision and rounding points on both sides.
+                tail_args = None
+                tail = metadata.one_row_tail
+                if (
+                    tail
+                    and causal
+                    and not (use_cascade_attn or use_local_attn or return_lse or kwargs)
+                    and not layer.is_cross_attention
+                    and not forward_batch.forward_mode.is_target_verify()
+                ):
+                    lead, rows = cache_seqlens.shape[0] - tail, q_fa.shape[0] - tail
+                    tail_args = self._paged_fp8_verify_args(
+                        forward_batch,
+                        layer,
+                        q_fa[rows:],
+                        key_cache,
+                        value_cache,
+                        page_table[lead:],
+                        cache_seqlens[lead:],
+                        1,
+                        window_size,
+                    )
+                if tail_args is not None:
+                    from sglang.kernels.ops.attention.paged_fp8_verify_sm90 import (
+                        paged_fp8_verify_attention,
+                    )
+
+                    result = _fa_out
+                    if result is None:
+                        result = torch.empty(
+                            (q_fa.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+                            dtype=torch.bfloat16,
+                            device=q_fa.device,
+                        )
+                    lead_out = flash_attn_with_kvcache(
+                        q=q_fa[:rows],
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table[:lead],
+                        cache_seqlens=cache_seqlens[:lead],
+                        cu_seqlens_q=cu_seqlens_q[: lead + 1],
+                        cu_seqlens_k_new=cu_seqlens_k[: lead + 1],
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        num_splits=self.num_splits,
+                        out=result[:rows],
+                        ver=self.fa_impl_ver,
+                    )
+                    if lead_out.data_ptr() != result.data_ptr():
+                        # An FA3 build without `out=` returns its own tensor.
+                        result[:rows].copy_(lead_out)
+                    paged_fp8_verify_attention(
+                        q_fa[rows:],
+                        key_cache,
+                        value_cache,
+                        page_table[lead:],
+                        cache_seqlens[lead:],
+                        torch.arange(tail + 1, dtype=torch.int32, device=q_fa.device),
+                        layer.scaling,
+                        window_left=window_size[0],
+                        splits=tail_args[0],
+                        tile_plan=tail_args[1],
+                        out=result[rows:],
+                    )
+                elif paged_fp8_args is not None:
+                    from sglang.kernels.ops.attention.paged_fp8_verify_sm90 import (
+                        paged_fp8_verify_attention,
+                    )
+
+                    result = paged_fp8_verify_attention(
+                        q_fa,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        layer.scaling,
+                        window_left=window_size[0],
+                        splits=paged_fp8_args[0],
+                        tile_plan=paged_fp8_args[1],
+                        out=_fa_out,
+                    )
+                else:
+                    result = flash_attn_with_kvcache(
+                        q=q_fa,
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        scheduler_metadata=verify_schedule,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

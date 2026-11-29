@@ -284,6 +284,16 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    encoder = _segment_encoder_for(tokenizer)
+    if encoder is not None:
+        # The text between added tokens recurs from turn to turn of a conversation: its ids are kept
+        # (as for segment renderers), so a later turn encodes its new messages only.
+        segments, pos = [], 0
+        for s, e in _added_spans(text, pattern, npattern):
+            segments += (text[pos:s], text[s:e])
+            pos = e
+        segments.append(text[pos:])
+        return encoder.encode(segments)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
@@ -412,6 +422,15 @@ class _SegmentEncoder:
             while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
                 self.cached_tokens -= len(self.cache.popitem(last=False)[1])
         return encoded
+
+
+def reserve_segment_cache(tokens):
+    """Raise the segment caches to ``tokens`` (running requests x context length), at most 2^24."""
+    global _SEGMENT_CACHE_MAX_TOKENS, _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+    tokens = min(tokens, 1 << 24)
+    if tokens > _SEGMENT_CACHE_MAX_TOKENS:
+        _SEGMENT_CACHE_MAX_TOKENS, _SEGMENT_CACHE_MAX_ENTRY_TOKENS = tokens, tokens // 8
+        logger.info("Prompt segment caches hold up to %d tokens each", tokens)
 
 
 def _segment_encoder_for(tokenizer):

@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Smallest prefill batch (tokens) that runs sequence-parallel; a model whose
+    # SP collectives cost more than they save on small batches raises it.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

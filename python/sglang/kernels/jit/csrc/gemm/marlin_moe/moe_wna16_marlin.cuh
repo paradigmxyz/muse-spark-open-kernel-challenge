@@ -318,7 +318,8 @@ bool is_valid_config(
         kHasBias,                                                                                                      \
         kExpertIdsAreSorted,                                                                                           \
         kZeroInactiveOutput,                                                                                           \
-        kHasInactivePrefixCount>;                                                                                      \
+        kHasInactivePrefixCount, \
+        kPackedFp4Bits && W_TYPE == host::kFE2M1f && GROUP_BLOCKS == 1>;                                                                                      \
   }
 
 // COMMON: cases for (group_blocks in [-1, 2, 4, 8] and is_zp_float == false)
@@ -390,6 +391,8 @@ bool is_valid_config(
   _GET_IF(W_TYPE, 4, N_BLOCKS, K_BLOCKS, false, 1, NUM_THREADS, false)
 
 #define NVFP4_GET_IF(W_TYPE)            \
+  NVFP4_GET_IF_M1(W_TYPE, 16, 4, 128)   \
+  NVFP4_GET_IF_M1(W_TYPE, 8, 8, 128)    \
   NVFP4_GET_IF_M1(W_TYPE, 8, 8, 256)    \
   NVFP4_GET_IF_M1(W_TYPE, 8, 4, 128)    \
   NVFP4_GET_IF_M234(W_TYPE, 16, 4, 256) \
@@ -449,7 +452,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kPackedFp4Bits = false>
 MarlinFuncPtr get_marlin_kernel(
     const host::ScalarType q_type,
     int thread_m_blocks,
@@ -564,8 +568,11 @@ exec_config_t determine_exec_config(
       group_blocks = group_size == -1 ? -1 : (group_size / 16);
     }
 
+    // Sorted block ids under EP must not change how K is split for the FP32 reduction: the thread
+    // configuration is that of unsorted ids (a prefix count implies no EP: static_assert below).
+    constexpr bool kTacticSorted = kExpertIdsAreSorted && !kIsEP;
     auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kTacticSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
             q_type,
             thread_m_blocks,
             th_config.thread_n / 16,
@@ -609,8 +616,10 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kPackedFp4Bits = false>
 void marlin_mm(
+    bool swiglu_output,
     const void* A,
     const void* B,
     void* C,
@@ -772,6 +781,32 @@ void marlin_mm(
         max_shared_mem,
         sms);
     thread_tfg = exec_cfg.tb_cfg;
+    // Packed layout, one-tile kernels: a 256-column tile on the same threads and blocks per SM. Each warp
+    // takes its own 64 columns through all K blocks of a stage: twice the tensor-core calls per stage
+    // boundary, half the column tiles, no sum between warps. With few routes it leaves every column to
+    // two blocks: there the 128-column tile at K 128 has the same calls per stage (SM90: 0.91 to 1.00
+    // of the wide tile's time at 48 and 96 routes). FP32 accumulation and reduction as before; K is
+    // cut between warps and blocks elsewhere.
+    if constexpr (kPackedFp4Bits) {
+      const bool few_routes = static_cast<int64_t>(prob_m) * top_k <= 96;
+      const thread_config_t wide = few_routes ? thread_config_t{128, 128, 128} : thread_config_t{64, 256, 128};
+      const int per_sm = exec_cfg.blocks_per_sm;
+      const int shared = per_sm > 1 ? max_shared_mem / per_sm - kSharedMemoryLaunchReserve : max_shared_mem;
+      if (thread_m_blocks == 1 && q_type == host::kFE2M1f && group_blocks == 1 && thread_tfg.thread_k == 64 &&
+          thread_tfg.thread_n == 128 && thread_tfg.num_threads == 128 &&
+          is_valid_config(wide, m_block_size_8, thread_m_blocks, prob_m, prob_n, prob_k, num_bits, group_size,
+                          has_act_order, is_k_full, has_zp, is_zp_float, shared)) {
+        auto wide_kernel = get_marlin_kernel<scalar_t, kIsEP, kHasBias, false, kZeroInactiveOutput, false>(
+            q_type, 1, wide.thread_n / 16, wide.thread_k / 16, m_block_size_8, has_act_order, has_zp, group_blocks,
+            128, is_zp_float);
+        cudaFuncAttributes wide_attrs;
+        host::RuntimeDeviceCheck(cudaFuncGetAttributes(&wide_attrs, wide_kernel));
+        // The register budget of determine_exec_config, at the blocks per SM it chose.
+        if (wide_kernel != MarlinDefault && wide_attrs.numRegs * 128 * 4 * per_sm <= 255 * 1024) {
+          thread_tfg = exec_cfg.tb_cfg = wide;
+        }
+      }
+    }
   }
 
   int num_threads = thread_tfg.num_threads;
@@ -865,9 +900,71 @@ void marlin_mm(
         num_bits);
   }
 
+  if constexpr (kIsEP && kExpertIdsAreSorted && !kHasInactivePrefixCount) {
+    auto generic_kernel =
+        get_marlin_kernel<scalar_t, kIsEP, kHasBias, false, kZeroInactiveOutput, kHasInactivePrefixCount>(
+            q_type,
+            thread_m_blocks,
+            thread_n_blocks,
+            thread_k_blocks,
+            m_block_size_8,
+            has_act_order,
+            has_zp,
+            group_blocks,
+            num_threads,
+            is_zp_float);
+    cudaFuncAttributes sorted_attrs, generic_attrs;
+    host::RuntimeDeviceCheck(cudaFuncGetAttributes(&sorted_attrs, kernel));
+    host::RuntimeDeviceCheck(cudaFuncGetAttributes(&generic_attrs, generic_kernel));
+    // Keep the generic kernel unless the sorted one needs no more registers, shared and
+    // local memory: then as many of its thread blocks fit an SM as the configuration
+    // chosen above assumed, without an estimate of the register budget.
+    if (sorted_attrs.numRegs > generic_attrs.numRegs ||
+        sorted_attrs.sharedSizeBytes > generic_attrs.sharedSizeBytes ||
+        sorted_attrs.localSizeBytes > generic_attrs.localSizeBytes ||
+        sorted_attrs.maxThreadsPerBlock < num_threads) {
+      kernel = generic_kernel;
+    }
+  }
+
+  // Weight preparation has checked the packed kernels' resources (fp4_bit_layout_resources_supported).
+  // The thread configuration chosen above stays (the ordinary one: K is split for the FP32 reduction as before).
+  if constexpr (kPackedFp4Bits) {
+    if (q_type == host::kFE2M1f && group_blocks == 1) {
+      auto generic_kernel = get_marlin_kernel<scalar_t, kIsEP, kHasBias, false, kZeroInactiveOutput, false>(
+          q_type, thread_m_blocks, thread_n_blocks, thread_k_blocks, m_block_size_8,
+          has_act_order, has_zp, group_blocks, num_threads, is_zp_float);
+      auto packed_kernel = kernel == generic_kernel
+          ? get_marlin_kernel<scalar_t, kIsEP, kHasBias, false, kZeroInactiveOutput, false, true>(
+                q_type, thread_m_blocks, thread_n_blocks, thread_k_blocks, m_block_size_8,
+                has_act_order, has_zp, group_blocks, num_threads, is_zp_float)
+          : get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, false, true>(
+                q_type, thread_m_blocks, thread_n_blocks, thread_k_blocks, m_block_size_8,
+                has_act_order, has_zp, group_blocks, num_threads, is_zp_float);
+      cudaFuncAttributes original_attrs, packed_attrs;
+      host::RuntimeDeviceCheck(cudaFuncGetAttributes(&original_attrs, kernel));
+      host::RuntimeDeviceCheck(cudaFuncGetAttributes(&packed_attrs, packed_kernel));
+      host::RuntimeDeviceCheck(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
+      host::RuntimeDeviceCheck(cudaFuncSetAttribute(
+          packed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
+      int original_blocks = 0, packed_blocks = 0;
+      host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &original_blocks, kernel, num_threads, max_shared_mem));
+      host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &packed_blocks, packed_kernel, num_threads, max_shared_mem));
+      host::RuntimeCheck(original_blocks > 0 && packed_blocks >= original_blocks,
+                         "Packed layout would reduce original tactic residency");
+      host::RuntimeCheck(packed_attrs.localSizeBytes <= original_attrs.localSizeBytes,
+                         "Packed layout would add local-memory spills");
+      kernel = packed_kernel;
+    }
+  }
+
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
   // clang-format off
   kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
+      swiglu_output,
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
@@ -877,7 +974,56 @@ void marlin_mm(
 
 #endif
 
+// Check every supported tile before changing a layer's weight representation.
+// A device/compiler that needs more residency or spill storage keeps stock bits.
+template <bool kSorted>
+bool fp4_bit_layout_resources_supported() {
+  struct Config { int m, n, k, threads; bool m8; };
+  const Config configs[] = {
+      {1, 8, 8, 256, true}, {1, 8, 8, 256, false},
+      {1, 16, 4, 128, true}, {1, 16, 4, 128, false},
+      {1, 8, 8, 128, true}, {1, 8, 8, 128, false},
+      {1, 8, 4, 128, true}, {1, 8, 4, 128, false},
+      {2, 16, 4, 256, false}, {3, 16, 4, 256, false}, {4, 16, 4, 256, false},
+      {2, 8, 4, 128, false}, {3, 8, 4, 128, false}, {4, 8, 4, 128, false}};
+  int device, maximum;
+  host::RuntimeDeviceCheck(cudaGetDevice(&device));
+  host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&maximum, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  for (auto config : configs) {
+    auto original = get_marlin_kernel<nv_bfloat16, true, false, kSorted, false, false>(
+        host::kFE2M1f, config.m, config.n, config.k, config.m8, false, false, 1, config.threads, false);
+    auto packed = get_marlin_kernel<nv_bfloat16, true, false, kSorted, false, false, true>(
+        host::kFE2M1f, config.m, config.n, config.k, config.m8, false, false, 1, config.threads, false);
+    cudaFuncAttributes old_attrs, new_attrs;
+    host::RuntimeDeviceCheck(cudaFuncGetAttributes(&old_attrs, original));
+    host::RuntimeDeviceCheck(cudaFuncGetAttributes(&new_attrs, packed));
+    if (new_attrs.localSizeBytes > old_attrs.localSizeBytes ||
+        new_attrs.sharedSizeBytes > old_attrs.sharedSizeBytes ||
+        new_attrs.maxThreadsPerBlock < config.threads) return false;
+    host::RuntimeDeviceCheck(cudaFuncSetAttribute(original, cudaFuncAttributeMaxDynamicSharedMemorySize, maximum));
+    host::RuntimeDeviceCheck(cudaFuncSetAttribute(packed, cudaFuncAttributeMaxDynamicSharedMemorySize, maximum));
+    for (int divisor = 1; divisor <= 4; ++divisor) {
+      int shared = maximum / divisor - (divisor > 1 ? kSharedMemoryLaunchReserve : 0);
+      int old_blocks, new_blocks;
+      host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &old_blocks, original, config.threads, shared));
+      host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &new_blocks, packed, config.threads, shared));
+      if (new_blocks < old_blocks) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace device::marlin_moe
+
+bool marlin_fp4_bit_layout_supported() {
+  int device, major;
+  host::RuntimeDeviceCheck(cudaGetDevice(&device));
+  host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  return major == 9 && device::marlin_moe::fp4_bit_layout_resources_supported<false>() &&
+         device::marlin_moe::fp4_bit_layout_resources_supported<true>();
+}
 
 template <
     typename scalar_t,
@@ -885,7 +1031,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    bool kPackedFp4Bits = false>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -922,12 +1069,17 @@ void moe_wna16_marlin_gemm(
     bool is_zp_float) {
   using namespace host;
 
-  static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
+  if constexpr (kPackedFp4Bits) {
+    static_assert(std::is_same_v<scalar_t, __nv_bfloat16> && kIsEP && !kHasBias &&
+                  !kZeroInactiveOutput && !kHasInactivePrefixCount);
+    RuntimeCheck(b_q_type == host::kFE2M1f && group_size == 16 && !has_act_order && !has_zp,
+                 "Packed NVFP4 bits require the BF16 EP grouped-scale path");
+  }
   int pack_factor = 32 / b_q_type.size_bits();
 
   if (moe_block_size != 8) {
@@ -991,7 +1143,10 @@ void moe_wna16_marlin_gemm(
   RuntimeCheck(c.is_contiguous(), "c is not contiguous");
   RuntimeCheck(
       c.size(0) == size_m * top_k, "Shape mismatch: c.size(0) = ", c.size(0), ", size_m * topk = ", size_m * top_k);
-  RuntimeCheck(c.size(1) == size_n, "Shape mismatch: c.size(1) = ", c.size(1), ", size_n = ", size_n);
+  // An output of half the columns asks for silu(gate) * up of (gate, up) column pairs.
+  const bool swiglu_output = c.size(1) * 2 == size_n && std::is_same_v<scalar_t, nv_bfloat16> && use_fp32_reduce &&
+                             !use_atomic_add && !mul_topk_weights && !kZeroInactiveOutput;
+  RuntimeCheck(c.size(1) == size_n || swiglu_output, "Shape mismatch: c.size(1) = ", c.size(1), ", size_n = ", size_n);
 
   // Alloc c_tmp: SKIP, done in Python
 
@@ -1128,7 +1283,9 @@ void moe_wna16_marlin_gemm(
   if (size_m == 0) return;
 
   device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput,
+                kHasInactivePrefixCount, kPackedFp4Bits>(
+          swiglu_output,
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),

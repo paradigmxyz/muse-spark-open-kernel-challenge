@@ -76,6 +76,10 @@ def _jit_hicache_staged_module(
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged",
             ),
             (
+                "launch_all_lf_pf_staged_with_registered_ranges",
+                f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged_with_registered_ranges",
+            ),
+            (
                 "launch_all_mla_lf_pf_staged",
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_mla_lf_pf_staged",
             ),
@@ -421,6 +425,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
+    registered_dst_ranges: torch.Tensor | None = None,
 ) -> None:
     element_dim = staging_k[0, 0].numel()
     element_size = element_size or (element_dim * staging_k.element_size())
@@ -440,19 +445,35 @@ def transfer_hicache_all_layer_staged_lf_pf(
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
         chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
         chunk_tokens = chunk_pages * page_size
-        module.launch_all_lf_pf_staged(
-            dst_k,
-            dst_v,
-            dst_indices[
-                page_begin * page_size : (page_begin + chunk_pages) * page_size
-            ],
-            staging_k[:chunk_tokens],
-            staging_v[:chunk_tokens],
-            src_page_indices[page_begin : page_begin + chunk_pages],
-            k_ptr_src,
-            v_ptr_src,
-            page_size,
-        )
+        if registered_dst_ranges is None:
+            module.launch_all_lf_pf_staged(
+                dst_k,
+                dst_v,
+                dst_indices[
+                    page_begin * page_size : (page_begin + chunk_pages) * page_size
+                ],
+                staging_k[:chunk_tokens],
+                staging_v[:chunk_tokens],
+                src_page_indices[page_begin : page_begin + chunk_pages],
+                k_ptr_src,
+                v_ptr_src,
+                page_size,
+            )
+        else:
+            module.launch_all_lf_pf_staged_with_registered_ranges(
+                dst_k,
+                dst_v,
+                dst_indices[
+                    page_begin * page_size : (page_begin + chunk_pages) * page_size
+                ],
+                staging_k[:chunk_tokens],
+                staging_v[:chunk_tokens],
+                src_page_indices[page_begin : page_begin + chunk_pages],
+                k_ptr_src,
+                v_ptr_src,
+                page_size,
+                registered_dst_ranges,
+            )
 
 
 @debug_kernel_api

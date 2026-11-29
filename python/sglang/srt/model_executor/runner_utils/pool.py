@@ -129,6 +129,7 @@ class GraphPoolPrecarve:
 
     def __init__(self) -> None:
         self.nbytes = 0
+        self.live_bytes = 0
         self.minted = False
 
     @contextmanager
@@ -144,10 +145,15 @@ class GraphPoolPrecarve:
         # holes the carved span has to absorb.
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        base = torch.cuda.memory_stats()["reserved_bytes.all.current"]
+        before = torch.cuda.memory_stats()
+        base = before["reserved_bytes.all.current"]
         yield
         torch.cuda.synchronize()
-        self.nbytes = torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base
+        after = torch.cuda.memory_stats()
+        self.nbytes = after["reserved_bytes.all.peak"] - base
+        self.live_bytes = (
+            after["allocated_bytes.all.peak"] - before["allocated_bytes.all.current"]
+        )
 
     def mint(self) -> None:
         """Pre-allocate the space"""
@@ -156,9 +162,22 @@ class GraphPoolPrecarve:
         self.minted = True
         if self.nbytes <= 0:
             return
+        reserved = self.nbytes
+        packing = envs.SGLANG_GRAPH_POOL_PRECARVE_PACKING.get()
+        if packing > 0:
+            # The warm-up's reserved growth counts the holes between its segments,
+            # or too little where it reuses blocks it frees; inside one span the
+            # capture packs close to what is held at once. A smaller span sends
+            # the largest buffers to segments of their own.
+            self.nbytes = int(self.live_bytes * packing)
         span = torch.empty(self.nbytes, dtype=torch.uint8, device="cuda")
         del span
-        logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
+        logger.info(
+            "Graph pool pre-carved: %.2f GB (the warm-up held %.2f GB and reserved %.2f GB)",
+            self.nbytes / 2**30,
+            self.live_bytes / 2**30,
+            reserved / 2**30,
+        )
 
 
 def graph_pool_borrow_enabled() -> bool:

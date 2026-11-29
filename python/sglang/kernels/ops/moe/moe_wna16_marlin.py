@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    packed_fp4_bits: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -31,6 +32,7 @@ def _jit_moe_wna16_marlin_module(
         expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count,
+        packed_fp4_bits,
     )
     return load_jit(
         "moe_wna16_marlin",
@@ -40,9 +42,18 @@ def _jit_moe_wna16_marlin_module(
             (
                 "moe_wna16_marlin_gemm",
                 f"moe_wna16_marlin_gemm<{args}>",
-            )
+            ),
+            ("fp4_bit_layout_supported", "marlin_fp4_bit_layout_supported"),
         ],
     )
+
+
+@cache_once
+def marlin_fp4_bit_layout_supported(device_index: int) -> bool:
+    with torch.cuda.device(device_index):
+        return _jit_moe_wna16_marlin_module(
+            torch.bfloat16, True, False, True, False, False, True
+        ).fp4_bit_layout_supported()
 
 
 def _or_empty(
@@ -82,6 +93,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    packed_fp4_bits: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -91,11 +103,19 @@ def moe_wna16_marlin_gemm(
     ``expert_ids_are_sorted`` certifies ascending block expert IDs within the
     padded token count, with any -1 blocks first. Unused tail entries are ignored.
     Leave it false after remapping that can produce scattered inactive blocks.
-    The sorted specialization is only used without expert parallelism.
+    Sorted EP IDs must be mapped to local IDs before alignment.
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``packed_fp4_bits`` requires the exact lossless layout from
+    ``repack_marlin_fp4_bits`` and its preparation-time resource check.
     """
+    if packed_fp4_bits and (
+        a.dtype != torch.bfloat16 or not is_ep or b_bias_or_none is not None
+        or c_or_none is None or zero_inactive_output or has_inactive_prefix_count
+        or g_idx_or_none is not None or b_zeros_or_none is not None
+    ):
+        raise ValueError("Packed FP4 bits require BF16 EP with caller-owned output and no bias/act-order/zeros")
     device = a.device
 
     # Allocate output if not provided
@@ -168,9 +188,10 @@ def moe_wna16_marlin_gemm(
         a.dtype,
         is_ep,
         has_bias,
-        expert_ids_are_sorted and not is_ep,
+        expert_ids_are_sorted,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        packed_fp4_bits,
     )
     module.moe_wna16_marlin_gemm(
         a,
@@ -208,4 +229,216 @@ def moe_wna16_marlin_gemm(
         is_zp_float,
     )
 
+    return c
+
+
+
+# Rows per routing block of the wgmma kernel; pass it to moe_align_block_size.
+WGMMA_BLOCK_SIZE = 256
+# Routing block of the kernel's second tile geometry (192 rows x 192 features)
+# for batches with few rows per expert.
+WGMMA_SHORT_BLOCK_SIZE = 192
+# Width of the kernel's tiles in features: K and N of both GEMMs are at least
+# twice it and multiples of 256.
+WGMMA_TILE_FEATURES = 128
+
+
+@cache_once
+def _jit_moe_wna16_wgmma_module() -> Module:
+    return load_jit(
+        "moe_wna16_wgmma",
+        cuda_files=["gemm/marlin_moe/moe_wna16_wgmma_sm90.cuh"],
+        cuda_wrappers=[
+            ("moe_wna16_wgmma_gemm", "moe_wna16_wgmma_gemm"),
+            ("moe_wna16_wgmma_supported", "moe_wna16_wgmma_supported"),
+        ],
+    )
+
+
+@cache_once
+def _jit_moe_wna16_wgmma_stage_module() -> Module:
+    from sglang.kernels.jit.utils import get_activation_cuda_cflags
+
+    # Same flags as the activation module: the SwiGLU must round identically.
+    return load_jit(
+        "moe_wna16_wgmma_stage",
+        cuda_files=["gemm/marlin_moe/moe_wna16_wgmma_stage.cuh"],
+        cuda_wrappers=[
+            ("moe_wna16_wgmma_gather", "moe_wna16_wgmma_gather"),
+            ("moe_wna16_wgmma_swiglu", "moe_wna16_wgmma_swiglu"),
+            ("moe_align_local", "moe_align_local"),
+            ("moe_table_rows", "moe_table_rows"),
+            ("moe_map_count", "moe_map_count"),
+        ],
+        extra_cuda_cflags=get_activation_cuda_cflags(),
+    )
+
+
+@cache_once
+def moe_wna16_wgmma_supported(device_index: int) -> bool:
+    if torch.cuda.get_device_capability(device_index) != (9, 0):
+        return False
+    with torch.cuda.device(device_index):
+        return _jit_moe_wna16_wgmma_module().moe_wna16_wgmma_supported()
+
+
+def preload_moe_wna16_wgmma() -> None:
+    _jit_moe_wna16_wgmma_module()
+    _jit_moe_wna16_wgmma_stage_module()
+
+
+@debug_kernel_api
+def moe_wna16_wgmma_gather(
+    a: torch.Tensor,
+    out: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    num_routes: int,
+    block_rows: int = WGMMA_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Write the routed rows ``a[route // top_k]`` in wgmma stage order.
+
+    ``out``: one row per entry of ``sorted_token_ids``; padding entries
+    (``>= num_routes``) are zero-filled.
+    """
+    _jit_moe_wna16_wgmma_stage_module().moe_wna16_wgmma_gather(
+        a,
+        out,
+        sorted_token_ids,
+        num_tokens_post_padded,
+        top_k,
+        num_routes,
+        block_rows,
+    )
+    return out
+
+
+@debug_kernel_api
+def moe_wna16_wgmma_swiglu(
+    gate_up: torch.Tensor,
+    out: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    num_routes: int,
+    block_rows: int = WGMMA_BLOCK_SIZE,
+) -> torch.Tensor:
+    """``silu(gate) * up`` of position-ordered rows, written in wgmma stage order.
+
+    Bit-identical to ``silu_and_mul``; only the layout differs.
+    """
+    _jit_moe_wna16_wgmma_stage_module().moe_wna16_wgmma_swiglu(
+        gate_up, out, sorted_token_ids, num_tokens_post_padded, num_routes, block_rows
+    )
+    return out
+
+
+MOE_ALIGN_LOCAL_EXPERTS = 64  # kAlignExperts of the stage file
+
+
+def moe_align_local(local_ids: torch.Tensor, block_size: int) -> tuple:
+    """``moe_align_block_size`` tables of expert-parallel local ids in one PDL launch."""
+    capacity = local_ids.numel() + MOE_ALIGN_LOCAL_EXPERTS * (block_size - 1)
+    tables = tuple(
+        torch.empty((n,), dtype=torch.int32, device=local_ids.device)
+        for n in (capacity, capacity // block_size, 1)
+    )
+    _jit_moe_wna16_wgmma_stage_module().moe_align_local(
+        local_ids.view(-1), *tables, block_size
+    )
+    return tables
+
+
+def moe_map_count(
+    topk_ids: torch.Tensor,
+    local_expert_mapping: torch.Tensor,
+    placement: Optional[torch.Tensor],
+    counts: torch.Tensor,
+) -> torch.Tensor:
+    """``map_topk_ids`` of int32 ids plus ``counts[id] += 1`` (int32 ``[experts]``) in one launch."""
+    out = torch.empty_like(topk_ids)
+    _jit_moe_wna16_wgmma_stage_module().moe_map_count(
+        topk_ids.view(-1), out.view(-1), local_expert_mapping, placement, counts
+    )
+    return out
+
+
+def wgmma_stage_rows(
+    num_routes: int, num_local_experts: int, block_rows: int = WGMMA_BLOCK_SIZE
+) -> int:
+    """Rows of a routed batch's stage buffers: every route plus one partial block per local expert."""
+    rows = num_routes + num_local_experts * (block_rows - 1)
+    return (rows + block_rows - 1) // block_rows * block_rows
+
+
+def moe_table_rows(
+    a: torch.Tensor,
+    out: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    block_rows: int,
+    num_experts: int,
+) -> tuple:
+    """Write the routed rows ``a[route // top_k]`` in table order (padding zero-filled).
+
+    Returns the end of every expert's rows (an empty expert ends where it would
+    start) and, per route, its row (-1: not in the table).
+    """
+    ends = torch.zeros((num_experts,), dtype=torch.int32, device=a.device)
+    slot_rows = torch.full(
+        (a.shape[0] * top_k,), -1, dtype=torch.int32, device=a.device
+    )
+    _jit_moe_wna16_wgmma_stage_module().moe_table_rows(
+        a,
+        out,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        ends,
+        slot_rows,
+        top_k,
+        block_rows,
+    )
+    return ends, slot_rows
+
+
+@debug_kernel_api
+def moe_wna16_wgmma_gemm(
+    x: torch.Tensor,
+    c: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_scales: torch.Tensor,
+    global_scale: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    num_routes: int,
+    size_n: int,
+    size_k: int,
+    compact_output: bool,
+    block_rows: int = WGMMA_BLOCK_SIZE,
+) -> torch.Tensor:
+    """``c = x @ expert`` per routing block with wgmma (BF16 NVFP4 experts, SM90).
+
+    The large-batch form of ``moe_wna16_marlin_gemm``; only the FP32 summation
+    order differs. ``x``: the routed rows in stage order. Table position ``p``
+    goes to row ``p`` of ``c`` with ``compact_output``, else to ``sorted_token_ids[p]``.
+    """
+    _jit_moe_wna16_wgmma_module().moe_wna16_wgmma_gemm(
+        x,
+        c,
+        b_q_weight,
+        b_scales,
+        global_scale,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_routes,
+        size_n,
+        size_k,
+        compact_output,
+        block_rows,
+    )
     return c

@@ -92,13 +92,46 @@ assert isinstance(StandardCombineInput, CombineInput)
 
 
 def _map_topk_ids_to_local_experts(
-    topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
+    topk_ids: torch.Tensor,
+    local_expert_mapping: torch.Tensor,
+    placement: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Map global expert ids while preserving the ``-1`` drop sentinel."""
+    """Map global expert IDs, preserving negative IDs as the ``-1`` sentinel.
+
+    Every nonnegative ID must be smaller than the mapping length. With
+    ``placement`` (rows of logical experts, first column their physical
+    expert) the IDs are logical and are placed first. CUDA tensors take one
+    kernel for it (same integers); the torch expression is the fallback.
+    """
+    if (
+        topk_ids.is_cuda
+        and not _is_hip
+        and topk_ids.device == local_expert_mapping.device
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and local_expert_mapping.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_contiguous()
+        and local_expert_mapping.ndim == 1
+        and local_expert_mapping.is_contiguous()
+        and local_expert_mapping.numel() > 0
+        and (
+            placement is None
+            or (
+                placement.ndim == 2
+                and placement.device == topk_ids.device
+                and placement.dtype in (torch.int32, torch.int64)
+            )
+        )
+    ):
+        from sglang.kernels.ops.moe.map_topk_ids import map_topk_ids
+
+        return map_topk_ids(topk_ids, local_expert_mapping, placement)
+    placed = topk_ids.clamp_min(0)
+    if placement is not None:
+        placed = placement[placed, 0]
     return torch.where(
         topk_ids < 0,
         -1,
-        local_expert_mapping[topk_ids.clamp_min(0)],
+        local_expert_mapping[placed],
     )
 
 

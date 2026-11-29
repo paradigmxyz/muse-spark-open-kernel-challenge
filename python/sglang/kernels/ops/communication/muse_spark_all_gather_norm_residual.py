@@ -27,8 +27,11 @@ _VEC = 8
 
 
 @cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _supported_device() -> bool:
+    # The cluster kernel follows the measured SM100 policy. The one-block-per-row
+    # kernel only needs the multicast push plane and is also validated on SM90,
+    # where it has the arithmetic of the separate gather + one-CTA norm kernels.
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -78,7 +81,7 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supported_device():
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(

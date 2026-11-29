@@ -726,6 +726,26 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        # Expert parallelism with a runner that takes local expert ids next to
+        # the global ones: the JIT router writes them itself (set_local_routes).
+        self.route_expert_map: Optional[torch.Tensor] = None
+        self.route_placement: Optional[torch.Tensor] = None
+        self.route_local_ids: Optional[torch.Tensor] = None
+
+    def set_local_routes(
+        self,
+        expert_map: Optional[torch.Tensor],
+        placement: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Ask the next call for every route's local expert as well.
+
+        ``expert_map``: physical expert to local index (-1 on other ranks), after
+        ``placement`` (logical to physical) if given. ``route_local_ids`` is then
+        ``[tokens, topk]`` int32, or None if the backend cannot produce it.
+        """
+        self.route_expert_map = expert_map
+        self.route_placement = placement
+        self.route_local_ids = None
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -769,8 +789,13 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_second: Optional[torch.Tensor] = None,
     ):
-        """Fused JIT CUDA kernel implementation."""
+        """Fused JIT CUDA kernel implementation.
+
+        With ``gating_second`` it routes ``gating_output + gating_second`` (fp32
+        rows of equal strides), adding the two as it loads them.
+        """
         assert renormalize, "MuseSpark routing requires renormalize=True"
         from sglang.kernels.ops.moe.muse_spark_routing_jit import (
             fused_muse_spark_routing_jit,
@@ -780,7 +805,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
-        gating = gating_output.float().contiguous()
+        gating = (
+            gating_output
+            if gating_second is not None
+            else gating_output.float().contiguous()
+        )
         packed = (
             torch.empty(
                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
@@ -788,6 +817,21 @@ class FusedMuseSparkRouting(BaseFusedOp):
             if want_packed
             else None
         )
+        local_ids = None
+        expert_map, placement = self.route_expert_map, self.route_placement
+        if (
+            expert_map is not None
+            and expert_map.dtype == torch.int32
+            and expert_map.device == gating.device
+            and expert_map.is_contiguous()
+            and (
+                placement is None
+                or (placement.dtype == torch.int64 and placement.device == gating.device)
+            )
+        ):
+            local_ids = torch.empty(
+                (gating.shape[0], topk), dtype=torch.int32, device=gating.device
+            )
         topk_weights, topk_ids, packed = fused_muse_spark_routing_jit(
             gating,
             self.expert_bias,
@@ -800,7 +844,12 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            route_local_ids=local_ids,
+            route_expert_map=expert_map,
+            route_placement=placement,
+            gating_output_second=gating_second,
         )
+        self.route_local_ids = local_ids
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids
