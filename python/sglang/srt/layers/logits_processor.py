@@ -33,7 +33,10 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_to_float32_logits,
 )
-from sglang.kernels.ops.sampling.softcap_row_argmax import softcap_row_argmax
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    _gathered_argmax,
+    softcap_row_argmax,
+)
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -561,12 +564,28 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
-        hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
-            hidden_states=hidden_states,
-            hidden_states_before_norm=hidden_states_before_norm,
+        sp_last_token_states = None
+        if self._sp_exit_needs_last_tokens_only(
             input_ids=input_ids,
-            forward_mode=logits_metadata.forward_mode,
-        )
+            hidden_states_before_norm=hidden_states_before_norm,
+            aux_hidden_states=aux_hidden_states,
+            logits_metadata=logits_metadata,
+            scores_prompt_positions=token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None,
+        ):
+            # hidden_states stays this rank's shard: nothing below reads its rows.
+            sp_last_token_states = layernorm_sp.sp_exit_gather_last_tokens(
+                hidden_states,
+                extend_seq_lens=logits_metadata.extend_seq_lens,
+                num_tokens=input_ids.shape[0],
+            )
+        else:
+            hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
+                hidden_states=hidden_states,
+                hidden_states_before_norm=hidden_states_before_norm,
+                input_ids=input_ids,
+                forward_mode=logits_metadata.forward_mode,
+            )
 
         if self.expected_aux_hidden_states is not None:
             self._check_aux_hidden_states(
@@ -612,6 +631,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            sp_last_token_states=sp_last_token_states,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -664,12 +684,43 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def _sp_exit_needs_last_tokens_only(
+        self,
+        *,
+        input_ids: Optional[torch.Tensor],
+        hidden_states_before_norm: Optional[torch.Tensor],
+        aux_hidden_states: Optional[AuxHiddenStates],
+        logits_metadata: LogitsMetadata,
+        scores_prompt_positions: bool,
+    ) -> bool:
+        """Whether an SP prefill reads the final hidden states only at last tokens.
+
+        Every reader of the other rows keeps the full exit gather: input logprobs,
+        prompt-position scoring, FULL capture of the final layer, the kept last layer.
+        """
+        if input_ids is None or not layernorm_sp.exits_with_last_tokens(
+            logits_metadata.forward_mode, num_tokens=input_ids.shape[0]
+        ):
+            return False
+        captures_final_layer_rows = (
+            aux_hidden_states is None and logits_metadata.capture_hidden_mode.is_full()
+        )
+        return not (
+            logits_metadata.extend_return_logprob
+            or scores_prompt_positions
+            or hidden_states_before_norm is not None
+            or self.keep_last_hidden_states
+            or captures_final_layer_rows
+        )
+
     def _get_pruned_states(
         self,
         hidden_states: torch.Tensor,
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        *,
+        sp_last_token_states: Optional[torch.Tensor] = None,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -720,7 +771,11 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
+            pruned_states = (
+                hidden_states[last_index]
+                if sp_last_token_states is None
+                else sp_last_token_states
+            )
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:
@@ -1115,8 +1170,7 @@ class LogitsProcessor(nn.Module):
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
-        return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+        return _gathered_argmax(gathered)
 
     def _gather_softcap_fused(
         self,

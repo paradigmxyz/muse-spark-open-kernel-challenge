@@ -54,3 +54,48 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         num_warps=8,
     )
     return out
+
+
+@triton.jit
+def _gathered_argmax_kernel(
+    pairs_ptr, tokens_ptr, num_tokens, num_ranks, BLOCK_RANKS: tl.constexpr
+):
+    row = tl.program_id(0)
+    ranks = tl.arange(0, BLOCK_RANKS)
+    valid = ranks < num_ranks
+    values = tl.load(pairs_ptr + (ranks * num_tokens + row) * 2, valid, 0.0)
+    # torch.argmax chooses the first NaN, otherwise the first maximum.
+    is_nan = valid & (values != values)
+    has_nan = tl.max(is_nan.to(tl.int32), axis=0) != 0
+    best = tl.max(tl.where(valid & ~is_nan, values, -float("inf")), axis=0)
+    hit = valid & tl.where(has_nan, is_nan, values == best)
+    winner = tl.min(tl.where(hit, ranks, BLOCK_RANKS), axis=0)
+    token = tl.load(pairs_ptr + (winner * num_tokens + row) * 2 + 1)
+    tl.store(tokens_ptr + row, token.to(tl.int64))
+
+
+def _gathered_argmax(gathered):
+    """Finish softcap_row_argmax's rank-major FP32 pairs without temporaries.
+
+    The producer encodes exact, nonnegative vocabulary IDs below 2**24.
+    Keep the original PyTorch path for other devices/layouts/dtypes.
+    """
+    if not (
+        gathered.is_cuda
+        and torch.version.hip is None
+        and gathered.dtype == torch.float32
+        and gathered.ndim == 3
+        and gathered.shape[2] == 2
+        and gathered.is_contiguous()
+        and 0 < gathered.shape[0] <= 32
+    ):
+        best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
+        return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+    num_ranks, num_tokens, _ = gathered.shape
+    tokens = torch.empty(num_tokens, dtype=torch.int64, device=gathered.device)
+    if num_tokens:
+        _gathered_argmax_kernel[(num_tokens,)](
+            gathered, tokens, num_tokens, num_ranks,
+            BLOCK_RANKS=triton.next_power_of_2(num_ranks), num_warps=1,
+        )
+    return tokens

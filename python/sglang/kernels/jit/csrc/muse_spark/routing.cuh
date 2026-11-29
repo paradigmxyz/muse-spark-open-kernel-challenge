@@ -50,6 +50,13 @@ SGL_DEVICE float triton_sigmoid(float x) {
   return div_full(1.0f, ex2_approx((0.0f - x) * kLog2e) + 1.0f);
 }
 
+// torch's FP32 add_: one IEEE round-to-nearest add, never flushed or contracted.
+SGL_DEVICE float add_rn(float a, float b) {
+  float r;
+  asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+
 SGL_DEVICE float triton_exp(float x) {
   return ex2_approx(x * kLog2e);
 }
@@ -73,6 +80,7 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  const float* __restrict__ logits_addend;  // nullptr => gating_output is the whole logit
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
@@ -82,6 +90,7 @@ struct RoutingParams {
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
+  int64_t stride_am;
   int64_t stride_wm;
   int64_t stride_im;
   int64_t stride_pm;
@@ -99,7 +108,7 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <typename Trait, bool kUsePDL, bool kHasAddend>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
@@ -133,6 +142,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
     if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if constexpr (kHasAddend) {
+      if (base < params.num_experts) {
+        const float4 a = *reinterpret_cast<const float4*>(
+            params.logits_addend + static_cast<int64_t>(token) * params.stride_am + base);
+        g = make_float4(add_rn(g.x, a.x), add_rn(g.y, a.y), add_rn(g.z, a.z), add_rn(g.w, a.w));
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -283,6 +299,7 @@ void fused_muse_spark_routing(
     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+    tvm::ffi::Optional<tvm::ffi::TensorView> logits_addend,  // [T, E] fp32
     double router_output_multiplier,
     double route_scale,
     double division_eps) {
@@ -314,6 +331,7 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .logits_addend = nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -323,6 +341,7 @@ void fused_muse_spark_routing(
       .num_tokens = num_tokens,
       .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
+      .stride_am = 0,
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
       .stride_pm = 0,
@@ -349,11 +368,21 @@ void fused_muse_spark_routing(
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
   }
 
+  if (logits_addend.has_value()) {
+    const auto& addend = logits_addend.value();
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(addend);
+    RuntimeCheck(addend.stride(0) % 4 == 0, "logits_addend row stride must be a multiple of 4");
+    RuntimeCheck(addend.stride(1) == 1, "logits_addend must be row-contiguous");
+    params.logits_addend = static_cast<const float*>(addend.data_ptr());
+    params.stride_am = addend.stride(0);
+  }
+
   if (num_tokens == 0) return;
 
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
-  LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+  const auto kernel = params.logits_addend != nullptr ? muse_spark::routing_kernel<Trait, kUsePDL, true>
+                                                      : muse_spark::routing_kernel<Trait, kUsePDL, false>;
+  LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0).enable_pdl(kUsePDL)(kernel, params);
 }
 
 }  // namespace sglang

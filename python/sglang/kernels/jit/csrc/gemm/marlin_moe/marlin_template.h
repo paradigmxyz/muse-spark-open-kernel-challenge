@@ -26,6 +26,12 @@
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
 
+// 1 skips ldmatrix and mma for 16-row M sub-blocks made only of padding rows;
+// 0 runs them, with results that no store ever reads.
+#ifndef SGL_MARLIN_MOE_GATE_PADDED_M_SUBBLOCKS
+#define SGL_MARLIN_MOE_GATE_PADDED_M_SUBBLOCKS 1
+#endif
+
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)                                        \
   static_assert(                                                                         \
       std::is_same<scalar_t, half>::value || std::is_same<scalar_t, nv_bfloat16>::value, \
@@ -923,6 +929,12 @@ __global__ void Marlin(
   FragZP frag_zp;                        // Zero-points in fp16
   FragZP frag_zpf[2];                    // Zero-points in fp16 in HQQ
 
+  // Sub-block i holds block rows [16 * i, 16 * i + 16); rows at or past the valid
+  // count are padding, and every C / C_tmp store is guarded by that same count.
+  auto m_sub_block_is_live = [&](int i) {
+    return !SGL_MARLIN_MOE_GATE_PADDED_M_SUBBLOCKS || i == 0 || 16 * i < block_num_valid_tokens;
+  };
+
   // Zero accumulators.
   auto zero_accums = [&]() {
 #pragma unroll
@@ -1062,8 +1074,10 @@ __global__ void Marlin(
   auto fetch_to_registers = [&](int k, int pipe, int pipe_a = 0) {
     int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe_a;
 #pragma unroll
-    for (int i = 0; i < thread_m_blocks; i++)
-      ldsm<m_block_size_8 ? 2 : 4, scalar_t>(frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
+    for (int i = 0; i < thread_m_blocks; i++) {
+      if (m_sub_block_is_live(i))
+        ldsm<m_block_size_8 ? 2 : 4, scalar_t>(frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
+    }
     int4* sh_b_stage = sh_b + b_sh_stage * pipe;
 
 #pragma unroll
@@ -1390,7 +1404,7 @@ __global__ void Marlin(
       for (int i = 0; i < thread_m_blocks; i++) {
         if constexpr (m_block_size_8) {
           mma_trans<scalar_t>(frag_a[k2][i], frag_b0, frag_b1, frag_c[i][j][0]);
-        } else {
+        } else if (m_sub_block_is_live(i)) {
           mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c[i][j][0]);
           mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c[i][j][1]);
         }

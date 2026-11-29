@@ -223,6 +223,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             apply_router_weight_on_input=False,
             inplace=False,
             no_combine=True,
+            # _forward_triton's finalizer gets slot_expert_ids and never reads these rows.
+            no_combine_skip_inactive_rows=True,
             gate_up_interleaved=False,
         )
 
@@ -534,6 +536,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        # Slots routed to other ranks (-1) are rows GEMM2 leaves unwritten; with the ids the
+        # Triton kernel skips them and also serves batches under 32 rows (upstream #50802).
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
@@ -541,6 +545,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

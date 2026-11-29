@@ -17,6 +17,10 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemAllGatherer,
+    recommended_max_tokens,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -668,6 +672,20 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _splits_context_projection(model_cls: type, hidden_size: int) -> bool:
+    """Split the replicated BF16 context projection by output columns over TP.
+
+    Every rank needs the whole projected row (its K/V heads are its own), so the
+    slices are all-gathered; the decision depends only on configuration.
+    """
+    tp_size = get_parallel().tp_size
+    return (
+        tp_size > 1
+        and hidden_size % tp_size == 0
+        and model_cls.project_target_hidden is DFlashDraftModel.project_target_hidden
+    )
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +701,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Set when the context projection is split over the TP group.
+    _fc_gatherer: Optional[MultimemAllGatherer] = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -768,6 +788,24 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif _splits_context_projection(type(self), hidden_size):
+            # Each rank projects its block of output columns; the gather rebuilds the row.
+            # The draft's TP ranks hold the same target rows (SINGLE_GROUP), as the gather needs.
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=False,
+                prefix=f"{prefix}.fc" if prefix else "fc",
+            )
+            # Rows are the injected target tokens, up to a prefill chunk.
+            self._fc_gatherer = MultimemAllGatherer(
+                max_tokens=recommended_max_tokens(include_prefill=True, floor=512)
+            )
+            logger.info(
+                "DFLASH context projection split over %d TP ranks",
+                get_parallel().tp_size,
+            )
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -827,9 +865,14 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _gather_context_columns(self, local: torch.Tensor) -> torch.Tensor:
+        return self._fc_gatherer(local)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.in_features if isinstance(self.fc, nn.Linear) else self.fc.input_size
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -840,7 +883,9 @@ class DFlashDraftModel(nn.Module):
                 "the draft checkpoint/config expects."
             )
         projected = self.fc(target_hidden)
-        if self.quantizable:
+        if self._fc_gatherer is not None:
+            projected = self._gather_context_columns(projected[0])
+        elif self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
 
@@ -960,6 +1005,14 @@ class DFlashDraftModel(nn.Module):
                             getattr(param, "pack_factor", None) is None
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
+                    elif self._fc_gatherer is not None:
+                        # This rank holds a row block; the weight_loader shards the full tensor.
+                        expected_shape = (
+                            int(self.config.hidden_size),
+                            int(self.num_context_features * self.config.hidden_size),
+                        )
+                        loaded_shape = tuple(loaded_weight.shape)
+                        shape_matches = loaded_shape == expected_shape
                     else:
                         expected_shape = tuple(param.shape)
                         loaded_shape = tuple(loaded_weight.shape)
@@ -1207,6 +1260,8 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        tokens_out: Optional[torch.Tensor] = None,
+        q_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
@@ -1218,7 +1273,11 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                tokens_out=tokens_out,
+                q_out=q_out,
             )
+        if tokens_out is not None or q_out is not None:
+            raise ValueError("Direct selector outputs require CUDA")
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
         initial_probs = torch.softmax(scores[:, 0, 0].float() / temps, dim=-1)
@@ -1245,9 +1304,7 @@ class CandidateSelector(nn.Module):
         )
         torch._dynamo.mark_static(local_maps, 1)
         torch._dynamo.mark_static(local_maps, 2)
-        path_indices = _follow_maps(
-            local_maps, initial_indices, int(scores.shape[1]) - 1
-        )
+        path_indices = _follow_maps(local_maps, initial_indices, int(scores.shape[1]) - 1)
         tokens = candidate_ids.gather(-1, path_indices.unsqueeze(-1))[:, :, 0]
         realized_rows = transition_probs.gather(
             2, path_indices[:, :-1, None, None].expand(-1, -1, 1, top_k)

@@ -138,7 +138,17 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if is_muse_spark_architecture(architecture):
-        if (tp_size, ep_size) not in ((4, 4), (8, 8)):
+        # The SM90 W4A16 experts see every token, so SP gathers the token shards
+        # for them instead of dispatching rows: no A2A geometry, any TP = EP.
+        gathers_tokens = moe_runner_backend == "nvfp4_w4a16_sm90"
+        if gathers_tokens:
+            _validate_muse_token_gather_sp(
+                tp_size=tp_size,
+                ep_size=ep_size,
+                moe_a2a_backend=moe_a2a_backend,
+                enable_megamoe_for_layernorm_sp=enable_megamoe_for_layernorm_sp,
+            )
+        elif (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
                 f"got TP{tp_size}/EP{ep_size}."
@@ -153,21 +163,11 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
-            if moe_a2a_backend not in ("none", "flashinfer"):
-                raise ValueError(
-                    "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
-                    "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
-                )
-        elif moe_a2a_backend != "flashinfer":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
-            )
-        if moe_runner_backend != "flashinfer_trtllm":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+        if not gathers_tokens:
+            _validate_muse_dispatched_sp(
+                moe_a2a_backend=moe_a2a_backend,
+                moe_runner_backend=moe_runner_backend,
+                enable_megamoe_for_layernorm_sp=enable_megamoe_for_layernorm_sp,
             )
     if attn_dp_enabled:
         raise ValueError(
@@ -188,6 +188,54 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp is not compatible with pipeline parallelism: "
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
+        )
+
+
+def _validate_muse_dispatched_sp(
+    *,
+    moe_a2a_backend: str,
+    moe_runner_backend: str,
+    enable_megamoe_for_layernorm_sp: bool,
+) -> None:
+    if enable_megamoe_for_layernorm_sp:
+        if moe_a2a_backend not in ("none", "flashinfer"):
+            raise ValueError(
+                "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
+                "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
+            )
+    elif moe_a2a_backend != "flashinfer":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-a2a-backend flashinfer."
+        )
+    if moe_runner_backend != "flashinfer_trtllm":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-runner-backend flashinfer_trtllm or nvfp4_w4a16_sm90."
+        )
+
+
+def _validate_muse_token_gather_sp(
+    *,
+    tp_size: int,
+    ep_size: int,
+    moe_a2a_backend: str,
+    enable_megamoe_for_layernorm_sp: bool,
+) -> None:
+    if tp_size != ep_size:
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp with nvfp4_w4a16_sm90 requires "
+            f"--ep-size equal to --tp-size; got TP{tp_size}/EP{ep_size}."
+        )
+    if enable_megamoe_for_layernorm_sp:
+        raise ValueError(
+            "--enable-megamoe-for-layernorm-sp needs the TRT-LLM experts; "
+            "nvfp4_w4a16_sm90 runs its own experts on the gathered tokens."
+        )
+    if moe_a2a_backend != "none":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp with nvfp4_w4a16_sm90 requires "
+            "--moe-a2a-backend none: the experts read all-gathered tokens."
         )
 
 

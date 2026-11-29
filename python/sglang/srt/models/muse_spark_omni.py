@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -24,12 +25,16 @@ from sglang.srt.layers.muse_spark.muse_spark_navit import (
     get_navit_video_patch_count,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.schedule_batch import (
     Modality,
     MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -128,6 +133,23 @@ class _NormalizedEmbedding(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self._norm(self._embedding(input_ids))
 
+    def reduces_to_row_shards(self, input_ids: torch.Tensor) -> bool:
+        return isinstance(
+            self._embedding, VocabParallelEmbedding
+        ) and self._embedding.reduces_to_row_shards(input_ids)
+
+    def forward_row_shard(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """``forward(input_ids)`` in this rank's row block only; the other rows are unset.
+
+        The norm is per row, so the block has the bits of the replicated result.
+        """
+        local = self._norm(self._embedding.forward_row_shard(input_ids))
+        rank = get_parallel().tp_group.rank_in_group
+        rows = local.shape[0]
+        output = local.new_empty((input_ids.shape[0], *local.shape[1:]))
+        output[rank * rows : (rank + 1) * rows] = local
+        return output
+
     @property
     def weight(self):
         return self._embedding.weight
@@ -169,6 +191,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 has_weight=False,
             )
         else:
+            # ModelConfig records the served context length on the top-level config only.
+            context_len = getattr(config, "context_len", None)
+            if context_len is not None:
+                config.text_config.context_len = context_len
             super().__init__(config.text_config, quant_config, prefix)
         self._normalized_embedding = None
         if not self.encoder_only and self.model.language_model.embed_norm is not None:
@@ -269,10 +295,28 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            input_embeds = self._text_input_embeds(input_ids, forward_batch)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
+
+    def _text_input_embeds(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        embedding = self.get_input_embeddings()
+        if (
+            isinstance(embedding, _NormalizedEmbedding)
+            # A full prefill graph passes the unpadded ids here, and its body
+            # froze the row blocks of the padded bucket: the blocks would differ.
+            and not is_in_full_prefill_graph()
+            and layernorm_sp.embedding_arrives_row_sharded(
+                forward_batch.forward_mode, num_tokens=input_ids.shape[0]
+            )
+            and embedding.reduces_to_row_shards(input_ids)
+        ):
+            # The SP entry scatter reads only this rank's row block of the input slot.
+            return embedding.forward_row_shard(input_ids)
+        return embedding(input_ids)
 
     def get_input_embeddings(self) -> nn.Module:
         return self._normalized_embedding or super().get_input_embeddings()

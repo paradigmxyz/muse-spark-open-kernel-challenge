@@ -385,6 +385,7 @@ def fused_moe_kernel(
     A_OUTPUT_SLICES: tl.constexpr = 1,
     A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
     A_OUTPUT_SLICE_K: tl.constexpr = 0,
+    SKIP_INACTIVE_OUTPUT: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -462,7 +463,14 @@ def fused_moe_kernel(
     if inactive_expert:
         # The down GEMM never reads inactive sorted or half-width intermediates.
         # Add/reduce outputs already hold their initial value and must stay intact.
-        if not (c_sorted or FUSE_SWIGLU or FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE):
+        # SKIP_INACTIVE_OUTPUT: the caller's consumer never reads inactive rows.
+        if not (
+            c_sorted
+            or FUSE_SWIGLU
+            or FUSE_ADD_TO_OUTPUT
+            or FUSE_SUM_ALL_REDUCE
+            or SKIP_INACTIVE_OUTPUT
+        ):
             write_zeros_to_output(
                 c_ptr,
                 stride_cm,
@@ -840,11 +848,14 @@ def invoke_fused_moe_kernel(
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
+    skip_inactive_output: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
     a_output_slices=2 pairs consecutive A rank halves with B/C output halves
     on the unquantized add path, without splitting the shrink/expand launches.
+    skip_inactive_output lets the unquantized kernel leave C rows of inactive-expert
+    blocks unwritten; only for a C whose consumer never reads those rows.
     """
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
@@ -1105,6 +1116,7 @@ def invoke_fused_moe_kernel(
             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
             ROUTER_TOPK=router_topk,
             FUSE_SWIGLU=fuse_swiglu,
+            SKIP_INACTIVE_OUTPUT=skip_inactive_output,
             **pdl_kwargs,
             **config,
         )

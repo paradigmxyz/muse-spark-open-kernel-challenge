@@ -138,11 +138,39 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_nvfp4_w4a16_sm90(self, layer):
+        from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import build_nvfp4_w4a16_sm90
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            repack_modelopt_nvfp4_moe_for_sm90,
+        )
+
+        # The loader keeps the previous layer's native tensors alive until its hook
+        # returns; release their segments now, before this layer's repacked buffers
+        # (sized differently) are carved out of them and pin them.
+        torch.cuda.empty_cache()
+        # Build before repacking: a toolchain whose SASS fails the wgmma check
+        # stops the load here with the native weights untouched.
+        build_nvfp4_w4a16_sm90()
+        layer.sm90_experts = repack_modelopt_nvfp4_moe_for_sm90(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.gate_up_proj_weight_scale_2.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.data,
+        )
+        # The repack holds the checkpoint's bytes in the op's layout; free the
+        # native copies instead of keeping both at full size.
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_nvfp4_w4a16_sm90():
+            return self._process_weights_for_nvfp4_w4a16_sm90(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:
