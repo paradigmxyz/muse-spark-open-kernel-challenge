@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark_sm90 import verify_attention as muse_attention
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -1785,6 +1786,11 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif not (use_cascade_attn or use_local_attn or return_lse or kwargs) and (
+                result := muse_attention.try_extend(self, layer, forward_batch, q, key_cache, value_cache, page_table,
+                                                    cache_seqlens, cu_seqlens_q, max_seqlen_q, window_size, causal, _fa_out)
+            ) is not None:
+                pass  # Muse SM90 extend attention (FA3 precision on FP8 KV)
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),

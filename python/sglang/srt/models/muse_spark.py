@@ -55,6 +55,7 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_local,
     reserve_projection_workspace,
 )
+from sglang.srt.layers.muse_spark_sm90 import dense_enabled, bf16_linear, eplb, shard_proj, sp_collectives
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -237,6 +238,17 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
+    @torch.no_grad()
+    def split2_rows(self) -> torch.Tensor:
+        """The BF16 hi and lo halves forward_split2 multiplies, as rows: [hi; lo] of shape [2 * experts, hidden]."""
+        w = self.weight.data
+        key = (w.data_ptr(), w.shape, w._version)
+        if getattr(self, "_split2_rows_key", None) != key:
+            hi = w.to(torch.bfloat16)
+            self._split2_rows = torch.cat([hi, (w - hi.to(torch.float32)).to(torch.bfloat16)]).contiguous()
+            self._split2_rows_key = key
+        return self._split2_rows
+
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
@@ -248,6 +260,12 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        if hidden_states.dim() == 2 and hidden_states.shape[0] <= 8:
+            from sglang.srt.layers.muse_spark_sm90 import router
+
+            out = router.logits(hidden_states, self.weight)
+            if out is not None:
+                return out
         return F.linear(hidden_states, self.weight)
 
 
@@ -410,6 +428,22 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
+        from sglang.srt.layers.muse_spark_sm90 import verify_attention
+
+        fused = verify_attention.try_forward_muse(self, qkv, forward_batch)
+        if fused is not None:
+            return fused
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -432,9 +466,7 @@ class MuseSpark1xAttention(nn.Module):
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -547,12 +579,16 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and (torch.cuda.get_device_capability() == (10, 3) or dense_enabled())
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
                 ca_comm, max(self.expert_hidden_size, self.hidden_size)
             )
+            if dense_enabled():
+                shard_proj.prepare(torch.cuda.current_device())
+        if sp_collectives.enabled() and self.tp_size == 8:
+            sp_collectives.prepare(torch.cuda.current_device())
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -609,6 +645,7 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        eplb.register(self)
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -735,6 +772,26 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            from sglang.srt.layers.muse_spark_sm90 import norm_fusion, shard_proj
+
+            if (
+                not getattr(get_forward(), "sp_active", False)
+                and self.tp_size > 1
+                and norm_fusion.agnorm_defer(
+                    comm, output, self.post_expert_proj.weight, self.unpool_gather_boundary
+                )
+            ):
+                # This rank's [M, H / world] slice; the FFN boundary gathers it (norm_fusion.agnorm_forward).
+                return shard_proj.slice_mm(
+                    output.contiguous(), self.post_expert_proj.weight, comm.rank, comm.world_size, exact=False
+                )
+            sharded = (
+                shard_proj.project(comm, output, self.post_expert_proj.weight)
+                if not getattr(get_forward(), "sp_active", False) and self.tp_size > 1
+                else None
+            )
+            if sharded is not None:
+                return sharded
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -796,9 +853,19 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        pre_norm_done = False  # the pre-expert norm already applied by the fused pooler gather
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
+        pr = None  # (this rank's pooler slice, split-router logits halves) from one launch (SM90 decode)
+        if use_split2 and use_side_stream and not sp_active and self.pre_expert_proj is not None and self.tp_size in (4, 8):
+            from sglang.srt.layers.muse_spark_sm90 import shard_proj
+
+            pr = shard_proj.pooler_router(
+                get_parallel().tp_group.ca_comm, hidden_states, self.pre_expert_proj.weight, self.gate.split2_rows()
+            )
+            if pr is not None and not torch.cuda.is_current_stream_capturing():
+                pr[1].record_stream(side_stream)
         if use_side_stream:
             side_stream.wait_stream(main_stream)
         # nn.Linear bypasses the bf16 GEMM dispatcher.
@@ -816,9 +883,29 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
-                )
+                from sglang.srt.layers.muse_spark_sm90 import norm_fusion, shard_proj
+
+                expert_input = None
+                if not sp_active and self.tp_size > 1 and not prepare_early:
+                    # pooler slice gather + pre-expert norm in one kernel
+                    expert_input = norm_fusion.poolnorm(
+                        comm, hidden_states, self.pre_expert_proj.weight, self.pre_expert_norm,
+                        local=pr[0] if pr is not None else None,
+                    )
+                    pre_norm_done = expert_input is not None
+                if expert_input is None:
+                    expert_input = (
+                        shard_proj.project(
+                            comm, hidden_states, self.pre_expert_proj.weight, exact=False,
+                            local=pr[0] if pr is not None else None,
+                        )
+                        if not sp_active and self.tp_size > 1
+                        else None
+                    )
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -828,14 +915,24 @@ class MuseSpark1xMoE(nn.Module):
             if use_side_stream
             else contextlib.nullcontext()
         ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
+            if pr is not None:
+                # forward_split2's hi and lo products, summed the same way (FP32). GRAY: same operands, FP32 accumulation in a
+                # different order (logits error <= 1.002x forward_split2's, bf16_linear.PR_CFG)
+                half = pr[1].shape[1] // 2
+                router_logits = pr[1][:, :half] + pr[1][:, half:]
+            else:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+            if eplb.enabled() and getattr(self.experts, "w4a16_moe", None) is not None:
+                # online expert placement: logical -> physical ids (identity until the one-time rebalance)
+                topk_ids = eplb.remap(self.layer_idx, topk_ids)
+                packed_topk_ids = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -867,13 +964,13 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if pre_norm_done else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
         else:
-            if self.pre_expert_norm is not None:
+            if self.pre_expert_norm is not None and not pre_norm_done:
                 expert_input = self.pre_expert_norm(expert_input)
             output = self.experts(
                 expert_input,
@@ -905,6 +1002,8 @@ class MuseSpark1xMoE(nn.Module):
                 topk_ids,
                 self.experts.post_expert_norm,
             )
+        if self.sp_dispatcher is None and layernorm_sp.muse_sm90_sp_enabled():
+            return self._forward_sp_experts_replicated(expert_input, topk_scores, topk_ids)
         if self.sp_dispatcher is None:
             raise RuntimeError(
                 "Muse Spark SP prefill requires an initialized FlashInfer A2A dispatcher."
@@ -916,6 +1015,35 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+
+    def _forward_sp_experts_replicated(
+        self, expert_input: torch.Tensor, topk_scores: torch.Tensor, topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Sequence-parallel prefill (SM90): gather every rank's token shard, run this rank's experts on all tokens (as the replicated
+        TP path does), then reduce-scatter the summed expert output back to this rank's shard."""
+        tp = get_parallel().tp_group
+        w = tp.world_size
+        m = expert_input.shape[0]
+
+        def gather(t):
+            out = t.new_empty((m * w, *t.shape[1:]))
+            tp.all_gather_into_tensor(out, t.contiguous())
+            return out
+
+        from sglang.srt.layers.muse_spark_sm90 import sp_collectives
+
+        tw = (expert_input.dim() == 2 and expert_input.dtype == torch.bfloat16
+              and sp_collectives.exp_ready(m, expert_input.shape[1]))
+        x = sp_collectives.all_gather_rows(expert_input) if tw else gather(expert_input)
+        ids = gather(topk_ids.to(torch.int32))
+        sc = gather(topk_scores.float())
+        y = self.experts(x, sc, ids.to(topk_ids.dtype), self.experts.post_expert_norm)
+        if tw and y.dtype == torch.bfloat16 and y.dim() == 2 and sp_collectives.exp_ready(m, y.shape[1]):
+            return sp_collectives.reduce_scatter_rows(y)
+        out = y.new_empty((m, *y.shape[1:]))
+        tp.reduce_scatter_tensor(out, y.contiguous())
+        return out
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1014,22 +1142,53 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
-        attn_output = self.self_attn(positions, attn_input, forward_batch)
-        router_dtype = self._router_dtype
-        if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
-            router_dtype = None
-        ffn_input, stream, router_input = self._fused_attn_boundary(
-            stream,
-            attn_output,
-            branch_dtype=self.operator_dtype,
-            router_dtype=router_dtype,
-        )
+        from sglang.srt.layers.muse_spark_sm90 import norm_fusion, sp_collectives
+
+        tw = sp_collectives.ready(stream)  # multimem RS + boundary, boundary + multicast AG (SP prefill)
+        tw_res = None
+        if tw:
+            attn = self.self_attn
+            if sp_collectives.is_full(attn_input):  # the previous layer's FFN boundary multicast the full rows
+                qkv = sp_collectives.qkv_full(attn.qkv_proj, attn_input)
+            else:
+                qkv, _ = attn.qkv_proj(attn_input)
+            core = attn.gated_attention(positions, qkv, forward_batch)
+            router_dtype = self._router_dtype
+            if router_dtype is not None and _use_split_bf16_router(stream.shape[0]):
+                router_dtype = None
+            tw_res = sp_collectives.oproj_rs_boundary(attn.o_proj, core, self._fused_attn_boundary, stream, router_dtype)
+            if tw_res is None:
+                attn_output, _ = attn.o_proj(core)
+        else:
+            attn_output = self.self_attn(positions, attn_input, forward_batch)
+            router_dtype = self._router_dtype
+            if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
+                router_dtype = None
+        if tw_res is not None:
+            ffn_input, stream, router_input = tw_res
+        else:
+            ffn_input, stream, router_input = self._fused_attn_boundary(
+                stream,
+                attn_output,
+                branch_dtype=self.operator_dtype,
+                router_dtype=router_dtype,
+            )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
         else:
             ffn_output = self.mlp(ffn_input)
+        if tw and self._fused_ffn_boundary is not None and ffn_output.shape == stream.shape:
+            r = sp_collectives.boundary_ag(self._fused_ffn_boundary, stream, ffn_output, layernorm_sp.sp_num_tokens())
+            if r is not None:
+                next_attn_input, stream = r
+                return stream, next_attn_input
         # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
         if ffn_output.shape[-1] != stream.shape[-1]:
+            if norm_fusion.enabled():
+                next_attn_input, stream = norm_fusion.agnorm_forward(
+                    self._fused_ffn_boundary, stream, ffn_output, get_parallel().tp_group.ca_comm
+                )
+                return stream, next_attn_input
             next_attn_input, stream = all_gather_norm_residual(
                 get_parallel().tp_group.ca_comm,
                 ffn_output,
@@ -1074,6 +1233,7 @@ class MuseSpark1xModel(nn.Module):
         self.config = config
         self.operator_dtype = config.dtype
         self.residual_dtype = torch.float32
+        bf16_linear.register()
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -1158,7 +1318,7 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
-        if layernorm_sp.layernorm_sp_enabled():
+        if layernorm_sp.layernorm_sp_enabled() and not layernorm_sp.muse_sm90_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:

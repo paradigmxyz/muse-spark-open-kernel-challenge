@@ -2454,6 +2454,8 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # True when prompt was left empty: _engine_prompt decodes it from prompt_ids on demand
+    prompt_text_deferred: bool = False
 
 
 class ToolCallProcessingResult(NamedTuple):

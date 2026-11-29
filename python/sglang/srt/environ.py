@@ -686,6 +686,12 @@ class Envs:
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
+    # Single-node TP: run the scheduler's per-step CPU collectives (request broadcast,
+    # HiCache ready-count all-reduce) through shared memory instead of gloo.
+    SGLANG_SCHEDULER_SHM_SYNC = EnvBool(True)
+    # Chat prompts: reuse the token ids of a cached previous-turn prefix (cut at a
+    # special-token boundary) and encode only the new text.
+    SGLANG_INCREMENTAL_CHAT_TOKENIZE = EnvBool(True)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
@@ -2026,6 +2032,19 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Muse Spark kernels for SM90 (Hopper); each falls back to the stock path when
+    # off or when a shape is not covered. ATTENTION: fused 8-token speculative-verify
+    # attention. MOE: NVFP4 W4A16 routed experts (replaces Marlin). DENSE: small-M
+    # BF16 GEMMs, router logits, TP-sharded pooler/unpooler with their norm fusions,
+    # DFlash context projection. SP_PREFILL: sequence-parallel prefill with
+    # replicated-token experts and multimem collectives (TP8).
+    SGLANG_MUSE_SPARK_SM90_ATTENTION = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_DENSE = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_SP_PREFILL = EnvBool(True)
+    # Online expert placement for the SM90 MoE: one rebalance after this many
+    # routed prefill tokens (0 disables).
+    SGLANG_MUSE_SPARK_EPLB_TOKENS = EnvInt(0)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

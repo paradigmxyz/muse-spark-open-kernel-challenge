@@ -125,6 +125,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark_sm90 import moe
+
+        if moe.supported(layer):
+            # Fused W4A16 kernels on SM90: repacked from the native params, no Marlin copy.
+            return moe.prepare_layer(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

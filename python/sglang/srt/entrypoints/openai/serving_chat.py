@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -52,10 +53,8 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
-from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
-    encode_prompt_segments,
-    parallel_prompt_encode,
-)
+from sglang.srt.entrypoints.openai.incremental_tokenizer import PrefixTokenizer
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_segments
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
@@ -149,6 +148,32 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+# JSON bytes of tool `parameters` schemas that passed the meta-schema check (clients resend the same tools each turn).
+_VALID_TOOL_SCHEMAS: OrderedDict[bytes, None] = OrderedDict()
+_VALID_TOOL_SCHEMAS_MAX_SIZE = 1024
+_VALID_TOOL_SCHEMAS_LOCK = threading.Lock()  # requests are validated on the event loop and on executor threads
+
+
+def check_tool_parameters_schema(parameters: dict) -> None:
+    """Draft202012Validator.check_schema, run once per distinct schema rather than per tool per request."""
+    try:
+        key = orjson.dumps(parameters)
+        # The bytes stand for the schema only if they parse back to an equal value (NaN dumps as null).
+        if orjson.loads(key) != parameters:
+            key = None
+    except TypeError:  # not plain JSON: check uncached
+        key = None
+    if key is not None:
+        with _VALID_TOOL_SCHEMAS_LOCK:
+            if key in _VALID_TOOL_SCHEMAS:
+                _VALID_TOOL_SCHEMAS.move_to_end(key)
+                return
+    Draft202012Validator.check_schema(parameters)  # outside the lock: it is the long part
+    if key is not None:
+        with _VALID_TOOL_SCHEMAS_LOCK:
+            _VALID_TOOL_SCHEMAS[key] = None
+            if len(_VALID_TOOL_SCHEMAS) > _VALID_TOOL_SCHEMAS_MAX_SIZE:
+                _VALID_TOOL_SCHEMAS.popitem(last=False)
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -214,6 +239,51 @@ def normalize_assistant_tool_call_arguments(
             except ValueError:
                 if strict:
                     raise
+
+
+def fill_tool_result_names(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Name each unnamed tool result after its call, as templates that look the name up by tool_call_id do.
+
+    The last call with a matching id wins; with no match the name is the tool_call_id itself. Templates do
+    this lookup with a scan over all messages per tool result, which is quadratic in the sandbox; resolving
+    it once here keeps their output identical (enabled per template by a startup probe).
+    """
+    names = {}
+    try:
+        for m in messages:
+            for tc in m.get("tool_calls") or ():
+                if isinstance(tc, dict) and "id" in tc:
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict) or "name" not in fn:
+                        return messages  # odd shape: leave the lookup to the template
+                    names[tc["id"]] = fn["name"]
+        out = list(messages)
+        for i, m in enumerate(out):
+            if m.get("role") != "tool" or m.get("name"):
+                continue
+            tcid = m.get("tool_call_id")
+            name = names[tcid] if tcid is not None and tcid in names else (tcid or "")
+            if name:
+                out[i] = {**m, "name": name}
+        return out
+    except TypeError:  # unhashable ids
+        return messages
+
+
+def _probe_call(cid: str, name: str) -> dict[str, Any]:
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
+# Covers a match, a repeated id (last call wins) and an unmatched id (the id is the name).
+_TOOL_NAME_PROBE = [
+    {"role": "user", "content": "x"},
+    {"role": "assistant", "content": "", "tool_calls": [_probe_call("call_a", "f_a"), _probe_call("call_b", "f_b")]},
+    {"role": "tool", "tool_call_id": "call_b", "content": "1"},
+    {"role": "tool", "tool_call_id": "call_a", "content": "2"},
+    {"role": "assistant", "content": "", "tool_calls": [_probe_call("call_a", "f_c")]},
+    {"role": "tool", "tool_call_id": "call_a", "content": "3"},
+    {"role": "tool", "tool_call_id": "call_z", "content": "4"},
+]
 
 
 def _extract_max_dynamic_patch(request: ChatCompletionRequest):
@@ -468,9 +538,11 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
+        self._fill_tool_names = self._probe_tool_name_fill()
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        self._prefix_tok = PrefixTokenizer(self.tokenizer_manager.tokenizer)
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -509,6 +581,29 @@ class OpenAIServingChat(OpenAIServingBase):
         if template is None and self.tokenizer_manager.tokenizer is not None:
             template = self.tokenizer_manager.tokenizer.chat_template
         return jinja_template_reads_reasoning_content(template)
+
+    def _probe_tool_name_fill(self) -> bool:
+        """Does naming tool results up front (fill_tool_result_names) leave this template's render unchanged?"""
+        if (
+            not self.template_manager.jinja_template_may_reorder_tool_results
+            or self.template_manager.chat_template_name is not None
+            or self.chat_encoding_spec is not None
+        ):
+            return False
+        try:
+            tokenizer = self.tokenizer_manager.tokenizer
+            msgs = copy.deepcopy(_TOOL_NAME_PROBE)
+            for m in msgs:
+                normalize_assistant_tool_call_arguments(m)
+
+            def render(ms):
+                return tokenizer.apply_chat_template(
+                    ms, tokenize=False, add_generation_prompt=True, return_dict=False
+                )
+
+            return render(msgs) == render(fill_tool_result_names(msgs))
+        except Exception:
+            return False
 
     def _handle_last_assistant_message(
         self,
@@ -734,8 +829,10 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> list[int] | None:
         """Encode messages for custom chat_encoding_spec values.
 
-        Returns prompt_ids if handled, None to use default encoding.
+        Returns prompt_ids if handled, None to use default encoding. Encoders work on a copy of messages.
         """
+        if self._encoding_adapter is not None or self.chat_encoding_spec == "kimi_k3":
+            messages = copy.deepcopy(messages)
         if self._encoding_adapter is not None:
             return self._encoding_adapter.encode_messages(
                 messages=messages,
@@ -1168,7 +1265,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
-                Draft202012Validator.check_schema(tool.function.parameters)
+                check_tool_parameters_schema(tool.function.parameters)
             except SchemaError as e:
                 return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
             except RecursionError:
@@ -1244,6 +1341,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
+            if processed_messages.prompt_text_deferred:
+                processed_messages.prompt = self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
+                processed_messages.prompt_text_deferred = False
             return "text", processed_messages.prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
@@ -2016,6 +2118,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> MessageProcessingResult:
         """Apply Jinja chat template"""
         prompt = ""
+        prompt_text_deferred = False
         prompt_ids = []
         decoded_prompt = None
         openai_compatible_messages = []
@@ -2044,7 +2147,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
+            messages,
             request,
             thinking_mode,
             tools=tools,
@@ -2130,7 +2233,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=self.is_minimax_m3
                 )
-            for msg_dict in copy.deepcopy(messages):
+            # messages is this request's own model_dump and is not read after this loop.
+            for msg_dict in messages:
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
@@ -2159,6 +2263,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         openai_compatible_messages, request
                     )
                 )
+            if self._fill_tool_names:
+                openai_compatible_messages = fill_tool_result_names(
+                    openai_compatible_messages
+                )
 
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
@@ -2177,6 +2285,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         self.tokenizer_manager.served_model_name,
                         request.reasoning_effort,
                     )
+
+            # Text-only requests reach the engine as ids, so their prompt text is decoded only on demand.
+            has_media = bool(image_data or video_data or audio_data or modalities)
 
             # Split apply_chat_template(tokenize=True) into render + encode so we
             # can skip add_special_tokens=False on tokenizers that don't auto-add
@@ -2202,6 +2313,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal,
                     add_generation_prompt=add_generation_prompt is not False,
+                    decode_text=has_media,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -2219,6 +2331,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal,
                         add_generation_prompt=add_generation_prompt is not False,
+                        decode_text=has_media,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -2234,12 +2347,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if is_multimodal and (has_media or decoded_prompt is not None):
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
                     else self.tokenizer_manager.tokenizer.decode(prompt_ids)
                 )
+            elif is_multimodal:
+                prompt_text_deferred = True
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -2254,6 +2369,7 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+            prompt_text_deferred=prompt_text_deferred,
         )
 
     def _render_and_encode_chat_template(
@@ -2265,6 +2381,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        decode_text: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -2328,12 +2445,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                prompt_ids = self._prefix_tok.encode(rendered_prompt, **encode_kwargs)
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_text
             else None
         )
 
