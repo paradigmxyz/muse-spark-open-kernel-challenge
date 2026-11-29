@@ -89,7 +89,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -710,7 +710,50 @@ class MuseSpark1xMoE(nn.Module):
             router_input,
             ar_workspace=ar_workspace,
         )
+        if (
+            ar_workspace is None
+            and forward_batch is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not is_cp_active(forward_batch)
+            and not is_dp_attention_enabled()
+        ):
+            sharded = self._try_prefill_unpool_reduce_scatter(output)
+            if sharded is not None:
+                return sharded
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+
+    def _try_prefill_unpool_reduce_scatter(
+        self, output: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        # Each rank projects its own reduced token rows at full output width.
+        # Using an equal row count avoids padding the collective or introducing
+        # rank-specific GEMM shapes. Reserve this path for large prefill GEMMs.
+        if (
+            self.tp_size != 8
+            or self.ep_size != self.tp_size
+            or self.moe_tp_size != 1
+            or self.post_expert_proj is None
+            or get_forward().sp_active
+            or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or output.ndim != 2
+            or output.shape[0] < 512 * self.tp_size
+            or output.shape[0] % self.tp_size
+            or output.dtype != torch.bfloat16
+            or not output.is_cuda
+            or not output.is_contiguous()
+            or torch.cuda.get_device_capability(output.device) != (9, 0)
+        ):
+            return None
+
+        group = get_parallel().tp_group
+        if group.world_size != self.tp_size:
+            return None
+        local = output.new_empty((output.shape[0] // group.world_size, output.shape[1]))
+        group.reduce_scatter_tensor(local, output)
+        projected = bf16_gemm_dispatch(local, self.post_expert_proj.weight, None)
+        gathered = projected.new_empty((output.shape[0], projected.shape[1]))
+        group.all_gather_into_tensor(gathered, projected)
+        return gathered
 
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
@@ -836,6 +879,18 @@ class MuseSpark1xMoE(nn.Module):
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+        expert_pre_norm = self.pre_expert_norm
+        if (
+            use_side_stream
+            and self.nvfp4_checkpoint
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+            and expert_pre_norm is not None
+        ):
+            # Same BF16 norm, on main while routing runs on the side stream.
+            # Router inputs above remain the original hidden states.
+            expert_input = expert_pre_norm(expert_input)
+            expert_pre_norm = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -867,7 +922,7 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=expert_pre_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,

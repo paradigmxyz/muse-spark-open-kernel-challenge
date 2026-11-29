@@ -131,6 +131,15 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        # Decide once before loading. Converted weights never fall back
+        # into Marlin; unsupported hardware/shapes retain its layout.
+        self._s029_use_grouped = (
+            self.use_marlin and capability == (9, 0)
+            and self.params_dtype == torch.bfloat16
+            and hidden_size % 256 == 0 and intermediate_size % 128 == 0
+            and quant_config.group_size == 16
+            and 0 < num_local_experts <= 1024
+        )
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -384,6 +393,26 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if getattr(self, "_s029_use_grouped", False):
+            from sglang.kernels.ops.moe.nvfp4_w4a16_sm90 import nvfp4_w4a16_sm90_moe
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                _map_topk_ids_to_local_experts,
+            )
+
+            if hidden_states.dtype != torch.bfloat16:
+                raise ValueError("Converted grouped experts require BF16 activations")
+            ids = topk_ids.to(torch.int32)
+            if self._expert_map is not None:
+                ids = _map_topk_ids_to_local_experts(ids, self._expert_map)
+            ids = ids.contiguous()
+            output = nvfp4_w4a16_sm90_moe(
+                hidden_states.contiguous(), ids, self._s029_experts,
+                topk_weights=None,
+                skip_nonlocal_zero_stores=bool(
+                    getattr(self, "_s041_skip_nonlocal_zero_stores", False)
+                ),
+            )
+            return output.view(hidden_states.shape[0], ids.shape[1], -1), ids
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -407,8 +436,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # EP receives the global route table before nonlocal routes become -1.
+        # Estimate occupancy per expert from that table's global expert domain.
+        routing_num_experts = (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / routing_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -431,7 +467,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                return_inactive_prefix_count=True,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -478,7 +514,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -514,7 +550,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
@@ -538,11 +574,21 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        # Remote rows are safe to leave untouched only when the fused
+        # finalizer below masks them with local_topk_ids. Keep the
+        # generic Marlin and identity-finalizer paths zero-initialized.
+        self._s041_skip_nonlocal_zero_stores = bool(
+            getattr(self, "_s029_use_grouped", False)
+            and self._post_expert_norm_weight is not None
+        )
+        try:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        finally:
+            self._s041_skip_nonlocal_zero_stores = False
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

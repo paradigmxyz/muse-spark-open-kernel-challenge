@@ -564,8 +564,11 @@ exec_config_t determine_exec_config(
       group_blocks = group_size == -1 ? -1 : (group_size / 16);
     }
 
+    // Keep EP reduction partitioning stable when adding sorted metadata.
+    // Kernel register counts otherwise change the persistent grid and FP32 sums.
     auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted && !kIsEP,
+                          kZeroInactiveOutput, kHasInactivePrefixCount && !kIsEP>(
             q_type,
             thread_m_blocks,
             th_config.thread_n / 16,
@@ -922,8 +925,9 @@ void moe_wna16_marlin_gemm(
     bool is_zp_float) {
   using namespace host;
 
-  static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
-  static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
+  static_assert(!kIsEP || !kExpertIdsAreSorted || kHasInactivePrefixCount,
+                "Sorted EP requires certified inactive-prefix metadata");
+  static_assert(!kHasInactivePrefixCount || kExpertIdsAreSorted);
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
 

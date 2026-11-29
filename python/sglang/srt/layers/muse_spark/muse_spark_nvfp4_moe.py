@@ -138,8 +138,60 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_grouped_sm90(self, layer):
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            pack_marlin_nvfp4_sm90_experts,
+        )
+
+        names = (
+            "gate_up_proj", "gate_up_proj_weight_scale",
+            "down_proj", "down_proj_weight_scale",
+        )
+        existing = getattr(layer, "_s029_experts", None)
+        inputs = [getattr(layer, name).data for name in names]
+        if existing is not None:
+            # Reload writes checkpoint views into the packed buffers. Clone
+            # this layer only before replacing its bytes; graph pointers stay.
+            inputs = [value.clone() for value in inputs]
+        else:
+            # Previous modules' native weights are now dead. Release their
+            # cached segments before smaller packed weights can split them.
+            # Reload keeps graph-owned storage and never enters this branch.
+            with torch.cuda.device(inputs[0].device):
+                torch.cuda.synchronize(inputs[0].device)
+                torch.cuda.empty_cache()
+            layer._s029_checkpoint_layout = {
+                name: (value.shape, value.dtype) for name, value in zip(names, inputs)
+            }
+        w13, s13, w2, s2 = inputs
+        layer._s029_experts = pack_marlin_nvfp4_sm90_experts(
+            w13, s13, layer.gate_up_proj_weight_scale_2.data,
+            w2, s2, layer.down_proj_weight_scale_2.data, out=existing,
+        )
+        # Keep loader names, but release all four old weight/scale allocations.
+        # No Marlin packed copy is ever created for a converted layer.
+        for name in names:
+            param = getattr(layer, name)
+            param.data = param.data.new_empty(0)
+
+    def restore_weights_before_loading(self, layer):
+        experts = getattr(layer, "_s029_experts", None)
+        if experts is None:
+            return
+        flat = {"gate": experts.w13.view(-1), "down": experts.w2.view(-1)}
+        offset = {"gate": 0, "down": 0}
+        for name, (shape, dtype) in layer._s029_checkpoint_layout.items():
+            key = "gate" if name.startswith("gate") else "down"
+            count = shape.numel() * dtype.itemsize
+            view = flat[key][offset[key]:offset[key] + count]
+            getattr(layer, name).data = view.view(dtype).view(shape)
+            offset[key] += count
+        assert offset == {key: value.numel() for key, value in flat.items()}
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
+        if getattr(layer, "_s029_use_grouped", False):
+            return self._process_weights_for_grouped_sm90(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
