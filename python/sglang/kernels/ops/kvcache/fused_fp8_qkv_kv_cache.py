@@ -26,10 +26,35 @@ def _jit_fused_fp8_qkv_kv_cache_module(dtype: torch.dtype, use_pdl: bool) -> Mod
     )
 
 
+_ONE_SCALE_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
 def _scale_to_f32(scale: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
     if scale is None:
-        return torch.ones(1, dtype=torch.float32, device=device)
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return torch.ones(1, dtype=torch.float32, device=device)
+        cached = _ONE_SCALE_CACHE.get(device)
+        if cached is None:
+            cached = torch.ones(1, dtype=torch.float32, device=device)
+            _ONE_SCALE_CACHE[device] = cached
+        return cached
     return scale.to(torch.float32).reshape(1)
+
+
+def _as_2d_row_strided(
+    t: torch.Tensor, num_rows: int, row_dim: int
+) -> torch.Tensor:
+    if t.ndim == 2 and t.shape == (num_rows, row_dim) and t.stride(1) == 1:
+        return t
+    if (
+        t.ndim == 3
+        and t.shape[0] == num_rows
+        and t.shape[1] * t.shape[2] == row_dim
+        and t.stride(2) == 1
+        and t.stride(1) == t.shape[2]
+    ):
+        return t.as_strided((num_rows, row_dim), (t.stride(0), 1), t.storage_offset())
+    return t.reshape(num_rows, row_dim)
 
 
 def fused_fp8_qkv_kv_cache(
@@ -47,12 +72,12 @@ def fused_fp8_qkv_kv_cache(
         raise RuntimeError(f"Unsupported dtype {k.dtype}. Supported: bfloat16, float16")
 
     num_tokens = k.shape[0]
-    k2 = k.reshape(num_tokens, -1)
-    v2 = v.reshape(num_tokens, -1)
-    kv_dim = k2.shape[1]
+    kv_dim = k.numel() // num_tokens
+    k2 = _as_2d_row_strided(k, num_tokens, kv_dim)
+    v2 = _as_2d_row_strided(v, num_tokens, kv_dim)
 
-    k_cache2 = k_cache.view(-1, kv_dim)
-    v_cache2 = v_cache.view(-1, kv_dim)
+    k_cache2 = _as_2d_row_strided(k_cache, k_cache.shape[0], kv_dim)
+    v_cache2 = _as_2d_row_strided(v_cache, v_cache.shape[0], kv_dim)
 
     ks = _scale_to_f32(k_scale, k.device)
     vs = _scale_to_f32(v_scale, k.device)
@@ -60,8 +85,9 @@ def fused_fp8_qkv_kv_cache(
     q2 = None
     q_out = None
     if q is not None:
-        q2 = q.reshape(num_tokens, -1)
-        q_out = torch.empty(q2.shape, dtype=torch.float8_e4m3fn, device=q.device)
+        q_dim = q.numel() // num_tokens
+        q2 = _as_2d_row_strided(q, num_tokens, q_dim)
+        q_out = torch.empty((num_tokens, q_dim), dtype=torch.float8_e4m3fn, device=q.device)
 
     module = _jit_fused_fp8_qkv_kv_cache_module(k.dtype, is_arch_support_pdl())
     module.fused_fp8_qkv_kv_cache(

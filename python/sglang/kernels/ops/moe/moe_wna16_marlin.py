@@ -13,6 +13,15 @@ if TYPE_CHECKING:
 
 # Constants matching device::marlin_moe:: in marlin.cuh
 _MAX_THREAD_N = 256
+_DEVICE_SM_COUNT: dict[torch.device, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    sms = _DEVICE_SM_COUNT.get(device)
+    if sms is None:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _DEVICE_SM_COUNT[device] = sms
+    return sms
 
 
 @cache_once
@@ -145,7 +154,7 @@ def moe_wna16_marlin_gemm(
 
     # Allocate c_tmp for fp32 reduce
     if use_fp32_reduce and not use_atomic_add:
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        sms = _get_sm_count(device)
         # max num of threadblocks is sms * 4
         max_c_tmp_size = min(
             size_n * sorted_token_ids.size(0),

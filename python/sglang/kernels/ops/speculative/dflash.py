@@ -6,6 +6,55 @@ import triton.language as tl
 
 
 @triton.jit
+def _pack_candidate_topk(
+    values, ids, packed, vocab_start, count: tl.constexpr, BLOCK: tl.constexpr
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(values + i, i < count, other=0).to(tl.float32)
+    token = tl.load(ids + i, i < count, other=0).to(tl.int64) + vocab_start
+    bits = value.to(tl.int32, bitcast=True).to(tl.int64)
+    tl.store(packed + i, (bits << 32) | token, i < count)
+
+
+@triton.jit
+def _unpack_candidate_topk(
+    packed,
+    values,
+    ids,
+    rows: tl.constexpr,
+    k: tl.constexpr,
+    tp: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # Restore the rank order used by all-gather along the candidate dimension.
+    rank = i // k % tp
+    row = i // (k * tp)
+    key = tl.load(packed + (rank * rows + row) * k + i % k, row < rows, other=0)
+    score = (key >> 32).to(tl.int32).to(tl.float32, bitcast=True)
+    tl.store(values + i, score, row < rows)
+    tl.store(ids + i, key & 0xFFFFFFFF, row < rows)
+
+
+def pack_candidate_topk(values, ids, vocab_start):
+    packed = torch.empty_like(ids, dtype=torch.int64)
+    count = ids.numel()
+    _pack_candidate_topk[(triton.cdiv(count, 128),)](
+        values, ids, packed, vocab_start, count, 128
+    )
+    return packed
+
+
+def unpack_candidate_topk(packed, rows, k, tp):
+    values = torch.empty((rows, tp * k), device=packed.device, dtype=torch.float32)
+    ids = torch.empty_like(values, dtype=torch.int64)
+    _unpack_candidate_topk[(triton.cdiv(values.numel(), 128),)](
+        packed, values, ids, rows, k, tp, 128
+    )
+    return values, ids
+
+
+@triton.jit
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,

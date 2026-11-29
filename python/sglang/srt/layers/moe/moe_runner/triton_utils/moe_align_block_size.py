@@ -145,8 +145,8 @@ def moe_align_block_size(
     # a different contract from the "+1 offset" convention this kernel implements.
     if (
         _is_cuda
-        and topk_ids.numel() <= SMALL_NUMEL_LIMIT
-        and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS
+        and 0 < topk_ids.numel() <= SMALL_NUMEL_LIMIT
+        and (return_inactive_prefix_count or num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS)
         and not ignore_invalid_expert
         and not pad_expert_ids
     ):

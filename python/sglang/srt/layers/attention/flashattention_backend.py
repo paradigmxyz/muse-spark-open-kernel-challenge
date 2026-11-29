@@ -190,6 +190,11 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
+        self._default_fp8_kv_scale = (
+            torch.ones(1, dtype=torch.float32, device=self.device)
+            if self.kv_cache_dtype == torch.float8_e4m3fn and not self.kv_cache_is_mxfp8
+            else None
+        )
         self.page_size = model_runner.page_size
         # Static page-table width (upper bound). The device-side page-table build
         # sizes to this constant, so no runtime host max is needed.
@@ -1473,6 +1478,155 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def _try_fused_fp8_qkv_kv_cache(
+        self,
+        q: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        is_prefill: bool,
+    ) -> Optional[torch.Tensor]:
+        pool = self.token_to_kv_pool
+        if (
+            self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_cache_dtype_str == "auto"
+            or self.kv_cache_is_mxfp8
+            or self.use_mla
+            or self.fa_skip_kv_cache
+            or (is_prefill and self.fa_impl_ver == 4)
+            or layer.head_dim > 256
+            or q_rope is not None
+            or k_rope is not None
+            or k is None
+            or v is None
+            or k.dtype not in (torch.bfloat16, torch.float16)
+            or q.dtype != k.dtype
+            or v.dtype != k.dtype
+            or k.shape[0] <= 0
+            or q.shape[0] != k.shape[0]
+            or v.shape[0] != k.shape[0]
+            or layer.is_cross_attention
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or layer.head_dim != layer.v_head_dim
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or forward_batch.dcp_kv_mask is not None
+            or self.forward_metadata is None
+            or is_cp_active(forward_batch)
+            or getattr(pool, "is_quantized_kv_cache", False)
+            or getattr(pool, "use_hnd", False)
+            or getattr(pool, "kv_cache_layout", "NHD") == "vectorized_5d"
+        ):
+            return None
+        is_swa = self.use_sliding_window_kv_pool and layer.sliding_window_size >= 0
+        sub_pool = (
+            getattr(pool, "swa_kv_pool", None)
+            if is_swa
+            else getattr(pool, "full_kv_pool", None)
+        )
+        if sub_pool is not None and (
+            getattr(sub_pool, "is_quantized_kv_cache", False)
+            or getattr(sub_pool, "use_hnd", False)
+            or getattr(sub_pool, "kv_cache_layout", "NHD") == "vectorized_5d"
+        ):
+            return None
+        write_loc = KVWriteLoc.for_layer(
+            forward_batch,
+            layer,
+            swa_loc=self.forward_metadata.swa_out_cache_loc,
+        )
+        locations = write_loc.swa_loc if is_swa else write_loc.loc
+        if (
+            locations is None
+            or locations.ndim != 1
+            or not locations.is_contiguous()
+            or locations.dtype not in (torch.int32, torch.int64)
+            or locations.shape[0] != k.shape[0]
+        ):
+            return None
+        k_cache, v_cache = pool.get_kv_buffer(layer.layer_id)
+        expected_kv_shape = (layer.tp_k_head_num, layer.head_dim)
+        expected_q_elems = k.shape[0] * layer.tp_q_head_num * layer.head_dim
+        expected_kv_elems = k.shape[0] * layer.tp_k_head_num * layer.head_dim
+        if (
+            k_cache.dtype != torch.float8_e4m3fn
+            or v_cache.dtype != torch.float8_e4m3fn
+            or k_cache.ndim != 3
+            or v_cache.ndim != 3
+            or k_cache.shape[1:] != expected_kv_shape
+            or v_cache.shape[1:] != expected_kv_shape
+            or k_cache.stride()[-2:] != (layer.head_dim, 1)
+            or v_cache.stride()[-2:] != (layer.v_head_dim, 1)
+            or q.numel() != expected_q_elems
+            or k.numel() != expected_kv_elems
+            or v.numel() != expected_kv_elems
+        ):
+            return None
+
+        from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+            fused_fp8_qkv_kv_cache,
+        )
+
+        q_out = fused_fp8_qkv_kv_cache(
+            q,
+            k,
+            v,
+            k_cache,
+            v_cache,
+            locations,
+            k_scale=self._default_fp8_kv_scale,
+            v_scale=self._default_fp8_kv_scale,
+        )
+        return q_out.view(q.shape)
+
+    def _write_kv_buffer_or_fused_fp8(
+        self,
+        q: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        is_prefill: bool,
+        k_descale: Optional[torch.Tensor],
+        v_descale: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        fused_q = self._try_fused_fp8_qkv_kv_cache(
+            q,
+            q_rope,
+            k_rope,
+            k,
+            v,
+            layer,
+            forward_batch,
+            is_prefill=is_prefill,
+        )
+        if fused_q is not None:
+            return fused_q
+        k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
+        v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
+        self.token_to_kv_pool.set_kv_buffer(
+            layer,
+            KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                swa_loc=self.forward_metadata.swa_out_cache_loc,
+            ),
+            k,
+            v,
+            k_scale,
+            v_scale,
+        )
+        return q
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1533,19 +1687,17 @@ class FlashAttentionBackend(AttentionBackend):
                         forward_batch, layer, k, v, swa_loc=swa_loc
                     )
                 else:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
+                    q = self._write_kv_buffer_or_fused_fp8(
+                        q,
+                        q_rope,
+                        k_rope,
                         k,
                         v,
-                        k_scale,
-                        v_scale,
+                        layer,
+                        forward_batch,
+                        is_prefill=True,
+                        k_descale=k_descale,
+                        v_descale=v_descale,
                     )
 
         # Use precomputed metadata across all layers
@@ -2098,19 +2250,17 @@ class FlashAttentionBackend(AttentionBackend):
             assert v is not None
             if save_kv_cache:
                 if not self.use_mla:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
+                    q = self._write_kv_buffer_or_fused_fp8(
+                        q,
+                        q_rope,
+                        k_rope,
                         k,
                         v,
-                        k_scale,
-                        v_scale,
+                        layer,
+                        forward_batch,
+                        is_prefill=False,
+                        k_descale=k_descale,
+                        v_descale=v_descale,
                     )
                 else:
                     self.token_to_kv_pool.set_mla_kv_buffer(
