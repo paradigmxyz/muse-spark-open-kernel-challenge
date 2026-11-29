@@ -1786,25 +1786,54 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **kwargs,
-                )
+                result = None
+                if (
+                    self.fa_impl_ver == 3
+                    and not self.is_draft_runner
+                    and not use_local_attn
+                    and not use_cascade_attn
+                    and not return_lse
+                ):
+                    from sglang.srt.layers.muse_spark.muse_spark_prefill_attention import (
+                        maybe_fused_prefill_attention,
+                    )
+
+                    # Full-attention prefill of uniform blocks over an E4M3 cache; None keeps FA3.
+                    result = maybe_fused_prefill_attention(
+                        q=q,
+                        layer=layer,
+                        forward_batch=forward_batch,
+                        key_cache=key_cache,
+                        value_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        max_seqlen_q=max_seqlen_q,
+                        page_size=self.page_size,
+                        causal=causal,
+                        window_size=window_size,
+                        extra_kwargs=kwargs,
+                        out=_fa_out,
+                    )
+                if result is None:
+                    result = flash_attn_with_kvcache(
+                        q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=use_cascade_attn or return_lse,
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **kwargs,
+                    )
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

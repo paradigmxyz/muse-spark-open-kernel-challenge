@@ -128,6 +128,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set by the quant method when the grouped wgmma experts replace Marlin's copy.
+        self.grouped_experts = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -536,6 +538,27 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if self.grouped_experts is not None:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            from sglang.srt.layers.muse_spark.muse_spark_grouped_moe import grouped_experts_forward
+
+            return grouped_experts_forward(
+                self.grouped_experts,
+                hidden_states=hidden_states,
+                topk_scores=topk_scores,
+                topk_ids=topk_ids,
+                local_offset=self.local_expert_offset,
+                norm_weight=self._post_expert_norm_weight,
+                eps=self._post_expert_norm_eps,
+                weight_first=self._post_expert_norm_weight_first,
+                pre_norm_weight=(
+                    None
+                    if pre_expert_norm is None
+                    else self._pre_norm_weight(pre_expert_norm)
+                ),
+                pre_norm_eps=None if pre_expert_norm is None else pre_expert_norm.eps,
+            ).to(hidden_states.dtype)
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
