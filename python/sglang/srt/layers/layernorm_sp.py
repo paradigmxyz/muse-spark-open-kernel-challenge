@@ -26,8 +26,9 @@ Everything SP lives here so the feature stays decoupled from model code and from
   - which models opt in (the Qwen3-dense allowlist) and config validation,
   - the per-forward ``sp_active`` flag (a ForwardFlags bool) read at depth by the
     participant linears and the layer-boundary batch selector,
-  - the entry-scatter / exit-gather collectives, and
-  - the fused matmul + collective fast-paths for the participant linears.
+  - the entry-scatter / exit-gather collectives,
+  - the fused matmul + collective fast-paths for the participant linears, and
+  - the g-bar from the narrow input for row-parallel weights every rank holds.
 
 SP runs for prefill (EXTEND) only and is off by default; with the flag off,
 nothing in this module executes.
@@ -67,6 +68,7 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    get_flags().sp.mixed = getattr(model_config, "speculative_algorithm", None) == "DFLASH"
 
 
 def layernorm_sp_enabled() -> bool:
@@ -80,9 +82,38 @@ def runs_sp(forward_mode) -> bool:
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
     """
+    from sglang.srt.environ import envs
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.runner_utils.forward_batch import _current_batch
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or not (
+        forward_mode == ForwardMode.EXTEND
+        or (forward_mode == ForwardMode.MIXED and get_flags().sp.mixed)
+    ):
+        return False
+    fb = _current_batch.get()
+    n = (
+        len(fb.input_ids)
+        if (fb is not None and fb.input_ids is not None)
+        else _bound_tokens
+    )
+    return n is None or n >= envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.get()
+
+
+_bound_tokens: Optional[int] = None
+
+
+class sp_token_scope:
+    def __init__(self, n: Optional[int]):
+        self._n = n
+
+    def __enter__(self) -> None:
+        global _bound_tokens
+        self._p, _bound_tokens = _bound_tokens, self._n
+
+    def __exit__(self, *exc) -> None:
+        global _bound_tokens
+        _bound_tokens = self._p
 
 
 class _SPForwardState:
@@ -143,6 +174,44 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    """g-bar: reduce-scatter (sum) the full ``[M, h]`` rows into this rank's shard.
+
+    Pads M up to a multiple of tp_size with zero rows, as the entry scatter does.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    num_tokens = hidden_states.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        hidden_states = torch.nn.functional.pad(
+            hidden_states, (0, 0, 0, padded - num_tokens)
+        )
+    hidden_states = hidden_states.contiguous()
+    output = hidden_states.new_empty((padded // tp_size, *hidden_states.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, hidden_states)
+    return output
+
+
+def sp_all_to_all(input_: torch.Tensor) -> torch.Tensor:
+    """Equal-block all-to-all along dim 0: block r goes to rank r, and block r of
+    the result is the one rank r sent."""
+    input_ = input_.contiguous()
+    output = torch.empty_like(input_)
+    # Flat views: pynccl, the path captured graphs take, chunks dim 0 by numel / tp.
+    get_parallel().tp_group.all_to_all_single(output.view(-1), input_.view(-1))
+    return output
+
+
+def sp_gather_weight_shards(weight: torch.Tensor) -> torch.Tensor:
+    """Every TP rank's shard of a row-parallel weight, in rank order, side by side:
+    the whole ``[N, tp * K]`` weight, a new tensor."""
+    tp_group = get_parallel().tp_group
+    gathered = weight.new_empty((tp_group.world_size, *weight.shape))
+    tp_group.all_gather_into_tensor(gathered.view(-1, *weight.shape[1:]), weight.data)
+    return gathered.transpose(0, 1).reshape(weight.shape[0], -1)
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -187,10 +256,14 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on SM100, the Torch symmetric-memory path on SM90
+    and the plain collectives elsewhere; other models keep the Torch
+    symmetric-memory path. Both fused paths require an
+    unquantized, bias-free bf16/fp16 linear. The decision depends only on static
+    layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_plain_collectives", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -283,3 +356,24 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output
+
+
+def row_parallel_gbar_all_to_all(
+    input_: torch.Tensor, *, weight_shards: torch.Tensor
+) -> torch.Tensor:
+    """Megatron SP g-bar for a bias-free RowParallelLinear whose every shard each
+    rank holds (``sp_gather_weight_shards``).
+
+    Each rank sends every rank the rows of its narrow ``[M, K/tp]`` input that the
+    other owns. The owner multiplies the ranks' blocks, side by side, by the whole
+    weight: the terms ``row_parallel_gbar_matmul`` reduce-scatters in one FP32 sum,
+    only on its ``[M_pad/tp, h]`` shard. Padding rows are zeros there too.
+    """
+    tp_size = weight_shards.shape[1] // input_.shape[1]
+    num_tokens = input_.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        input_ = torch.nn.functional.pad(input_, (0, 0, 0, padded - num_tokens))
+    blocks = sp_all_to_all(input_).view(tp_size, padded // tp_size, input_.shape[1])
+    rows = blocks.transpose(0, 1).reshape(padded // tp_size, -1)
+    return torch.nn.functional.linear(rows, weight_shards)

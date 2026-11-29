@@ -415,11 +415,14 @@ async def lifespan(fast_api_app: FastAPI):
             f"OpenAIServingResponses init traceback:\n{get_exception_traceback()}"
         )
 
-    # Execute custom warmups
-    if get_serving().warmups is not None:
+    # Execute custom warmups, then those the scheduler declares for its target
+    warmups = get_serving().warmups.split(",") if get_serving().warmups is not None else []
+    if getattr(fast_api_app, "is_single_tokenizer_mode", False):
+        warmups += [w for w in (_global_state.scheduler_info or {}).get("default_warmups", ()) if w not in warmups]
+    if warmups:
         await execute_warmups(
             get_disagg().disaggregation_mode,
-            get_serving().warmups.split(","),
+            warmups,
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")

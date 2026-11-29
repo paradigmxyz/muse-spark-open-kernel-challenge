@@ -12,6 +12,7 @@ from torch import nn
 
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
@@ -53,6 +54,8 @@ def calculate_gain_center(
 
 
 class MuseSpark1xRMSNorm(nn.Module):
+    cuda_kernel = False
+
     def __init__(
         self,
         hidden_size: int,
@@ -114,6 +117,18 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            self.cuda_kernel
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight is not None
+            and weight.dtype == x.dtype
+            and x.is_contiguous()
+            and envs.SGLANG_MUSE_SPARK_CUDA_PRE_EXPERT_NORM.get()
+        ):
+            from sgl_kernel import rmsnorm
+
+            return rmsnorm(x.view(-1, self.hidden_size), weight, self.eps).view(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

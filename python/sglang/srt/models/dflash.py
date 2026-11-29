@@ -12,12 +12,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS as GATHER_MAX_TOKENS,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -540,6 +545,10 @@ class DFlashGroupedConv(nn.Module):
     for `finish` to convolve its output, both from one projection of the input.
     """
 
+    # The draft TP group's communicator, set by the worker to column-split
+    # `kernel_projection` (its input is the same on every rank).
+    gather_comm = None
+
     def __init__(
         self, hidden_size: int, block_size: int, taps: int, group_size: int
     ) -> None:
@@ -579,7 +588,14 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        comm, weight = self.gather_comm, self.kernel_projection.weight
+        if comm is not None and gemm_ag_supported(
+            comm, hidden_states, weight, max_tokens=GATHER_MAX_TOKENS
+        ):
+            projected = gemm_ag(comm, hidden_states, weight)
+        else:
+            projected = self.kernel_projection(hidden_states)
+        coefficients = projected.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -683,6 +699,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # The draft TP group's communicator, set by the worker to column-split `fc`.
+    fc_gather_comm = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -827,8 +845,25 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    def _context_fc(self, x: torch.Tensor, replicated: bool) -> torch.Tensor:
+        comm = self.fc_gather_comm if replicated and not self.quantizable else None
+        # K = num_context_features x hidden_size: the slice saves more than the gather
+        # costs at any M the push slot holds.
+        if comm is not None and gemm_ag_supported(
+            comm, x, self.fc.weight, max_tokens=GATHER_MAX_TOKENS
+        ):
+            return gemm_ag(comm, x, self.fc.weight)
+        projected = self.fc(x)
+        return projected[0] if self.quantizable else projected
+
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, *, replicated: bool = True
+    ) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size.
+
+        ``replicated``: every draft TP rank holds these rows, so each may project
+        its slice of fc's output columns and all-gather the rest.
+        """
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +874,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._context_fc(target_hidden, replicated))
 
     @torch.no_grad()
     def forward(
@@ -1076,7 +1108,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, *, replicated: bool = True
+    ) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
@@ -1098,10 +1132,8 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        # Laguna adds no quantization: quantizable is is_nemotron_35_draft.
+        return self.hidden_norm(self._context_fc(fused, replicated))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

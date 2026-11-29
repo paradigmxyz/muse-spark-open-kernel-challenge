@@ -99,6 +99,8 @@ class GenerationBatchResult:
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
     accept_lens: Optional[torch.Tensor] = None
+    mixed_verify_out_tokens: Optional[torch.Tensor] = None
+    mixed_verify_accept_lens: Optional[torch.Tensor] = None
 
     block_accept_lens: Optional[torch.Tensor] = None
 
@@ -202,6 +204,10 @@ class GenerationBatchResult:
 
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)
+        if self.mixed_verify_out_tokens is not None:
+            self.mixed_verify_out_tokens = _async_d2h(self.mixed_verify_out_tokens)
+        if self.mixed_verify_accept_lens is not None:
+            self.mixed_verify_accept_lens = _async_d2h(self.mixed_verify_accept_lens)
 
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)

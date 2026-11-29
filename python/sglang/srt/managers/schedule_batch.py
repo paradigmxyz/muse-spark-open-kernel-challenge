@@ -2524,6 +2524,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    mix_running_alloc_lens_cpu: Optional[torch.Tensor] = None
+    extend_prefix_lens_gpu: Optional[torch.Tensor] = None
+    mixed_verify_bs: int = 0
+    mixed_verify_num_tokens: int = 0
+    mix_verify_ctx: Optional[Any] = None
+    mix_verify_bonus_tokens: Optional[torch.Tensor] = None
+    mix_verify_prefix_lens: Optional[torch.Tensor] = None
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -3264,9 +3271,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
+    def mix_with_running(self, running_batch: ScheduleBatch, tail_width: int = 1):
+        """``tail_width`` > 1: each running row carries a DFLASH verify block."""
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
+        if tail_width > 1:
+            self.mixed_verify_bs, self.mixed_verify_num_tokens = running_bs, running_bs * tail_width
+            pf_si = self.sampling_info.copy_for_forward() if self.sampling_info is not None else None
+            ver_si = running_batch.sampling_info.copy_for_forward() if running_batch.sampling_info is not None else None
+            self.mix_verify_ctx = (pf_si, ver_si, running_batch.spec_info, running_batch.can_run_decode_cuda_graph)
+        else:
+            self.mixed_verify_bs = self.mixed_verify_num_tokens = 0
+            self.mix_verify_ctx = None
 
         # Same invariant as convert_decode_to_extend: the caller ran
         # prepare_for_decode, so a tail's prefix is its row length - 1.
@@ -3281,7 +3297,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             req.refresh_fill_ids()
             # req.prefix_len still ends at the last prefill, so req.extend_len is
             # not 1 here; this row's prefix and extend length live on the batch.
-            req.extend_end = prefix_len + 1
+            req.extend_end = prefix_len + tail_width
 
         # Decode tokens of the running portion live in future_map.output_tokens_buf.
         self.input_ids = None
@@ -3295,14 +3311,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 dtype=torch.int64,
                 device=self.seq_lens.device,
             )
+            offs = torch.arange(tail_width, dtype=torch.int64, device=self.seq_lens.device)
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
-                tail_base,
-            ].to(self.out_cache_loc.dtype)
+                running_batch.req_pool_indices.long().unsqueeze(1), tail_base.unsqueeze(1) + offs.unsqueeze(0)
+            ].to(self.out_cache_loc.dtype).reshape(-1)
+            self.mix_verify_prefix_lens = tail_base if tail_width > 1 else None
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
-            running_seq_lens_cpu = torch.tensor(
-                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+            running_seq_lens_cpu = torch.tensor([int(r.seqlen) - 1 + tail_width for r in running_batch.reqs], dtype=torch.int64)
+            nxt_kv = getattr(running_batch.spec_info, "nxt_kv_lens_cpu", None)
+            self.mix_running_alloc_lens_cpu = (
+                (nxt_kv.to(dtype=torch.int64).clone() if nxt_kv is not None else torch.tensor([int(r.kv.kv_allocated_len) for r in running_batch.reqs], dtype=torch.int64))
+                if tail_width > 1 else None
             )
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
@@ -3316,6 +3336,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tail_base = None
             running_out_cache_loc = running_batch.out_cache_loc
             merged_seq_lens_cpu = None
+            self.mix_running_alloc_lens_cpu = self.mix_verify_prefix_lens = None
         out_cache_loc = torch.cat([self.out_cache_loc, running_out_cache_loc])
 
         # merge_batch drops the Mamba track fields, but checkpoint_kv_cache still
@@ -3351,13 +3372,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Spec seq_lens sit at the committed base (bonus token pending);
             # this step commits it, so tails carry base + 1 or attention drops the row.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + tail_width
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [tail_width] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + running_bs * tail_width
         # TODO (lianmin): Revisit this. It should be seq_len - 1
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
@@ -3742,6 +3763,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.input_embeds = None
         self.replace_embeds = None
         self.replace_positions = None
+        self.extend_prefix_lens_gpu = self.mix_running_alloc_lens_cpu = None
+        self.mixed_verify_bs = self.mixed_verify_num_tokens = 0
+        self.mix_verify_ctx = self.mix_verify_bonus_tokens = self.mix_verify_prefix_lens = None
 
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None

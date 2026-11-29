@@ -710,6 +710,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Whether this forward's sequence is sharded across the attn-TP group (SP on)
     # vs. replicated; stamped per forward, defaults to replicated.
     attn_tp_sequence_sharded: bool = False
+    mixed_verify_bs: int = 0
+    mixed_verify_num_tokens: int = 0
 
     # === Runtime-filled (set during the forward pass / cuda graph / managers; not at construction) ===
     # Preallocated piecewise-graph attention output, set by RadixAttention.
@@ -1088,6 +1090,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
+            mixed_verify_bs=getattr(batch, "mixed_verify_bs", 0),
+            mixed_verify_num_tokens=getattr(batch, "mixed_verify_num_tokens", 0),
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
@@ -1234,7 +1238,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_seq_lens = torch.tensor(
                     extend_seq_lens, dtype=torch.int32, pin_memory=pin_memory
                 ).to(device, non_blocking=True)
-                ret.extend_prefix_lens = torch.tensor(
+                prefix_gpu = getattr(batch, "extend_prefix_lens_gpu", None)
+                ret.extend_prefix_lens = prefix_gpu if prefix_gpu is not None else torch.tensor(
                     extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
                 ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
