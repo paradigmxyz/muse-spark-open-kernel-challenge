@@ -209,6 +209,10 @@ class Schedule(msgspec.Struct):
         bool,
         "Enabling mixing prefill and decode in a batch when using chunked prefill.",
     ] = False
+    enable_mixed_spec_verify: A[
+        bool,
+        "With --enable-mixed-chunk and speculative decoding, run each running request's whole verify block (bonus token plus drafts) inside the chunked-prefill forward instead of a 1-token decode. Supported for DFLASH; otherwise the flag is dropped and mixed steps keep the 1-token decode.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Mamba cache and linear attn

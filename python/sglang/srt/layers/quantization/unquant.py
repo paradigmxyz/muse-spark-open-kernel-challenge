@@ -112,6 +112,7 @@ class Bf16GemmBackend(Enum):
     CUTEDSL = "cutedsl"
     GEMV = "gemv"
     TORCH = "torch"
+    SKINNY = "skinny"
 
     def is_auto(self) -> bool:
         return self == Bf16GemmBackend.AUTO
@@ -122,12 +123,19 @@ class Bf16GemmBackend(Enum):
     def is_gemv(self) -> bool:
         return self == Bf16GemmBackend.GEMV
 
+    def is_skinny(self) -> bool:
+        return self == Bf16GemmBackend.SKINNY
+
 
 _BF16_GEMM_BACKEND: Optional[Bf16GemmBackend] = None
 _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_skinny_bf16_gemm = None
+_use_skinny_bf16_gemm = None
+_cublaslt_bf16_gemm = None
+_use_cublaslt_bf16_gemm = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -328,6 +336,25 @@ def initialize_bf16_gemm_config() -> None:
 
         _hopper_bf16_gemv = hopper_bf16_gemv
         _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+    elif backend.is_skinny():
+        if not get_platform().is_sm90:
+            raise ValueError("--bf16-gemm-backend skinny requires SM90 (Hopper)")
+
+        global _skinny_bf16_gemm, _use_skinny_bf16_gemm
+        global _cublaslt_bf16_gemm, _use_cublaslt_bf16_gemm
+        from sglang.kernels.ops.gemm.cublaslt_bf16 import (
+            cublaslt_bf16_gemm,
+            use_cublaslt_bf16_gemm,
+        )
+        from sglang.kernels.ops.gemm.skinny_bf16_gemm import (
+            skinny_bf16_gemm,
+            use_skinny_bf16_gemm,
+        )
+
+        _skinny_bf16_gemm = skinny_bf16_gemm
+        _use_skinny_bf16_gemm = use_skinny_bf16_gemm
+        _cublaslt_bf16_gemm = cublaslt_bf16_gemm
+        _use_cublaslt_bf16_gemm = use_cublaslt_bf16_gemm
     elif backend.is_cutedsl():
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
@@ -441,6 +468,28 @@ def _bf16_gemm_dispatch_impl(
         and weight.data_ptr() % 16 == 0
     ):
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _use_skinny_bf16_gemm is not None
+        and bias is None
+        and addend is None  # cuBLAS adds it in the GEMM epilogue, before the single BF16 rounding
+        and x.is_contiguous()
+        and _use_skinny_bf16_gemm(x.view(-1, x.shape[-1]), weight)
+    ):
+        # Hopper, few tokens: skinny tensor-core GEMM (the rule declines where cuBLAS is faster).
+        output = _skinny_bf16_gemm(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _use_cublaslt_bf16_gemm is not None
+        and bias is None
+        and addend is None
+        and x.is_contiguous()
+        and _use_cublaslt_bf16_gemm(x.view(-1, x.shape[-1]), weight)
+    ):
+        # Hopper: pinned cuBLASLt plan for this exact (M, N, K); unknown shapes fall through to cuBLAS.
+        output = _cublaslt_bf16_gemm(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
@@ -595,7 +644,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or get_bf16_gemm_backend().is_skinny()
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

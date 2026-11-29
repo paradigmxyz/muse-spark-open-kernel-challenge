@@ -2493,6 +2493,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # Tokens per decoding row of a mixed speculative step: 0 for stock's 1-token
+    # decode of the pending bonus token, else the verify block size
+    # (--enable-mixed-spec-verify): the rows are the batch's last rows and the
+    # worker drafts and accepts them like a verify step.
+    mix_spec_verify_block: int = 0
 
     # For split prefill
     split_index: int = 0
@@ -3264,9 +3269,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
+    def mix_with_running(self, running_batch: ScheduleBatch, verify_block: int = 0):
+        """Append the running rows to this prefill batch as extend rows.
+
+        Each running row becomes a 1-token extend of its pending token. With
+        ``verify_block`` (speculative only, --enable-mixed-spec-verify) it is a
+        ``verify_block``-token extend of its next verify window, [bonus token,
+        drafts...] from its committed length: the window a verify step would
+        write, which prepare_for_decode has already reserved. The worker drafts
+        the window before the forward and accepts it after.
+        """
+        assert verify_block == 0 or not self.spec_algorithm.is_none()
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
+        tail_len = max(1, verify_block)
 
         # Same invariant as convert_decode_to_extend: the caller ran
         # prepare_for_decode, so a tail's prefix is its row length - 1.
@@ -3288,21 +3304,28 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mix_running_indices = running_batch.req_pool_indices
         self.mix_running_indices_cpu = running_batch.req_pool_indices_cpu
         if not self.spec_algorithm.is_none():
+            from sglang.srt.managers.overlap_utils import mixed_tail_cache_loc
+
             # Spec keeps no per-step out_cache_loc on the running batch; gather
-            # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            # each tail's slots from the committed length (rebound under overlap).
+            # Pinned staging keeps this copy stream-ordered without making the
+            # host wait for the forward still in flight.
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
             )
-            running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
+            running_out_cache_loc = mixed_tail_cache_loc(
+                self.req_to_token_pool.req_to_token,
+                running_batch.req_pool_indices,
                 tail_base,
-            ].to(self.out_cache_loc.dtype)
+                tail_len,
+            ).to(self.out_cache_loc.dtype)
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
             running_seq_lens_cpu = torch.tensor(
-                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+                [int(r.seqlen) - 1 + tail_len for r in running_batch.reqs],
+                dtype=torch.int64,
             )
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
@@ -3349,15 +3372,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
             # Spec seq_lens sit at the committed base (bonus token pending);
-            # this step commits it, so tails carry base + 1 or attention drops the row.
+            # this step writes the tail's tokens from there, so tails carry
+            # base + tail_len or attention drops the row.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + tail_len
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [tail_len] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + tail_len * running_bs
+        self.mix_spec_verify_block = verify_block
         # TODO (lianmin): Revisit this. It should be seq_len - 1
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
@@ -4010,6 +4035,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
+            mix_spec_verify_block=self.mix_spec_verify_block,
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

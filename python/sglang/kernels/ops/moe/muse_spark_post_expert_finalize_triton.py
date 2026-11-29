@@ -4,8 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
-
 
 @triton.jit
 def _post_expert_norm_weighted_sum_kernel(
@@ -23,13 +21,19 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
+    # The norm weight is a parameter, not an output of the previous kernel: load it
+    # before the PDL wait. Everything else is read after it.
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
 
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
@@ -73,34 +77,23 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+
+    Every token count runs the one Triton kernel, so a token's bits do not depend
+    on the batch size (a slower torch chain used to take batches below 32 tokens).
+    ``use_pdl`` launches it with Programmatic Dependent Launch (SM90+); the
+    kernel reads the expert outputs only after ``griddepcontrol.wait``.
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
-        y = x
-        if apply_norm:
-            f = y.float()
-            if norm_weight is not None and weight_first:
-                f = f * norm_weight.float()
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            elif norm_weight is not None:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-                f = f * norm_weight.float()
-            else:
-                f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + eps)
-            y = f
-        else:
-            y = y.float()
-        y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
@@ -118,8 +111,10 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        USE_PDL=use_pdl,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
     return out
 

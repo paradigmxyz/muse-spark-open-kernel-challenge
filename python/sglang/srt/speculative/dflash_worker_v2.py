@@ -1,3 +1,5 @@
+import dataclasses
+import itertools
 import logging
 import math
 import os
@@ -47,6 +49,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -59,6 +62,10 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import (
+    DFlashPromptLookup,
+    verify_is_exact_for_any_draft,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -232,6 +239,44 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
 
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
+
+
+def _gathers_vocab_shards(logits_processor) -> bool:
+    """Whether every TP rank ends a forward with the same logits: each computed
+    by one rank's vocab shard of the lm_head and all-gathered to the others."""
+    return (
+        logits_processor is not None
+        and logits_processor.do_tensor_parallel_all_gather
+        and not logits_processor.use_attn_tp_group
+        and not logits_processor.do_tensor_parallel_all_gather_dp_attn
+        and not logits_processor.use_tp_lm_head_all_to_all
+    )
+
+
+@dataclasses.dataclass
+class _MixedVerifyRows:
+    """A mixed step's verify rows, in the shape `_draft_block` reads a decode
+    batch in. They are greedy rows (see `mixed_spec_verify_block`), so the draft
+    proposes greedily, as for a greedy decode batch."""
+
+    seq_lens: torch.Tensor  # committed lengths
+    seq_lens_cpu: torch.Tensor
+    req_pool_indices: torch.Tensor
+    reqs: list
+    can_run_decode_cuda_graph: bool
+    sampling_info: Optional[SamplingBatchInfo] = None
+
+
+@dataclasses.dataclass
+class _MixedVerifyDraftInput:
+    """The draft-input fields `_draft_block` and `_accept_block` read for a
+    mixed step's verify rows; their exact lengths are known, so no host bound."""
+
+    bonus_tokens: torch.Tensor
+    nxt_kv_lens_cpu: Optional[torch.Tensor] = None
+    nxt_kv_lens_sum: Optional[int] = None
+    max_top_k: int = 1
+    uniform_top_k_value: Optional[int] = None
 
 
 def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
@@ -439,6 +484,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # Outside the draft TP scope, so the check sees the target's DP/CP widths.
+        if hasattr(self.draft_model, "enable_tp_split_fc"):
+            self.draft_model.enable_tp_split_fc()
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -614,6 +662,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt-lookup copy drafts (--speculative-dflash-prompt-lookup); built in
+        # alloc_memory_pool once the target's req_to_token table exists.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +732,80 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._maybe_init_prompt_lookup(
+            req_to_token_pool
+            if req_to_token_pool is not None
+            else self.model_runner.req_to_token_pool
+        )
+
+    def _maybe_init_prompt_lookup(self, req_to_token_pool) -> None:
+        if not get_spec().speculative_dflash_prompt_lookup:
+            return
+        reason = None
+        if not (is_cuda() or is_hip() or is_xpu()):
+            reason = "it needs a Triton-capable device"
+        elif get_parallel().attn_dp_enabled:
+            reason = "dp attention is not supported yet"
+        elif get_disagg().disaggregation_mode != "null":
+            # Decode servers receive requests prebuilt (the prompt never passes the
+            # extend path); prefill servers never decode.
+            reason = "PD disaggregation is not supported"
+        elif req_to_token_pool is None:
+            reason = "the target req_to_token table is not allocated"
+        if reason is not None:
+            if self._target_tp_rank == 0:
+                logger.warning("DFLASH prompt lookup disabled: %s.", reason)
+            return
+        error: Optional[Exception] = None
+        try:
+            self._prompt_lookup = DFlashPromptLookup(
+                req_to_token=req_to_token_pool.req_to_token,
+                chain_len=int(self.block_size),
+                min_match=int(get_spec().speculative_dflash_prompt_lookup_min_match),
+                vocab_size=int(self.model_runner.model_config.vocab_size),
+                draft_window=self._draft_attention_window(),
+            )
+            self._prompt_lookup.warmup()
+        except Exception as e:
+            error = e
+        # All TP ranks must propose the same chains: enable only if every rank
+        # initialized. Later errors are not caught, so no rank drafts alone.
+        ok = torch.tensor(int(error is None), dtype=torch.int32)
+        tp_group = get_parallel().tp_group
+        if tp_group.world_size > 1:
+            torch.distributed.all_reduce(
+                ok, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+            )
+        if not bool(ok.item()):
+            self._prompt_lookup = None
+            if self._target_tp_rank == 0:
+                logger.warning(
+                    "DFLASH prompt lookup disabled: init failed on a TP rank: %r",
+                    error,
+                    exc_info=error,
+                )
+            return
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH prompt lookup enabled: min_match=%d, drafter window=%s, "
+                "token history %.1f MB.",
+                self._prompt_lookup.min_match,
+                self._prompt_lookup.draft_window or "unbounded",
+                self._prompt_lookup.nbytes / (1 << 20),
+            )
+
+    def _draft_attention_window(self) -> int:
+        """How many tokens back the drafter attends (0 = unbounded): the
+        compact draft-cache window and/or an all-sliding-window draft model."""
+        windows = []
+        if self.draft_window_size is not None:
+            windows.append(int(self.draft_window_size))
+        hf_config = self.draft_model_runner.model_config.hf_config
+        sliding_window = getattr(hf_config, "sliding_window", None)
+        layer_types = getattr(hf_config, "layer_types", None) or []
+        if sliding_window and layer_types and set(layer_types) == {"sliding_attention"}:
+            windows.append(int(sliding_window))
+        return min(windows) if windows else 0
 
     def init_attention_backends(self):
         with (
@@ -2194,6 +2319,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        predict_rank_invariant: bool = False,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
@@ -2226,7 +2352,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            # Equal on every rank by construction: broadcast only on request.
+            if not predict_rank_invariant or envs.SGLANG_SPEC_TP_SYNC.is_set():
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2342,8 +2470,13 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
+        if getattr(batch, "mix_spec_verify_block", 0) and batch.forward_mode.is_mixed():
+            return self._forward_mixed_verify(batch, on_publish=on_publish)
+
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            # The extend tokens, already on device; read before the forward runs.
+            extend_input_ids = batch.input_ids
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -2371,6 +2504,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                     device=self.device
                 )
                 return batch_output
+
+            if self._prompt_lookup is not None and batch.forward_mode.is_extend():
+                self._prompt_lookup.record_extend(
+                    reqs=batch.reqs,
+                    prefix_lens=batch.prefix_lens,
+                    extend_lens=batch.extend_lens,
+                    input_ids=extend_input_ids,
+                )
 
             if logits_output.hidden_states is None:
                 raise RuntimeError(
@@ -2482,6 +2623,28 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.get_device_module(self.device).current_stream()
         )
 
+        return self._verify_block(
+            batch,
+            draft_input,
+            on_publish,
+            grammar_barrier,
+            *self._draft_block(batch, draft_input),
+        )
+
+    def _draft_block(
+        self, batch, draft_input: DFlashDraftInputV2
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, KVLocPlan]:
+        """Draft one verify block per row: step 1 of a DFLASH decode step.
+
+        ``batch`` supplies the rows: committed ``seq_lens`` (and their host
+        mirror ``seq_lens_cpu`` when known), ``req_pool_indices``, ``reqs``,
+        ``sampling_info`` and ``can_run_decode_cuda_graph``; ``draft_input``
+        their bonus tokens and reserved host lengths. A decode step passes its
+        batch; a mixed step (--enable-mixed-spec-verify) a view of its verify
+        rows. Returns the block tokens [bs, block_size] (bonus, then drafts),
+        their positions and KV slots, flat and [bs, block_size], and the
+        iteration's KV loc plan over those slots.
+        """
         bs = len(batch.seq_lens)
         device = self.device
 
@@ -2811,6 +2974,48 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        if self._prompt_lookup is not None:
+            # Per request, swap in the continuation of an earlier copy of the
+            # request's own recent tokens where that match is long enough. Only
+            # where the verify below commits the target's argmax for any chain;
+            # the history is extended for every batch either way.
+            self._prompt_lookup.propose(
+                chain=draft_tokens,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                select=(
+                    self._selector_sample is None
+                    and SIMULATE_ACC_LEN <= 0
+                    and verify_is_exact_for_any_draft(batch.sampling_info)
+                ),
+            )
+
+        return (
+            draft_tokens,
+            positions,
+            verify_out_cache_loc,
+            verify_out_cache_loc_2d,
+            kv_loc_plan,
+        )
+
+    def _verify_block(
+        self,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        on_publish,
+        grammar_barrier,
+        draft_tokens: torch.Tensor,
+        positions: torch.Tensor,
+        verify_out_cache_loc: torch.Tensor,
+        verify_out_cache_loc_2d: torch.Tensor,
+        kv_loc_plan: KVLocPlan,
+    ) -> GenerationBatchResult:
+        """Steps 2 and 3 of a decode step: verify the drafted block with the
+        target, accept, and write the committed tokens to the draft KV."""
+        bs = len(batch.seq_lens)
+        block_size = int(self.block_size)
+        prefix_lens = batch.seq_lens
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2884,9 +3089,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
         target_lp = self._target_logits_processor
-        if target_lp is not None and target_lp.is_deferred_shard(
+        # A deferred vocab shard is completed by an all-gather on every rank,
+        # so every rank then holds the same logits.
+        deferred_shard = target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
-        ):
+        )
+        if deferred_shard:
             if self._can_skip_verify_logits(batch, sampling_info):
                 target_predict = target_lp.deferred_argmax(
                     logits_output.next_token_logits
@@ -2933,6 +3141,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            # Nothing rank-local touches them before the argmax unless a custom
+            # logit processor runs.
+            predict_rank_invariant=deferred_shard
+            and not getattr(sampling_info, "has_custom_logit_processor", False),
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
@@ -3011,4 +3223,237 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
+        )
+
+    def mixed_spec_verify_block(
+        self, running_batch: ScheduleBatch, prefill_batch: ScheduleBatch
+    ) -> int:
+        """Run the running rows of a mixed step as whole verify blocks when the
+        greedy verify path covers them: greedy rows without logit processing
+        (they are accepted on the raw argmax), no grammar, logprobs or hidden
+        states anywhere in the step, a plain DFlash / DFlash2 drafter on a
+        shared draft cache, and no Mamba state to commit. Otherwise the existing
+        1-token decode (0)."""
+        if (
+            self.lilicorr is not None
+            or self._is_domino
+            or self.use_compact_draft_cache
+            or self._need_mamba_verify_commit
+            or get_parallel().attn_dp_enabled
+            or not self._can_skip_verify_logits(
+                running_batch, running_batch.sampling_info
+            )
+        ):
+            return 0
+        for batch in (running_batch, prefill_batch):
+            sampling_info = batch.sampling_info
+            if (
+                batch.has_grammar
+                or batch.return_logprob
+                or batch.return_hidden_states
+                or getattr(sampling_info, "has_watermark_candidates", False)
+            ):
+                return 0
+        return int(self.block_size)
+
+    def _forward_mixed_verify(
+        self, batch: ScheduleBatch, on_publish=None
+    ) -> GenerationBatchResult:
+        """A chunked-prefill forward whose last rows are the running requests'
+        verify blocks (--enable-mixed-spec-verify).
+
+        The prefill rows run as in a prefill step. Each verify row is the
+        window a decode step verifies -- [bonus token, drafts] from the row's
+        committed length, same positions, KV slots and causal mask -- inside
+        the prefill forward instead of a separate verify forward. Drafting
+        before, and the greedy accept and draft-KV append after, are the decode
+        step's own code on those rows.
+        """
+        block_size = int(self.block_size)
+        num_verify = len(batch.decoding_reqs)
+        num_prefill = batch.batch_size() - num_verify
+        num_verify_tokens = num_verify * block_size
+        num_prefill_tokens = int(batch.extend_num_tokens) - num_verify_tokens
+        if num_verify == 0 or num_prefill <= 0 or num_prefill_tokens <= 0:
+            raise RuntimeError(
+                "DFLASH mixed verify expects prefill rows followed by verify rows, "
+                f"got {num_prefill} prefill rows ({num_prefill_tokens} tokens) and "
+                f"{num_verify} verify rows."
+            )
+        logger.info_once(
+            "DFLASH mixed spec verify active: running requests verify their draft "
+            "blocks inside chunked-prefill forwards."
+        )
+        device = self.device
+        self._wait_for_fused_hicache_load(batch)
+
+        # --- 1) Draft each verify row's block, as a decode step does. Its
+        # bonus token was placed at the head of its window by
+        # resolve_forward_inputs; the drafts go behind it.
+        verify_seq_lens = batch.seq_lens[num_prefill:] - block_size
+        verify_ids = batch.input_ids[num_prefill_tokens:]
+        verify_draft_input = _MixedVerifyDraftInput(
+            bonus_tokens=verify_ids[::block_size].contiguous()
+        )
+        (
+            draft_tokens,
+            verify_positions,
+            _,
+            verify_cache_loc_2d,
+            verify_plan,
+        ) = self._draft_block(
+            _MixedVerifyRows(
+                seq_lens=verify_seq_lens,
+                seq_lens_cpu=torch.tensor(
+                    batch.prefix_lens[num_prefill:], dtype=torch.int64
+                ),
+                req_pool_indices=batch.req_pool_indices[num_prefill:],
+                reqs=batch.reqs[num_prefill:],
+                can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
+            ),
+            verify_draft_input,
+        )
+        verify_ids.copy_(draft_tokens.reshape(-1))
+        if self._prompt_lookup is not None:
+            # The verify rows' chains joined the history in _draft_block.
+            self._prompt_lookup.record_extend(
+                reqs=batch.reqs[:num_prefill],
+                prefix_lens=batch.prefix_lens[:num_prefill],
+                extend_lens=batch.extend_lens[:num_prefill],
+                input_ids=batch.input_ids[:num_prefill_tokens],
+            )
+
+        # --- 2) One target forward. Logits rows: each prefill row's last token,
+        # then every position of every verify row.
+        prefill_ends = list(itertools.accumulate(batch.extend_lens[:num_prefill]))
+        select_index = async_h2d(
+            [end - 1 for end in prefill_ends]
+            + list(range(num_prefill_tokens, num_prefill_tokens + num_verify_tokens)),
+            dtype=torch.int64,
+            device=device,
+        )
+        forward_batch = ForwardBatch.init_new(
+            batch,
+            self.target_worker.model_runner,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            return_hidden_states_before_norm=False,
+        )
+        forward_batch.extend_logits_select_index = select_index
+        self.target_worker.set_hicache_consumer(batch.hicache_consumer_index)
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None, forward_batch=forward_batch, is_verify=True
+        )
+        logits_output = target_out.logits_output
+        logits = logits_output.next_token_logits
+
+        # --- 3) Prefill rows: the existing sampler over one row per request; a
+        # verify row's first position stands in for it and is discarded.
+        sample_rows = async_h2d(
+            list(range(num_prefill))
+            + [num_prefill + i * block_size for i in range(num_verify)],
+            dtype=torch.int64,
+            device=device,
+        )
+        sampled = self.target_worker.model_runner.sample(
+            LogitsProcessorOutput(
+                next_token_logits=logits.index_select(0, sample_rows)
+            ),
+            forward_batch,
+        )
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, sampled)
+        prefill_next = sampled[:num_prefill]
+
+        # --- 4) Verify rows: the decode step's greedy accept.
+        verify_logits = logits[num_prefill:]
+        (
+            verify_accept_len,
+            commit_lens,
+            bonus,
+            out_tokens,
+            verify_new_seq_lens,
+        ) = self._accept_block(
+            candidates=draft_tokens,
+            next_token_logits=verify_logits,
+            sampling_info=None,
+            draft_input=verify_draft_input,
+            prefix_lens=verify_seq_lens,
+            bs=num_verify,
+            target_predict=torch.argmax(verify_logits, dim=-1),
+            predict_rank_invariant=_gathers_vocab_shards(self._target_logits_processor),
+        )
+        if verify_new_seq_lens is None:
+            verify_new_seq_lens = verify_seq_lens + commit_lens.to(
+                verify_seq_lens.dtype
+            )
+        # Nothing downstream reads the logits (no logprobs on this path); do not
+        # keep [rows, vocab] alive until the result is processed.
+        logits_output.next_token_logits = None
+        new_seq_lens = torch.cat(
+            [batch.seq_lens[:num_prefill], verify_new_seq_lens.to(batch.seq_lens.dtype)]
+        )
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+
+        # --- 5) Draft KV: every prefill token, as a prefill step writes it, and
+        # each verify row's committed prefix, as a decode step writes it.
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError(
+                "DFLASH mixed verify requires target aux hidden states, but got None."
+            )
+        prefill_extend_lens = async_h2d(
+            batch.extend_lens[:num_prefill], dtype=torch.int32, device=device
+        )
+        prefill_positions, _ = compute_position(
+            self.model_runner.prefill_attention_backend_str,
+            async_h2d(
+                batch.prefix_lens[:num_prefill], dtype=torch.int32, device=device
+            ),
+            prefill_extend_lens,
+            num_prefill_tokens,
+        )
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[:num_prefill_tokens],
+            cache_loc=self._draft_write_ids(forward_batch.kv_loc_plan)[
+                :num_prefill_tokens
+            ],
+            positions=prefill_positions,
+            extend_lens=prefill_extend_lens,
+        )
+        verify_draft_ids = self._draft_write_ids(verify_plan)
+        self._append_target_hidden_to_draft_kv_by_loc(
+            target_hidden=hidden[
+                num_prefill_tokens : num_prefill_tokens + num_verify_tokens
+            ],
+            cache_loc=verify_draft_ids,
+            cache_loc_2d=verify_draft_ids.view(verify_cache_loc_2d.shape),
+            positions=verify_positions,
+            commit_lens=commit_lens,
+        )
+        logits_output.hidden_states = None
+
+        # --- 6) Rows of block_size output tokens, the spec layout: a prefill row
+        # commits its sampled token, a verify row its accepted run.
+        next_token_ids = torch.zeros(
+            (num_prefill + num_verify, block_size), dtype=torch.int64, device=device
+        )
+        next_token_ids[:num_prefill, 0] = prefill_next
+        next_token_ids[num_prefill:] = out_tokens
+        accept_lens = torch.cat(
+            [
+                torch.ones((num_prefill,), dtype=commit_lens.dtype, device=device),
+                commit_lens,
+            ]
+        )
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=next_token_ids.reshape(-1),
+            accept_lens=accept_lens,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            next_draft_input=self._make_next_draft_input_decode(
+                bonus_tokens=torch.cat([prefill_next, bonus.to(prefill_next.dtype)]),
+                new_seq_lens=new_seq_lens,
+            ),
+            speculative_num_draft_tokens=block_size,
+            new_seq_lens=new_seq_lens,
         )

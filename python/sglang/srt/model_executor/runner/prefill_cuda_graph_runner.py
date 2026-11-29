@@ -745,6 +745,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
+            if forward_batch.extend_logits_select_index is not None:
+                return int(forward_batch.extend_logits_select_index.numel())
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
@@ -2013,6 +2015,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             multi_item_delimiter_indices=forward_batch.multi_item_delimiter_indices,
             extend_num_tokens=forward_batch.extend_num_tokens,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
+            # Read by the eager logits tail, outside the captured body.
+            extend_logits_select_index=forward_batch.extend_logits_select_index,
             positions=positions,
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,

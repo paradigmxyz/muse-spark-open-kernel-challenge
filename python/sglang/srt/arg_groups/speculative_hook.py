@@ -194,6 +194,18 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 speculative_use_rejection_sampling=True,
             )
 
+    if getattr(cfg, "speculative_dflash_prompt_lookup", False):
+        if cfg.speculative_algorithm != "DFLASH":
+            raise ValueError(
+                "--speculative-dflash-prompt-lookup requires --speculative-algorithm "
+                f"DFLASH, got {cfg.speculative_algorithm}."
+            )
+        if not 1 <= int(cfg.speculative_dflash_prompt_lookup_min_match) <= 128:
+            raise ValueError(
+                "--speculative-dflash-prompt-lookup-min-match must be in [1, 128], got "
+                f"{cfg.speculative_dflash_prompt_lookup_min_match}."
+            )
+
     # Validate --speculative-draft-window-size / --speculative-draft-sink-size once,
     # regardless of algorithm. Consumed by DFLASH (compact draft KV cache), Llama
     # EAGLE-3 (drafter attention SWA), and the built-in MTP/NEXTN + EAGLE draft-decode
@@ -282,6 +294,38 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+    _resolve_mixed_spec_verify(server_args, algo)
+
+
+def _resolve_mixed_spec_verify(server_args: ServerArgs, algo) -> None:
+    """Keep --enable-mixed-spec-verify only where the worker implements it.
+
+    Outside that envelope the flag is dropped with a warning and a mixed step
+    keeps stock's 1-token decode of each running request.
+    """
+    cfg = resolving_view(server_args)
+    # getattr: stand-in server args (tests, plugins) may predate the flag.
+    if not getattr(cfg, "enable_mixed_spec_verify", False):
+        return
+    reason = None
+    if algo is None:
+        reason = "speculative decoding is off"
+    elif not algo.supports_mixed_spec_verify():
+        reason = f"speculative_algorithm={cfg.speculative_algorithm} does not support it"
+    elif not cfg.enable_mixed_chunk:
+        reason = "it requires --enable-mixed-chunk"
+    elif attn_dp_enabled_of(cfg) or cfg.pp_size != 1:
+        reason = "DP attention and pipeline parallelism are not supported"
+    elif cfg.speculative_draft_window_size is not None:
+        reason = "the compact draft KV cache (--speculative-draft-window-size) is not supported"
+    if reason is not None:
+        declare_resolution(
+            server_args,
+            "_resolve_mixed_spec_verify",
+            enable_mixed_spec_verify=False,
+        )
+        logger.warning("--enable-mixed-spec-verify is disabled: %s.", reason)
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

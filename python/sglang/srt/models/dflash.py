@@ -12,12 +12,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    all_gather,
+    all_gather_supported,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_rows_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -152,6 +158,37 @@ def candidate_topk(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
     return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+
+
+# From here the split fc is compute bound: splitting rows of x reads the whole
+# weight per rank but skips the column gather's permute copy and its buffer
+# (measured crossover on H200).
+_TP_SPLIT_ROWS_MIN_TOKENS = 1024
+
+
+def _tp_split_linear(tp_group, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``F.linear(x, weight)`` for a TP-replicated weight, reading 1/TP of it.
+
+    Each rank runs the GEMM on its contiguous row block of ``weight`` (its output
+    columns), then the column slices are all-gathered: one multicast push when the
+    ``[M, N]`` rows fit the custom all-reduce push slot, NCCL otherwise. Prefill
+    sized M (compute bound) splits the rows of ``x`` instead (``gemm_rows_ag``),
+    which gathers straight into the output. Every output element is the same
+    full-K dot product, accumulated in FP32 and rounded to BF16 once; cuBLAS may
+    tile the smaller GEMM differently, so the summation order (and at most the
+    last bits) can differ from the replicated GEMM.
+    """
+    if x.shape[0] >= _TP_SPLIT_ROWS_MIN_TOKENS:
+        return gemm_rows_ag(tp_group, x, weight)
+    n = weight.shape[0]
+    n_local = n // tp_group.world_size
+    rank = tp_group.rank_in_group
+    local = F.linear(x, weight[rank * n_local : (rank + 1) * n_local])
+    comm = tp_group.ca_comm
+    if all_gather_supported(comm, x.shape[0], n, local.dtype):
+        out = torch.empty(x.shape[0], n, dtype=local.dtype, device=local.device)
+        return all_gather(comm, local, out)
+    return tp_group.all_gather(local, dim=-1)
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -772,6 +809,8 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        # TP group of the split fc; set by the worker via enable_tp_split_fc().
+        self.tp_split_group = None
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +878,44 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self.tp_split_group is not None and target_hidden.shape[0] > 0:
+            projected = _tp_split_linear(
+                self.tp_split_group, target_hidden, self.fc.weight
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def enable_tp_split_fc(self) -> None:
+        """Compute ``fc`` from 1/TP of its replicated weight per rank (Hopper).
+
+        The context projection reads every rank's full copy once per decode step
+        (and runs the full prefill GEMM on every rank). Split, each rank computes
+        one block of output columns (or, at prefill sizes, of rows) and an
+        all-gather assembles the output; the weight itself stays replicated, so
+        loading is unchanged. Call from the worker outside the draft TP scope,
+        where the attention DP/CP widths are the target's: the split needs the
+        same input on every rank of the TP group, which attention DP and prefill
+        CP do not give.
+        """
+        parallel = get_parallel()
+        weight = self.fc.weight
+        split = (
+            envs.SGLANG_ENABLE_DFLASH_SPLIT_FC.get()
+            and not self.quantizable
+            and isinstance(self.fc, nn.Linear)
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(weight.device)[0] == 9
+            and parallel.tp_size > 1
+            and weight.shape[0] % parallel.tp_size == 0
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+        )
+        # This scope's group; the forward may run in another parallel scope.
+        self.tp_split_group = parallel.tp_group if split else None
 
     @torch.no_grad()
     def forward(

@@ -71,6 +71,24 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup: A[
+        bool,
+        "DFLASH only. Also draft from each request's own tokens (prompt lookup): when the "
+        "end of a request's token history (prompt plus output so far) occurred earlier in "
+        "it, propose the tokens that followed that occurrence instead of the drafter's "
+        "block. Chosen per request on the GPU inside the same verify, so text copied from "
+        "far back in a long context (beyond the drafter's attention window) is accepted in "
+        "full blocks; inside the window the copy is used only when the drafter's first "
+        "token agrees with it. Applied only to batches whose verification is greedy and "
+        "exact per position (no sampling, penalties or custom logit processors), so outputs "
+        "are unchanged; other batches keep the drafter's block.",
+    ] = False
+    speculative_dflash_prompt_lookup_min_match: A[
+        int,
+        "DFLASH prompt lookup only. Minimum number of trailing tokens, the last committed "
+        "token included, that must match an earlier occurrence before its continuation "
+        "can replace the drafter's block for that request (1-128).",
+    ] = 8
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

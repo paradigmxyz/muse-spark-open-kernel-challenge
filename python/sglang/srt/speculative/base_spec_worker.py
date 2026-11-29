@@ -394,6 +394,17 @@ class BaseSpecWorker(ABC):
         """
         pass
 
+    def mixed_spec_verify_block(self, running_batch, prefill_batch) -> int:
+        """Verify block size the running rows may carry into a mixed
+        chunked-prefill step (--enable-mixed-spec-verify), or 0 for the existing
+        1-token decode of each running row. Called by the scheduler before it
+        mixes ``running_batch`` into ``prefill_batch``.
+
+        Default 0. Workers that draft and accept a mixed step's running rows
+        themselves override this.
+        """
+        return 0
+
     def activate_step_by_batch(self, batch_size: int) -> None:
         """Activate the optimal adaptive step for the current batch size.
 

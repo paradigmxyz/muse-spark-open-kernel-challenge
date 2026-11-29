@@ -136,7 +136,28 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        self._repack_job_major(layer)
         return result
+
+    @staticmethod
+    def _repack_job_major(layer) -> None:
+        """Permute the Marlin tensors in place into the SM90 kernels' job-major layout, if the layer asked.
+
+        The layer requests it (``job_major_requested``) only when its SM90 kernels cover every batch size, since
+        Marlin cannot read the result; ``job_major`` records that the weights are now in that layout.
+        """
+        layer.job_major = False
+        if not getattr(layer, "job_major_requested", False) or getattr(layer, "use_megamoe", False):
+            return
+        from sglang.kernels.ops.moe import nvfp4_marlin_moe_fused
+        from sglang.kernels.ops.moe.nvfp4_moe_job_major import (
+            repack_marlin_moe_to_job_major_,
+        )
+
+        repack_marlin_moe_to_job_major_(layer.w13_weight.data, layer.w13_weight_scale.data)
+        repack_marlin_moe_to_job_major_(layer.w2_weight.data, layer.w2_weight_scale.data)
+        nvfp4_marlin_moe_fused.prepare(layer.w13_weight.device)
+        layer.job_major = True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

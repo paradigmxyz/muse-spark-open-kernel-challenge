@@ -1494,6 +1494,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Hopper FA3 target verify: build the tile-scheduler metadata once per forward
+    # and pass it to every layer, instead of FA3 rebuilding it in each layer.
+    SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1570,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Hopper (SM90), TP > 1: compute the unquantized DFLASH draft fc (replicated
+    # context projection) from 1/TP of its weight per rank + one all-gather.
+    SGLANG_ENABLE_DFLASH_SPLIT_FC = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1579,6 +1585,7 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
+    # Unset: values equal on every rank by construction (DFlash greedy accept over gathered vocab shards) are not broadcast.
     SGLANG_SPEC_TP_SYNC = EnvStr("all")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
@@ -1676,6 +1683,8 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Prompt-chunk ids kept per tokenizer for later prompts (4M ids = 16 MB).
+    SGLANG_PARALLEL_PROMPT_ENCODE_CACHE_TOKENS = EnvInt(1 << 22)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2023,9 +2032,53 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # LayerNorm-SP prefill with gathered experts (Marlin, no all-to-all): shorter
+    # prefills run without SP, where its three extra collectives per layer cost
+    # more than the sharded norm regions save. 0 runs SP at every size.
+    SGLANG_MUSE_SPARK_SP_MIN_TOKENS = EnvInt(1024)
+    # LayerNorm-SP prefill, gathered experts: token chunks whose collectives
+    # overlap the qkv / o_proj GEMMs (1 = off); needs graphUsageMode 1 (below).
+    SGLANG_MUSE_SPARK_SP_COMM_OVERLAP_CHUNKS = EnvInt(2)
+    # ... those chunked forwards instead run qkv / o_proj through torch's
+    # symmetric-memory async TP on the contiguous layout (0: chunked overlap).
+    SGLANG_MUSE_SPARK_SP_ASYNC_TP = EnvBool(True)
+    # ncclConfig_t.graphUsageMode of the groups' PyNccl communicators; this default
+    # applies only with --enable-layernorm-sp (0: NCCL's default; set, it applies
+    # without SP too). Mode 1 omits NCCL's cross-graph event nodes: graphs replay
+    # one at a time, and SP orders the collectives it issues from a comm stream
+    # with explicit stream waits.
+    SGLANG_PYNCCL_GRAPH_USAGE_MODE = EnvInt(1)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # ... on SM90 too, through the fused kernel's single-CTA row variant (the
+    # boundary arithmetic SM90 already runs), where the unpooler is column split.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_AG_NORM = EnvBool(True)
+    # Hopper (SM90) TP4/TP8: split the replicated pooler/unpooler across TP ranks:
+    # column slices + multicast all-gather at small M and row blocks + NCCL
+    # all-gather at prefill M. Off keeps the replicated GEMMs (unpooler sliced at
+    # M <= 8 only, as the existing path does).
+    SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_SPLIT = EnvBool(True)
+    # Hopper FA3 decode/verify: the QK-norm kernel writes the K/V cache and emits
+    # FP8 q (as on TRT-LLM), replacing the backend's casts and cache store.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
+    # SM90: run the NVFP4 Marlin expert GEMMs of prefill-sized batches with the wgmma kernel (same weights).
+    SGLANG_ENABLE_MUSE_SPARK_WGMMA_MOE = EnvBool(True)
+    # SM90 (with the wgmma MoE above): re-pack the NVFP4 Marlin experts in place into the job-major layout when the
+    # fused kernel (up to 6 routes per expert) and the wgmma kernel (denser batches) together take every batch size;
+    # Marlin cannot read it.
+    SGLANG_ENABLE_MUSE_SPARK_JOB_MAJOR_MOE = EnvBool(True)
+    # EP with Marlin / Triton BF16 experts: the router kernel (side stream) writes the
+    # local expert ids itself instead of a torch remap after the router join.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_LOCAL_IDS = EnvBool(True)
+    # SM90: launch the Muse MoE post-expert finalize with PDL after the fused expert kernel (<= 256 routes).
+    SGLANG_ENABLE_MUSE_SPARK_MOE_PDL = EnvBool(True)
+    # SM90 skinny BF16 GEMM (--bf16-gemm-backend skinny): launch with Programmatic Dependent
+    # Launch, streaming the first weight stages before griddepcontrol.wait.
+    SGLANG_ENABLE_SKINNY_BF16_GEMM_PDL = EnvBool(True)
+    # SM90: the Muse pre-expert RMSNorm on the JIT row kernel (launched with PDL) instead of F.rms_norm: the same
+    # fp32 math and single bf16 rounding, a different sum order.
+    SGLANG_ENABLE_MUSE_SPARK_JIT_PRE_EXPERT_NORM = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

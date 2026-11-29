@@ -110,6 +110,21 @@ def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
     _offered_relay = relay
 
 
+def mixed_tail_cache_loc(
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    base: torch.Tensor,
+    tail_len: int,
+) -> torch.Tensor:
+    """KV slots of a mixed step's decode tails: ``tail_len`` consecutive
+    positions from ``base`` in each tail's ``req_to_token`` row, row-major."""
+    rows = req_pool_indices.long()
+    if tail_len == 1:
+        return req_to_token[rows, base.long()]
+    cols = base.long()[:, None] + torch.arange(tail_len, device=base.device)
+    return req_to_token[rows[:, None], cols].reshape(-1)
+
+
 def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
     """Materialize input_ids at forward entry. Two sources:
 
@@ -135,6 +150,10 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
+            if batch.mix_spec_verify_block:
+                # A verify tail's window starts with its bonus token; the worker
+                # writes the drafts over the other columns before the forward.
+                decode_gpu = decode_gpu.repeat_interleave(batch.mix_spec_verify_block)
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
@@ -543,11 +562,13 @@ class FutureMap:
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
         """Late-bind a spec mixed batch's decode tails (overlap): schedule-time
         lengths lag the in-flight step's accept count, so rebuild the tail rows
-        from the published committed lengths behind the publish fence."""
+        from the published committed lengths behind the publish fence. A tail
+        spans one token, or a whole verify window under mixed spec verify."""
         idx = batch.mix_running_indices
         n = int(idx.shape[0])
         if n == 0:
             return
+        tail_len = max(1, batch.mix_spec_verify_block)
         if self.publish_ready is not None:
             if _is_hip:
                 self.publish_ready.synchronize()
@@ -555,12 +576,12 @@ class FutureMap:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_len
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
-        )
+        out_cache_loc[-n * tail_len :] = mixed_tail_cache_loc(
+            self.req_to_token, idx, fresh, tail_len
+        ).to(out_cache_loc.dtype)
         batch.out_cache_loc = out_cache_loc
 
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
@@ -577,7 +598,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_len
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

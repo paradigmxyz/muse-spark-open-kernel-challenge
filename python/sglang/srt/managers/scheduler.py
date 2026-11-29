@@ -698,6 +698,9 @@ class Scheduler(
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
+
+        # Compile the batch-size variants of the KV allocation kernels before serving
+        self.init_allocation_kernel_warmup()
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
@@ -1376,6 +1379,13 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # Under --enable-mixed-spec-verify a running row rides a mixed step as
+        # its whole verify block, so it takes that many tokens of the chunk.
+        self.mixed_spec_verify_block = (
+            int(get_spec().speculative_num_draft_tokens)
+            if self.is_mixed_chunk and get_schedule().enable_mixed_spec_verify
+            else 0
+        )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1396,6 +1406,14 @@ class Scheduler(
         )
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
+
+    def _num_mixed_decode_tokens(self, running_bs: int) -> int:
+        """Chunk tokens a mixed step keeps for the running rows: one each, or a
+        whole verify block each under --enable-mixed-spec-verify, so the mixed
+        batch stays within the chunk (and the prefill CUDA graph buckets)."""
+        if not self.is_mixed_chunk:
+            return 0
+        return running_bs * max(1, self.mixed_spec_verify_block)
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
@@ -1660,6 +1678,64 @@ class Scheduler(
                 hf_config=self.model_config.hf_config,
                 scheduler=self,
             )
+
+    def init_allocation_kernel_warmup(self) -> None:
+        """Compile every batch-size variant of the KV allocation kernels up front.
+
+        The Triton kernels behind slot allocation and req_to_token updates
+        specialize on the power-of-two bucket of the batch size and on the dtype
+        of the length tensors (int64 for extend, int32 for speculative decode).
+        Without this, each new bucket compiles the first time a batch of that
+        size is scheduled, stalling the scheduler while the GPU idles. Every call
+        here has equal prefix and sequence lengths, so nothing is allocated or
+        written and no pool state changes.
+        """
+        if not is_cuda() or self.req_to_token_pool is None:
+            return
+        allocator = self.token_to_kv_pool_allocator
+        paged = (
+            allocator is not None
+            and allocator.page_size > 1
+            and self.tree_cache is not None
+        )
+
+        from sglang.srt.mem_cache.allocation import (
+            alloc_paged_token_slots_extend,
+            assign_req_to_token_pool_func,
+            get_last_loc,
+        )
+
+        tic = time.perf_counter()
+        req_to_token = self.req_to_token_pool.req_to_token
+        device = req_to_token.device
+        top = 1
+        while top < max(1, self.max_running_requests):
+            top *= 2
+        try:
+            bs = 1
+            while bs <= top:
+                rows = torch.zeros(bs, dtype=torch.int64, device=device)
+                for lens_dtype in (torch.int64, torch.int32):
+                    lens = torch.zeros(bs, dtype=lens_dtype, device=device)
+                    out = torch.empty(0, dtype=torch.int64, device=device)
+                    if paged:
+                        lens_cpu = torch.zeros(bs, dtype=lens_dtype)
+                        last_loc = get_last_loc(req_to_token, rows, lens)
+                        out = alloc_paged_token_slots_extend(
+                            self.tree_cache, lens, lens_cpu, lens, lens_cpu, last_loc, 0
+                        )
+                    assign_req_to_token_pool_func(
+                        rows, req_to_token, lens, lens, out, bs
+                    )
+                bs *= 2
+            torch.get_device_module(device).synchronize()
+        except Exception as e:  # Warmup only saves compile time; serving is unaffected.
+            logger.warning(f"Allocation kernel warmup skipped: {e!r}")
+            return
+        logger.info(
+            f"Allocation kernel warmup: batch buckets up to {top}, "
+            f"paged={paged}, {time.perf_counter() - tic:.1f}s"
+        )
 
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
@@ -4162,7 +4238,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            self._num_mixed_decode_tokens(running_bs),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4391,8 +4467,15 @@ class Scheduler(
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                # The worker decides per step whether the running rows can ride
+                # as whole verify blocks; otherwise they get stock's 1-token decode.
+                verify_block = (
+                    self.model_worker.mixed_spec_verify_block(running_batch, new_batch)
+                    if self.mixed_spec_verify_block
+                    else 0
+                )
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, verify_block=verify_block)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

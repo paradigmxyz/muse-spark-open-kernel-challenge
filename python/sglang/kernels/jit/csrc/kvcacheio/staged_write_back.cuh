@@ -61,13 +61,18 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
-inline void copy_page_first_pages_fallback(
+// Staging pages are packed, so consecutive staging pages whose host pages are also
+// consecutive form one contiguous run. Each run covers exactly the bytes of its
+// per-page copies, so merging them changes only the number of copies issued.
+inline void append_page_first_copy_runs(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
-    std::vector<tvm::ffi::TensorView> dst_ptrs,
+    const std::vector<tvm::ffi::TensorView>& dst_ptrs,
     const int64_t* dst_indices_ptr,
     int64_t num_pages,
     int64_t page_size,
-    cudaStream_t stream) {
+    std::vector<char*>& srcs,
+    std::vector<char*>& dsts,
+    std::vector<size_t>& sizes) {
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
@@ -81,13 +86,42 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    char* src_base = static_cast<char*>(src_ptrs[tensor_id].data_ptr());
+    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
+    int64_t page_offset = 0;
+    while (page_offset < num_pages) {
+      const int64_t first_token = dst_indices_ptr[page_offset * page_size];
+      int64_t run_pages = 1;
+      while (page_offset + run_pages < num_pages &&
+             dst_indices_ptr[(page_offset + run_pages) * page_size] == first_token + run_pages * page_size) {
+        ++run_pages;
+      }
+      srcs.push_back(src_base + static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size));
+      dsts.push_back(dst_base + static_cast<size_t>(first_token * dst_stride0 * elem_size));
+      sizes.push_back(static_cast<size_t>(run_pages) * src_page_bytes);
+      page_offset += run_pages;
     }
+  }
+}
+
+inline void copy_page_first_pages_fallback(
+    const std::vector<tvm::ffi::TensorView>& src_ptrs,
+    std::vector<tvm::ffi::TensorView> dst_ptrs,
+    const int64_t* dst_indices_ptr,
+    int64_t num_pages,
+    int64_t page_size,
+    cudaStream_t stream) {
+  using namespace host;
+
+  thread_local std::vector<char*> srcs;
+  thread_local std::vector<char*> dsts;
+  thread_local std::vector<size_t> sizes;
+  srcs.clear();
+  dsts.clear();
+  sizes.clear();
+  append_page_first_copy_runs(src_ptrs, dst_ptrs, dst_indices_ptr, num_pages, page_size, srcs, dsts, sizes);
+  for (const auto i : irange(sizes.size())) {
+    RuntimeDeviceCheck(cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDeviceToHost, stream));
   }
 }
 
@@ -102,8 +136,10 @@ inline bool try_copy_page_first_pages_batch(
 #if defined(USE_ROCM) || !defined(CUDA_VERSION) || (CUDA_VERSION < 12080)
   return false;
 #else
-  host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
-  constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
+  // One batched call per staging chunk for every page size: issuing one copy per
+  // small page queues enough commands to stall the submitting thread.
+  thread_local std::vector<char*> run_srcs;
+  thread_local std::vector<char*> run_dsts;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
@@ -119,41 +155,17 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  const size_t num_copies = static_cast<size_t>(src_ptrs.size()) * static_cast<size_t>(num_pages);
-  batch_srcs.clear();
-  batch_dsts.clear();
+  run_srcs.clear();
+  run_dsts.clear();
   batch_sizes.clear();
-  batch_srcs.reserve(num_copies);
-  batch_dsts.reserve(num_copies);
-  batch_sizes.reserve(num_copies);
-
-  size_t first_page_bytes = 0;
-  for (const auto tensor_id : host::irange(src_ptrs.size())) {
-    host::RuntimeCheck(
-        src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
-        "Source and destination tensors must have the same dtype");
-    const int64_t elem_size = host::dtype_bytes(src_ptrs[tensor_id].dtype());
-    const int64_t src_stride0 = src_ptrs[tensor_id].stride(0);
-    const int64_t dst_stride0 = dst_ptrs[tensor_id].stride(0);
-    const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
-    const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
-    host::RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    if (tensor_id == 0) {
-      first_page_bytes = src_page_bytes;
-    }
-    for (const auto page_offset : host::irange(num_pages)) {
-      char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      batch_srcs.push_back(src_ptr);
-      batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
-    }
+  append_page_first_copy_runs(
+      src_ptrs, dst_ptrs, dst_indices_ptr, num_pages, page_size, run_srcs, run_dsts, batch_sizes);
+  const size_t num_copies = batch_sizes.size();
+  if (num_copies == 0) {
+    return true;
   }
-  if (first_page_bytes < kLargeCopyThresholdBytes) {
-    return false;
-  }
+  batch_srcs.assign(run_srcs.begin(), run_srcs.end());
+  batch_dsts.assign(run_dsts.begin(), run_dsts.end());
 
   std::vector<size_t> attrs_idxs(1, 0);
   cudaMemcpyAttributes attrs{};

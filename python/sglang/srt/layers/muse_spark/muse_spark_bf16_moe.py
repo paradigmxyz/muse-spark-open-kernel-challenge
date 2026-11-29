@@ -128,6 +128,14 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._triton_runner_config = None
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        # Global -> local expert ids under EP (-1 = another rank's expert), for the router.
+        expert_map = None
+        if num_local_experts != num_experts:
+            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+            expert_map[local_expert_offset : local_expert_offset + num_local_experts] = (
+                torch.arange(num_local_experts, dtype=torch.int32)
+            )
+        self.register_buffer("_expert_map", expert_map, persistent=False)
         self.gate_up_proj = nn.Parameter(
             torch.empty(
                 num_local_experts,
@@ -376,6 +384,16 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def router_local_expert_map(self) -> Optional[torch.Tensor]:
+        """The global -> local id table the router may apply itself, or None.
+
+        Only the Triton path consumes local ids (-1 for another rank's expert); the
+        TRT-LLM and torch paths match on global ids.
+        """
+        if self.use_triton and not self.use_trtllm:
+            return self._expert_map
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -385,7 +403,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
+        assert not topk_ids_are_local or (
+            self.use_triton and not self.use_trtllm
+        ), "local router ids are a Triton-path contract"
         if self.use_trtllm:
             return self._forward_trtllm(
                 hidden_states,
@@ -397,7 +419,11 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         if self.use_triton:
             return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
@@ -509,16 +535,21 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        *,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
+        if topk_ids_are_local:
+            local_topk_ids = topk_ids
+        else:
+            offset = self.local_expert_offset
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
         expert_output = fused_experts(
@@ -534,6 +565,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        # Another rank's slots hold zero rows (fused_experts writes zeros for id -1):
+        # their normalized, weighted term is exactly +0, so the finalize need not read them.
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
@@ -541,6 +574,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

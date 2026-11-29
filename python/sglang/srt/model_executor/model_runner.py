@@ -740,6 +740,14 @@ class ModelRunner:
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
         )
+        # --moe-expert-rebalance-tokens (None unless the flag is on and the model supports it)
+        self.expert_rebalancer = None
+        if not self.is_draft_worker and get_exec().moe.moe_expert_rebalance_tokens > 0:
+            from sglang.srt.layers.muse_spark.muse_spark_expert_rebalance import (
+                maybe_create_expert_rebalancer,
+            )
+
+            self.expert_rebalancer = maybe_create_expert_rebalancer(self.model)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1896,6 +1904,9 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if (rebalancer := getattr(self, "expert_rebalancer", None)) is not None:
+            ids = forward_batch.input_ids
+            rebalancer.on_forward_end(0 if ids is None else int(ids.shape[0]))
 
         if dumper.may_enable:
             dumper.step()
