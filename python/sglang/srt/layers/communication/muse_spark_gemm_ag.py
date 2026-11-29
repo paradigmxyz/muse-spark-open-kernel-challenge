@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +42,9 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(
+            projection_max_tokens(comm.world_size, n, comm.device) * n * 2
+        )
 
 
 def gemm_local(
@@ -69,3 +71,42 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+ROW_SPLIT_MIN_TOKENS = 1024
+
+
+def row_split_supported(*, world_size: int, num_tokens: int, device: torch.device) -> bool:
+    return (
+        world_size in (4, 8)
+        and num_tokens >= ROW_SPLIT_MIN_TOKENS
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    )
+
+
+def gemm_row_split_all_gather(x: torch.Tensor, weight: torch.Tensor, *, tp_group) -> torch.Tensor:
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    world, rank = tp_group.world_size, tp_group.rank_in_group
+    num_tokens = x.shape[0]
+    rows = -(-num_tokens // world)
+    lo = min(num_tokens, rank * rows)
+    local = x[lo : min(num_tokens, lo + rows)]
+    if local.shape[0] < rows:
+        local = torch.nn.functional.pad(local, (0, 0, 0, rows - local.shape[0]))
+    part = bf16_gemm_dispatch(local.contiguous(), weight, None)
+    return tp_group.all_gather(part, dim=0)[:num_tokens]
+
+
+def reduce_scatter_gemm_all_gather(partial: torch.Tensor, weight: torch.Tensor, *, tp_group) -> torch.Tensor:
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    world = tp_group.world_size
+    num_tokens = partial.shape[0]
+    rows = -(-num_tokens // world)
+    if rows * world != num_tokens:
+        partial = torch.nn.functional.pad(partial, (0, 0, 0, rows * world - num_tokens))
+    share = torch.empty((rows, partial.shape[1]), dtype=partial.dtype, device=partial.device)
+    tp_group.reduce_scatter_tensor(share, partial.contiguous())
+    part = bf16_gemm_dispatch(share, weight, None)
+    return tp_group.all_gather(part, dim=0)[:num_tokens]

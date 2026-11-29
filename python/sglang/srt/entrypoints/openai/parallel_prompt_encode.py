@@ -54,7 +54,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# 4M tokens: 32 concurrent ~100K-token conversations keep their earlier turns cached (~150 MB of host memory).
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -265,8 +266,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -283,6 +283,20 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.padding is not None
         or backend.encode_special_tokens
     ):
+        return tokenizer.encode(text, **encode_kwargs)
+    # The cache needs no thread pool: it encodes only text runs it has not seen.
+    if envs.SGLANG_PARALLEL_PROMPT_ENCODE_CACHE.get():
+        # Rendered chat prompts repeat the earlier turns verbatim: cut at the added tokens and let the segment
+        # encoder reuse the ids of every text run it has seen (same cut rules as encode_prompt_segments).
+        encoder = _segment_encoder_for(tokenizer)
+        if encoder is not None:
+            segments, pos = [], 0
+            for start, end in _added_spans(text, pattern, npattern):
+                segments += [text[pos:start], text[start:end]]
+                pos = end
+            segments.append(text[pos:])
+            return encoder.encode(segments)
+    if _parallel_ok is False:
         return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:

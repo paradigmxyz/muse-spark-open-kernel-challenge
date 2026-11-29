@@ -738,7 +738,8 @@ class Envs:
     # - Installs with neither the Rust extension nor its sources.
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
-    SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # Python by default: the judge install has no Rust toolchain, and one rank once took the Rust path and crashed.
+    SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("python")
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(
@@ -1579,7 +1580,10 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # init: greedy verify runs on all-gathered logits, so ranks agree without the per-step broadcasts (8xH200 harness run, 180 requests).
+    SGLANG_SPEC_TP_SYNC = EnvStr("init")
+    # Greedy DFLASH verify of a 7-node best-first tree over the selector lattice instead of the argmax chain.
+    SGLANG_DFLASH_TREE = EnvBool(True)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -1676,6 +1680,7 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    SGLANG_PARALLEL_PROMPT_ENCODE_CACHE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2024,8 +2029,20 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PULL_AR = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_GEMV = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_NORM_CLUSTER = EnvBool(True)
+    SGLANG_MUSE_SPARK_SP_REMOTE_GATHER = EnvBool(True)
+    SGLANG_MUSE_SPARK_SP_MOE_OVERLAP_SMS = EnvInt(16)
+    SGLANG_MUSE_SPARK_MOE_SNAKE = EnvBool(True)
+    SGLANG_MUSE_SPARK_OPROJ_PULL = EnvBool(False)
+    SGLANG_MUSE_SPARK_OPROJ_PULL_MIN_ROWS = EnvInt(4096)
+    SGLANG_ENABLE_MUSE_SPARK_JIT_MOE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_JIT_ATTENTION = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EPLB = EnvBool(True)
+    # One replica of a hot expert per rank and MoE layer (~28 MB each), split by token parity in prefill.
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

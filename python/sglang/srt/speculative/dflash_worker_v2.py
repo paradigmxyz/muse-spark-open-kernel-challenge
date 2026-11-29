@@ -50,6 +50,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_track_grid,
 )
@@ -59,6 +60,11 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_tree_probe import (
+    TREE_PROBE_WARMUP,
+    DflashTreeProbe,
+)
+from sglang.srt.speculative.startup_kernel_profile import StartupKernelProfile
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -97,6 +103,8 @@ from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.speculative.dflash_tree import build_tree_triton, tree_accept_commit_triton
+from sglang.srt.layers.muse_spark.muse_spark_jit_attention import tree_verify_safe, verify_tree_buffer
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
     SIMULATE_ACC_METHOD,
@@ -230,6 +238,9 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
     return target_model.get_input_embeddings()
 
 
+_TREE_PROBE_MAX_ROWS = 4800
+
+
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
 
@@ -257,7 +268,15 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self,
+        *,
+        draft_model,
+        block_size,
+        max_bs,
+        device,
+        sampling_enabled: bool,
+        keep_scores: bool = False,
+        tree: bool = False,
     ):
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
@@ -276,6 +295,16 @@ class _SelectorDraftSampler:
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
+        self.scores_out = (
+            torch.empty((max_bs, gamma, top_k, top_k), dtype=torch.float32, device=device)
+            if keep_scores or tree
+            else None
+        )
+        self.tree = tree
+        if tree:
+            self.tree_tok = torch.zeros((max_bs, gamma), dtype=torch.int64, device=device)
+            self.tree_par = torch.zeros((max_bs, gamma), dtype=torch.int64, device=device)
+            self.tree_attn = torch.zeros((max_bs, 2 * self.block_size), dtype=torch.uint8, device=device)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
@@ -311,6 +340,17 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.scores_out is not None:
+            self.scores_out[:bs].copy_(scores)
+        if self.tree:
+            build_tree_triton(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                budget=self.block_size - 1,
+                attn_out=self.tree_attn[:bs],
+                tok_out=self.tree_tok[:bs],
+                par_out=self.tree_par[:bs],
+            )
 
 
 class _DominoDraftSampler:
@@ -489,6 +529,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                 embed_proj=embed_proj,
             )
         self._block_verification = get_spec().speculative_use_block_verification
+        probe_warmup = self.selector is not None and TREE_PROBE_WARMUP in (
+            get_serving().warmups or ""
+        ).split(",")
+        self._tree_probe = (
+            DflashTreeProbe(max_rows=_TREE_PROBE_MAX_ROWS)
+            if probe_warmup and self._target_tp_rank == 0
+            else None
+        )
+        if probe_warmup:
+            from sglang.srt.speculative.startup_kernel_profile import DIAG_WARMUP
+
+            self.forward_batch_generation = StartupKernelProfile(
+                full_report=self._target_tp_rank == 0,
+                probe_running=lambda: self._tree_probe is not None,
+                diag=DIAG_WARMUP in (get_serving().warmups or "").split(","),
+            ).wrap(self.forward_batch_generation)
+        from sglang.srt.models.muse_spark import muse_eplb_controller
+
+        eplb = muse_eplb_controller(self.target_worker.model_runner.model)
+        if eplb is not None:
+            self.forward_batch_generation = eplb.wrap(self.forward_batch_generation)
         if (
             self._block_verification
             and (
@@ -693,6 +754,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         ) is not None and hasattr(
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
+        )
+        self._tree_enabled = (
+            envs.SGLANG_DFLASH_TREE.get()
+            and self.selector is not None
+            and int(self.block_size) == 8
+            and not self._need_mamba_verify_commit
+            and is_cuda()
+        )
+        self._tree_step = False
+        if self._tree_enabled:
+            # The probe scores chain drafts and only retires from observe(), which tree steps skip.
+            self._tree_probe = None
+        self._chain_tree_rows = torch.tensor(
+            [[(2 << j) - 1 for j in range(8)] + list(range(8))], dtype=torch.uint8, device=self.device
         )
 
     def init_cuda_graphs(self):
@@ -921,6 +996,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                keep_scores=self._tree_probe is not None,
+                tree=self._tree_enabled,
             )
         if self.lilicorr is not None:
             if not head_supported:
@@ -1516,6 +1593,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
             self._selector_sample = (candidate_ids, q_rows)
         return tokens.view(bs, num_pred)
+
+    def _observe_tree_probe(self, *, slots, draft_tokens, accept_len, out_tokens):
+        bs = draft_tokens.shape[0]
+        try:
+            self._tree_probe.observe(
+                slots=slots,
+                draft_tokens=draft_tokens,
+                candidate_ids=self._draft_sampler.candidate_out[:bs],
+                scores=self._draft_sampler.scores_out[:bs],
+                accept_len=accept_len,
+                out_tokens=out_tokens,
+            )
+        except Exception as e:
+            logger.warning(f"DFLASH tree probe stopped: {type(e).__name__}: {e}")
+            self._tree_probe.active = False
+        if not self._tree_probe.active:
+            self._tree_probe = None
 
     def _selector_sampling_accept(
         self,
@@ -2184,6 +2278,37 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _tree_accept(self, *, next_token_logits, target_predict, prefix_lens, req_pool_indices, loc2d, bs):
+        if target_predict is None:
+            target_predict = torch.argmax(next_token_logits, dim=-1)
+        target_predict = target_predict.view(bs, int(self.block_size)).to(torch.int64).contiguous()
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+        dev = target_predict.device
+        accept_len = torch.empty((bs,), dtype=torch.int32, device=dev)
+        commit_lens = torch.empty_like(accept_len)
+        bonus = torch.empty((bs,), dtype=torch.int64, device=dev)
+        out_tokens = torch.empty((bs, int(self.block_size)), dtype=torch.int64, device=dev)
+        tree_path = torch.empty_like(out_tokens)
+        new_seq_lens = torch.empty_like(prefix_lens)
+        sampler = self._draft_sampler
+        tree_accept_commit_triton(
+            tok=sampler.tree_tok[:bs],
+            par=sampler.tree_par[:bs],
+            attn=sampler.tree_attn[:bs],
+            target_predict=target_predict,
+            loc2d=loc2d,
+            prefix_lens=prefix_lens,
+            req_pool_indices=req_pool_indices,
+            req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+            accept_len=accept_len,
+            commit_lens=commit_lens,
+            bonus=bonus,
+            out_tokens=out_tokens,
+            path_slots=tree_path,
+            new_seq_lens=new_seq_lens,
+        )
+        return accept_len, commit_lens, bonus, out_tokens, tree_path, new_seq_lens
+
     def _accept_block(
         self,
         *,
@@ -2688,6 +2813,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
+        probe_draft_from_graph = False
         if (
             self._is_domino
             and self._draft_sampler is not None
@@ -2733,6 +2859,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_next = self._draft_sampler.out[
                 : bs * (int(self.block_size) - 1)
             ].view(bs, int(self.block_size) - 1)
+            probe_draft_from_graph = True
             if (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
@@ -2810,6 +2937,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        self._tree_step = (
+            self._tree_enabled
+            and probe_draft_from_graph
+            and tree_verify_safe()
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+            and not batch.return_logprob
+        )
+        verify_positions = positions
+        if self._tree_enabled:
+            tree_rows = verify_tree_buffer(draft_tokens.device)[:bs]
+            if self._tree_step:
+                draft_tokens[:, 1:].copy_(self._draft_sampler.tree_tok[:bs])
+                tree_rows.copy_(self._draft_sampler.tree_attn[:bs])
+                verify_positions = (
+                    prefix_lens.view(bs, 1) + self._draft_sampler.tree_attn[:bs, 8:].to(positions.dtype)
+                ).reshape(-1)
+            else:
+                tree_rows.copy_(self._chain_tree_rows.expand(bs, -1))
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2823,7 +2969,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         verify_input_ids = draft_tokens.reshape(-1)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=verify_positions,
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -2919,21 +3065,51 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
-        (
-            accept_len,
-            commit_lens,
-            bonus,
-            out_tokens,
-            new_seq_lens,
-        ) = self._accept_block(
-            candidates=candidates,
-            next_token_logits=logits_output.next_token_logits,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-        )
+        tree_path = None
+        if self._tree_step:
+            (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                tree_path,
+                new_seq_lens,
+            ) = self._tree_accept(
+                next_token_logits=logits_output.next_token_logits,
+                target_predict=target_predict,
+                prefix_lens=prefix_lens,
+                req_pool_indices=batch.req_pool_indices,
+                loc2d=verify_out_cache_loc_2d,
+                bs=bs,
+            )
+        else:
+            (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                new_seq_lens,
+            ) = self._accept_block(
+                candidates=candidates,
+                next_token_logits=logits_output.next_token_logits,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+            )
+        if (
+            self._tree_probe is not None
+            and tree_path is None
+            and probe_draft_from_graph
+            and _is_all_greedy(sampling_info)
+        ):
+            self._observe_tree_probe(
+                slots=batch.req_pool_indices,
+                draft_tokens=candidates,
+                accept_len=accept_len,
+                out_tokens=out_tokens,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -2983,6 +3159,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
+        if tree_path is not None:
+            # Committed position k holds tree slot tree_path[k]; req_to_token was permuted the same way.
+            hidden = hidden.gather(1, tree_path[:, :, None].expand(-1, -1, hidden.shape[-1]))
+            cache_loc = cache_loc.view(bs, -1).gather(1, tree_path).reshape(-1)
         self._append_target_hidden_to_draft_kv_by_loc(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,

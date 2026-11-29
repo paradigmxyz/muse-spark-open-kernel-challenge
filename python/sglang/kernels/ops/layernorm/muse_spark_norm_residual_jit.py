@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -184,12 +186,17 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        sm90_clusters = major == 9 and envs.SGLANG_MUSE_SPARK_SM90_NORM_CLUSTER.get()
+        supports_clusters = major >= 10 or sm90_clusters
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16
             else 1
         )
+        if sm90_clusters:
+            # Hopper's portable cluster limit is 8 CTAs.
+            cluster_size = min(cluster_size, 8)
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
