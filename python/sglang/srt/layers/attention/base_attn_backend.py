@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     )
     from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -399,6 +400,35 @@ class AttentionBackend(ABC):
     ):
         """Run a forward for mix."""
         raise NotImplementedError()
+
+    # A fused store sizes BLOCK_M from the Q and K rows alone, leaving their norm's
+    # reduction tree as it is without a store.
+    fused_store_sizes_from_qk = False
+
+    def supports_fused_kv_store(self, pool: KVCache) -> bool:
+        """Whether a fused QK-norm kernel may write a layer's K and V (and an FP8 q)
+        to ``pool`` in place of this backend's own KV write."""
+        return False
+
+    def _get_layer_cache_loc(self, layer, forward_batch) -> torch.Tensor:
+        """Cache locations in the index space of ``layer``'s pool, for a fused store."""
+        raise NotImplementedError()
+
+    def _swa_out_cache_loc(self, forward_batch) -> torch.Tensor:
+        """The sliding-window write locations init_forward_metadata translated."""
+        swa_loc = self.forward_metadata.swa_out_cache_loc
+        assert (
+            swa_loc is not None
+            and swa_loc.shape[0] >= forward_batch.out_cache_loc.shape[0]
+        ), (
+            "SWA write locs missing or too short: init_forward_metadata "
+            "must translate out_cache_loc once; a per-layer gather of "
+            "the live mapping would race the scheduler after the WAR "
+            "fence releases"
+        )
+        # Piecewise prefill narrows out_cache_loc per attention call;
+        # the snapshot keeps the padded batch length.
+        return swa_loc[: forward_batch.out_cache_loc.shape[0]]
 
     def support_triton(self):
         """Check if the current backend supports triton."""

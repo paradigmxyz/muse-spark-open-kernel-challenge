@@ -10,8 +10,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.muse_spark_rms_norm_rows import (
+    rms_norm_rows,
+    rms_norm_rows_eligible,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
@@ -73,6 +78,7 @@ class MuseSpark1xRMSNorm(nn.Module):
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
+        self._rows_kernel = envs.SGLANG_ENABLE_MUSE_SPARK_RMS_NORM_ROWS.get()
         self.gain_center = 1.0
         if residual_id is not None and is_post_norm:
             self.gain_center = calculate_gain_center(
@@ -114,6 +120,14 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        # The kernel reads the weight before its PDL wait, so only a weight no kernel just wrote:
+        # the parameter itself or the frozen effective weight, never a freshly computed sum.
+        if (
+            self._rows_kernel
+            and (weight is self.weight or weight is self._frozen_weight)
+            and rms_norm_rows_eligible(x, weight, self.hidden_size)
+        ):
+            return rms_norm_rows(x, weight, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

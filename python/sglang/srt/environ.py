@@ -1455,6 +1455,8 @@ class Envs:
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.
     # GLM-5.2 (H=6144): neutral at 192 on B300 TP8, crossover 192-223 on GB300 TP4.
     SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS = EnvInt(192)
+    # One launch for Marlin's expert-map lookup and align under expert parallelism.
+    SGLANG_OPT_USE_MOE_ROUTE_ALIGN = EnvBool(True)
     # DeepSeek/GLM MoE (deepseek_v2.py): quantize the (dp-gathered) MoE input
     # to per-token-group-128 fp8 ONCE and feed both the fused shared-expert
     # GEMM (cutlass w8a8 linear) and the routed experts' triton fused runner,
@@ -1494,6 +1496,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 lets a fused QK-norm kernel write K, V and an FP8 q in place of its own KV
+    # write, where the model offers one (Muse Spark). Off keeps FA3's own write.
+    SGLANG_OPT_FA3_FUSED_KV_STORE = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1565,6 +1570,9 @@ class Envs:
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+    # One FA3 scheduler-metadata prepare per call shape in a target-verify graph,
+    # in place of one per layer. SM90 only; Muse Spark turns it on.
+    SGLANG_OPT_FA3_SHARED_VERIFY_SCHEDULER_METADATA = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
@@ -1580,6 +1588,12 @@ class Envs:
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # Run the draft KV materialize's compute on a side stream, beside the verify's
+    # acceptance chain. CUDA only; Muse Spark turns it on.
+    SGLANG_ENABLE_DFLASH_DRAFT_KV_SIDE_STREAM = EnvBool(False)
+    # DFLASH prompt lookup: propose the tokens that followed an earlier copy of a
+    # request's own latest tokens. CUDA only; Muse Spark turns it on.
+    SGLANG_OPT_DFLASH_PROMPT_LOOKUP = EnvBool(False)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,9 +2040,34 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # The decode expert kernel in place of Marlin on Hopper at the rows and shapes its module
+    # admits. On by default, read at load; off leaves every call on stock's Marlin path.
+    SGLANG_ENABLE_MUSE_SPARK_DECODE_EXPERTS = EnvBool(True)
+    # Grouped GEMMs over the Marlin NVFP4 bank expanded to BF16, on long prefill forwards,
+    # from 1 GiB of KV-pool scratch per GPU; close to Marlin, not bit-equal. Read at load.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_BANK = EnvBool(True)
+    # Muse's BF16 RMSNorm on Hopper as a JIT kernel in torch's own reduction order and
+    # rounding points (one launch, x kept in registers). Read at load.
+    SGLANG_ENABLE_MUSE_SPARK_RMS_NORM_ROWS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Run the MoE pooler and unpooler on each TP rank's own rows, then all-gather.
+    # Must match on every rank: one that skips the gather hangs the others in it.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_PROJ_BY_ROWS = EnvBool(True)
+    # Where the unpooler runs by rows, sum the MoE output with a reduce-scatter into
+    # each rank's own rows instead of an all-reduce: the same per-hop BF16 rounding as
+    # stock's ring all-reduce, another order of the ranks' partial sums. Must match on
+    # every rank, as above.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_REDUCE_SCATTER = EnvBool(True)
+    # Run the residual boundaries, the pre-expert norm and the router on each TP rank's
+    # own rows too. The router at a rank's row count can pick another GEMM kernel, so a
+    # few top-k ids can differ from the full-row call. Must match on every rank too.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_STREAM_BY_ROWS = EnvBool(True)
+    # With the stream by rows, sum the attention output with a reduce-scatter into each
+    # rank's own rows instead of an all-reduce: the same per-hop BF16 rounding as stock's
+    # ring all-reduce, another order of the ranks' partials. Must match on every rank.
+    SGLANG_ENABLE_MUSE_SPARK_O_REDUCE_SCATTER = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

@@ -17,6 +17,32 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+_SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
+
+register_kernel(
+    KernelSpec(
+        op="moe.marlin_bank_gather",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.marlin_bank:marlin_bank_gather",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.marlin_bank_scale_scatter",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.marlin_bank:marlin_bank_scale_scatter",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.marlin_bank_scale_silu",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.marlin_bank:marlin_bank_scale_silu",
+        capabilities=_SM90,
+    )
+)
 
 register_kernel(
     KernelSpec(
@@ -50,6 +76,14 @@ register_kernel(
         op="moe.moe_align_block_size",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.moe_align:moe_align_block_size",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.route_align",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_route_align:route_align",
         capabilities=CUDA_ONLY,
     )
 )

@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     host_memory_budget_bytes,
 )
 from sglang.srt.mem_cache.pool_host.common import (
+    _CUDA_HOST_REGISTERED_RANGES_ATTR,
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
     get_allocator_from_storage,
@@ -93,12 +94,43 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+# Staging per write-back pass, a choice rather than a measured optimum: up to 16 MiB
+# and 4,096 pages per buffer.
+_MHA_WRITE_BACK_STAGING_BYTES = 16 << 20
+_MHA_WRITE_BACK_STAGING_MAX_PAGES = 4096
+
+
+def _host_registration(buffer: torch.Tensor) -> tuple[int, int]:
+    """(base, bytes) of a host buffer's first registered range when it has more than one,
+    else (0, 0): a staged write-back copy must not span two registrations."""
+    ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None) or ()
+    return tuple(ranges[0]) if len(ranges) > 1 else (0, 0)
+
+
+def _mha_write_back_staging_pages(
+    buffer_info: MHABufferInfo, *, layer_num: int, page_size: int
+) -> int:
+    """Staging pages per write-back pass: as many as fit the byte budget, at most the
+    page budget, and never fewer than _WRITE_BACK_STAGING_PAGE_CHUNK."""
+    page_bytes = (
+        page_size
+        * layer_num
+        * buffer_info.head_num
+        * max(buffer_info.head_dim, buffer_info.v_head_dim)
+        * buffer_info.dtype.itemsize
+    )
+    fit = _MHA_WRITE_BACK_STAGING_BYTES // max(page_bytes, 1)
+    return max(
+        _WRITE_BACK_STAGING_PAGE_CHUNK, min(_MHA_WRITE_BACK_STAGING_MAX_PAGES, fit)
+    )
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +143,12 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    pass_pages = _mha_write_back_staging_pages(
+        buffer_info, layer_num=layer_num, page_size=page_size
+    )
+    if page_capacity is not None:
+        pass_pages = min(page_capacity, pass_pages)
+    token_capacity = pass_pages * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +409,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            _mha_write_back_staging_pages(
+                buffer_info, layer_num=self.layer_num, page_size=self.page_size
+            ),
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
@@ -626,6 +668,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        host_registration=_host_registration(self.kv_buffer),
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

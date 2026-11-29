@@ -136,6 +136,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        from sglang.srt.layers.moe.moe_runner.marlin_bank import prepare_marlin_bank
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+            prepare_decode_experts,
+        )
+
+        prepare_marlin_bank(layer)
+        prepare_decode_experts(layer)
         return result
 
     def process_weights_after_loading(self, layer):

@@ -91,6 +91,8 @@ def _triton_bf16_moe_supported(device: torch.device) -> bool:
 class MuseSpark1xBf16Experts(nn.Module):
     """Local BF16 expert weights, run by TRT-LLM or by the PyTorch loop."""
 
+    use_marlin = False
+
     def __init__(
         self,
         *,

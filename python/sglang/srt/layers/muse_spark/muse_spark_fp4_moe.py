@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -30,7 +31,15 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe.moe_route_align_dispatch import (
+    prepare_route_align,
+    route_align_or_fallback,
+)
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.marlin_bank import (
+    MARLIN_BANK_MIN_ROUTES_PER_GLOBAL_EXPERT,
+    marlin_bank_expert_outputs,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -84,6 +93,12 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # Set after the Marlin repack; None, also on a module built without __init__,
+    # runs Marlin at every size.
+    _marlin_bank_scratch = None
+    # The decode expert kernel's module, set at load when it may run; None runs stock's Marlin.
+    _decode_experts = None
 
     def __init__(
         self,
@@ -166,6 +181,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.register_buffer("_marlin_bank_g13", None, persistent=False)
+        self.register_buffer("_marlin_bank_g2", None, persistent=False)
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -175,6 +192,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self._use_route_align = prepare_route_align(expert_map)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -377,6 +395,58 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    # Default for instances built with __new__, as base's test_moe_wna16_marlin.py does.
+    _use_route_align = False
+
+    def _map_and_align(self, topk_ids: torch.Tensor, block_size_m: int):
+        """Local expert ids and Marlin's block layout, from the map lookup and the align."""
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        expert_map = self._expert_map
+        local_topk_ids = topk_ids.to(torch.int32)
+        if expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+        local_topk_ids = local_topk_ids.contiguous()
+        if topk_ids.shape[0] == 1 and topk_ids.shape[1] <= 32 and expert_map is None:
+            from sglang.kernels.ops.moe.moe_align_single_token import (
+                moe_align_single_token,
+            )
+
+            return (local_topk_ids,) + tuple(
+                moe_align_single_token(
+                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
+                )
+            )
+        align_num_experts = (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
+        return (local_topk_ids,) + tuple(
+            moe_align_block_size(
+                local_topk_ids,
+                block_size_m,
+                align_num_experts,
+                return_inactive_prefix_count=expert_map is None,
+            )
+        )
+
+    def _route_marlin(self, topk_ids: torch.Tensor, block_size_m: int):
+        """(local ids, sorted ids, expert ids, post-pad count) for Marlin's two GEMMs."""
+        if not self._use_route_align or self._expert_map is None:
+            return self._map_and_align(topk_ids, block_size_m)
+        return route_align_or_fallback(
+            topk_ids,
+            self._expert_map,
+            num_global_experts=self.global_num_experts,
+            num_local_experts=self.num_local_experts,
+            block_size=block_size_m,
+            fallback=lambda: self._map_and_align(topk_ids, block_size_m),
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -388,10 +458,6 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -401,38 +467,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = self._pick_marlin_block_size(num_tokens, num_tokens * topk)
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
-            )
-
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
-                )
-            )
-        else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
+        local_topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded = (
+            self._route_marlin(topk_ids, block_size_m)
+        )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
@@ -517,6 +558,19 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    # Under expert parallelism one local expert expects routes / global experts. Above 8
+    # rows block 16 runs the same Marlin tile and needs no more blocks than block 8.
+    # Another block size may change Marlin's K split and so its summation order.
+    def _pick_marlin_block_size(self, rows: int, routes: int) -> int:
+        ep = self._expert_map is not None
+        experts = self.global_num_experts if ep else self.num_local_experts
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if routes / experts / block_size_m < 0.9:
+                break
+        if ep and rows > 8:
+            return max(block_size_m, 16)
+        return block_size_m
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +592,47 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+        routes_per_global_expert = (
+            hidden_states.shape[0] * topk_ids.shape[1] / self.global_num_experts
         )
+        if (
+            self._marlin_bank_scratch is not None
+            and routes_per_global_expert >= MARLIN_BANK_MIN_ROUTES_PER_GLOBAL_EXPERT
+        ):
+            expert_outputs, local_topk_ids = marlin_bank_expert_outputs(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                expert_map=self._expert_map,
+                w13=self.w13_weight,
+                w13_scale=self.w13_weight_scale,
+                w2=self.w2_weight,
+                w2_scale=self.w2_weight_scale,
+                g13=self._marlin_bank_g13,
+                g2=self._marlin_bank_g2,
+                scratch=self._marlin_bank_scratch,
+                num_experts=self.num_local_experts,
+                intermediate_size=self.intermediate_size_per_partition,
+            )
+        elif self._decode_experts is not None and self._decode_experts_take(
+            hidden_states, topk_ids
+        ):
+            expert_outputs, local_topk_ids = self._decode_experts.decode_expert_outputs(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                expert_map=self._expert_map,
+                w13=self.w13_weight,
+                w13_scale=self.w13_weight_scale,
+                w13_scale_2=self.w13_weight_scale_2,
+                w2=self.w2_weight,
+                w2_scale=self.w2_weight_scale,
+                w2_scale_2=self.w2_weight_scale_2,
+                num_local_experts=self.num_local_experts,
+                intermediate_size=self.intermediate_size_per_partition,
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -558,6 +650,31 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _decode_experts_take(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> bool:
+        # Shapes only, no device read: the same answer at capture and replay, on every rank.
+        rows = hidden_states.shape[0]
+        module = self._decode_experts
+        return (
+            module.MIN_TOKENS <= rows <= module.MAX_TOKENS
+            and topk_ids.dim() == 2
+            and topk_ids.shape[0] == rows
+            and topk_ids.shape[1] == self.top_k
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and module.decode_experts_supported(
+                num_tokens=rows,
+                top_k=self.top_k,
+                hidden_size=hidden_states.shape[1],
+                intermediate_size=self.intermediate_size_per_partition,
+                num_local_experts=self.num_local_experts,
+                num_global_experts=self.global_num_experts,
+                device=hidden_states.device,
+            )
         )
 
     def prepare_input(
@@ -726,6 +843,76 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+_decode_experts_warned = False
+
+
+def _vote_decode_experts(ok: bool) -> bool:
+    """MIN of every TP rank's answer, on the CPU group: one rank's failure keeps every rank on Marlin."""
+    import torch.distributed as dist
+
+    from sglang.srt.runtime_context import get_parallel
+
+    flag = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
+    return bool(flag.item())
+
+
+def prepare_decode_experts(layer) -> None:
+    """Admit the decode expert kernel for this layer at load, by a vote of every TP rank.
+
+    With the switch on, on Hopper CUDA, every rank reaches the vote: each answers whether its module
+    imported, admits the layer's shapes, warmed up and passed its per-layer prepare_layer() check. Any
+    rank's no keeps the layer on stock's Marlin (layer._decode_experts None) on every rank. What warm()
+    and prepare_layer() cover (the build, a real-shape launch) is the module's to state; a failure at
+    a later forward is not caught here and raises.
+    """
+    from sglang.srt.environ import envs
+
+    if not (
+        envs.SGLANG_ENABLE_MUSE_SPARK_DECODE_EXPERTS.get()
+        and is_cuda()
+        and get_device_capability()[0] == 9
+    ):
+        return
+    shapes = dict(
+        top_k=layer.top_k,
+        hidden_size=layer.hidden_size,
+        intermediate_size=layer.intermediate_size_per_partition,
+        num_local_experts=layer.num_local_experts,
+        num_global_experts=layer.global_num_experts,
+        device=layer.w13_weight.device,
+    )
+    module, ok = None, False
+    try:
+        from sglang.kernels.ops.moe import muse_decode_experts as module
+
+        if module.decode_experts_supported(num_tokens=module.MIN_TOKENS, **shapes):
+            module.warm(
+                token_counts=range(module.MIN_TOKENS, module.MAX_TOKENS + 1), **shapes
+            )
+            ok = module.prepare_layer(
+                expert_map=layer._expert_map,
+                w13=layer.w13_weight,
+                w13_scale=layer.w13_weight_scale,
+                w13_scale_2=layer.w13_weight_scale_2,
+                w2=layer.w2_weight,
+                w2_scale=layer.w2_weight_scale,
+                w2_scale_2=layer.w2_weight_scale_2,
+                num_local_experts=layer.num_local_experts,
+                intermediate_size=layer.intermediate_size_per_partition,
+            )
+    except Exception as e:
+        global _decode_experts_warned
+        if not _decode_experts_warned:
+            _decode_experts_warned = True
+            logging.getLogger(__name__).warning(
+                "Muse decode experts unavailable, using Marlin: %r", e
+            )
+        ok = False
+    if _vote_decode_experts(bool(ok)):
+        layer._decode_experts = module
 
 
 def finalize_with_post_expert_norm(
