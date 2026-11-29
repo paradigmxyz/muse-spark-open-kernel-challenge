@@ -61,6 +61,24 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Calls visit(first_page, num_pages_in_run, first_dst_index) for each maximal run of
+// pages whose destination pages are consecutive, in page order.
+template <typename Visit>
+inline void
+for_each_consecutive_dst_page_run(const int64_t* dst_indices_ptr, int64_t num_pages, int64_t page_size, Visit&& visit) {
+  int64_t run_begin = 0;
+  while (run_begin < num_pages) {
+    const int64_t first_dst = dst_indices_ptr[run_begin * page_size];
+    int64_t run_end = run_begin + 1;
+    while (run_end < num_pages &&
+           dst_indices_ptr[run_end * page_size] == first_dst + (run_end - run_begin) * page_size) {
+      ++run_end;
+    }
+    visit(run_begin, run_end - run_begin, first_dst);
+    run_begin = run_end;
+  }
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,13 +99,17 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
-    }
+    // Staging pages are packed, so a run of consecutive destination pages is one
+    // contiguous span on both sides and takes one copy.
+    for_each_consecutive_dst_page_run(
+        dst_indices_ptr, num_pages, page_size, [&](int64_t first_page, int64_t run_pages, int64_t first_dst) {
+          const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
+                                static_cast<size_t>(first_page * page_size * src_stride0 * elem_size);
+          char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+                          static_cast<size_t>(first_dst * dst_stride0 * elem_size);
+          const size_t run_bytes = static_cast<size_t>(run_pages) * src_page_bytes;
+          RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run_bytes, cudaMemcpyDeviceToHost, stream));
+        });
   }
 }
 

@@ -26,8 +26,8 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
     require_kvcacheio_ops,
 )
 from sglang.srt.mem_cache.pool_host.base import (
-    _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
+    write_back_staging_page_chunk,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -470,7 +470,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         if not self.can_use_write_back_jit:
             return
 
-        self.staging_page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        self.staging_page_capacity = min(
+            self.page_num, write_back_staging_page_chunk(self.page_size)
+        )
         self.staging_token_capacity = self.staging_page_capacity * self.page_size
         self.staging_buffer = torch.empty(
             (

@@ -136,6 +136,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # After the repack and before any CUDA graph capture; never raises.
+        enable_grouped = getattr(layer, "enable_grouped_route_gemm", None)
+        if enable_grouped is not None:
+            enable_grouped()
+        # Model setup needing every layer's repacked tensors.
+        after_repack = getattr(layer, "_after_marlin_repack", None)
+        if after_repack is not None:
+            after_repack(layer)
         return result
 
     def process_weights_after_loading(self, layer):

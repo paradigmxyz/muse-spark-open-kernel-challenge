@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 
@@ -31,8 +32,16 @@ class MinFreeSlotsDelayer:
     with free slots does not wait for a congested peer.
     """
 
-    def __init__(self, min_free_slots: int):
+    def __init__(self, min_free_slots: int, max_hold: Optional[int] = None):
         self._min_free_slots = min_free_slots
+        # Above the DFlash default, hold one pass per wanted slot at most.
+        env = os.environ.get("SGLANG_MIN_FREE_SLOTS_MAX_HOLD_PASSES")
+        default = int(env or (min_free_slots > 4) * min_free_slots)
+        self._max_hold = default if max_hold is None else max_hold
+        self._held = 0
 
     def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        hold = running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        hold &= not 0 < self._max_hold <= self._held
+        self._held = self._held + 1 if hold else 0
+        return hold

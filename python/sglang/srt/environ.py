@@ -726,6 +726,9 @@ class Envs:
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Keep an all-sliding-window DFLASH draft's KV on the target's SWA slots
+    # (mem_cache/dflash_draft_swa_pool.py); off keeps a full-space draft pool.
+    SGLANG_DFLASH_DRAFT_KV_ON_SWA = EnvBool(True)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -1349,6 +1352,10 @@ class Envs:
     # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
     # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
+    # Let call sites that opt in (allow_hopper_warp_splitk) run the allowlisted
+    # low-M BF16 shapes through FlashInfer's single-launch warp split-K GEMM on
+    # Hopper (SM90) instead of cuBLAS GEMM + split-K reduce.
+    SGLANG_ENABLE_HOPPER_BF16_WARP_SPLITK_GEMM = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1560,6 +1567,9 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
+    # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
+    # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
+    SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(True)
     # Reuse the resolved CPU sequence lengths for FlashInfer draft planning,
     # avoiding a second blocking readback after generating the same indptr.
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
@@ -2026,6 +2036,21 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Keep the residual stream token-row-sharded across TP ranks in prefill
+    # forwards, with reduce-scatters in place of the TP all-reduces.
+    SGLANG_ENABLE_MUSE_SPARK_ROW_SHARDED_PREFILL = EnvBool(True)
+    # Expand the next layer's NVFP4 experts to BF16 on a side stream during the
+    # current layer's collectives (dense prefill path). Holds one layer of BF16
+    # expert weights per GPU, taken from the KV pool; allocated only when a
+    # prefill forward of the server can run dense.
+    SGLANG_ENABLE_MUSE_SPARK_DENSE_WEIGHT_PREFETCH = EnvBool(True)
+    # Run Marlin's local-only NVFP4 route GEMMs of prefill-sized batches on the
+    # grouped kernel, which decodes each active expert's weights once per 128 rows.
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_ROUTE_GEMM = EnvBool(True)
+    # Per-forward expert replicas in dense prefill forwards (one NVLink Hopper node).
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_PULL = EnvBool(True)
+    # Replica slots per rank (one expanded expert each, taken from the KV pool).
+    SGLANG_MUSE_SPARK_EXPERT_PULL_SLOTS = EnvInt(2)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

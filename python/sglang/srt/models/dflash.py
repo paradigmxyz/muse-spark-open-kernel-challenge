@@ -25,6 +25,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -668,6 +669,29 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _context_projection(
+    in_features: int, hidden_size: int, *, shard: bool
+) -> Tuple[nn.Linear, int]:
+    """Build the unquantized context projection and the TP size it is split over.
+
+    Split, each rank holds the rows of `fc.weight` for its contiguous block of
+    output features, so an all-gather of the rank outputs in rank order gives
+    the replicated projection's output.
+    """
+    tp_size = 1
+    if shard:
+        _, group_size = resolve_linear_parallel_group("tp")
+        if group_size > 1 and hidden_size % group_size == 0:
+            tp_size = group_size
+    fc = nn.Linear(in_features, hidden_size // tp_size, bias=False)
+    if tp_size > 1:
+        set_weight_attrs(
+            fc.weight,
+            {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+        )
+    return fc, tp_size
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +707,11 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Split the unquantized context projection `fc` by output features over the
+    # TP group and all-gather its output before `hidden_norm`, instead of
+    # replicating it. Only for drafts whose worker calls
+    # `project_target_hidden` eagerly, outside graph capture.
+    shard_context_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,6 +788,7 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self.context_projection_tp_size = 1
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -769,8 +799,10 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+            self.fc, self.context_projection_tp_size = _context_projection(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                shard=self.shard_context_projection,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -842,6 +874,8 @@ class DFlashDraftModel(nn.Module):
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        elif self.context_projection_tp_size > 1:
+            projected = tensor_model_parallel_all_gather(projected, dim=-1)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +995,10 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = (
+                            int(param.shape[0]) * self.context_projection_tp_size,
+                            int(param.shape[1]),
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1263,6 +1300,10 @@ class CandidateSelector(nn.Module):
 
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+
+    # The DFLASH worker projects the target hidden states eagerly after each
+    # target forward (prefill and verify).
+    shard_context_projection = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
