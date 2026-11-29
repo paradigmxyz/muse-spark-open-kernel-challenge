@@ -6132,6 +6132,8 @@ class Scheduler(
             get_global_expert_distribution_recorder().stop_record()
         elif action == ExpertDistributionReqType.DUMP_RECORD:
             get_global_expert_distribution_recorder().dump_record()
+        elif action == ExpertDistributionReqType.RESET_RECORD:
+            get_global_expert_distribution_recorder().reset_record()
         else:
             raise ValueError(f"Unrecognized ExpertDistributionReq value: {recv_req=}")
         return ExpertDistributionReqOutput()

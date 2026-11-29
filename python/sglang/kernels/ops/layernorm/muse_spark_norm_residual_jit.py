@@ -12,6 +12,8 @@ pre-norm input/output are rounded when ``pre_norm_bf16`` is set.
 
 from __future__ import annotations
 
+import functools
+
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -66,6 +68,29 @@ def cluster_size_for_num_tokens(num_tokens: int) -> int:
     return 1
 
 
+@functools.cache
+def _is_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def _sm90_cluster_size_for_num_tokens(num_tokens: int) -> int:
+    """Measured on H200 at hidden_size 8192, both boundary variants, in CUDA graphs.
+
+    Clusters lose from 64 rows on (more CTAs than the cluster reductions save).
+    """
+    if num_tokens <= 0:
+        return 1
+    if num_tokens == 1:
+        return 16
+    if num_tokens <= 8:
+        return 8
+    if num_tokens <= 16:
+        return 16
+    if num_tokens <= 32:
+        return 8
+    return 1
+
+
 def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     if cluster_size == 1:
         return None
@@ -77,7 +102,12 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
 
 
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+    policy = (
+        _sm90_cluster_size_for_num_tokens
+        if _is_sm90()
+        else cluster_size_for_num_tokens
+    )
+    cluster_size = policy(num_tokens)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,7 +214,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16

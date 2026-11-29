@@ -39,6 +39,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution_kernels import count_expert_ids
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_EXPERT_DISPATCH,
@@ -172,6 +173,15 @@ class ExpertDistributionRecorder(ABC):
     def get_current_pass_count_buffer(self, layer_idx: int):
         return None
 
+    def select_experts_counts(self) -> tuple[bool, torch.Tensor | None]:
+        """``(fusable, counts)`` for the current layer.
+
+        When ``fusable``, adding one to ``counts[e]`` for every physical id ``e``
+        in range (nothing if ``counts`` is None) records exactly what
+        ``on_select_experts`` would.
+        """
+        return True, None
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -191,6 +201,9 @@ class ExpertDistributionRecorder(ABC):
 
     def stop_record(self):
         self._on_not_implemented()
+
+    def reset_record(self):
+        pass
 
     def dump_record(self, output_mode: _OutputMode = "file"):
         self._on_not_implemented()
@@ -293,6 +306,24 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             return None
         return gatherer._data[layer_idx]
 
+    def select_experts_counts(self) -> tuple[bool, torch.Tensor | None]:
+        if self._disable_all:
+            return True, None
+        if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
+            return True, None
+        if not (
+            self._recording or torch.get_device_module().is_current_stream_capturing()
+        ):
+            return True, None
+        gatherer = self._single_pass_gatherers[
+            self._accumulator.get_single_pass_gatherer_key(
+                self._current_debug_name.value
+            )
+        ]
+        if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
+            return False, None
+        return True, gatherer._data[self._current_layer_idx.value]
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -350,6 +381,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
         self._reset()
         self._recording = True
+
+    def reset_record(self):
+        """Drop what has been recorded so far; recording continues if it was on."""
+        self._reset()
 
     def stop_record(self):
         """Stop recording the expert distribution."""
@@ -615,8 +650,10 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
-    # can optimize (e.g. fuse / compile)
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+        if topk_ids.is_cuda:
+            count_expert_ids(topk_ids, self._data[layer_idx])
+            return
         topk_ids = topk_ids.flatten()
         mask = (topk_ids >= 0) & (
             topk_ids < self._expert_location_metadata.num_physical_experts

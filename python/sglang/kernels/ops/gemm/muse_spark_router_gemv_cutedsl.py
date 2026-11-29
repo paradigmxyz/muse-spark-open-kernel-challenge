@@ -29,16 +29,18 @@ def _experts_per_cta(tokens: int) -> int:
 
 
 @cache
-def _is_sm100_family(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] == 10
+def _arch_major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
 
 
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 / SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
-    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
-    only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so on
+    SM100 only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves
+    here. On SM90 every call moves: the exact FP32 GEMV is faster than cuBLAS's
+    TF32 split-K GEMM plus reduction at every T <= 8 (H200: 5.7 vs 9.3 us at T = 8).
     """
     return (
         x.is_cuda
@@ -47,7 +49,12 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and _arch_major(x.device.index) in (9, 10)
+        and (
+            x.shape[0] == 1
+            or _arch_major(x.device.index) == 9
+            or torch.get_float32_matmul_precision() == "highest"
+        )
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +64,6 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
     )
 
 

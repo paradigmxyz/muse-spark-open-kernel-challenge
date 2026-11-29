@@ -10,6 +10,7 @@ from torch import nn
 
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from sglang.srt.environ import envs
+from sglang.srt.eplb.eplb_algorithms import per_pass
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
@@ -87,11 +88,32 @@ class EPLBManager:
 
     # can be more complex if needed
     def _entrypoint(self):
+        # Runs at the first forward pass (server warmup), before any rebalance.
+        self._prepare_peer_copy()
+        if get_exec().moe.eplb_algorithm == "per_pass":
+            metadata = get_global_expert_location_metadata()
+            per_pass.warmup(
+                torch.device("cuda", torch.cuda.current_device()),
+                num_gpus=metadata.num_physical_experts
+                // metadata.num_local_physical_experts,
+            )
         while True:
             for _ in range(self._rebalance_num_iterations):
                 yield
 
             yield from self.rebalance()
+
+    def _prepare_peer_copy(self):
+        ready = self._get_expert_location_updater().prepare_peer_copy(
+            self._get_model().routed_experts_weights_of_layer,
+            get_global_expert_location_metadata().num_local_physical_experts,
+            nnodes=get_parallel().nnodes,
+            rank=get_parallel().tp_rank,
+            cpu_group=get_parallel().world_group.cpu_group,
+        )
+        logger.info(
+            f"[EPLBManager] peer-copy mover {'ready' if ready else 'unavailable'}"
+        )
 
     def rebalance(self):
         if self._rebalance_disabled_reason is not None:
@@ -136,15 +158,23 @@ class EPLBManager:
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
         )
+        if enable_timing:
+            torch.get_device_module().synchronize()
+            time_searched = time.time()
 
         from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
             init_lplb_solvers,
         )
 
-        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        update_layer_ids_chunks = self._compute_update_layer_ids_chunks(
+            expert_location_metadata
+        )
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
+        if not all_update_layer_ids:
+            logger.info("[EPLBManager] rebalance end: placement unchanged")
+            return
         self._log_rebalance_layout_before_update(
             expert_location_metadata,
             update_layer_ids=all_update_layer_ids,
@@ -181,7 +211,11 @@ class EPLBManager:
         if enable_timing:
             torch.get_device_module().synchronize()
             time_end = time.time()
-            msg += f" time={time_end - time_start:.3f}s"
+            msg += (
+                f" time={time_end - time_start:.3f}s"
+                f" search={time_searched - time_start:.3f}s"
+                f" move={time_end - time_searched:.3f}s"
+            )
         logger.info(msg)
 
     def _compute_expert_location_metadata(
@@ -237,9 +271,22 @@ class EPLBManager:
 
         return True
 
-    def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
+    def _compute_update_layer_ids_chunks(
+        self, new_expert_location_metadata: ExpertLocationMetadata
+    ) -> List[List[int]]:
+        # Layers whose placement did not change need no weight moves.
+        changed = (
+            (
+                new_expert_location_metadata.physical_to_logical_map
+                != get_global_expert_location_metadata().physical_to_logical_map
+            )
+            .any(dim=1)
+            .tolist()
+        )
         all_layer_ids = sorted(
-            list(self._get_model().routed_experts_weights_of_layer.keys())
+            layer_id
+            for layer_id in self._get_model().routed_experts_weights_of_layer.keys()
+            if changed[layer_id]
         )
         chunk_size = self._rebalance_layers_per_chunk or 1000000
         return list(_chunk_list(all_layer_ids, chunk_size=chunk_size))

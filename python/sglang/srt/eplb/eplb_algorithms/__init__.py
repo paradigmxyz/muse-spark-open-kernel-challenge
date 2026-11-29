@@ -3,7 +3,13 @@ from typing import Optional
 
 import torch
 
-from sglang.srt.eplb.eplb_algorithms import deepseek, deepseek_vec, elasticity_aware
+from sglang.srt.eplb.eplb_algorithms import (
+    deepseek,
+    deepseek_vec,
+    elasticity_aware,
+    per_pass,
+)
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 
 
 class EplbAlgorithm(Enum):
@@ -13,6 +19,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
+    per_pass = auto()
     # TODO may have more algorithm later
 
 
@@ -45,6 +52,17 @@ def rebalance_experts(
             num_groups=num_groups,
             num_nodes=num_nodes,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_vec_hierarchical,
+        )
+
+    if algorithm == EplbAlgorithm.per_pass:
+        current = get_global_expert_location_metadata()
+        return per_pass.rebalance_experts(
+            tokens_per_expert=tokens_per_expert,
+            num_physical_experts=num_physical_experts,
+            num_gpus=num_physical_experts // num_local_physical_experts,
+            current_phy2log=(
+                current.physical_to_logical_map if current is not None else None
+            ),
         )
 
     if algorithm in [

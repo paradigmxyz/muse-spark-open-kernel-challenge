@@ -17,6 +17,7 @@ from typing import Literal, Optional
 
 import torch
 
+from sglang.srt.eplb.expert_distribution_kernels import gather_ids
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.runtime_context import get_exec
 
@@ -37,6 +38,8 @@ class ExpertLocationDispatchInfo:
     # logical expert several times. With one, each rank dispatches only its own
     # tokens and is free to disagree.
     rank_invariant: bool = False
+    # Every logical expert has exactly one physical slot (no redundant experts).
+    single_replica: bool = False
 
     @classmethod
     def init_new(cls, layer_id: int, *, is_draft: bool = False):
@@ -68,6 +71,8 @@ class ExpertLocationDispatchInfo:
                 layer_id, :
             ],
             num_physical_experts=expert_location_metadata.num_physical_experts,
+            single_replica=expert_location_metadata.num_physical_experts
+            == expert_location_metadata.num_logical_experts,
         )
 
 
@@ -90,6 +95,12 @@ def topk_ids_logical_to_physical(
 ) -> torch.Tensor:
     if info is None:
         return topk_ids
+
+    if info.single_replica and info.ep_dispatch_algorithm in ("static", "dynamic"):
+        table = info.partial_logical_to_all_physical_map[:, 0]
+        if topk_ids.is_cuda:
+            return gather_ids(topk_ids, table)
+        return table[topk_ids].to(topk_ids.dtype)
 
     if info.ep_dispatch_algorithm == "static":
         return _topk_ids_logical_to_physical_static(topk_ids, info)

@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+import ctypes
 import logging
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
@@ -28,6 +29,11 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils.cuda_vmm_utils import (
+    _get_cuda_driver,
+    check_drv,
+    tensor_from_pointer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +44,33 @@ _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
 class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
+        self._peer_weights: Optional[PeerExpertWeights] = None
+        self._peer_cpu_group = None
+
+    def prepare_peer_copy(
+        self,
+        routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
+        num_local_physical_experts: int,
+        nnodes: int,
+        rank: int,
+        cpu_group,
+    ) -> bool:
+        """Collective: every rank must call it. Falls back to the P2P mover on failure."""
+        if (
+            nnodes != 1
+            or get_bool_env_var("SGLANG_EPLB_LEGACY_MOVER")
+            or ElasticEPStateManager.instance() is not None
+        ):
+            return False
+        self._peer_weights = PeerExpertWeights.open(
+            routed_experts_weights_of_layer,
+            num_local_physical_experts,
+            rank,
+            torch.distributed.get_world_size(),
+            cpu_group,
+        )
+        self._peer_cpu_group = cpu_group
+        return self._peer_weights is not None
 
     def update(
         self,
@@ -54,12 +87,29 @@ class ExpertLocationUpdater:
         Returns a map of layer_id to expert_ids that are missing due to rank
         failures during fault conditions when elastic EP is enabled.
         """
+        old_expert_location_metadata = get_global_expert_location_metadata()
+        assert old_expert_location_metadata is not None
+
+        if self._peer_weights is not None and not use_flat_topology:
+            update_expert_weights_by_peer_copy(
+                self._peer_weights,
+                old_expert_location_metadata,
+                new_expert_location_metadata,
+                update_layer_ids,
+                rank,
+                torch.distributed.get_world_size(),
+                self._peer_cpu_group,
+            )
+            old_expert_location_metadata.update(
+                new_expert_location_metadata,
+                update_layer_ids=update_layer_ids,
+            )
+            return {}
+
         if self._first_execution:
             self._first_execution = False
             torch.get_device_module().empty_cache()
 
-        old_expert_location_metadata = get_global_expert_location_metadata()
-        assert old_expert_location_metadata is not None
         topology_num_nodes = 1 if use_flat_topology else nnodes
 
         missing_logical_experts_by_layers = _update_expert_weights(
@@ -180,6 +230,279 @@ def _update_expert_weights_raw(
 
 def create_temp_buffers(sample_tensors):
     return [torch.empty_like(tensor) for tensor in sample_tensors]
+
+
+def _move_plan(
+    old_physical_to_logical_map: List[int],
+    new_physical_to_logical_map: List[int],
+    num_local_physical_experts: int,
+    world_size: int,
+):
+    """Identical on every rank: per (src_rank, dst_rank) the (src_slot, dst_slot) list of
+    remote moves, per rank the local moves and the duplicate fills (a logical expert
+    received once and placed in several slots)."""
+    num_local = num_local_physical_experts
+    old_ranks_of_logical: Dict[int, List[int]] = defaultdict(list)
+    old_slot_of_logical_on_rank: Dict[Tuple[int, int], int] = {}
+    for position, logical_expert_id in enumerate(old_physical_to_logical_map):
+        src_rank, slot = divmod(position, num_local)
+        key = (logical_expert_id, src_rank)
+        if key not in old_slot_of_logical_on_rank:
+            old_slot_of_logical_on_rank[key] = slot
+            old_ranks_of_logical[logical_expert_id].append(src_rank)
+
+    remote = defaultdict(list)
+    local = defaultdict(list)
+    duplicate = defaultdict(list)
+    for dst_rank in range(world_size):
+        received_at: Dict[int, int] = {}
+        for slot in range(num_local):
+            position = dst_rank * num_local + slot
+            logical_expert_id = new_physical_to_logical_map[position]
+            if old_physical_to_logical_map[position] == logical_expert_id:
+                continue
+            local_slot = old_slot_of_logical_on_rank.get((logical_expert_id, dst_rank))
+            if local_slot is not None:
+                local[dst_rank].append((local_slot, slot))
+                continue
+            if logical_expert_id in received_at:
+                duplicate[dst_rank].append((received_at[logical_expert_id], slot))
+                continue
+            holders = old_ranks_of_logical[logical_expert_id]
+            src_rank = holders[dst_rank % len(holders)]
+            remote[(src_rank, dst_rank)].append(
+                (old_slot_of_logical_on_rank[(logical_expert_id, src_rank)], slot)
+            )
+            received_at[logical_expert_id] = slot
+    return remote, local, duplicate
+
+
+_PEER_COPY_STAGING_BYTES = 1 << 30
+_IPC_HANDLE_BYTES = 64
+_PEER_COPY_ROW_MEMCPY_BYTES = 1 << 16
+
+
+class PeerExpertWeights:
+    """Every rank's routed expert weights mapped into this process through CUDA IPC.
+
+    Opened once, before serving, so a rebalance pulls moved experts with copy-engine
+    peer copies (one memcpy per expert tensor) instead of host-synchronized NCCL P2P
+    batches. `views[(rank, layer_id)]` are uint8 [num_local_experts, row_bytes] views,
+    this rank's own entries included.
+    """
+
+    def __init__(self, views: Dict[Tuple[int, int], List[torch.Tensor]]):
+        self.views = views
+
+    @staticmethod
+    def open(
+        routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
+        num_local_physical_experts: int,
+        rank: int,
+        world_size: int,
+        cpu_group,
+    ) -> Optional["PeerExpertWeights"]:
+        layer_ids = sorted(routed_experts_weights_of_layer)
+        exported = None
+        try:
+            if torch.distributed.get_rank(group=cpu_group) != rank:
+                raise RuntimeError("EP rank differs from world rank")
+            exported = _export_expert_weights(
+                [routed_experts_weights_of_layer[layer_id] for layer_id in layer_ids]
+            )
+        except Exception as error:
+            logger.warning(f"[EPLB] peer-copy mover export failed: {error}")
+        gathered = [None] * world_size
+        torch.distributed.all_gather_object(gathered, exported, group=cpu_group)
+        if any(item is None for item in gathered):
+            return None
+
+        views: Dict[Tuple[int, int], List[torch.Tensor]] = {}
+        opened = True
+        try:
+            drv = _get_cuda_driver()
+            device_id = torch.cuda.current_device()
+            for peer, (handles, locations) in enumerate(gathered):
+                if peer == rank:
+                    bases = None
+                else:
+                    bases = []
+                    for raw in handles:
+                        handle = drv.CUipcMemHandle()
+                        ctypes.memmove(handle.getPtr(), raw, len(raw))
+                        bases.append(
+                            int(
+                                check_drv(
+                                    drv.cuIpcOpenMemHandle(
+                                        handle,
+                                        drv.CUipcMem_flags.CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
+                                    ),
+                                    "cuIpcOpenMemHandle",
+                                )
+                            )
+                        )
+                for layer_id, row in zip(layer_ids, locations):
+                    own = routed_experts_weights_of_layer[layer_id]
+                    layer_views = []
+                    for tensor, (base_index, offset) in zip(own, row):
+                        nbytes = tensor.numel() * tensor.element_size()
+                        shape = (num_local_physical_experts, nbytes // num_local_physical_experts)
+                        if bases is None:
+                            layer_views.append(
+                                tensor.view(num_local_physical_experts, -1).view(torch.uint8)
+                            )
+                        else:
+                            layer_views.append(
+                                tensor_from_pointer(
+                                    bases[base_index] + offset,
+                                    nbytes,
+                                    shape=shape,
+                                    device_id=device_id,
+                                )
+                            )
+                    views[(peer, layer_id)] = layer_views
+        except Exception as error:
+            logger.warning(f"[EPLB] peer-copy mover open failed: {error}")
+            opened = False
+        flags = [None] * world_size
+        torch.distributed.all_gather_object(flags, opened, group=cpu_group)
+        if not all(flags):
+            return None
+        return PeerExpertWeights(views)
+
+
+def _export_expert_weights(layers: List[List[torch.Tensor]]):
+    drv = _get_cuda_driver()
+    base_index: Dict[int, int] = {}
+    handles: List[bytes] = []
+    locations = []
+    for tensors in layers:
+        row = []
+        for tensor in tensors:
+            if not tensor.is_contiguous():
+                raise RuntimeError("non-contiguous expert tensor")
+            pointer = tensor.data_ptr()
+            base = int(check_drv(drv.cuMemGetAddressRange(pointer), "cuMemGetAddressRange"))
+            if base not in base_index:
+                handle = check_drv(drv.cuIpcGetMemHandle(base), "cuIpcGetMemHandle")
+                base_index[base] = len(handles)
+                handles.append(ctypes.string_at(handle.getPtr(), _IPC_HANDLE_BYTES))
+            row.append((base_index[base], pointer - base))
+        locations.append(row)
+    return handles, locations
+
+
+def update_expert_weights_by_peer_copy(
+    peer_weights: PeerExpertWeights,
+    old_expert_location_metadata: ExpertLocationMetadata,
+    new_expert_location_metadata: ExpertLocationMetadata,
+    update_layer_ids: List[int],
+    rank: int,
+    world_size: int,
+    cpu_group,
+):
+    """Pull moved experts from peers into staging, barrier, then write them in place.
+
+    Reads of a layer's old weights (by any rank) all finish before any rank writes that
+    layer. Layers are grouped so each rank stages at most _PEER_COPY_STAGING_BYTES; the
+    grouping is computed from the global plan, so every rank hits the same barriers.
+    Large expert rows are pulled with one copy-engine memcpy each; small rows (scales)
+    with one gather kernel per peer.
+    """
+    num_local = old_expert_location_metadata.num_local_physical_experts
+    some_views = next(iter(peer_weights.views.values()))
+    bytes_per_expert = sum(view.shape[1] for view in some_views)
+    is_large = [view.shape[1] >= _PEER_COPY_ROW_MEMCPY_BYTES for view in some_views]
+    device = some_views[0].device
+
+    plans = []
+    for layer_id in update_layer_ids:
+        remote, local, duplicate = _move_plan(
+            old_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist(),
+            new_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist(),
+            num_local,
+            world_size,
+        )
+        incoming = [len(local.get(dst, [])) for dst in range(world_size)]
+        for (_, dst), pairs in remote.items():
+            incoming[dst] += len(pairs)
+        if max(incoming) == 0:
+            continue
+        reads = [
+            (peer, pairs)
+            for peer in range(world_size)
+            if (pairs := remote.get((peer, rank), []) if peer != rank else local.get(rank, []))
+        ]
+        plans.append((layer_id, reads, duplicate.get(rank, []), max(incoming)))
+
+    groups: List[list] = []
+    group_rows = 0
+    for plan in plans:
+        rows = plan[3]
+        if groups and (group_rows + rows) * bytes_per_expert <= _PEER_COPY_STAGING_BYTES:
+            groups[-1].append(plan)
+            group_rows += rows
+        else:
+            groups.append([plan])
+            group_rows = rows
+
+    for group in groups:
+        host_index: List[int] = []
+        for _, reads, duplicates, _ in group:
+            for _, pairs in reads:
+                host_index.extend(src for src, _ in pairs)
+            for _, pairs in reads:
+                host_index.extend(dst for _, dst in pairs)
+            host_index.extend(src for src, _ in duplicates)
+            host_index.extend(dst for _, dst in duplicates)
+        pinned = torch.tensor(host_index, dtype=torch.int64).pin_memory()
+        index = pinned.to(device, non_blocking=True)
+
+        staged = []
+        cursor = 0
+        for layer_id, reads, duplicates, _ in group:
+            own = peer_weights.views[(rank, layer_id)]
+            num_rows = sum(len(pairs) for _, pairs in reads)
+            buffers = [
+                torch.empty((num_rows, view.shape[1]), dtype=torch.uint8, device=device)
+                for view in own
+            ]
+            row = 0
+            for peer, pairs in reads:
+                count = len(pairs)
+                src_index = index[cursor : cursor + count]
+                views = peer_weights.views[(peer, layer_id)]
+                for buffer, view, large in zip(buffers, views, is_large):
+                    if large:
+                        for offset, (src, _) in enumerate(pairs):
+                            buffer[row + offset].copy_(view[src])
+                    else:
+                        torch.index_select(view, 0, src_index, out=buffer[row : row + count])
+                row += count
+                cursor += count
+            dst_index = index[cursor : cursor + num_rows]
+            cursor += num_rows
+            duplicate_src = index[cursor : cursor + len(duplicates)]
+            cursor += len(duplicates)
+            duplicate_dst = index[cursor : cursor + len(duplicates)]
+            cursor += len(duplicates)
+            dst_slots = [dst for _, pairs in reads for _, dst in pairs]
+            staged.append((own, buffers, dst_slots, dst_index, duplicate_src, duplicate_dst))
+        torch.cuda.current_stream().synchronize()
+        torch.distributed.barrier(group=cpu_group)
+        for own, buffers, dst_slots, dst_index, duplicate_src, duplicate_dst in staged:
+            for view, buffer, large in zip(own, buffers, is_large):
+                if large:
+                    for row, dst in enumerate(dst_slots):
+                        view[dst].copy_(buffer[row])
+                else:
+                    view.index_copy_(0, dst_index, buffer)
+            if duplicate_dst.numel() > 0:
+                for view in own:
+                    view.index_copy_(0, duplicate_dst, view.index_select(0, duplicate_src))
+        del pinned
+    torch.cuda.current_stream().synchronize()
+    torch.distributed.barrier(group=cpu_group)
 
 
 def update_expert_weights_single_layer(

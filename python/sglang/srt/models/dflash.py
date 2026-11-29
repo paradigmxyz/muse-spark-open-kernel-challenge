@@ -669,6 +669,8 @@ class DFlashDecoderLayer(nn.Module):
 
 
 class DFlashDraftModel(nn.Module):
+    # project_target_rows matches project_target_hidden row for row.
+    supports_row_projection = True
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
     The checkpoint provides:
@@ -828,7 +830,40 @@ class DFlashDraftModel(nn.Module):
         return ctx_hidden
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+        """Project concatenated target-layer hidden states into draft hidden_size.
+
+        ``target_hidden`` is replicated across the draft's TP ranks.
+        """
+        # A target with a context projector hands sequence-parallel prefill
+        # features over already projected and normalized.
+        if (
+            self.num_context_features > 1
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == int(self.config.hidden_size)
+        ):
+            return target_hidden
+        tp_group = get_parallel().tp_group
+        world_size = tp_group.world_size
+        hidden_size = int(self.config.hidden_size)
+        weight = self.fc.weight
+        if (
+            world_size > 1
+            and hidden_size % world_size == 0
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == int(weight.shape[1])
+            and weight.dtype == target_hidden.dtype
+            and getattr(self.fc, "bias", None) is None
+        ):
+            # The fc weight is replicated; each rank reads only its column slice.
+            n_local = hidden_size // world_size
+            start = tp_group.rank_in_group * n_local
+            local = F.linear(target_hidden, weight[start : start + n_local])
+            projected = tensor_model_parallel_all_gather(local.contiguous(), dim=-1)
+            return self.hidden_norm(projected)
+        return self.project_target_rows(target_hidden)
+
+    def project_target_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Row-wise projection with no collective, for rank-local rows."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -1055,6 +1090,7 @@ class DFlashLagunaDecoderLayer(DFlashDecoderLayer):
 
 
 class DFlashLagunaForCausalLM(DFlashDraftModel):
+    supports_row_projection = False
     """Laguna DFlash draft model matching the exported Speculators checkpoint."""
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
