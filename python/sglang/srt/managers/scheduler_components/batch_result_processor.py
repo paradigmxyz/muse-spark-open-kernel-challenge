@@ -22,6 +22,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers import muse_phase
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     FINISH_MATCHED_TOKEN,
@@ -291,6 +292,12 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            # A spec-aware mixed step (dflash_mixed_spec) returns each decode tail's accepted run.
+            if result.accept_lens is not None and batch.forward_mode.is_mixed():
+                from sglang.srt.speculative.dflash_mixed_spec import per_row_tokens
+                n_tail = len(result.accept_lens)
+                next_token_ids = per_row_tokens(next_token_ids=next_token_ids, accept_lens=result.accept_lens.tolist(), n_rows=len(batch.reqs),
+                                                block_size=(len(next_token_ids) - (len(batch.reqs) - n_tail)) // n_tail)
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -350,6 +357,7 @@ class SchedulerBatchResultProcessor:
 
                 if req.inflight_middle_chunks <= 0:
                     req.time_stats.set_prefill_finished_time()
+                    muse_phase.stamp(req)  # Muse: later-turn host phases (warmup)
 
                     if discard_finish_reason is not None:
                         req.to_finish = discard_finish_reason
@@ -360,6 +368,16 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):  # a V1 decode tail's accepted run: stock spec-decode semantics
+                        from sglang.srt.speculative.dflash_mixed_spec import STATS
+                        req.kv.kv_committed_len += len(next_token_id)
+                        req.spec_verify_ct += 1
+                        req.spec_num_correct_drafts += len(next_token_id) - 1
+                        req.update_spec_correct_drafts_histogram(len(next_token_id) - 1)
+                        STATS.check_tail_commit(committed_len=req.kv.kv_committed_len, allocated_len=req.kv.kv_allocated_len)
+                        req.output_ids.extend(next_token_id)
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -375,7 +393,8 @@ class SchedulerBatchResultProcessor:
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
                     ):
-                        req.kv.kv_committed_len += 1
+                        if not isinstance(next_token_id, list):  # a V1 tail's run was committed above, before its finish check
+                            req.kv.kv_committed_len += 1
                     if req.finished():
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)

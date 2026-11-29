@@ -1567,6 +1567,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_NGRAM = EnvBool(True)
+    SGLANG_ENABLE_DFLASH_FC_TP_SPLIT = EnvBool(True)
+    # DFlash + --enable-mixed-chunk: decode rows verify their draft block inside the mixed prefill step.
+    SGLANG_ENABLE_MUSE_SPARK_SPEC_MIXED = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2030,19 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_ATTENTION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_ATTN_PDL = EnvBool(True)
+    SGLANG_MUSE_SPARK_PINNED_ATTN_PLAN = EnvStr("q8f:22222000")
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_DEQ_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_PINNED_MOE_PLANS = EnvStr("prefill=512/512")
+    SGLANG_MUSE_SPARK_MOE_TUNE_BUDGET_S = EnvFloat(60.0)
+    SGLANG_ENABLE_MUSE_SPARK_GEMM_AG_HOPPER = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP_RS = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP_NVLSRS = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP_NVLSAG = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EAGER_MULTI_REQUEST_PREFILL = EnvBool(True)
+    SGLANG_MUSE_SPARK_EAGER_PREFILL_MEM_BUDGET_GB = EnvFloat(12.0)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

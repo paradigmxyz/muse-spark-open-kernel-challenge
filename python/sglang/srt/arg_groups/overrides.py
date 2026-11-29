@@ -325,6 +325,10 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    ratio = cfg.swa_full_tokens_ratio
+    if ratio is not None and ratio < 0.8 and not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
+        logger.warning(f"SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS is off: swa_full_tokens_ratio {ratio} -> 0.8")
+        overrides["swa_full_tokens_ratio"] = 0.8
     return overrides
 
 

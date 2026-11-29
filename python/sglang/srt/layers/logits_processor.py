@@ -392,7 +392,7 @@ class LogitsMetadata:
         if forward_batch.forward_mode.is_draft_extend_v2():
             draft_extend_select_index = forward_batch.spec_info.select_index
         else:
-            draft_extend_select_index = None
+            draft_extend_select_index = forward_batch.spec_mixed_keep_index
 
         return cls(
             forward_mode=forward_mode,
@@ -679,7 +679,8 @@ class LogitsProcessor(nn.Module):
             logits_metadata.forward_mode.is_decode_or_idle()
             or logits_metadata.forward_mode.is_target_verify()
             or logits_metadata.forward_mode.is_draft_extend_v2()
-        ):
+            or (logits_metadata.forward_mode.is_extend() and logits_metadata.draft_extend_select_index is not None)  # V1 riders (eager MIXED
+        ):  # or a replayed mixed step, rebuilt as EXTEND)
             draft_extend_select_index = logits_metadata.draft_extend_select_index
             if draft_extend_select_index is not None:
                 # The draft-extend graph returns LAST hidden states alongside

@@ -585,6 +585,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
     global_forward_mode: Optional[ForwardMode] = None
+    # Spec-aware mixed step (dflash_mixed_spec): flat token rows whose logits the extend keeps.
+    spec_mixed_keep_index: Optional[torch.Tensor] = None
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
     residual_stream: Optional[ResidualStream] = None

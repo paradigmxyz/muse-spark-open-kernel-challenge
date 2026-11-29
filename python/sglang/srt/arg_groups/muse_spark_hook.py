@@ -6,7 +6,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.connector import ConnectorType, parse_connector_type
-from sglang.srt.environ import envs
+from sglang.srt.environ import EnvBool, envs
 from sglang.srt.utils.hf_transformers_utils import get_config
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
 )
 
 
@@ -64,6 +64,14 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
     if applied:
         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+    fast_paths = sorted(
+        name.removeprefix("SGLANG_ENABLE_")
+        for name, field in vars(type(envs)).items()
+        if name.startswith(("SGLANG_ENABLE_MUSE_SPARK_", "SGLANG_ENABLE_DFLASH_"))
+        and isinstance(field, EnvBool)
+        and field.get()
+    )
+    logger.info(f"{arch} fast paths on: {' '.join(fast_paths) or 'none'}")
 
 
 def muse_spark_chat_template_default(server_args: Any) -> str | None:

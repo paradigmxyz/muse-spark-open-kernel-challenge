@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.distributed import get_tp_group
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -51,8 +52,6 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
-
-
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -61,6 +60,8 @@ def _resolve_moe_runner_backend():
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
 
+
+_CAP: dict = {}
 
 class _DirectDispatcher:
     """Stand-in for a FusedMoE token dispatcher.
@@ -195,6 +196,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self.prefill_deq = None
+        self.prefill_gs13: Optional[torch.Tensor] = None
+        self.prefill_gs2: Optional[torch.Tensor] = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -377,6 +381,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def enable_marlin_prefill_deq(self) -> None:
+        from sglang.kernels.ops.moe import muse_spark_moe_prefill_deq as prefill_deq
+        if not prefill_deq.is_supported(
+            hidden_size=self.hidden_size,
+            intermediate_size=self.intermediate_size_per_partition,
+        ):
+            return
+        self.prefill_gs13 = self.w13_weight_scale_2.float().contiguous()
+        self.prefill_gs2 = self.w2_weight_scale_2.float().contiguous()
+        group = get_tp_group().cpu_group if torch.distributed.is_initialized() else None
+        self.prefill_deq = prefill_deq.prepare(self, group)
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -407,8 +422,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        experts = self.global_num_experts if num_tokens >= 64 else self.num_local_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -524,6 +540,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        num_requests: Optional[int] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,14 +553,43 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if self.prefill_deq is not None:
+            from sglang.kernels.ops.moe import muse_spark_moe_prefill_deq as pdq
+            pdq.recheck_guards(hidden_states.shape[0])
+        p1_ok = self.prefill_deq is not None
+        if p1_ok and torch.cuda.is_current_stream_capturing():  # bake P1 into a graph only if the boot graph check passed
+            from sglang.kernels.ops.moe import muse_spark_moe_prefill_deq as pdq
+            p1_ok = pdq.P1_GRAPH_SAFE
+        p1_size = (
+            p1_ok
+            and self.prefill_deq.two_stream_min is not None
+            and hidden_states.shape[0] >= self.prefill_deq.two_stream_min
+            and self.prefill_deq.applies(hidden_states.shape[0], num_requests)
+        )
+        if hidden_states.shape[0] > 512 and torch.cuda.is_current_stream_capturing():  # baked plan per bucket
+            from sglang.srt.layers.muse_spark import muse_spark_xray as xr
+            _CAP[hidden_states.shape[0]] = "p1" if p1_size else "mar"
+            xr.record("cap-moe", str(_CAP))
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        rows = False
+        if p1_ok and self.prefill_deq.applies(hidden_states.shape[0], num_requests):
+            rows = self._post_expert_norm_weight is not None
+            expert_outputs, local_topk_ids = self.prefill_deq.expert_outputs(
+                self, hidden_states.contiguous(), topk_ids, compact=rows
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm_weight is not None:
+            dest = None
+            if rows:  # P1 under SP: finalize into T5's NVLS RS buffer
+                from sglang.srt.layers.communication import muse_spark_prefill_sp as sp
+                from sglang.srt.runtime_context import get_forward
+                dest = getattr(sp, "moe_dest", lambda *a: None)(*hidden_states.shape) if getattr(get_forward(), "sp_active", 0) else None
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
@@ -551,6 +597,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                rows=rows,
+                out=dest,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +692,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        num_requests: Optional[int] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +701,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                num_requests=num_requests,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

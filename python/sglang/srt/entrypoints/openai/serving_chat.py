@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import _lossy_ok as ppe_lossy_ok
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
@@ -2294,7 +2295,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
-        if self._prompt_text_round_trip_is_lossy:
+        lossy_cached = self._prompt_text_round_trip_is_lossy and ppe_lossy_ok[0]
+        if self._prompt_text_round_trip_is_lossy and not lossy_cached:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
                 messages,
@@ -2329,7 +2331,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     **template_kwargs,
                 )
                 prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    self.tokenizer_manager.tokenizer,
+                    rendered_prompt,
+                    {"add_special_tokens": False} if lossy_cached else encode_kwargs,
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)

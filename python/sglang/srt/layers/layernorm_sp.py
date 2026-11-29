@@ -58,15 +58,33 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
+_muse_exact_sp = False
+_muse_forward_sp = False
+_muse_forward_rs = False
+_muse_async_tp = False
+_AGMM = []  # E1a (T2): NVLSAG 'g' split gather -> GEMM per half (installed by prefill_sp)
+def muse_exact_sp_enabled() -> bool:
+    return _muse_exact_sp
+def set_muse_forward_sp(active: bool, *, rs: bool = False) -> None:
+    global _muse_forward_sp, _muse_forward_rs
+    _muse_forward_sp = active
+    _muse_forward_rs = active and rs
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
+    global _muse_exact_sp
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    stock = bool(
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    from sglang.srt.layers.communication.muse_spark_prefill_sp import sp_env
+    _muse_exact_sp = bool(
+        architectures and is_muse_spark_architecture(architectures[0]) and sp_env()
+    )
+    assert not (stock and _muse_exact_sp), "--enable-layernorm-sp and SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP: pick one"
+    get_flags().sp.enabled = stock or _muse_exact_sp
 
 
 def layernorm_sp_enabled() -> bool:
@@ -82,6 +100,8 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
+    if _muse_exact_sp:
+        return _muse_forward_sp and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
     return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
 
 
@@ -139,8 +159,40 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
-    tp_group.all_gather_into_tensor(output, hidden_states)
+    if _muse_exact_sp:
+        from sglang.srt.layers.communication.muse_spark_collectives import pynccl_on
+        with pynccl_on(tp_group):
+            tp_group.all_gather_into_tensor(output, hidden_states)
+    else:
+        tp_group.all_gather_into_tensor(output, hidden_states)
     return output[:num_tokens]
+_GROUP_AG = []
+def sp_exit_gather_many(tensors, num_tokens: int) -> tuple:
+    tp_group = get_parallel().tp_group
+    comm = tp_group.pynccl_comm
+    if not (_muse_exact_sp and comm is not None and tp_group.world_size > 1) or _GROUP_AG == [False] or (
+            not _GROUP_AG and torch.cuda.is_current_stream_capturing()):
+        return tuple(sp_exit_gather(t, num_tokens) for t in tensors)
+    ins = [t.contiguous() for t in tensors]
+    outs = [t.new_empty((t.shape[0] * tp_group.world_size, *t.shape[1:])) for t in ins]
+    with comm.change_state(enable=True):
+        comm.group_start()
+        try:
+            for o, i in zip(outs, ins):
+                comm.all_gather(o, i)
+        finally:
+            comm.group_end()
+    outs = tuple(o[:num_tokens] for o in outs)
+    if not _GROUP_AG:
+        from sglang.srt.layers.communication.muse_spark_collectives import tp_vote
+        ref = tuple(sp_exit_gather(t, num_tokens) for t in tensors)
+        bad = tp_vote([float(not all(torch.equal(a, b) for a, b in zip(outs, ref)))], group=tp_group)[0]
+        _GROUP_AG.append(not bad)
+        from sglang.srt.layers.muse_spark import muse_spark_xray
+        muse_spark_xray.record("sp-ag", "grouped (eager; SP never captures)" if not bad else "per-tensor (grouped mismatch)")
+        if bad:
+            return ref
+    return outs
 
 
 def maybe_exit_gather(
@@ -156,7 +208,9 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    sp = runs_sp(forward_mode)
+    set_muse_forward_sp(False)
+    if not sp or input_ids is None:
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,7 +245,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
-    if (
+    if (_muse_exact_sp and not (_muse_forward_rs and _muse_async_tp)) or (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
@@ -237,6 +291,11 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    if _AGMM and _muse_exact_sp and not torch.cuda.is_current_stream_capturing():  # SP prefill is eager-only
+        w = linear.weight if bias is None and type(linear.quant_method).__name__ == "UnquantizedLinearMethod" else None  # mm(out=)
+        y = _AGMM[0](input_parallel, num_tokens, lambda x: linear.quant_method.apply(linear, x, bias), w)
+        if y is not None:
+            return y
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -250,6 +309,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
     multicast reduce-scatter epilogue; other models retain their existing path.
     """
+    if _muse_exact_sp and not sp_fused_matmul_eligible(linear):
+        return _muse_gbar_matmul(linear, input_, bias)
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
     num_tokens = x.shape[0]
@@ -283,3 +344,40 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output
+def _muse_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        use_symmetric_memory,
+    )
+    from sglang.srt.layers.communication.muse_spark_prefill_sp import moe_dest, reduce_to_rows
+    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+    tp_group = get_parallel().tp_group
+    x, w = input_.contiguous(), linear.weight
+    dest = None
+    if _C2B[0] is not False and bias is None and x.dim() == 2 and x.dtype == w.dtype == torch.bfloat16:
+        dest = moe_dest(x.shape[0], w.shape[0])
+        if dest is not None and (dest.data_ptr() % 512 or (_C2B[0] is None and torch.cuda.is_current_stream_capturing())):
+            dest = None
+    if dest is not None:
+        try:
+            torch.mm(x, w.t(), out=dest)
+        except Exception:  # noqa: BLE001 - C2b off, stock path below
+            _C2B[0], dest = False, None
+    if dest is not None and _C2B[0] is None:  # one-time bitwise check vs the stock apply (eager)
+        with use_symmetric_memory(tp_group, disabled=not is_allocation_symmetric()):
+            ref = linear.quant_method.apply(linear, x, bias=bias)
+        _C2B[0] = bool(torch.equal(ref, dest))
+        _c2b_xray("ON bitwise vs stock" if _C2B[0] else "OFF: not bitwise vs stock")
+        if not _C2B[0]:
+            return reduce_to_rows(ref, group=tp_group)
+    if dest is not None:
+        return reduce_to_rows(dest, group=tp_group)
+    with use_symmetric_memory(tp_group, disabled=not is_allocation_symmetric()):
+        full = linear.quant_method.apply(linear, x, bias=bias)
+    return reduce_to_rows(full, group=tp_group)
+_C2B = [None]  # C2b (T5): None = untested, then True / False for the process
+def _c2b_xray(status: str) -> None:
+    try:
+        from sglang.srt.layers.muse_spark import muse_spark_xray
+        muse_spark_xray.record("c2b", status)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass

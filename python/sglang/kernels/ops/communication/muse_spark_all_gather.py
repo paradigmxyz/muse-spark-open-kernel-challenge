@@ -33,6 +33,26 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+LARGE_M_CAPABILITIES = ((9, 0), (10, 3))
+_large_m_disabled = False
+def disable_large_m_projection() -> None:
+    global _large_m_disabled
+    _large_m_disabled = True
+_pooler_extension_disabled = False
+def disable_pooler_extension() -> None:
+    global _pooler_extension_disabled
+    _pooler_extension_disabled = True
+def large_m_projection_supported(device: Optional[torch.device] = None) -> bool:
+    from sglang.srt.environ import envs
+    if _large_m_disabled:
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    if (
+        capability == (9, 0)
+        and not envs.SGLANG_ENABLE_MUSE_SPARK_GEMM_AG_HOPPER.get()
+    ):
+        return False
+    return capability in LARGE_M_CAPABILITIES
 
 
 @cache_once
@@ -47,8 +67,22 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+STOCK_LARGE_M_CAPABILITY = (10, 3)
+def large_m_projection_allowed(device: Optional[torch.device], num_requests: Optional[int]) -> bool:
+    if torch.cuda.get_device_capability(device) == STOCK_LARGE_M_CAPABILITY:
+        return large_m_projection_supported(device)
+    return large_m_projection_supported(device) and num_requests is not None and num_requests >= 1
+EXTENSION_MAX_TOKENS = {4096: 1024, 8192: 64}
+def projection_max_tokens(n: int, device: Optional[torch.device] = None) -> int:
+    if torch.cuda.get_device_capability(device) == STOCK_LARGE_M_CAPABILITY:
+        return MAX_TOKENS
+    cap = EXTENSION_MAX_TOKENS.get(n, 0)
+    return min(cap, MAX_TOKENS) if _pooler_extension_disabled else cap
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    num_requests: Optional[int] = None,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -66,13 +100,14 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        m >= 1
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m <= projection_max_tokens(n, x.device)
+                and large_m_projection_allowed(x.device, num_requests)
             )
         )
         and weight.shape[1] == k
