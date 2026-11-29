@@ -2026,6 +2026,16 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # okc serving entry (team prasincs), one switch per kernel. SGLANG_OKC_ATT: the fused TARGET_VERIFY attention
+    # (layers/attention/okc_att7.py); SGLANG_OKC_RQ: the split-K dense GEMVs at 128 / 256 tokens (not wired yet).
+    SGLANG_OKC_ATT = EnvBool(True)
+    SGLANG_OKC_RQ = EnvBool(False)
+    # SGLANG_OKC_MOE: the routed experts on our kernel with one weight layout (layers/okc_moe.py)
+    SGLANG_OKC_MOE = EnvBool(True)
+    # SGLANG_OKC_DRAFT_WINDOW_ROWS: at prefill, materialize draft K/V only for prompt rows inside the drafter's window
+    SGLANG_OKC_DRAFT_WINDOW_ROWS = EnvBool(True)
+    # SGLANG_OKC_EP_SWAPS: which EP rank holds which experts, per layer (layers/okc_ep_swaps.py)
+    SGLANG_OKC_EP_SWAPS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

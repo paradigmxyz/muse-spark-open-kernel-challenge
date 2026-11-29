@@ -1090,6 +1090,55 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
 
+    def _okc_draft_window(self) -> Optional[int]:
+        """The drafter's attention window when every draft layer is sliding, else None."""
+        if not hasattr(self, "_okc_window"):
+            cfg = self.draft_model_runner.model_config.hf_config
+            types = getattr(cfg, "layer_types", None) or []
+            sliding = getattr(cfg, "use_sliding_window", False) and types and all(
+                t == "sliding_attention" for t in types
+            )
+            self._okc_window = (
+                int(cfg.sliding_window)
+                if sliding and envs.SGLANG_OKC_DRAFT_WINDOW_ROWS.get()
+                else None
+            )
+        return self._okc_window
+
+    def _okc_window_rows(self, batch, hidden, cache_loc, positions, ctx_lens):
+        """Prefill rows whose draft K/V can ever be read. Every draft layer attends only
+        the last `window` positions before a query, and queries start at the end of the
+        prompt, so prompt rows before len(prompt) - window - block_size are never read
+        (ruled fine for the okc serving track, Nov 11). Returns all rows when nothing
+        is dropped and None when every row is."""
+        window = self._okc_draft_window()
+        if window is None:
+            return hidden, cache_loc, positions, ctx_lens
+        keep, kept_lens, offset = [], [], 0
+        for req, pre, ext in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
+            first = max(
+                pre, len(req.origin_input_ids) - window - int(self.block_size)
+            )
+            n = max(0, pre + ext - first)
+            keep.append((offset + ext - n, offset + ext))
+            kept_lens.append(n)
+            offset += ext
+        if sum(kept_lens) == offset:
+            return hidden, cache_loc, positions, ctx_lens
+        if sum(kept_lens) == 0:
+            return None, None, None, None
+        idx = async_h2d(
+            [i for a, b in keep for i in range(a, b)],
+            dtype=torch.int64,
+            device=cache_loc.device,
+        )
+        return (
+            hidden[idx],
+            cache_loc[idx],
+            positions[idx],
+            async_h2d(kept_lens, dtype=torch.int32, device=cache_loc.device),
+        )
+
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
             0
@@ -2405,12 +2454,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
+            hidden, cache_loc, positions, ctx_lens = self._okc_window_rows(
+                batch,
+                logits_output.hidden_states,
+                self._draft_write_ids(kv_loc_plan),
+                positions,
+                ctx_lens,
             )
+            if hidden is not None:
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=hidden,
+                    cache_loc=cache_loc,
+                    positions=positions,
+                    extend_lens=ctx_lens,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None

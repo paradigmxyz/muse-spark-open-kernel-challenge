@@ -38,6 +38,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        okc_moe=_okc_moe_sp(cfg),
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -98,12 +99,25 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if envs.SGLANG_MOE_NVFP4_DISPATCH.get() and not _okc_moe_sp(cfg):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
                 "BF16 activations and sizes its workspace for the BF16 payload."
             )
+
+
+def _okc_moe_sp(cfg) -> bool:
+    """okc (team prasincs): Muse SP on Hopper with our routed experts (SGLANG_OKC_MOE, layers/okc_moe.py) in place of
+    FlashInfer's A2A and TRT-LLM experts. The MoE gathers its tokens and reduce-scatters over NCCL (_forward_sp_okc)."""
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_OKC_MOE.get()
+        and cfg.moe_a2a_backend == "none"
+        and cfg.moe_runner_backend in ("auto", "marlin")
+        and not getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    )
 
 
 def validate_layernorm_sp(
@@ -118,6 +132,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    okc_moe: bool = False,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -159,12 +174,12 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != "flashinfer" and not okc_moe:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not okc_moe:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
