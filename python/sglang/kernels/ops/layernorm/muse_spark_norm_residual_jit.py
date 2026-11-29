@@ -12,6 +12,7 @@ pre-norm input/output are rounded when ``pre_norm_bf16`` is set.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -36,6 +37,8 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+_SM90_MAX_CLUSTER = 8
+_SM90_CLUSTER_MAX_ROWS = 32
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -80,6 +83,31 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     cluster_size = cluster_size_for_num_tokens(num_tokens)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
+    return cluster_size
+
+
+_SM90_CLUSTER_FAILED = []
+
+
+def _sm90_cluster_size(hidden_size: int, num_tokens: int) -> int:
+    if _SM90_CLUSTER_FAILED or num_tokens == 0 or num_tokens > _SM90_CLUSTER_MAX_ROWS:
+        return 1
+    cluster_size = _SM90_MAX_CLUSTER
+    while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+        cluster_size //= 2
+    if cluster_size > 1:
+        try:
+            _jit_module(
+                hidden_size,
+                *_cluster_launch_config(hidden_size, num_tokens, cluster_size),
+                cluster_size,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "norm_residual: SM90 cluster build failed; one CTA per row"
+            )
+            _SM90_CLUSTER_FAILED.append(cluster_size)
+            return 1
     return cluster_size
 
 
@@ -184,12 +212,16 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
-        cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
-        )
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        # ROCm also reports major 9
+        sm90 = major == 9 and torch.version.cuda is not None
+        supports_clusters = major >= 10 or sm90
+        if not supports_clusters or pre_norm_bf16:
+            cluster_size = 1
+        elif sm90:
+            cluster_size = _sm90_cluster_size(hidden_size, m)
+        else:
+            cluster_size = _cluster_size_for_shape(hidden_size, m)
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

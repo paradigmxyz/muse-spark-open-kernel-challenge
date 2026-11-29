@@ -62,6 +62,8 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUUnquantMoEMethod,
 )
 
+_muse_spark_bf16_linear = None  # set by muse_spark_proj.install() on SM90
+
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -424,6 +426,12 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if (
+        addend is None
+        and _muse_spark_bf16_linear is not None
+        and (swapped := _muse_spark_bf16_linear(x, weight, bias)) is not None
+    ):
+        return swapped
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
@@ -611,6 +619,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if (
+            _muse_spark_bf16_linear is not None
+            and (swapped := _muse_spark_bf16_linear(x, layer.weight, bias)) is not None
+        ):
+            return swapped
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

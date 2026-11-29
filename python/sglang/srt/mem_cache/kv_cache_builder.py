@@ -36,6 +36,10 @@ from sglang.srt.configs.hybrid_arch import (
 )
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark_switches import (
+    MUSE_SPARK_HICACHE_PAGE_RUNS,
+    MUSE_SPARK_HICACHE_STAGING_PAGES,
+)
 from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -91,7 +95,9 @@ def prepare_hicache_staging(
         elif isinstance(pool, MHATokenToKVPool):
             # Ratio-based host pools can only shrink with post-capture KV sizing.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+            page_capacity = page_limit
+            if muse and MUSE_SPARK_HICACHE_PAGE_RUNS:
+                pool.hicache_page_runs = True
             if memory.hicache_size <= 0 and not sidecar:
                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
             staging = prepare_mha_write_back_staging(
@@ -100,6 +106,7 @@ def prepare_hicache_staging(
                 page_size=page_size,
                 page_capacity=page_capacity,
                 staging=pool.hicache_write_back_staging,
+                page_limit=page_limit,
             )
             pool.hicache_write_back_staging = staging
             if staging is not None:
@@ -110,6 +117,10 @@ def prepare_hicache_staging(
                 )
 
     runner = tp_worker.model_runner
+    muse = getattr(runner.model, "muse_spark_memory", False)
+    page_limit = (
+        MUSE_SPARK_HICACHE_STAGING_PAGES if muse else _WRITE_BACK_STAGING_PAGE_CHUNK
+    )
     prepare(runner.token_to_kv_pool, runner.mtp_draft_device_pools)
     if draft_plan is not None and draft_plan.mode == HiCacheDraftMode.SIDECAR:
         for pool in draft_plan.device_pools:

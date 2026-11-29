@@ -40,6 +40,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_forward,
     get_parallel,
@@ -53,6 +54,9 @@ from sglang.srt.utils.common import ceil_align
 MUSE_SP_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
 SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalLM"})
 
+# Ported from the graph-bucket rule in SGLang PR #47807, commit
+# 48159611bbc1ddaaf2cc5c651ccc1423d2006153 (Apache-2.0). Extends up to the minimum-token bucket stay replicated.
+
 
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
@@ -62,19 +66,48 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
+    architecture = architectures[0] if architectures else None
     get_flags().sp.enabled = bool(
         get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+        and architecture in SP_SUPPORTED_ARCHITECTURES
     )
+    from sglang.srt.layers.muse_spark_switches import (
+        MUSE_SPARK_LAYERNORM_SP_MIN_TOKENS,
+    )
+
+    # Marlin bridge (the launch hook checked its guards): SP starts above a prefill graph bucket.
+    _sp_state.muse_marlin_bridge = bool(
+        get_flags().sp.enabled
+        and architecture in MUSE_SP_ARCHITECTURES
+        and not getattr(get_parallel(), "enable_megamoe_for_layernorm_sp", False)
+        and get_exec().moe.moe_a2a_backend == "none"
+    )
+    _sp_state.min_tokens = (
+        MUSE_SPARK_LAYERNORM_SP_MIN_TOKENS if _sp_state.muse_marlin_bridge else 0
+    )
+
+
+def muse_marlin_bridge() -> bool:
+    """Whether Muse SP prefill runs local experts on gathered tokens (no A2A dispatcher)."""
+    return _sp_state.muse_marlin_bridge
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def shards_sequence(num_tokens: int | None = None) -> bool:
+    """Whether the token width uses the LayerNorm-SP row layout."""
+    return layernorm_sp_enabled() and (
+        num_tokens is None or num_tokens > _sp_state.min_tokens
+    )
+
+
+def runs_sp(forward_mode, num_tokens: int | None = None) -> bool:
+    """Whether this forward runs SP: enabled prefill above its token threshold.
+
+    In a prefill graph the entry sees the capture bucket and the exit the real rows;
+    the threshold is itself a bucket (hook-checked), so both agree.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +115,7 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return shards_sequence(num_tokens) and forward_mode == ForwardMode.EXTEND
 
 
 class _SPForwardState:
@@ -94,6 +127,8 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    min_tokens: int = 0
+    muse_marlin_bridge: bool = False
 
 
 _sp_state = _SPForwardState()
@@ -156,7 +191,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -166,6 +201,21 @@ def maybe_exit_gather(
         )
     get_forward().set("sp_active", False)
     return hidden_states, hidden_states_before_norm
+
+
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    """g-bar a full token tensor, padding rows exactly like row-parallel SP."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    num_tokens = hidden_states.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        hidden_states = torch.nn.functional.pad(
+            hidden_states, (0, 0, 0, padded - num_tokens)
+        )
+    output = hidden_states.new_empty((padded // tp_size, *hidden_states.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, hidden_states.contiguous())
+    return output
 
 
 # --- fused matmul + collective fast-paths for the participant linears ---------

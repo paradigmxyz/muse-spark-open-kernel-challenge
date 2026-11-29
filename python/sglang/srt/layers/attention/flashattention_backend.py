@@ -1785,6 +1785,26 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif getattr(layer, "muse_prefill", None) is not None and (
+                # the model's kernel for this plain prefill, same operands (None: FA3)
+                swapped := layer.muse_prefill.try_attend(
+                    forward_batch,
+                    layer,
+                    self,
+                    q,
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    plain=causal
+                    and window_size == (-1, -1)
+                    and not (use_local_attn or use_cascade_attn or return_lse)
+                    and not (kwargs or layer.logit_cap),
+                    out=_fa_out,
+                )
+            ) is not None:
+                result = swapped
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
