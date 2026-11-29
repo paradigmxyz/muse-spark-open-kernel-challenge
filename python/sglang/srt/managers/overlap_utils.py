@@ -126,15 +126,18 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
-            if batch.enable_overlap and not batch.spec_algorithm.is_none():
-                future_map.resolve_mixed_spec_tails(batch)
-            decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
-            if _DEBUG_ASSERT:
-                _assert_nonneg_and_invalidate(
-                    decode_gpu,
-                    future_map.output_tokens_buf,
-                    batch.mix_running_indices,
-                )
+            if batch.fold_rows:
+                decode_gpu = future_map.resolve_fold_spec_tails(batch)
+            else:
+                if batch.enable_overlap and not batch.spec_algorithm.is_none():
+                    future_map.resolve_mixed_spec_tails(batch)
+                decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
+                if _DEBUG_ASSERT:
+                    _assert_nonneg_and_invalidate(
+                        decode_gpu,
+                        future_map.output_tokens_buf,
+                        batch.mix_running_indices,
+                    )
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
@@ -563,18 +566,7 @@ class FutureMap:
         )
         batch.out_cache_loc = out_cache_loc
 
-        if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
-            fresh_cpu = fresh.cpu()  # bootstrap / non-CUDA
-        else:
-            self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-            with torch.get_device_module(self.device).stream(
-                self.fwd_prepare_d2h_stream
-            ):
-                self.new_seq_lens_cpu_pinned.copy_(
-                    self.new_seq_lens_buf, non_blocking=True
-                )
-            self.fwd_prepare_d2h_stream.synchronize()
-            fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
+        fresh_cpu = self._published_seq_lens_cpu(fresh, batch.mix_running_indices_cpu)
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
             seq_lens_cpu[-n:] = fresh_cpu + 1
@@ -583,6 +575,67 @@ class FutureMap:
         batch.prefix_lens = batch.prefix_lens[:-n] + [
             int(x) for x in fresh_cpu.tolist()
         ]
+
+    def _published_seq_lens_cpu(
+        self, fresh: torch.Tensor, indices_cpu: torch.Tensor
+    ) -> torch.Tensor:
+        """Host copy of published committed lengths (`fresh` = their gather at
+        `indices_cpu`); blocks until the publish fence has passed."""
+        if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
+            return fresh.cpu()  # bootstrap / non-CUDA
+        self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
+        with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
+            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
+        self.fwd_prepare_d2h_stream.synchronize()
+        return self.new_seq_lens_cpu_pinned[indices_cpu]
+
+    def resolve_fold_spec_tails(self, batch: ScheduleBatch) -> torch.Tensor:
+        """Late-bind the verify-block rows a fold batch carries (overlap).
+
+        Each row's window starts at its published committed length, which the
+        schedule-time placeholders lag by the step in flight. Rebinds the
+        carried running batch as a decode step's resolve would (seq_lens,
+        seq_lens_cpu, bonus) for the spec worker's draft step, and returns the
+        rows' placeholder input ids, which that draft step replaces.
+        """
+        idx = batch.mix_running_indices
+        n = int(idx.shape[0])
+        width = batch.fold_width
+        if self.publish_ready is not None:
+            if _is_hip:
+                self.publish_ready.synchronize()
+            else:
+                self.publish_ready.wait()
+        fresh = self.new_seq_lens_buf[idx]
+        window = fresh[:, None] + torch.arange(width, device=fresh.device)
+        seq_lens = batch.seq_lens.clone()
+        seq_lens[-n:] = fresh + width
+        batch.seq_lens = seq_lens
+        out_cache_loc = batch.out_cache_loc.clone()
+        out_cache_loc[-n * width :] = (
+            self.req_to_token[idx.long()[:, None], window.long()]
+            .reshape(-1)
+            .to(out_cache_loc.dtype)
+        )
+        batch.out_cache_loc = out_cache_loc
+
+        fresh_cpu = self._published_seq_lens_cpu(fresh, batch.mix_running_indices_cpu)
+        run = batch.fold_running
+        if batch.seq_lens_cpu is not None:
+            seq_lens_cpu = batch.seq_lens_cpu.clone()
+            seq_lens_cpu[-n:] = fresh_cpu + width
+            batch.seq_lens_cpu = seq_lens_cpu
+            batch.seq_lens_sum = int(seq_lens_cpu.sum())
+        batch.prefix_lens = batch.prefix_lens[:-n] + [
+            int(x) for x in fresh_cpu.tolist()
+        ]
+
+        bonus_tokens = self.output_tokens_buf[idx]
+        run.seq_lens = fresh
+        run.seq_lens_cpu = fresh_cpu
+        run.seq_lens_sum = int(fresh_cpu.sum())
+        run.spec_info.bonus_tokens = bonus_tokens
+        return bonus_tokens[:, None].expand(n, width).reshape(-1)
 
     def resolve_seq_lens_cpu(
         self, batch: ScheduleBatch, stream_ordered: bool = False

@@ -309,6 +309,21 @@ class LogitsProcessorOutput:
                     sequences[i] = [row for span in spans for row in span.tolist()]
 
 
+def _fold_select_index(forward_batch: ForwardBatch) -> torch.Tensor:
+    """Last token of each prefill row, then every token of the carried blocks,
+    which are the batch's last extend tokens."""
+    num_prefill = forward_batch.batch_size - forward_batch.fold_rows
+    num_tokens = forward_batch.extend_num_tokens
+    block_tokens = num_tokens - int(
+        sum(forward_batch.extend_seq_lens_cpu[:num_prefill])
+    )
+    last = torch.cumsum(forward_batch.extend_seq_lens[:num_prefill], dim=0) - 1
+    block = torch.arange(
+        num_tokens - block_tokens, num_tokens, device=last.device, dtype=last.dtype
+    )
+    return torch.cat([last, block])
+
+
 @dataclasses.dataclass
 class LogitsMetadata:
     forward_mode: ForwardMode
@@ -356,6 +371,9 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    # EXTEND carrying verify blocks (ForwardBatch.fold_rows): the rows that get
+    # logits, each sequence's last token and then every carried block token.
+    fold_select_index: Optional[torch.Tensor] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -393,6 +411,9 @@ class LogitsMetadata:
             draft_extend_select_index = forward_batch.spec_info.select_index
         else:
             draft_extend_select_index = None
+        fold_select_index = None
+        if forward_batch.fold_rows and forward_mode.is_extend():
+            fold_select_index = _fold_select_index(forward_batch)
 
         return cls(
             forward_mode=forward_mode,
@@ -419,6 +440,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            fold_select_index=fold_select_index,
         )
 
     def compute_dp_attention_metadata(self):
@@ -719,7 +741,10 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            if logits_metadata.fold_select_index is not None:
+                last_index = logits_metadata.fold_select_index
+            else:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]

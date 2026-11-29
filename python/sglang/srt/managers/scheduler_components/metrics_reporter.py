@@ -1069,6 +1069,14 @@ class SchedulerMetricsReporter:
 
         if self.is_stats_logging_rank:
             logger.info(msg)
+            if not self.scheduler.spec_algorithm.is_none():
+                # Lifetime counters behind "accept len" (decode and fold verifies alike);
+                # a window's pooled accept is the ratio of their increments.
+                logger.info(
+                    "FOLD_ACCEPT accept_tokens=%d verify_rows=%d",
+                    self.spec_total_num_accept_tokens,
+                    self.spec_total_num_forward_ct,
+                )
         if self.current_scheduler_metrics_enabled:
             priority_enabled = self.scheduler.enable_priority_scheduling
 

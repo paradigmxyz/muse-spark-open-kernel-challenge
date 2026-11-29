@@ -155,6 +155,11 @@ class GenerationBatchResult:
 
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
 
+    # A prefill forward that also carried the running requests' verify blocks:
+    # the last `fold_rows` rows are those requests, their tokens laid out as a
+    # decode step's (`speculative_num_draft_tokens` per row, `accept_lens`).
+    fold_rows: int = 0
+
     @property
     def has_sampled_token_ids(self) -> bool:
         """True when this iter sampled token ids; False when none were produced

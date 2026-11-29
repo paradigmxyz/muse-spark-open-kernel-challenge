@@ -142,6 +142,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            from sglang.kernels.ops.moe import muse_nvfp4_sm90
+
+            # On SM90 the layer may take the moe_big layout instead; it returns False
+            # (layer untouched) whenever it cannot reproduce Marlin's dequant exactly.
+            natives = [native for _, native in self._MARLIN_PARAM_ALIASES]
+            if muse_nvfp4_sm90.convert_layer_(layer, native_names=natives):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

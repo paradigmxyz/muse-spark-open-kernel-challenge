@@ -291,6 +291,16 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            # Rows past num_prefill carried verify blocks; they commit decode style.
+            num_prefill = len(batch.reqs) - result.fold_rows
+            if result.fold_rows:
+                self._process_fold_rows(
+                    batch=batch,
+                    result=result,
+                    fold_tokens=next_token_ids[num_prefill:],
+                    num_prefill=num_prefill,
+                    logits_output=logits_output,
+                )
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -304,7 +314,9 @@ class SchedulerBatchResultProcessor:
             # Check finish conditions
             logprob_pt = 0
 
-            for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+            for i, (req, next_token_id) in enumerate(
+                zip(batch.reqs[:num_prefill], next_token_ids)
+            ):
                 should_commit_output = (
                     not req.finished()
                     and not req.is_retracted
@@ -513,6 +525,48 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _process_fold_rows(
+        self,
+        *,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        fold_tokens: List[int],
+        num_prefill: int,
+        logits_output: LogitsProcessorOutput,
+    ) -> None:
+        """Commit the running requests a prefill forward carried (fold): each
+        accepts its verify block's run as process_batch_result_decode would."""
+        stride = _get_speculative_output_stride(result)
+        accept_lens = result.accept_lens.tolist()
+        num_correct_drafts_per_req = [n - 1 for n in accept_lens]
+        self.model_worker.on_verify_complete_cpu(
+            num_correct_drafts_per_req, batch_size=len(accept_lens)
+        )
+        num_rows = num_accept_tokens = 0
+        for j, num_accept in enumerate(accept_lens):
+            i = num_prefill + j
+            req = batch.reqs[i]
+            if req.finished() or req.is_retracted:
+                continue
+            accept_tokens = fold_tokens[j * stride : j * stride + num_accept]
+            req.kv.kv_committed_len += num_accept
+            req.spec_verify_ct += 1
+            req.spec_num_correct_drafts += num_correct_drafts_per_req[j]
+            req.update_spec_correct_drafts_histogram(num_correct_drafts_per_req[j])
+            req.time_stats.set_last_decode_finish_time()
+            req.output_ids.extend(accept_tokens)
+            self._maybe_update_reasoning_tokens(req, accept_tokens)
+            req.update_finish_state(num_accept)
+            self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
+            num_rows += 1
+            num_accept_tokens += num_accept
+        self.metrics_reporter.num_generated_tokens += num_accept_tokens
+        self.metrics_reporter.update_spec_metrics(
+            num_rows,
+            num_accept_tokens - num_rows,
+            num_accept_tokens=num_accept_tokens,
+        )
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()

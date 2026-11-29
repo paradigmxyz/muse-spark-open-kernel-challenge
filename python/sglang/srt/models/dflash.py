@@ -16,7 +16,9 @@ from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -839,9 +841,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = _fc_rows(self.fc, target_hidden, self.quantizable)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -1102,6 +1102,48 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         if self.is_nemotron_35_draft:
             projected = projected[0]
         return self.hidden_norm(projected)
+
+
+def _fc_rows(fc, x: torch.Tensor, quantizable: bool) -> torch.Tensor:
+    """The replicated context fc; prefill-size inputs run one contiguous block of rows per TP rank and
+    all-gather the outputs (same weights and per-row GEMM, no new reduction)."""
+    n = int(x.shape[0])
+    thr = envs.SGLANG_DFLASH_FC_ROW_SHARD_MIN.get()
+    group = get_tp_group()
+    w = group.world_size
+    if w > 1 and thr > 0 and n >= thr:
+        per = -(-n // w)
+        lo = min(n, group.rank_in_group * per)
+        hi = min(n, lo + per)
+        part = fc(x[lo:hi])
+        part = part[0] if quantizable else part
+        local = part.new_zeros((per, part.shape[-1]))
+        local[: hi - lo] = part
+        if not getattr(_fc_rows, "logged", False):
+            _fc_rows.logged = True
+            logger.info("DFLASH spec glue: context fc row-sharded (first at %d rows)", n)
+        return tensor_model_parallel_all_gather(local, dim=0)[:n]
+    wt = getattr(fc, "weight", None)
+    if (
+        w > 1
+        and 0 < n <= envs.SGLANG_DFLASH_FC_COLS.get()
+        and wt is not None
+        and wt.dtype in (torch.bfloat16, torch.float16)
+        and wt.shape[0] % w == 0
+        and getattr(fc, "bias", None) is None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # Each rank computes its slice of the output columns from the same weights (a different
+        # GEMM tiling, so the summation order can differ) and reads 1/w of the weight; the
+        # slices are all-gathered in order.
+        c = wt.shape[0] // w
+        lo = group.rank_in_group * c
+        if not getattr(_fc_rows, "cols_logged", False):
+            _fc_rows.cols_logged = True
+            logger.info("DFLASH context fc column-sharded over TP (first at %d rows)", n)
+        return tensor_model_parallel_all_gather(F.linear(x, wt[lo : lo + c]), dim=-1)
+    y = fc(x)
+    return y[0] if quantizable else y
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

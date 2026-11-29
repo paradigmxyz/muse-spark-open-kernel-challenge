@@ -306,6 +306,34 @@ def collect_model_override_declarations(
 import sglang.srt.arg_groups.model_overrides  # noqa: F401
 
 
+def _muse_spark_swa_full_tokens_ratio(cfg: Any, model_config: Any) -> Optional[float]:
+    """(sliding window + chunked prefill) / --context-length; None keeps the fallback.
+
+    A running sequence of length L holds L tokens in the full pool, but in the SWA
+    pool only its window plus the radix node covering it, at most one prefill
+    chunk; this ratio fills both pools together at the context limit, where the
+    generic 0.8 fallback leaves most of the SWA pool idle and the full pool short.
+    """
+    # Only under an explicit --context-length the pools can be sized for that cap;
+    # the checkpoint's 1M default would shrink SWA to about five long prefills.
+    if cfg.context_length is None:
+        return None
+    window = model_config.sliding_window_size
+    context_len = model_config.context_len
+    chunk = cfg.chunked_prefill_size
+    if not model_config.is_hybrid_swa or not window or not context_len:
+        return None
+    # Without chunked prefill one radix node can hold a whole prompt: no bound.
+    if chunk is None or chunk <= 0:
+        return None
+    ratio = min(1.0, (window + chunk) / context_len)
+    logger.info(
+        f"Setting swa_full_tokens_ratio to {ratio:.6f} for Muse Spark: (sliding "
+        f"window {window} + chunked prefill {chunk}) / context length {context_len}"
+    )
+    return ratio
+
+
 @_register_for(
     "MuseSparkForConditionalGeneration",
 )
@@ -318,6 +346,10 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        ratio = _muse_spark_swa_full_tokens_ratio(cfg, model_config_of(server_args))
+        if ratio is not None:
+            overrides["swa_full_tokens_ratio"] = ratio
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
@@ -325,7 +357,27 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if cfg.enable_layernorm_sp is None and _muse_spark_hopper_sp_supported(cfg):
+        # The pooler, unpooler, router and layer-boundary norms are replicated
+        # across TP ranks; LayerNorm SP shards them by token during prefill.
+        logger.info("Enable LayerNorm SP prefill by default for Muse Spark on Hopper")
+        overrides["enable_layernorm_sp"] = True
     return overrides
+
+
+def _muse_spark_hopper_sp_supported(cfg: Any) -> bool:
+    """Configurations the all-gather / reduce-scatter SP prefill path supports."""
+    return (
+        get_platform().is_sm90
+        and (cfg.tp_size, cfg.ep_size) in ((4, 4), (8, 8))
+        and cfg.pp_size == 1
+        and not attn_dp_enabled_of(cfg)
+        and cfg.quantization == "modelopt_fp4"
+        and cfg.moe_a2a_backend == "none"
+        and not cfg.enable_megamoe_for_layernorm_sp
+        # The speculative hook upper-cases the name after the model overrides run.
+        and (cfg.speculative_algorithm is None or cfg.speculative_algorithm.upper() == "DFLASH")
+    )
 
 
 @register_model_override_predicate(

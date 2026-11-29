@@ -1,9 +1,9 @@
-"""Multicast all-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
+"""All-gather of bf16 column slices through the CustomAllReduceV2 push workspace.
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
-slice: one kernel multicast-stores the slice into every peer's push workspace
-and Lamport-spins the full rows together. Any TP world size; needs the plane's
-multicast mapping. The column-parallel projection that produces the slices
+slice: one kernel stores the slice into every peer's push workspace (one
+multicast store, or one store per peer without multicast) and Lamport-spins
+the full rows together. Any TP world size. The column-parallel projection that produces the slices
 lives in ``sglang.srt.layers.communication.muse_spark_gemm_ag``.
 
 Unlike ``communication.gemm_ag`` (Kimi-K3), whose producer fuses the GEMV for
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Push storage reserved without multicast (4 MiB per slot at N 8192); larger calls keep the replicated GEMM.
+UNICAST_MAX_TOKENS = 256
 _VEC = 8
 
 
@@ -53,11 +55,11 @@ def gemm_ag_supported(
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.layers.communication.muse_spark_gemm_ag import pinned
 
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
         or comm.world_size < 2
     ):
         return False
@@ -68,11 +70,14 @@ def gemm_ag_supported(
     return (
         1 <= m <= MAX_TOKENS
         and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
+            (comm.has_multicast and m <= SMALL_PROJECTION_MAX_TOKENS)
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    comm.has_multicast and torch.cuda.get_device_capability(x.device) == (10, 3)
+                    or pinned(comm, x, weight)  # SM90: slices bitwise to the stock GEMM (muse_spark_gemm_ag)
+                )
             )
         )
         and weight.shape[1] == k

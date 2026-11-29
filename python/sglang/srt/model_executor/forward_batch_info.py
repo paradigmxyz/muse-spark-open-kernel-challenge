@@ -670,6 +670,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
+    # The last `fold_rows` extend rows are carried verify blocks (see
+    # ScheduleBatch.fold_rows): every one of their tokens gets logits.
+    fold_rows: int = 0
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
@@ -1245,6 +1248,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_seq_lens = extend_seq_lens
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
+            ret.fold_rows = batch.fold_rows
             if extend_position_info is None:
                 positions, ret.extend_start_loc = compute_position(
                     model_runner.prefill_attention_backend_str,

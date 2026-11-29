@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
 )
+from sglang.srt.entrypoints.openai.prompt_encode_cache import ChatPromptEncodeCache
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
@@ -470,6 +471,16 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
+        )
+        # Multi-turn requests re-send the whole conversation: encode only the
+        # segments (text between special tokens) not seen in an earlier prompt.
+        self._prompt_encode_cache = (
+            ChatPromptEncodeCache.create(
+                self.tokenizer_manager.tokenizer,
+                max_tokens=envs.SGLANG_CHAT_PROMPT_ENCODE_CACHE_TOKENS.get(),
+            )
+            if self.tokenizer_manager.tokenizer is not None
+            else None
         )
 
     def _probe_prompt_text_round_trip(self) -> bool:
@@ -2294,6 +2305,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
+        rendered_prompt = None
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -2328,14 +2340,22 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
+                if self._prompt_encode_cache is not None:
+                    prompt_ids = self._prompt_encode_cache.encode(
+                        text=rendered_prompt, encode_kwargs=encode_kwargs
+                    )
+                else:
+                    prompt_ids = parallel_prompt_encode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
+        if cache_key is None:
+            decoded_prompt = None
+        elif rendered_prompt is not None and self._prompt_encode_cache is not None:
+            decoded_prompt = self._prompt_encode_cache.decode(
+                ids=prompt_ids, text=rendered_prompt, encode_kwargs=encode_kwargs
+            )
+        else:
+            decoded_prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         if cache_key is not None:
             self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)

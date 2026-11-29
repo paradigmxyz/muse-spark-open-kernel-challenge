@@ -2493,6 +2493,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # Fold (SGLANG_MUSE_FOLD): the last `fold_rows` rows are `fold_running`'s
+    # requests, each carrying one `fold_width`-token verify block
+    # (mix_with_running_fold).
+    fold_rows: int = 0
+    fold_width: int = 0
+    fold_running: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0
@@ -3363,6 +3369,61 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.extend_logprob_start_lens + [0] * running_bs
         )
         self.is_prefill_only = False
+
+    def mix_with_running_fold(self, running_batch: ScheduleBatch, width: int):
+        """Carry each running spec request's next verify block in this prefill.
+
+        Unlike mix_with_running, the batch stays EXTEND and every running row is
+        a `width`-token extend: the pending bonus plus `width - 1` draft slots,
+        filled on the GPU by the spec worker's draft step. Its window is the one
+        the decode step would verify, inside the 2 x width slots that
+        prepare_for_decode has just reserved, so nothing new is allocated. The
+        lengths set here come from request state, which lags the step in flight
+        under overlap; resolve_fold_spec_tails rebinds them to the published
+        committed lengths before the forward.
+        """
+        running_bs = running_batch.batch_size()
+        base = [r.seqlen - 1 for r in running_batch.reqs]
+        for req, prefix_len in zip(running_batch.reqs, base, strict=True):
+            req.refresh_fill_ids()
+            req.extend_end = prefix_len + 1
+
+        self.input_ids = None
+        self.mix_running_indices = running_batch.req_pool_indices
+        self.mix_running_indices_cpu = running_batch.req_pool_indices_cpu
+        device = self.seq_lens.device
+        base_gpu = async_h2d(base, dtype=torch.int64, device=device)
+        window = base_gpu[:, None] + torch.arange(width, device=device)
+        running_out_cache_loc = self.req_to_token_pool.req_to_token[
+            running_batch.req_pool_indices.long()[:, None], window
+        ].reshape(-1)
+        out_cache_loc = torch.cat(
+            [self.out_cache_loc, running_out_cache_loc.to(self.out_cache_loc.dtype)]
+        )
+        running_seq_lens_cpu = torch.tensor(base, dtype=torch.int64) + width
+        merged_seq_lens_cpu = (
+            running_seq_lens_cpu
+            if self.seq_lens_cpu is None
+            else torch.cat([self.seq_lens_cpu, running_seq_lens_cpu])
+        )
+
+        self.merge_batch(running_batch)
+        self.out_cache_loc = out_cache_loc
+        self.seq_lens_cpu = merged_seq_lens_cpu
+        seq_lens = self.seq_lens.clone()
+        seq_lens[-running_bs:] = base_gpu + width
+        self.seq_lens = seq_lens
+
+        self.prefix_lens = self.prefix_lens + base
+        self.extend_lens = self.extend_lens + [width] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + width * running_bs
+        self.extend_logprob_start_lens = (
+            self.extend_logprob_start_lens + [0] * running_bs
+        )
+        self.is_prefill_only = False
+        self.fold_rows = running_bs
+        self.fold_width = width
+        self.fold_running = running_batch
 
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as

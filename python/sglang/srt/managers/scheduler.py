@@ -302,6 +302,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -331,6 +332,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_fold import (
+    fold_batch_eligible,
+    resolve_fold_width,
+)
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -690,6 +695,7 @@ class Scheduler(
 
         # Init overlap schedule
         self.init_overlap()
+        self.maybe_init_fold()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -1375,6 +1381,25 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        )
+
+    def maybe_init_fold(self):
+        """Let prefill batches carry the running requests' DFLASH verify blocks."""
+        parallel = get_parallel()
+        self.fold_width = resolve_fold_width(
+            architectures=self.model_config.hf_config.architectures or (),
+            spec_algorithm=self.spec_algorithm,
+            enable_overlap=self.enable_overlap,
+            chunked_prefill_size=self.chunked_prefill_size,
+            enable_mixed_chunk=self.is_mixed_chunk,
+            pp_size=parallel.pp_size,
+            attn_dp_enabled=parallel.attn_dp_enabled,
+            disaggregation_null=self.disaggregation_mode == DisaggregationMode.NULL,
+            encoder_swa_replay=get_exec().features.enable_encoder_swa_bounded_replay,
+            prefill_graph_full=(
+                get_exec().graph.cuda_graph_config.prefill.backend == Backend.FULL
+            ),
+            num_draft_tokens=get_spec().speculative_num_draft_tokens or 0,
         )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
@@ -4162,7 +4187,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs if self.is_mixed_chunk else self.fold_width * running_bs,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4405,6 +4430,23 @@ class Scheduler(
                     self.future_map.stash_bonus_tokens(
                         running_batch.req_pool_indices, last_tokens
                     )
+                running_batch = ScheduleBatch(
+                    reqs=[], batch_is_full=running_batch.batch_is_full
+                )
+        elif (
+            self.fold_width
+            and not running_batch.is_empty()
+            and fold_batch_eligible(new_batch, running_batch)
+        ):
+            finishing_reqs = self._reqs_finishing_inflight(running_batch)
+            running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+            if finishing_reqs:
+                running_batch.batch_is_full = False
+            # The carried rows reserve their decode slots now, after the prefill's.
+            if not running_batch.is_empty() and running_batch.check_decode_mem():
+                running_batch.prepare_for_decode()
+                new_batch.mix_with_running_fold(running_batch, self.fold_width)
+                new_batch.decoding_reqs = running_batch.reqs
                 running_batch = ScheduleBatch(
                     reqs=[], batch_is_full=running_batch.batch_is_full
                 )
@@ -4747,6 +4789,9 @@ class Scheduler(
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
+                # The carried requests are plain rows of this batch from here on;
+                # the result says which rows they were (fold_rows).
+                batch.fold_rows, batch.fold_width, batch.fold_running = 0, 0, None
 
                 if not batch.spec_algorithm.is_none():
                     batch.spec_info = batch_result.next_draft_input

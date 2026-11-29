@@ -61,6 +61,20 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Number of pages, starting at page_offset, whose host destinations are consecutive. The staging buffer holds the
+// pages back to back in page_offset order, and consecutive host page indices are adjacent in the host pool, so such a
+// run is one contiguous span on both sides and moves with a single copy. A freshly allocated host range is one run;
+// with page_size 1 this replaces one copy per token with one copy per run.
+inline int64_t contiguous_page_run(
+    const int64_t* dst_indices_ptr, int64_t page_offset, int64_t num_pages, int64_t page_size) {
+  const int64_t first = dst_indices_ptr[page_offset * page_size];
+  int64_t run = 1;
+  while (page_offset + run < num_pages && dst_indices_ptr[(page_offset + run) * page_size] == first + run * page_size) {
+    ++run;
+  }
+  return run;
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,12 +95,15 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
+      const int64_t run = contiguous_page_run(dst_indices_ptr, page_offset, num_pages, page_size);
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      RuntimeDeviceCheck(
+          cudaMemcpyAsync(dst_ptr, src_ptr, static_cast<size_t>(run) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      page_offset += run;
     }
   }
 }
@@ -119,13 +136,13 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  const size_t num_copies = static_cast<size_t>(src_ptrs.size()) * static_cast<size_t>(num_pages);
+  const size_t max_copies = static_cast<size_t>(src_ptrs.size()) * static_cast<size_t>(num_pages);
   batch_srcs.clear();
   batch_dsts.clear();
   batch_sizes.clear();
-  batch_srcs.reserve(num_copies);
-  batch_dsts.reserve(num_copies);
-  batch_sizes.reserve(num_copies);
+  batch_srcs.reserve(max_copies);
+  batch_dsts.reserve(max_copies);
+  batch_sizes.reserve(max_copies);
 
   size_t first_page_bytes = 0;
   for (const auto tensor_id : host::irange(src_ptrs.size())) {
@@ -141,14 +158,16 @@ inline bool try_copy_page_first_pages_batch(
     if (tensor_id == 0) {
       first_page_bytes = src_page_bytes;
     }
-    for (const auto page_offset : host::irange(num_pages)) {
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
+      const int64_t run = contiguous_page_run(dst_indices_ptr, page_offset, num_pages, page_size);
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
+      batch_sizes.push_back(static_cast<size_t>(run) * src_page_bytes);
+      page_offset += run;
     }
   }
   if (first_page_bytes < kLargeCopyThresholdBytes) {
@@ -169,7 +188,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_dsts.data(),
       batch_srcs.data(),
       batch_sizes.data(),
-      num_copies,
+      batch_sizes.size(),
       &attrs,
       attrs_idxs.data(),
       1,
