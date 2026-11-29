@@ -919,6 +919,12 @@ class ExecMoe(msgspec.Struct):
         "The algorithm to choose ranks for redundant experts in expert parallel.",
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
+    ep_expert_placement_tokens: A[
+        int,
+        "Expert parallel, NVFP4 experts on the Hopper kernels: after this many prefill "
+        "tokens, swap experts between ranks once so each MoE layer's routes per rank are "
+        "near even, from the routing counts of those tokens. 0 disables it.",
+    ] = 0
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[

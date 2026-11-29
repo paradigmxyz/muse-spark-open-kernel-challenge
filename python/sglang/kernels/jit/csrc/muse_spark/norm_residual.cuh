@@ -65,6 +65,37 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
 
+/// \brief cta::reduce_sum<32 kNumWarps> for a row spread over kSplitCta cluster CTAs: the same warp
+/// trees, each warp sum pushed into every CTA's slots[warp], then the same final warp tree over them.
+template <int kNumWarps, int kSplitCta>
+SGL_DEVICE float split_reduce_sum(float value, float* slots, uint64_t* barrier, int rank) {
+  value = warp::reduce_sum(value);
+  const int lane = static_cast<int>(threadIdx.x) % kWarpThreads;
+  if (lane < kSplitCta) {
+    const int warp_index = rank * (kNumWarps / kSplitCta) + static_cast<int>(threadIdx.x) / kWarpThreads;
+    uint32_t remote_slot;
+    uint32_t remote_barrier;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(remote_slot) : "r"(ptx::to_shared(slots + warp_index)), "r"(lane));
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(remote_barrier) : "r"(ptx::to_shared(barrier)), "r"(lane));
+    asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"
+                 :
+                 : "r"(remote_slot), "r"(__float_as_uint(value)), "r"(remote_barrier)
+                 : "memory");
+  }
+  const uint32_t barrier_address = ptx::to_shared(barrier);
+  uint32_t ready = 0;
+  while (!ready) {
+    asm volatile(
+        "{\n\t.reg .pred p;\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], 0;\n\t"
+        "selp.b32 %0, 1, 0, p;\n\t}"
+        : "=r"(ready)
+        : "r"(barrier_address)
+        : "memory");
+  }
+  return warp::reduce_sum(lane < kNumWarps ? slots[lane] : 0.0f);
+}
+
 }  // namespace device::norm_residual
 
 // One CTA per row; the row stays in registers across both RMS reductions.
@@ -79,8 +110,9 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
-__global__ void __launch_bounds__(kNumThreads)
+    bool kGate,
+    int kSplitCta = 1>
+__global__ void __launch_bounds__(kNumThreads / kSplitCta)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
   using namespace device::norm_residual;
@@ -93,7 +125,12 @@ __global__ void __launch_bounds__(kNumThreads)
   using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
   using F32Vec = AlignedVector<fp32x2_t, kFPairs>;
 
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * kHidden;
+  // kSplitCta > 1: the row's threads spread over a cluster, each doing the one-CTA launch's work; warp sums cross
+  // the cluster in warp order.
+  static_assert(kSplitCta == 1 || (kNumWarps % kSplitCta == 0 && kSplitCta <= 8));
+  const int rank = kSplitCta == 1 ? 0 : static_cast<int>(cooperative_groups::this_cluster().block_rank());
+  const int vtid = static_cast<int>(threadIdx.x) + rank * (kNumThreads / kSplitCta);
+  const int64_t base = static_cast<int64_t>(blockIdx.x / kSplitCta) * kHidden;
   const auto branch = static_cast<const bf16_t*>(params.branch) + base;
   const auto stream = static_cast<const fp32_t*>(params.stream) + base;
   const auto out = static_cast<bf16_t*>(params.output) + base;
@@ -106,7 +143,18 @@ __global__ void __launch_bounds__(kNumThreads)
 
   // [0, kNumWarps) and [kNumWarps, 2*kNumWarps) are the two reduction scratch
   // areas; separate areas keep the second reduction free of a WAR barrier.
-  __shared__ float smem[kNumWarps == 1 ? 1 : 2 * kNumWarps];
+  __shared__ __align__(8) float smem[kNumWarps == 1 ? 1 : 2 * kNumWarps];
+  __shared__ uint64_t split_barriers[kSplitCta == 1 ? 1 : 2];
+  if constexpr (kSplitCta > 1) {
+    if (threadIdx.x == 0) {
+      ptx::mbar_init(&split_barriers[0], 1);
+      ptx::mbar_init(&split_barriers[1], 1);
+      ptx::mbar_arrive_expect_tx(&split_barriers[0], kNumWarps * sizeof(float));
+      ptx::mbar_arrive_expect_tx(&split_barriers[1], kNumWarps * sizeof(float));
+      asm volatile("fence.mbarrier_init.release.cluster;" : :);
+    }
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" : : : "memory");
+  }
 
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
@@ -123,7 +171,7 @@ __global__ void __launch_bounds__(kNumThreads)
   float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx = vtid + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
 #pragma unroll
@@ -162,7 +210,12 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
+  if constexpr (kSplitCta > 1) {
+    asm volatile("barrier.cluster.wait.aligned;" : : : "memory");
+    sum_sq = split_reduce_sum<kNumWarps, kSplitCta>(sum_sq, smem, &split_barriers[0], rank);
+  } else {
+    sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
+  }
   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
 
   fp32x2_t gate_a = {1.0f, 1.0f};
@@ -177,7 +230,7 @@ __global__ void __launch_bounds__(kNumThreads)
   float pre_sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx = vtid + p * kNumThreads;
     F32Vec alpha_v[kFParts], beta_v[kFParts];
     if constexpr (kGate) {
       if (channel_wise) {
@@ -228,12 +281,16 @@ __global__ void __launch_bounds__(kNumThreads)
       new_stream_v[j].store(new_stream, idx * kFParts + j);
   }
 
-  pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
+  if constexpr (kSplitCta > 1) {
+    pre_sum_sq = split_reduce_sum<kNumWarps, kSplitCta>(pre_sum_sq, smem + kNumWarps, &split_barriers[1], rank);
+  } else {
+    pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
+  }
   const float pre_rstd = math::rsqrt(pre_sum_sq / kHidden + params.pre_eps);
 
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
-    const int idx = threadIdx.x + p * kNumThreads;
+    const int idx = vtid + p * kNumThreads;
     BF16Vec weight_v;
     if (has_pre_weight) {
       if constexpr (kPrefetchWeights) {
@@ -616,9 +673,11 @@ template <
     bool kPrefetchWeights,
     int kClusterSize,
     bool kPostNormIsInputScale,
-    bool kHasRouter>
+    bool kHasRouter,
+    int kSplitCta = 1>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(kSplitCta == 1 || kClusterSize == 1);
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -693,7 +752,21 @@ struct MuseSparkNormResidual {
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
-      if constexpr (kClusterSize == 1) {
+      if constexpr (kSplitCta > 1) {
+        LaunchKernel(num_rows * kSplitCta, kNumThreads / kSplitCta, device)
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3(kSplitCta, 1, 1)})(
+                muse_spark_norm_residual_kernel<
+                    kHidden,
+                    kNumThreads,
+                    kUsePDL,
+                    kPrefetchWeights,
+                    kPostNormIsInputScale,
+                    kHasRouter,
+                    kHasPostWeight,
+                    kHasGate,
+                    kSplitCta>,
+                params);
+      } else if constexpr (kClusterSize == 1) {
         LaunchKernel(num_rows, kNumThreads, device)
             .config({.use_pdl = kUsePDL})(
                 muse_spark_norm_residual_kernel<

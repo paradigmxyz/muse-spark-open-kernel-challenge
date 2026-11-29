@@ -234,6 +234,19 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             speculative_draft_sink_size=sink_size,
         )
 
+    if cfg.speculative_dflash_lookup_min_match < 0:
+        raise ValueError(
+            "--speculative-dflash-lookup-min-match must be non-negative, "
+            f"got {cfg.speculative_dflash_lookup_min_match}."
+        )
+    if (
+        cfg.speculative_dflash_lookup_min_match > 0
+        and cfg.speculative_algorithm != "DFLASH"
+    ):
+        raise ValueError(
+            "--speculative-dflash-lookup-min-match requires --speculative-algorithm DFLASH."
+        )
+
     algo = None
     if cfg.speculative_algorithm is not None:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm

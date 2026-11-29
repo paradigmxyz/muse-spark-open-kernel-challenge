@@ -84,6 +84,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    # Set by the layer: reorder the Marlin-packed experts into P6S after Marlin's repack.
+    _repack_experts_p6s = False
+
     def create_weights(
         self,
         layer,
@@ -136,6 +139,21 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if self._repack_experts_p6s:
+            from sglang.kernels.ops.moe.hopper_nvfp4_moe import (
+                repack_nvfp4_experts_to_p6s_,
+            )
+
+            # A second pass would scramble the bytes, which Marlin's layout no longer describes.
+            if layer.experts_p6s:
+                raise RuntimeError("the experts are already in the P6S layout")
+            repack_nvfp4_experts_to_p6s_(
+                layer.w13_weight.data,
+                layer.w13_weight_scale.data,
+                layer.w2_weight.data,
+                layer.w2_weight_scale.data,
+            )
+            layer.experts_p6s = True
         return result
 
     def process_weights_after_loading(self, layer):

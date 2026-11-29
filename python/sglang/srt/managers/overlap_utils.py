@@ -51,6 +51,26 @@ def decide_needs_cpu_seq_lens(
     )
 
 
+def settled_committed_seq_lens_cpu(
+    batch: ScheduleBatch, pending_batches: Sequence[ScheduleBatch]
+) -> Optional[torch.Tensor]:
+    """A DFLASH decode batch's committed lengths from request state, or None while a
+    pending result may still move them (a verify adds its accepted run on processing;
+    a plain extend sets kv_committed_len when it is scheduled)."""
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    if (
+        not batch.spec_algorithm.is_dflash()
+        or not batch.forward_mode.is_decode()
+        or batch.has_grammar
+        or any(b.forward_mode != ForwardMode.EXTEND for b in pending_batches)
+    ):
+        return None
+    return torch.tensor(
+        [req.kv.kv_committed_len for req in batch.reqs], dtype=torch.int64
+    )
+
+
 def decide_needs_confidence_relay() -> bool:
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
@@ -585,7 +605,10 @@ class FutureMap:
         ]
 
     def resolve_seq_lens_cpu(
-        self, batch: ScheduleBatch, stream_ordered: bool = False
+        self,
+        batch: ScheduleBatch,
+        stream_ordered: bool = False,
+        committed_seq_lens_cpu: Optional[torch.Tensor] = None,
     ) -> None:
         # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
         # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
@@ -621,6 +644,16 @@ class FutureMap:
                 # Poison consumed rows: each row must be re-published/seeded
                 # before the next resolve gathers it (safe here: the forward's
                 # re-publish is fenced behind this stream via wait_stream).
+                _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+            return
+
+        if committed_seq_lens_cpu is not None:
+            # The host already holds what the publish carries; the gather above
+            # is fenced on the device, so launching need not wait for the forward.
+            batch.seq_lens_cpu = committed_seq_lens_cpu
+            batch.seq_lens_sum = int(committed_seq_lens_cpu.sum())
+            if _DEBUG_ASSERT:
+                assert torch.equal(batch.seq_lens.cpu(), committed_seq_lens_cpu)
                 _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
             return
 

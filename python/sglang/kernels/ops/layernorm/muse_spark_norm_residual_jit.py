@@ -49,6 +49,20 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     )
 
 
+# Hopper: rows up to this many tokens -> CTAs a row, the one-CTA kernel's threads spread over a cluster with
+# its arithmetic and reduction order unchanged (same bits). Measured on one H200.
+_HOPPER_SPLIT_CTA = ((64, 4),)
+
+
+def hopper_split_cta(num_tokens: int, num_threads: int) -> int:
+    for max_tokens, split in _HOPPER_SPLIT_CTA:
+        if num_tokens <= max_tokens:
+            while split > 1 and (num_threads // 32) % split:
+                split //= 2
+            return split
+    return 1
+
+
 def cluster_size_for_num_tokens(num_tokens: int) -> int:
     """Return the measured GB300 decode dispatch policy."""
     if num_tokens < 0:
@@ -116,6 +130,7 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    split_cta: int = 1,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -124,15 +139,17 @@ def _jit_module(
         prefetch_weights,
         cluster_size,
     )
+    split = f", {split_cta}" if split_cta > 1 else ""
     return load_jit(
         "muse_spark_norm_residual",
         *args,
+        *((f"split{split_cta}",) if split_cta > 1 else ()),
         cuda_files=["muse_spark/norm_residual.cuh"],
         cuda_wrappers=[
-            ("run_std", f"MuseSparkNormResidual<{args}, false, false>::run"),
-            ("run_std_router", f"MuseSparkNormResidual<{args}, false, true>::run"),
-            ("run_scale", f"MuseSparkNormResidual<{args}, true, false>::run"),
-            ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true>::run"),
+            ("run_std", f"MuseSparkNormResidual<{args}, false, false{split}>::run"),
+            ("run_std_router", f"MuseSparkNormResidual<{args}, false, true{split}>::run"),
+            ("run_scale", f"MuseSparkNormResidual<{args}, true, false{split}>::run"),
+            ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true{split}>::run"),
         ],
     )
 
@@ -154,6 +171,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    split_cta: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -162,7 +180,8 @@ def fused_norm_residual(
     ``alpha`` / ``beta`` are the residual-gate coefficients (fp32, ``[H]`` for
     channel-wise or ``[1]`` for scalar). Passing ``alpha=None`` selects the plain
     ``stream + normed_branch`` add. ``launch_config`` overrides the measured
-    ``(num_threads, prefetch_weights)`` choice, for benchmarking.
+    ``(num_threads, prefetch_weights)`` choice, for benchmarking. ``split_cta`` overrides the
+    Hopper split of the one-CTA kernel over a cluster (1: one CTA a row), for benchmarking.
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
     assert branch.dim() == 2 and stream.shape == branch.shape
@@ -203,7 +222,12 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    if cluster_size != 1:
+        split_cta = 1
+    elif split_cta is None:
+        hopper = torch.cuda.get_device_capability(branch.device)[0] == 9
+        split_cta = hopper_split_cta(m, num_threads) if auto_cluster and hopper else 1
+    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size, split_cta)
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")
