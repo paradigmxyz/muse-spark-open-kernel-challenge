@@ -25,6 +25,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -491,6 +492,9 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         + list(range(1280, 4096 + 1, 256))
         + list(range(4608, max_bs + 1, 512))
     )
+    if envs.SGLANG_OPT_MUSE_SPARK.get():
+        capture_sizes = sorted({*capture_sizes, *range(576, 1024, 16), *range(1024, 2048, 32), *range(2048, 4096, 64)})
+        capture_sizes = [s for s in capture_sizes if s <= max_bs // 2 or s % 2048 == 0 or s == max_bs]
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 

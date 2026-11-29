@@ -15,7 +15,10 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.nn.functional as F
 from torch import nn
+from triton import jit, language as tl
 
+from sglang.kernels.ops.communication.muse_spark_boundary_comm_fused import finalize_routed_experts, fused_finalize_supported
+from sglang.srt.environ import envs
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
@@ -52,6 +55,36 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+
+_DEEP_GEMM_MIN_TOKENS = 576
+
+
+@jit
+def _silu_mul_rows(x, out, m_indices, I: tl.constexpr):
+    r, c = tl.program_id(0).to(tl.int64), tl.arange(0, I)
+    if tl.load(m_indices + r) >= 0:
+        g, u = tl.load(x + r * 2 * I + c).to(tl.float32), tl.load(x + r * 2 * I + I + c).to(tl.float32)
+        tl.store(out + r * I + c, (g / (1.0 + tl.exp(-g)) * u).to(tl.bfloat16))
+
+
+@jit
+def _unpermute_rows(src, dst, src2dst, H: tl.constexpr):
+    r, c = tl.program_id(0).to(tl.int64), tl.arange(0, H)
+    s = tl.load(src2dst + r).to(tl.int64)
+    if s >= 0:
+        tl.store(dst + r * H + c, tl.load(src + s * H + c))
+
+
+def _deep_gemm_bf16(w13):
+    try:
+        from deep_gemm import m_grouped_bf16_gemm_nt_contiguous as gemm
+    except ImportError:
+        return False
+    import inspect
+
+    _, n, k = w13.shape
+    sm90 = torch.cuda.get_device_capability(w13.device)[0] == 9
+    return sm90 and n in (k, 2 * k) and k & (k - 1) == 0 and "use_psum_layout" in inspect.signature(gemm).parameters
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -192,6 +225,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self.use_deep_gemm = _deep_gemm_bf16(self.gate_up_proj)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -521,6 +555,10 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        fused = weight is not None and fused_finalize_supported() and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        if fused and self.use_deep_gemm and hidden_states.shape[0] >= _DEEP_GEMM_MIN_TOKENS:
+            fused_experts = self._experts_deep_gemm
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
@@ -533,7 +571,8 @@ class MuseSpark1xBf16Experts(nn.Module):
             moe_runner_config=self._triton_runner_config,
         )
 
-        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        if fused:
+            return finalize_routed_experts(expert_output, topk_scores, local_topk_ids, weight, eps=eps, weight_first=weight_first).to(hidden_states.dtype)
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
@@ -606,6 +645,28 @@ class MuseSpark1xBf16Experts(nn.Module):
             group = (group * weights[start:stop]).sum(dim=0)
             output = group if output is None else output + group
         return output.to(hidden_states.dtype)
+
+    def _experts_deep_gemm(self, *, hidden_states, w1, w2, topk_output, moe_runner_config):
+        from deep_gemm import m_grouped_bf16_gemm_nt_contiguous as gemm
+
+        from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter, fused_moe_dispatch_index
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import _get_compact_all_tokens
+
+        x, ids, (t, h), (n, i2) = hidden_states, topk_output.topk_ids, hidden_states.shape, w1.shape[:2]
+        rows = _get_compact_all_tokens(ids.numel(), n)
+        packed, gate_up, m_indices = x.new_empty((rows, h)), x.new_empty((rows, i2)), ids.new_full((rows,), -1)
+        counts, src2dst = fused_moe_dispatch_index(ids, n, 1)
+        padded = (counts + 127) // 128 * 128
+        ep_scatter(x, None, ids, padded, counts, torch.empty_like(counts), packed, packed, m_indices, src2dst.view_as(ids))
+        psum, hint = padded.cumsum(0, dtype=torch.int32), max(1, ids.numel() // self.num_experts)
+        gemm(packed, w1, gate_up, psum, use_psum_layout=True, expected_m_for_psum_layout=hint)
+        act = packed.view(-1)[: rows * i2 // 2].view(rows, -1)
+        _silu_mul_rows[(rows,)](gate_up, act, m_indices, I=i2 // 2, num_warps=4)
+        down = gate_up.view(-1)[: rows * h].view(rows, h)
+        gemm(act, w2, down, psum, use_psum_layout=True, expected_m_for_psum_layout=hint)
+        out = packed.view(-1)[: ids.numel() * h].view(t, -1, h)
+        _unpermute_rows[(ids.numel(),)](down, out, src2dst, H=h, num_warps=4)
+        return out
 
 
 __all__ = ["MuseSpark1xBf16Experts"]

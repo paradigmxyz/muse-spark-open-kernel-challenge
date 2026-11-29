@@ -106,6 +106,7 @@ class GenerationBatchResult:
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
+    mixed_result: Optional["GenerationBatchResult"] = None
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None

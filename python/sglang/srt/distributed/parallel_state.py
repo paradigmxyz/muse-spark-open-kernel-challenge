@@ -466,6 +466,8 @@ class GroupCoordinator:
                 device=self.device,
                 is_symmetric_memory_enabled=self.is_symmetric_memory_enabled(),
             )
+            if self.pynccl_comm.available and envs.SGLANG_OPT_MUSE_SPARK.get():
+                self.pynccl_comm.disabled = False
 
         self.pymscclpp_comm: Optional[PyMscclppCommunicator] = None
         if use_mscclpp and self.world_size > 1:

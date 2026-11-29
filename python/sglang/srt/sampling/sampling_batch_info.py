@@ -172,7 +172,7 @@ class SamplingBatchInfo:
         )
 
         logit_bias = None
-        if any(r.sampling_params.logit_bias is not None for r in reqs):
+        if any(r.sampling_params.logit_bias for r in reqs):
             logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
             rows, cols, vals = [], [], []
             for i, r in enumerate(reqs):

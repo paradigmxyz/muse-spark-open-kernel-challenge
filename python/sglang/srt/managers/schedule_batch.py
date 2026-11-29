@@ -2493,6 +2493,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    mixed_extend: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0
@@ -3912,6 +3913,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
+        self.sampling_info.is_all_greedy = all(req.sampling_params.top_k <= 1 for req in self.reqs)
+        if not any(req.sampling_params.logit_bias for req in self.reqs):
+            self.sampling_info.logit_bias = None
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
         if self.spec_info:
             self.spec_info.filter_batch(
@@ -4010,6 +4014,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
+            mixed_extend=self.mixed_extend and self.mixed_extend.copy(),
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

@@ -296,3 +296,59 @@ def row_logsumexp_topk(
         num_warps=8,
     )
     return out_max, out_log_sum, top_vals, top_idx
+
+
+@triton.jit(do_not_specialize=["k"])
+def _shard_logprob_parts_kernel(x_ptr, row_ptr, tok_ptr, out_ptr, row_stride, valid_width, col_offset, softcap, k, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    src = tl.load(row_ptr + row)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    ok = cols < valid_width
+    x = tl.load(x_ptr + src * row_stride + cols, mask=ok, other=0.0) / softcap
+    x = tl.where(ok, tl.extra.cuda.libdevice.tanh(x) * softcap, float("-inf"))
+    m, s, _ = _accumulate_block_lse(x, float("-inf"), 0.0)
+    out = out_ptr + (tl.program_id(1) * tl.num_programs(0) + row) * (3 + 2 * k)
+    tl.store(out, m)
+    tl.store(out + 1, s)
+    tl.store(out + 2, tl.max(tl.where(cols == tl.load(tok_ptr + src) - col_offset, x, float("-inf"))))
+    keys = tl.where(ok, _pack_key(x, cols), -1)
+    for i in range(k):
+        top = tl.max(keys)
+        keys = tl.where(keys == top, -1, keys)
+        tl.store(out + 3 + i, tl.where(top < 0, float("-inf"), _unpack_val(top)))
+        tl.store(out + 3 + k + i, (_unpack_idx(top) + col_offset).to(tl.float32))
+
+
+@triton.jit(do_not_specialize=["k"])
+def _merge_shard_logprobs_kernel(g_ptr, lp_ptr, id_ptr, parts, k, PP: tl.constexpr, KP: tl.constexpr):
+    row = tl.program_id(0)
+    p = tl.arange(0, PP)
+    base = g_ptr + (p * tl.num_programs(0) + row) * (3 + 2 * k)
+    m = tl.load(base, mask=p < parts, other=float("-inf"))
+    row_max = tl.max(m)
+    log_sum = tl.log(tl.sum(tl.load(base + 1, mask=p < parts, other=0.0) * tl.exp(m - row_max)))
+    j = tl.arange(0, KP)[None, :]
+    ok = (p[:, None] < parts) & (j < k)
+    cand = base[:, None] + 3 + j
+    keys = tl.where(ok, _pack_key(tl.load(cand, mask=ok, other=0.0), tl.load(cand + k, mask=ok, other=0.0).to(tl.int32)), -1)
+    val = tl.max(tl.load(base + 2, mask=p < parts, other=float("-inf")))
+    for i in range(k + 1):
+        tl.store(lp_ptr + row * (k + 1) + i, tl.maximum((val - row_max) - log_sum, -3.4028234663852886e38))
+        top = tl.max(keys)
+        keys = tl.where(keys == top, -1, keys)
+        val = _unpack_val(top)
+        tl.store(id_ptr + row * k + i, _unpack_idx(top).to(tl.int64), mask=i < k)
+
+
+def shard_logprobs(logits, rows, token_ids, softcap, vocab_size, group, top_k, block=4096):
+    col_offset = group.rank_in_group * logits.shape[1]
+    assert logits.stride(1) == 1 and col_offset + logits.shape[1] < 2**24
+    n, blocks = len(rows), triton.cdiv(logits.shape[1], block)
+    local = logits.new_empty(blocks * n, 3 + 2 * top_k)
+    valid_width = max(0, min(logits.shape[1], vocab_size - col_offset))
+    _shard_logprob_parts_kernel[(n, blocks)](logits, rows, token_ids, local, logits.stride(0), valid_width, col_offset, softcap, top_k, BLOCK=block)
+    gathered = local.new_empty(group.world_size * len(local), local.shape[1])
+    group.all_gather_into_tensor(gathered, local)
+    logprobs, ids, parts = logits.new_empty(n, top_k + 1), rows.new_empty(n, top_k), group.world_size * blocks
+    _merge_shard_logprobs_kernel[(n,)](gathered, logprobs, ids, parts, top_k, PP=triton.next_power_of_2(parts), KP=max(32, triton.next_power_of_2(top_k)))
+    return logprobs, ids

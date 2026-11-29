@@ -23,7 +23,9 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SKIP_DEAD: tl.constexpr,
 ):
+    n_live = 0 if SKIP_DEAD else 1
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
@@ -38,6 +40,8 @@ def _post_expert_norm_weighted_sum_kernel(
         live = True
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+            if SKIP_DEAD:
+                n_live += live.to(tl.int32)
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -61,7 +65,8 @@ def _post_expert_norm_weighted_sum_kernel(
                 product = product.to(x_ptr.dtype.element_ty).to(tl.float32)
             acc += product
 
-    tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    if n_live > 0:
+        tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def fused_post_expert_norm_weighted_sum(
@@ -73,6 +78,7 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out=None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
@@ -81,7 +87,9 @@ def fused_post_expert_norm_weighted_sum(
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    skip_dead = out is not None and slot_expert_ids is not None and tokens >= _MIN_TOKENS_FOR_FUSED
+    if out is None or tokens < _MIN_TOKENS_FOR_FUSED:
+        out = x.new_empty((tokens, hidden))
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
@@ -118,6 +126,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_IDS=slot_expert_ids is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
+        SKIP_DEAD=skip_dead,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
     )

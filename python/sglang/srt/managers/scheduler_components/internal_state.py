@@ -182,7 +182,21 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "finish_warmup": _UpdateHandler(self._validate_idle, self._apply_finish_warmup),
         }
+
+    def _validate_idle(self, key, value):
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(f"{key} needs an idle scheduler.")
+
+    def _apply_finish_warmup(self, key, value):
+        from sglang.srt.utils import set_random_seed
+
+        if not value:
+            return
+        getattr(self.scheduler.draft_worker, "finish_warmup", lambda: None)()
+        set_random_seed(self.scheduler.random_seed)
+        getattr(self.scheduler.tp_worker.model_runner.model, "reset_runtime_state", lambda: None)()
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size

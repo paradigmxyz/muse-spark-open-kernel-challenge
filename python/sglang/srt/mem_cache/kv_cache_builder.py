@@ -44,7 +44,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
+from sglang.srt.mem_cache.pool_host.mha import write_back_staging_page_chunk
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -91,7 +91,7 @@ def prepare_hicache_staging(
         elif isinstance(pool, MHATokenToKVPool):
             # Ratio-based host pools can only shrink with post-capture KV sizing.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
+            page_capacity = write_back_staging_page_chunk(page_size)
             if memory.hicache_size <= 0 and not sidecar:
                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
             staging = prepare_mha_write_back_staging(
@@ -458,6 +458,12 @@ def build_kv_cache(
         hicache_draft_plan,
         enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
     ):
+        if enable_hierarchical_cache and is_hybrid_swa:
+            from sglang.srt.model_executor.pool_configurator import SWAPrefixTailCapPoolConfigurator
+
+            kvc = tp_worker.model_runner.kv_cache_configurator
+            if SWAPrefixTailCapPoolConfigurator.is_applicable(kvc):
+                SWAPrefixTailCapPoolConfigurator(kvc).set_hicache_host_capacity(token_to_kv_pool)
         tree_cache = create_tree_cache(tree_context)
 
         if (

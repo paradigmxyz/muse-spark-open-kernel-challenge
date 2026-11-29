@@ -48,6 +48,9 @@ struct NormGateParams {
   uint32_t num_heads;
   uint32_t heads_per_group;
   float eps;
+  const int64_t* y_parts;
+  int64_t y_offset, y_stride;
+  uint32_t num_parts;
 };
 
 /// \brief One kVecBytes vector per thread; a head_dim row spans kThreadsPerRow lanes.
@@ -74,6 +77,7 @@ template <
     bool kHasGate,
     bool kSingleGroup,
     bool kExact,
+    bool kScatter,
     bool kUsePDL>
 // Worth ~5%; unconstrained, ptxas buys registers this kernel does not need.
 __global__ __launch_bounds__(
@@ -115,7 +119,9 @@ __global__ __launch_bounds__(
 
   Storage wv, gv, yv;
 
-  for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
+  for (uint32_t slot = blockIdx.y; kExact ? slot == blockIdx.y : slot < params.num_tokens; slot += gridDim.y) {
+    const uint32_t part = kScatter ? slot % params.num_parts : 0, part_row = kScatter ? slot / params.num_parts : slot;
+    const uint32_t token = kScatter ? part * (params.num_tokens / params.num_parts) + part_row : slot;
     Storage xv;
     xv.load(x_row + token * row_pitch, lane);
 
@@ -163,7 +169,10 @@ __global__ __launch_bounds__(
     }
 
     if (kExact || head < num_heads) {
-      yv.store(y_row + token * row_pitch, lane);
+      yv.store(
+          kScatter ? reinterpret_cast<T*>(params.y_parts[part]) + params.y_offset + part_row * params.y_stride + safe_head * kHeadDim
+                   : y_row + token * row_pitch,
+          lane);
     }
   }
 }
@@ -184,7 +193,7 @@ struct NormGateConfig {
   int32_t warps_per_block;
 };
 
-template <typename T, int64_t kHeadDim, bool kUsePDL>
+template <typename T, int64_t kHeadDim, bool kUsePDL, bool kScatter>
 struct NormGateKernel {
   static constexpr NormGateConfig kConfigs[] = {
       {4, 1},
@@ -221,6 +230,7 @@ struct NormGateKernel {
           kHasGate,
           kSingleGroup,
           kExact,
+          kScatter,
           kUsePDL>;
 
       constexpr uint32_t kRowsPerBlock = Trait::kRowsPerWarp * kCfg.warps_per_block;
@@ -304,7 +314,11 @@ struct NormGateKernel {
       int64_t num_heads,
       double eps,
       bool has_norm,
-      int64_t config_override) {
+      int64_t config_override,
+      int64_t parts,
+      int64_t num_parts,
+      int64_t offset,
+      int64_t stride) {
     using namespace host;
 
     auto N = SymbolicSize{"num_rows"};
@@ -333,12 +347,15 @@ struct NormGateKernel {
         .num_heads = static_cast<uint32_t>(num_heads),
         .heads_per_group = static_cast<uint32_t>(num_heads),
         .eps = static_cast<float>(eps),
+        .y_parts = reinterpret_cast<const int64_t*>(parts), .y_offset = offset, .y_stride = stride, .num_parts = static_cast<uint32_t>(num_parts),
     };
+    RuntimeCheck(num_parts > 0 && num_tokens % num_parts == 0);
 
     constexpr int64_t kWideBytes = 32;
     const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % kWideBytes == 0; };
     const auto aligned_elems = [](int64_t elems) { return elems * sizeof(T) % kWideBytes == 0; };
     bool vec32_ok = kHeadDim * sizeof(T) % kWideBytes == 0 && aligned(params.x) && aligned(params.y);
+    vec32_ok = vec32_ok && aligned_elems(offset) && aligned_elems(stride);
 
     bool single_group = true;
     if (gate.has_value()) {

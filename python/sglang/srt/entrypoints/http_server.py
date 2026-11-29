@@ -531,7 +531,9 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_schedule,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2499,6 +2501,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if get_spec().speculative_algorithm and model_info["is_generation"] and envs.SGLANG_OPT_MUSE_SPARK.get():
+                _warm_up_speculative_decoding(url, headers, ssl_verify, warmup_timeout if warmup_timeout > 0 else 600)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:
@@ -3186,3 +3190,44 @@ def launch_server(
             execute_warmup_func=execute_warmup_func,
             launch_callback=launch_callback,
         )
+
+
+def _warm_up_speculative_decoding(url, headers, ssl_verify, timeout):
+    tm = _global_state.tokenizer_manager
+    key = get_serving().admin_api_key or get_serving().api_key
+    admin = {"Authorization": f"Bearer {key}"} if key else {}
+
+    def post(path, body, auth=headers):
+        res = requests.post(url + path, json=body, headers=auth, timeout=timeout, verify=ssl_verify)
+        assert res.status_code == 200, f"{path}: {res.text}"
+        return res
+
+    def generate(input_ids, params, **kw):
+        post("/generate", {"input_ids": input_ids, "sampling_params": params, "log_metrics": False, **kw})
+
+    def ids(n, start):
+        return [10 + (start + i) % 997 for i in range(n)]
+
+    info = requests.get(url + "/server_info", headers=headers, timeout=timeout, verify=ssl_verify).json()
+    max_bs = info["internal_states"][0]["effective_max_running_requests_per_dp"]
+    graphs = get_exec().graph.cuda_graph_config
+    if graphs is not None and graphs.decode.max_bs:
+        max_bs = min(max_bs, graphs.decode.max_bs)
+    sampled = tm.model_config.get_default_sampling_params()
+    prompt = ids(min(5000, tm.max_req_input_len - 1), 0)
+    for n in (0, 1, 15, 16, 999, min(get_schedule().chunked_prefill_size or 0, 16384) + 1):
+        if len(prompt) + n < tm.max_req_input_len:
+            generate(prompt + ids(n, n), {**sampled, "max_new_tokens": 1})
+    block = get_spec().speculative_num_draft_tokens or 1
+    for sweep in range(3):
+        n = max(max_bs - sweep // 2, 1)
+        params = [{"max_new_tokens": block * k + 1, "ignore_eos": True} | (sampled if sweep == 0 else {"temperature": 0}) for k in range(n)]
+        if sweep == 2:
+            params[0] = {**sampled, "max_new_tokens": 2, "ignore_eos": True}
+        generate([ids(40, sweep + 1)] * n, params)
+    for k in range(21):
+        generate(ids(40, 4), {"max_new_tokens": 2, "temperature": 0, "ignore_eos": True, "logit_bias": {"10": 0}}, return_logprob=True, logprob_start_len=0, top_logprobs_num=k)
+    generate(ids(40, 5), {"max_new_tokens": 2, "temperature": 0, "ignore_eos": True}, return_logprob=True)
+    post("/flush_cache?timeout=600", None, admin)
+    res = post("/set_internal_state", {"server_args": {"finish_warmup": 1}}, admin)
+    assert all(res.json()), f"finish_warmup rejected: {res.text}"

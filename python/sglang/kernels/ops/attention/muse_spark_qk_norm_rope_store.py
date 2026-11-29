@@ -28,6 +28,70 @@ FP8_E4M3_MAX = 448.0
 
 
 @triton.jit
+def _qk_norm_store_tiles_kernel(
+    QKV, Q_OUT, K_OUT, POS, COS_SIN, K_CACHE, V_CACHE, CACHE_LOC, eps, stride_qkv, n_tokens, NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr, D: tl.constexpr, TOKENS: tl.constexpr, HAS_ROPE: tl.constexpr,
+    USE_PDL: tl.constexpr = False, FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    t0 = tl.program_id(0) * TOKENS
+    cols = tl.arange(0, D)
+    heads = tl.arange(0, NUM_Q_HEADS)
+    is_even = (cols % 2 == 0)[None, :]
+    freq = cols // 2
+    for i in tl.range(0, TOKENS):
+        tok = t0 + i
+        if tok < n_tokens:
+            x = tl.load(QKV + (tok * stride_qkv + heads * D)[:, None] + cols[None, :]).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
+            x = (x * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+            if HAS_ROPE:
+                even, odd = tl.split(tl.reshape(x, [NUM_Q_HEADS, D // 2, 2]))
+                xp = tl.reshape(tl.join(odd, even), [NUM_Q_HEADS, D])
+                pos = tl.load(POS + tok).to(tl.int64)
+                cos = tl.load(COS_SIN + pos * D + freq)[None, :]
+                sin = tl.load(COS_SIN + pos * D + D // 2 + freq)[None, :]
+                x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+                x = x.to(QKV.dtype.element_ty).to(tl.float32)
+            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            tl.store(Q_OUT + (tok * NUM_Q_HEADS + heads)[:, None] * D + cols[None, :], x)
+    KV_HEADS: tl.constexpr = 2 * NUM_KV_HEADS
+    rows = t0 * KV_HEADS + tl.arange(0, TOKENS * KV_HEADS)
+    row_mask = rows < n_tokens * KV_HEADS
+    mask = row_mask[:, None] & (cols < D)[None, :]
+    token = rows // KV_HEADS
+    head = rows % KV_HEADS + NUM_Q_HEADS
+    is_k = head < NUM_Q_HEADS + NUM_KV_HEADS
+    is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
+    src = token * stride_qkv + head * D
+    raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
+    x = raw.to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(tl.where(mask, x * x, 0.0), axis=1) / D + eps)
+    x = x * rstd[:, None]
+    if HAS_ROPE:
+        x = x.to(QKV.dtype.element_ty).to(tl.float32)
+        xp = tl.load(QKV + src[:, None] + (cols ^ 1)[None, :], mask=mask, other=0.0).to(tl.float32)
+        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
+        cos = tl.load(COS_SIN + pos[:, None] * D + freq[None, :], mask=mask, other=1.0)
+        sin = tl.load(COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=mask, other=0.0)
+        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+    x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    x = tl.where(is_v[:, None], raw.to(tl.float32), x)
+    x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+    loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+    kv_mask = mask & (loc != 0)[:, None]
+    kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
+    kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
+    tl.store(K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None])
+    tl.store(V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None])
+    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
+    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+
+
+@triton.jit
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -315,6 +379,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        block_rows=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -333,7 +398,7 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        block_m, num_warps = _triton_config(block_rows or n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -342,6 +407,16 @@ class FusedQKNorm(BaseFusedOp):
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
+        from sglang.kernels.jit.utils import get_jit_cuda_arch
+
+        kv_tile_heads = 2 * self._num_kv_heads
+        if fp8_kv and block_m == self._num_q_heads == 16 and 16 % kv_tile_heads == 0 and d == triton.next_power_of_2(d) and get_jit_cuda_arch().major == 9:
+            tile_tokens = 16 // kv_tile_heads
+            _qk_norm_store_tiles_kernel[(triton.cdiv(tokens, tile_tokens),)](
+                qkv, q_out, k_out, positions if has_rope else qkv, cos_sin_cache if has_rope else qkv, k_cache, v_cache, cache_loc,
+                self._eps, qkv.stride(0), tokens, self._num_q_heads, self._num_kv_heads, d, tile_tokens, HAS_ROPE=has_rope, num_warps=num_warps, **pdl,
+            )
+            return q_out, k_out
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,

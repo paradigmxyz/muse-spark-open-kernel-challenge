@@ -265,9 +265,8 @@ class SWAKVPool(BaseSWAKVPool):
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
         if is_swa_layer:
-            # swa_loc is the full->SWA translation, computed once per forward by
-            # the attention backend; set_kv_buffer never translates internally.
-            assert swa_loc is not None
+            if swa_loc is None:
+                swa_loc = self.translate_loc_from_full_to_swa(loc)
             loc = swa_loc
         if isinstance(pool, MLATokenToKVPool):
             pool.set_kv_buffer(
@@ -287,6 +286,13 @@ class SWAKVPool(BaseSWAKVPool):
                 v_scale,
                 layer_id_override=layer_id_pool,
             )
+
+    def set_kv_buffer_prefix_valid(self, layer, loc_2d, *args):
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        if is_swa_layer:
+            loc_2d = self.translate_loc_from_full_to_swa(loc_2d)
+        pool.set_kv_buffer_prefix_valid(layer, loc_2d, *args, layer_id_override=layer_id_pool)
 
     def set_mla_kv_buffer(
         self,

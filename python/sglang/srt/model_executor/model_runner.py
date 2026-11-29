@@ -1335,6 +1335,8 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
         )
+        if self.eplb_manager is None and not self.is_draft_worker and not self.enable_elastic_ep:
+            self.eplb_manager = getattr(self.model, "expert_rebalancer", None)
 
         # Register model for layerwise NVTX profiling if enabled
         if get_exec().comm.enable_layerwise_nvtx_marker:
@@ -1895,7 +1897,7 @@ class ModelRunner:
 
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
-            self.eplb_manager.on_forward_pass_end()
+            self.eplb_manager.on_forward_pass_end(forward_batch)
 
         if dumper.may_enable:
             dumper.step()

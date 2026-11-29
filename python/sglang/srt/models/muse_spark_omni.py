@@ -269,7 +269,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            input_embeds = self._text_input_embeds(input_ids, forward_batch)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
@@ -469,6 +469,18 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 pass
         else:
             super().load_weights(text_weights())
+
+    def _text_input_embeds(self, input_ids, forward_batch):
+        lm = self.model.language_model
+        if lm.dp_flood is not None and lm._flood_chunk(forward_batch, input_ids, None):
+            return None
+        shard = lm.own_row_shard(forward_batch.forward_mode, input_ids.shape[0])
+        if shard is None:
+            return self.get_input_embeddings()(input_ids)
+        own = lm.embed_norm(shard.embed_own(input_ids, lm.embed_tokens))
+        input_embeds = own.new_empty((input_ids.shape[0], own.shape[1]))
+        shard.own(input_embeds).copy_(own)
+        return input_embeds
 
 
 EntryClass = [MuseSparkForConditionalGeneration]

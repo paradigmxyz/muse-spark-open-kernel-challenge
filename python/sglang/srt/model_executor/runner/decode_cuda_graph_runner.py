@@ -505,7 +505,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # The early verify metadata writes these slots beside the draft graph, which
         # must not share their storage through the process-wide pool.
         self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
+            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else (*STAGED_SLOTS, "input_ids", "num_token_non_padded")
+            if model_runner.is_draft_worker and model_runner.spec_algorithm.is_dflash_family() and envs.SGLANG_OPT_MUSE_SPARK.get() else ()
         )
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides

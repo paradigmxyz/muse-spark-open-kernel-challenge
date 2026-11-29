@@ -24,6 +24,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
+_OWN_EXEC_CAP = 256
 
 
 def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
@@ -106,6 +107,7 @@ def kernel_node_payload(node):
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and torch.cuda.get_device_capability()[0] >= 10
     )
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
@@ -195,6 +197,7 @@ class DedupedCudaGraph:
     original_graph: object | None
     registry: DedupedCudaGraphRegistry
     group: GraphExecGroup | None = None
+    own_exec: int | None = None
 
     def replay(self, stream: int | None = None) -> None:
         if stream is None:
@@ -224,15 +227,20 @@ class DedupedCudaGraphRegistry:
         signature = graph_signature(raw_graph)
         graph = DedupedCudaGraph(raw_graph, captured_graph, self)
 
-        group = self.groups.get(signature)
-        if group is not None:
-            # An incompatible cudaGraphExecUpdate does not modify the executable.
+        i = 0
+        while (group := self.groups.get((signature, i))) is not None:
             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
-            assert ok, f"CUDA graph dedup register update failed ({detail})"
+            if not ok:
+                self.log_refusal(group, graph, "register")
+                group.current_raw_graph = 0
+                i += 1
+                continue
             group.current_raw_graph = graph.raw_graph
             graph.group = group
             group.graphs.append(graph)
             return graph
+        if i:
+            logger.warning("CUDA graph dedup update failed (%s): extra exec %d", detail, i)
 
         group = GraphExecGroup(
             graph_exec=self.instantiate(graph.raw_graph),
@@ -240,8 +248,38 @@ class DedupedCudaGraphRegistry:
             graphs=[graph],
         )
         graph.group = group
-        self.groups[signature] = group
+        self.groups[signature, i] = group
         return graph
+
+    def log_refusal(self, group, graph, where):
+        cuda_rt.cudaGetLastError()
+        self.refused = n = getattr(self, "refused", 0) + 1
+        if n > 4 and n & (n - 1):
+            return
+        import ctypes
+        import os
+
+        msg = f"#{n} at {where}: stats={self.stats()}"
+        try:
+            info = cuda_drv.CUgraphExecUpdateResultInfo()
+            update = ctypes.CDLL("libcuda.so.1").cuGraphExecUpdate_v2
+            update.argtypes = [ctypes.c_void_p] * 3
+            rc = update(int(group.graph_exec), graph.raw_graph, info.getPtr())
+            msg += f" rc={rc} {info.result.name}"
+            attrs = list(map(cuda_drv.CUpointer_attribute, (2, 9, 1, 11, 12, 10)))
+            for node in filter(int, (info.errorNode, info.errorFromNode)):
+                msg += f" {(t := cuda_drv.cuGraphNodeGetType(node)[1].name[19:])}"
+                if t in ("MEMCPY", "MEMSET"):
+                    p = getattr(cuda_drv, f"cuGraph{t.title()}NodeGetParams")(node)[1]
+                    for x in (p.dst,) if t == "MEMSET" else (p.srcDevice, p.dstDevice):
+                        msg += f" {cuda_drv.cuPointerGetAttributes(6, attrs, x)[1]}"
+            with open("/proc/self/maps") as f:
+                msg += f" maps={len(f.readlines())}"
+            msg += f" fds={len(os.listdir('/proc/self/fd'))}"
+            msg += f" free={torch.cuda.mem_get_info()}"
+        except Exception as e:
+            msg += f" {e!r}"
+        logger.warning("CUDA graph dedup update refused %s", msg)
 
     def seal(self) -> None:
         self.sealed = True
@@ -260,13 +298,21 @@ class DedupedCudaGraphRegistry:
 
         raw_graph = graph.raw_graph
         graph_exec = group.graph_exec
-        if group.current_raw_graph != raw_graph:
+        if graph.own_exec is not None:
+            graph_exec = graph.own_exec
+        elif group.current_raw_graph != raw_graph:
             ok, detail = dedup_update(graph_exec, raw_graph)
-            assert ok, (
-                "CUDA graph dedup replay update failed "
-                f"({detail}); captured graph is not compatible with its dedup group"
-            )
-            group.current_raw_graph = raw_graph
+            group.current_raw_graph = raw_graph if ok else 0
+            if not ok:
+                self.log_refusal(group, graph, "replay")
+                if (n := getattr(self, "own_execs", 0)) < _OWN_EXEC_CAP:
+                    self.own_execs = n + 1
+                    logger.warning("CUDA graph dedup update failed at replay (%s): own exec %d", detail, n + 1)
+                    graph_exec = graph.own_exec = self.instantiate(raw_graph)
+                else:
+                    self.destroy_exec(graph_exec)
+                    graph_exec = group.graph_exec = self.instantiate(raw_graph)
+                    group.current_raw_graph = raw_graph
 
         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
 
@@ -276,6 +322,9 @@ class DedupedCudaGraphRegistry:
         for group in self.groups.values():
             self.destroy_exec(group.graph_exec)
             for graph in group.graphs:
+                if graph.own_exec is not None:
+                    self.destroy_exec(graph.own_exec)
+                    graph.own_exec = None
                 if graph.original_graph is not None:
                     graph.original_graph.reset()
                 graph.original_graph = None

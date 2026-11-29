@@ -13,6 +13,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import merge_top_k, pack_top_k_candidates
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.unquant import hopper_skinny_linear
+from sglang.kernels.ops.communication.muse_spark_boundary_comm_fused import _supported_arch, all_gather_wide
+from sglang.srt.mem_cache.allocation_sizing import rope_cache_positions
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -104,6 +109,32 @@ def _project_candidate_logits(
     return logits
 
 
+def _rank_block_linear(x, proj):
+    if not (envs.SGLANG_OPT_MUSE_SPARK.get() and x.is_cuda and _supported_arch()):
+        return proj(x)
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2
+
+    group, weight = get_parallel().tp_group, proj.weight
+    ca = group.ca_comm
+    n = weight.shape[0] // group.world_size
+    if not (
+        isinstance(ca, CustomAllReduceV2) and not ca.disabled and ca.config.num_push_blocks > 1 and x.dim() == 2 and x.dtype == torch.bfloat16
+        and weight.shape[0] % (256 * group.world_size) == 0 and weight.shape[0] <= 4096 and x.shape[0] * n * 2 <= ca.max_push_size
+    ):
+        return proj(x)
+    w = weight[group.rank_in_group * n :][:n]
+    local = hopper_skinny_linear(x, w)
+    return all_gather_wide(ca, F.linear(x, w) if local is None else local, x.new_empty(x.shape[0], n * group.world_size))
+
+
+def _row_parallel(linear, x):
+    mc_rows = getattr(get_parallel().tp_group.ca_comm, "mc_rows", None) if getattr(linear, "conv_after", False) and hasattr(linear.quant_method, "apply_into") else None
+    return linear(x, output_tensor=None if mc_rows is None else mc_rows(x, linear.output_size))[0]
+
+
+_MAX_PACKED_ID = 1 << 24
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -143,6 +174,9 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    if lse is None and envs.SGLANG_OPT_MUSE_SPARK.get() and int(lm_head.org_vocab_size) <= _MAX_PACKED_ID and vals.stride(-1) == 1 and ids.stride(-1) == 1:
+        packed = pack_top_k_candidates(vals=vals, ids=ids, id_offset=int(lm_head.shard_indices.org_vocab_start_index))
+        return *merge_top_k(tensor_model_parallel_all_gather(packed, dim=0), len(vals), k), None
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
@@ -268,6 +302,8 @@ class DFlashAttention(nn.Module):
             )
         )
         max_position_embeddings = int(getattr(config, "max_position_embeddings", 32768))
+        if rope_scaling is None or (rope_scaling.get("rope_type", rope_scaling.get("type")) == "default" and not {"mrope_section", "use_fope"} & set(rope_scaling)):
+            max_position_embeddings = rope_cache_positions(max_position_embeddings)
         self.rotary_emb = get_rope(
             head_dim,
             rotary_dim=rotary_dim,
@@ -418,8 +454,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return _row_parallel(self.o_proj, attn_output)
 
     def apply_attention_output(
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
@@ -512,8 +547,7 @@ class DFlashMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        return _row_parallel(self.down_proj, x)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -579,7 +613,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _rank_block_linear(hidden_states, self.kernel_projection).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -624,6 +658,7 @@ class DFlashDecoderLayer(nn.Module):
 
         self.attention_conv = attention_conv
         self.mlp_conv = mlp_conv
+        self.self_attn.o_proj.conv_after, self.mlp.down_proj.conv_after = attention_conv is not None, mlp_conv is not None
 
     def forward(
         self,

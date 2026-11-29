@@ -321,6 +321,7 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            self._pull_workspace = slabs[self.rank][pull_offset:sem_offset]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -397,6 +398,15 @@ class CustomAllReduceV2:
         if nbytes <= heuristic.two_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         return None
+
+    def mc_rows(self, x, cols):
+        nbytes = len(x) * cols * x.element_size()
+        if self.disabled or self.override_algo is not None or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_workspace[:nbytes].view(x.dtype).view(len(x), cols)
 
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""

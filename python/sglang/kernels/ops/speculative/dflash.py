@@ -399,3 +399,145 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _pack_top_k_kernel(vals_ptr, ids_ptr, packed_ptr, id_offset, vals_row_stride, ids_row_stride, TOP_K: tl.constexpr, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_K)
+    mask = offs < TOP_K
+    vals = tl.load(vals_ptr + row * vals_row_stride + offs, mask=mask).to(tl.float32)
+    ids = tl.load(ids_ptr + row * ids_row_stride + offs, mask=mask).to(tl.int64)
+    out = packed_ptr + (row * TOP_K + offs) * 2
+    tl.store(out, vals, mask=mask)
+    tl.store(out + 1, (ids + id_offset).to(tl.float32), mask=mask)
+
+
+def pack_top_k_candidates(*, vals, ids, id_offset):
+    rows, k = vals.shape
+    out = vals.new_empty((rows, 2 * k), dtype=torch.float32)
+    _pack_top_k_kernel[(rows,)](vals, ids, out, id_offset, vals.stride(0), ids.stride(0), TOP_K=k, BLOCK_K=triton.next_power_of_2(k))
+    return out
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _merge_top_k_kernel(gathered_ptr, vals_ptr, ids_ptr, num_rows, K: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    n = tl.arange(0, BLOCK)
+    x = tl.load(gathered_ptr + (((n // K) * num_rows + row) * K + n % K) * 2, mask=n < N, other=-1.0)
+    x = x.to(tl.int32, bitcast=True)
+    s = tl.where(n < N, tl.where(x < 0, x ^ 0x7FFFFFFF, x), -(2**31)).to(tl.int64)
+    key = tl.sort((s << 32) | (BLOCK - 1 - n), descending=True)
+    s = (key >> 32).to(tl.int32)
+    m = BLOCK - 1 - (key & 0xFFFFFFFF)
+    ids = tl.load(gathered_ptr + (((m // K) * num_rows + row) * K + m % K) * 2 + 1, mask=n < K)
+    tl.store(vals_ptr + row * K + n, tl.where(s < 0, s ^ 0x7FFFFFFF, s).to(tl.float32, bitcast=True), mask=n < K)
+    tl.store(ids_ptr + row * K + n, ids.to(tl.int64), mask=n < K)
+
+
+def merge_top_k(gathered, num_rows, k):
+    vals = gathered.new_empty((num_rows, k), dtype=torch.float32)
+    ids = gathered.new_empty((num_rows, k), dtype=torch.int64)
+    if num_rows:
+        n = gathered.numel() // (2 * num_rows)
+        _merge_top_k_kernel[(num_rows,)](gathered, vals, ids, num_rows, K=k, N=n, BLOCK=triton.next_power_of_2(n))
+    return ids, vals
+
+
+@triton.jit
+def _tree_build_kernel(scores_ptr, cand_ptr, tok_ptr, anc_ptr, S: tl.constexpr, K: tl.constexpr, KC: tl.constexpr, F: tl.constexpr, NB: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    ok, of, on = tl.arange(0, K), tl.arange(0, F), tl.arange(0, NB)
+    fp = tl.full([F], -1.0, tl.float32)
+    fc = tl.zeros([F], tl.int32)
+    fn = tl.zeros([F], tl.int32)
+    anc = (on == 0).to(tl.int32)
+    tok = tl.zeros([NB], tl.int64)
+    pp, c = 1.0, tl.full((), -K, tl.int32)
+    for n in tl.static_range(S):
+        has = c + K < S * K
+        x = tl.load(scores_ptr + (row * S * K + c + K) * K + ok, mask=has, other=0.0)
+        x = tl.exp(x - tl.max(x, 0))
+        x = x / tl.sum(x, 0)
+        for t in tl.static_range(KC):
+            i = tl.argmax(x, 0)
+            at = (of == KC * n + t) & has
+            fp = tl.where(at, pp * tl.max(x, 0), fp)
+            fc = tl.where(at, c - c % K + K + i, fc)
+            fn = tl.where(at, n, fn)
+            x = tl.where(ok == i, -1.0, x)
+        pp = tl.max(fp, 0)
+        j = tl.argmax(fp, 0)
+        c = tl.sum(tl.where(of == j, fc, 0), 0)
+        p = tl.sum(tl.where(of == j, fn, 0), 0)
+        fp = tl.where(of == j, -1.0, fp)
+        tok = tl.where(on == n + 1, tl.load(cand_ptr + row * S * K + c), tok)
+        anc = tl.where(on == n + 1, tl.sum(tl.where(on == p, anc, 0), 0) | 2 << n, anc)
+    tl.store(tok_ptr + row * S + on - 1, tok, mask=(on > 0) & (on <= S))
+    tl.store(anc_ptr + row * (S + 1) + on, anc, mask=on <= S)
+
+
+def dflash_tree_build(scores, candidate_ids, tokens_out, anc_out):
+    bs, s, k = candidate_ids.shape
+    _tree_build_kernel[(bs,)](scores.contiguous(), candidate_ids.contiguous(), tokens_out, anc_out, S=s, K=k, KC=4, F=triton.next_power_of_2(4 * s),
+                              NB=triton.next_power_of_2(s + 1), num_warps=1)
+
+
+@triton.jit
+def _tree_finalize_kernel(block_ptr, tok_ptr, anc_ptr, prefix_ptr, pos_ptr, table_ptr, B: tl.constexpr, NB: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    on = tl.arange(0, NB)
+    nodes = (on > 0) & (on < B)
+    same = tl.load(tok_ptr + row * (B - 1) + on - 1, mask=nodes, other=0) == tl.load(block_ptr + row * B + on, mask=nodes, other=0)
+    anc = tl.where(tl.min(same.to(tl.int32), 0) > 0, tl.load(anc_ptr + row * B + on, mask=on < B, other=0), (2 << on) - 1)
+    tl.store(table_ptr + row * B + on, anc, mask=on < B)
+    tl.store(pos_ptr + row * B + on, tl.load(prefix_ptr + row) - 1 + tl.extra.cuda.libdevice.popc(anc), mask=on < B)
+
+
+def dflash_tree_finalize(block, tokens, anc, prefix_lens, positions_out, table_out):
+    bs, b = block.shape
+    _tree_finalize_kernel[(bs,)](block, tokens, anc, prefix_lens, positions_out, table_out, B=b, NB=triton.next_power_of_2(b), num_warps=1)
+
+
+@triton.jit
+def _tree_accept_kernel(block_ptr, tgt_ptr, prefix_ptr, rows_ptr, rtt_ptr, table_ptr, acc_ptr, commit_ptr, bonus_ptr, out_ptr, seq_ptr, src_ptr, rtt_stride,
+                        B: tl.constexpr, NB: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    on = tl.arange(0, NB)
+    nm = on < B
+    blk = tl.load(block_ptr + row * B + on, mask=nm, other=0)
+    tgt = tl.load(tgt_ptr + row * B + on, mask=nm, other=0)
+    anc = tl.load(table_ptr + row * B + on, mask=nm, other=0)
+    dest = tl.where(on == 0, 0, -1)
+    out = tl.zeros([NB], tl.int64)
+    cur, d = tl.full((), 0, tl.int32), tl.full((), 0, tl.int32)
+    for i in tl.static_range(1, B):
+        t = tl.sum(tl.where(on == cur, tgt, 0), 0)
+        nxt = tl.min(tl.where(nm & (on > cur) & (blk == t) & (anc == (tl.sum(tl.where(on == cur, anc, 0), 0) | 1 << on)), on, NB), 0)
+        go = nxt < NB
+        out = tl.where(go & (on == i - 1), t, out)
+        dest = tl.where(go & (on == nxt), i, dest)
+        d = tl.where(go, i, d)
+        cur = tl.where(go, nxt, cur)
+    bonus = tl.sum(tl.where(on == cur, tgt, 0), 0)
+    pre = tl.load(prefix_ptr + row)
+    tl.store(acc_ptr + row, d)
+    tl.store(commit_ptr + row, d + 1)
+    tl.store(bonus_ptr + row, bonus)
+    tl.store(out_ptr + row * B + on, tl.where(on == d, bonus, out), mask=nm)
+    tl.store(seq_ptr + row, pre + d + 1)
+    dest = tl.where(dest < 0, d + tl.cumsum((dest < 0).to(tl.int32), 0), dest)
+    tl.store(src_ptr + row * B + dest, row * B + on, mask=nm)
+    base = rtt_ptr + tl.load(rows_ptr + row).to(tl.int64) * rtt_stride + pre
+    mv = nm & (dest != on)
+    slots = tl.load(base + on, mask=mv)
+    tl.debug_barrier()
+    tl.store(base + dest, slots, mask=mv)
+    tl.store(table_ptr + row * B + on, (2 << on) - 1, mask=nm)
+
+
+def dflash_tree_accept(block, target, prefix_lens, req_pool_indices, req_to_token, table, outs, src):
+    bs, b = block.shape
+    _tree_accept_kernel[(bs,)](block, target, prefix_lens, req_pool_indices, req_to_token, table, *outs, src, req_to_token.stride(0), B=b,
+                               NB=triton.next_power_of_2(b), num_warps=1)
+    return outs

@@ -532,6 +532,10 @@ class Scheduler(
 
         # Init ZBAL, switch allocator should before any torch alloc action
         self.init_zbal_on_npu()
+        if envs.SGLANG_OPT_MUSE_SPARK.get():
+            from sglang.srt.arg_groups.muse_spark_hook import start_muse_spark_jit_prebuild
+
+            start_muse_spark_jit_prebuild(get_device().gpu_id)
 
         bootstrap.init_parallel_runtime(
             server_args=server_args,
@@ -1241,6 +1245,15 @@ class Scheduler(
                     self.max_running_requests // get_parallel().pp_size, 1
                 ),
             )
+        self._mix_min_part = (
+            self.enable_overlap and self.spec_algorithm.is_dflash() and envs.SGLANG_ENABLE_MIXED_VERIFY.get()
+            and getattr(model_runner.attn_backend, "fa_impl_ver", None) == 3
+            and not (self.enable_hisparse or self.attn_dp_enabled or get_exec().deterministic.enable_deterministic_inference)
+            and getattr(model_runner.model, "mixed_verify_min_tokens", None)
+        )
+        if self._mix_min_part:
+            cfg, tp, k = model_runner.model_config, get_parallel().attn_tp_size, get_spec().speculative_num_draft_tokens
+            model_runner.attn_backend.warm_mixed_verify(cfg.get_num_attention_heads(tp), cfg.get_num_kv_heads(tp), cfg.head_dim, min(self.max_running_requests, self.TTFT_SHORT_TOKENS // k))
 
         self.tp_group = get_parallel().tp_group
         self.tp_cpu_group = self.tp_group.cpu_group
@@ -2113,6 +2126,10 @@ class Scheduler(
             else:
                 batch_result = None
                 self._sched_idled = True
+            if batch and (ext := batch.mixed_extend):
+                batch.mixed_extend = None
+                batch.merge_batch(ext)
+            self._process_hicache_events()
 
             # Process the last batch
             if self.last_batch:
@@ -2482,6 +2499,7 @@ class Scheduler(
             get_last_batch=lambda: self.last_batch,
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            shm_request_broadcast=envs.SGLANG_OPT_MUSE_SPARK.get() and not get_device().sleep_on_idle,
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3895,7 +3913,8 @@ class Scheduler(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
-        self._process_hicache_events()
+        if not self.enable_skip_finishing_decode:
+            self._process_hicache_events()
 
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
@@ -3989,7 +4008,7 @@ class Scheduler(
             new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
             need_mlp_sync = new_batch is None
 
-        if new_batch is not None:
+        if new_batch is not None and not self._may_mix_verify(new_batch, running_batch):
             # Run prefill first if possible
             ret = new_batch
         else:
@@ -4003,6 +4022,13 @@ class Scheduler(
                 )
             else:
                 ret = None
+            if new_batch is not None:
+                if ret and get_spec().speculative_num_draft_tokens * len(ret.reqs) >= self._mix_min_part:
+                    ret.mixed_extend = new_batch
+                else:
+                    if ret:
+                        ret.spec_info.nxt_kv_lens_cpu = None
+                    ret = new_batch
 
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
@@ -4140,6 +4166,9 @@ class Scheduler(
 
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
+        max_prefill_tokens = self.max_prefill_tokens
+        if (flood := self._dp_flood_budget()) is not None:
+            chunked_prefill_size = max_prefill_tokens = flood
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
             history_len = self.chunked_req.prefix_len
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
@@ -4160,7 +4189,7 @@ class Scheduler(
             self.token_to_kv_pool_allocator,
             running_batch,
             self.new_token_ratio_tracker.current,
-            self.max_prefill_tokens,
+            max_prefill_tokens,
             chunked_prefill_size,
             running_bs if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
@@ -4310,6 +4339,8 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
             return None, running_batch
+        if flood is not None:
+            self._dp_flood_whole_chunks(can_run_list, adder)
 
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries
@@ -4412,6 +4443,73 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    TTFT_SHORT_TOKENS = 4096
+    _prefill_high_water = 0
+
+    def _dp_flood_whole_chunks(self, reqs, adder):
+        chunk, n = self.chunked_prefill_size, lambda r: r.extend_end - r.prefix_len
+        while (total := sum(map(n, reqs))) > chunk and (excess := total % chunk):
+            own = self.chunked_req or adder.new_chunked_req
+            for cut in [own] if own else [reqs[-1], max(reqs, key=n)]:
+                if n(cut) > excess:
+                    cut.extend_end -= excess
+                    if self.chunked_req is None:
+                        adder.new_chunked_req = cut
+                    return
+            if len(reqs) < 2:
+                return
+            r = reqs.pop()
+            self.tree_cache.unlock(r.lock)
+            r.lock = None
+            if r is adder.new_chunked_req:
+                adder.new_chunked_req = None
+
+    def _dp_flood_budget(self):
+        flood, chunk = getattr(self.tp_worker.model_runner.model, "dp_flood", None), self.chunked_prefill_size
+        if flood is None or not chunk or self.dynamic_chunk_sizer is not None or self.is_mixed_chunk:
+            return None
+        self._process_hicache_events(should_retry_storage_prefetch=False)
+        k = flood.MIN_BLOCKS
+        base = 0 if (r := self.chunked_req) is None else len(r.origin_input_ids) + len(r.output_ids) - r.prefix_len
+        if base + sum(len(r.origin_input_ids) + len(r.output_ids) for r in self.waiting_queue) < k * chunk:
+            return None
+        if not self.tree_cache.supports_fast_match_prefix():
+            from sglang.srt.mem_cache.common import match_kv_cache
+
+            for r in self.waiting_queue:
+                match_kv_cache(r, self.tree_cache)
+        left = base + sum(len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens for r in self.waiting_queue)
+        n = min(flood.BLOCKS, left // chunk)
+        if self.is_hybrid_swa:
+            room = self.token_to_kv_pool_allocator.create_prefill_budget(self.tree_cache).remaining_swa - chunk
+            room -= self.max_running_requests * envs.SGLANG_SWA_EVICTION_INTERVAL.get() * (get_spec().speculative_num_draft_tokens or 1)
+            n = min(n, int(room) // chunk)
+        return n * chunk if n >= k else None
+
+    def _may_mix_verify(self, new_batch, running_batch):
+        k = get_spec().speculative_num_draft_tokens
+        return (
+            self._mix_min_part and new_batch.chunked_req is None
+            and min(new_batch.extend_num_tokens, k * sum(not r.finished() for r in running_batch.reqs))
+            >= self._mix_min_part and new_batch.extend_num_tokens + k * len(running_batch.reqs) <= self.TTFT_SHORT_TOKENS
+            and not (new_batch.return_hidden_states or new_batch.has_grammar or new_batch.is_prefill_only)
+            and new_batch.input_embeds is None and not any(new_batch.multimodal_inputs) and not running_batch.has_grammar
+            and (envs.SGLANG_ENABLE_MIXED_VERIFY_LOGPROBS.get() or not (running_batch.return_logprob or new_batch.return_logprob))
+            and not (new_batch.return_logprob and new_batch.extend_logprob_start_lens != new_batch.extend_lens)
+        )
+
+    def _relay_mixed_extend(self, ext, result):
+        future_indices = ext.req_pool_indices
+        self.future_map.publish(future_indices, result.new_seq_lens)
+        self._relay_forward_payload(ext, future_indices, result)
+        result.copy_done = self.device_module.Event()
+        self._copy_result_to_cpu(result, ext)
+        result.extend_input_len_per_req, result.extend_logprob_start_len_per_req = list(ext.extend_lens), ext.extend_logprob_start_lens
+        ext.input_ids = None
+        ext.spec_info = result.next_draft_input
+        ext.spec_info.future_indices = future_indices
+        self.batch_record_buf[self.batch_record_ct].append(ext)
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
@@ -4653,6 +4751,11 @@ class Scheduler(
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
 
+        if batch.forward_mode.is_extend() and batch.extend_num_tokens > self._prefill_high_water:
+            if self._prefill_high_water:
+                current_platform.empty_cache()
+            self._prefill_high_water = batch.extend_num_tokens
+
         # Run forward
         if self.is_generation:
             if self.enable_overlap:
@@ -4679,6 +4782,8 @@ class Scheduler(
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
+                    if batch.mixed_extend:
+                        resolve_forward_inputs(batch.mixed_extend, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -4742,6 +4847,8 @@ class Scheduler(
                                 )
                             else:
                                 self._copy_result_to_cpu(batch_result, batch)
+                            if batch.mixed_extend:
+                                self._relay_mixed_extend(batch.mixed_extend, batch_result.mixed_result)
                         else:
                             batch_result.future_indices = future_indices
 
@@ -5089,6 +5196,8 @@ class Scheduler(
         )
 
         if batch.forward_mode.is_decode():
+            if batch.mixed_extend:
+                self.batch_result_processor.process_batch_result_prefill(batch.mixed_extend, result.mixed_result)
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
@@ -5532,6 +5641,7 @@ class Scheduler(
 
             if empty_cache:
                 current_platform.empty_cache()
+                self._prefill_high_water = 0
             # Per-DP-group leader logs once: ranks within a DP group are
             # state-synchronous, but DP groups may diverge.
             if self.metrics_reporter.is_stats_logging_rank:

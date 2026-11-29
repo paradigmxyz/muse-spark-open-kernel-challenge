@@ -124,11 +124,58 @@ def get_or_create_global_graph_capture_stream() -> Any:
     return get_stream(_CAPTURE_STREAM_NAME)
 
 
+def graph_pool_borrow_stream():
+    return _get_graph_pool_borrow_state().stream
+
+
+def _first_span_kept_free_bytes():
+    pool = get_global_graph_memory_pool()
+    pool_id = tuple(pool or ())
+    free_bytes = 0
+    for segment in torch.cuda.memory_snapshot(include_traces=False):
+        segment_pool = tuple(segment["segment_pool_id"])
+        if segment_pool == pool_id:
+            return None
+        if segment_pool == (0, 0) and segment["segment_type"] == "large":
+            free_bytes += segment["total_size"] - segment["allocated_size"]
+    return free_bytes
+
+
+def _runs_in_one_span(forward_fn, nbytes, cpu_group):
+    stream = torch.cuda.current_stream().cuda_stream
+    pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(pool):
+        try:
+            span = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+        except torch.OutOfMemoryError:
+            span = None
+        (failed,) = _max_over_ranks([span is None], cpu_group)
+        del span
+        if not failed:
+            forward_fn()
+    torch.cuda.synchronize()
+    segments = torch.cuda.memory_snapshot(pool.id, include_traces=False)
+    spans = sum(s["segment_type"] == "large" and s["stream"] == stream for s in segments)
+    clean = not failed and bool(segments) and all(s["allocated_size"] == 0 for s in segments)
+    del pool
+    torch.cuda.empty_cache()
+    return _max_over_ranks([spans != 1, not clean], cpu_group)
+
+
+def _max_over_ranks(values, cpu_group):
+    if torch.distributed.get_world_size(cpu_group) == 1:
+        return values
+    value = torch.tensor(values, dtype=torch.int64)
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=cpu_group)
+    return value.tolist()
+
+
 class GraphPoolPrecarve:
     """Pre-carve the memory pool to reduce fragmentation."""
 
     def __init__(self) -> None:
         self.nbytes = 0
+        self.reach = None
         self.minted = False
 
     @contextmanager
@@ -145,9 +192,37 @@ class GraphPoolPrecarve:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_stats()["reserved_bytes.all.current"]
+        base_allocated = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        kept = _first_span_kept_free_bytes()
         yield
         torch.cuda.synchronize()
         self.nbytes = torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base
+        stats = torch.cuda.memory_stats()
+        self.live_peak = stats["allocated_bytes.all.peak"] - base_allocated
+        self.left_allocated = stats["allocated_bytes.all.current"] - base_allocated
+        self.reach = None if kept is None else self.nbytes + kept
+
+    def fit(self, forward_fn, cpu_group):
+        if self.minted or self.reach is None:
+            return
+        (stateful,) = _max_over_ranks([self.left_allocated > 0], cpu_group)
+        if stateful:
+            return
+        granule = _PRECARVE_GRANULARITY
+        own_reach = -(-self.reach // granule) * granule
+        live_peak, hi = _max_over_ranks([self.live_peak, own_reach], cpu_group)
+        lo, runs = live_peak // granule * granule, 0
+        while hi - lo > granule:
+            mid = (lo + hi) // 2 // granule * granule
+            misfit, unusable = _runs_in_one_span(forward_fn, mid, cpu_group)
+            runs += 1
+            if unusable:
+                logger.warning("Graph pool span fit stopped: a rank could not allocate, read or empty a probe pool")
+                return
+            hi, lo = (hi, mid) if misfit else (mid, lo)
+        logger.info("Graph pool first span fitted: %.2f GB (carve %.2f GB, reach %.2f GB, live peak %.2f GB, %d eager runs)",
+                    min(hi, own_reach) / 2**30, self.nbytes / 2**30, own_reach / 2**30, self.live_peak / 2**30, runs)
+        self.nbytes = min(hi, own_reach)
 
     def mint(self) -> None:
         """Pre-allocate the space"""
