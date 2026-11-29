@@ -1,3 +1,5 @@
+# Changes (T049 review): recompute an inconsistent SP body from original inputs.
+# Changes (T046): Hopper SP expert gather/scatter and checked body/tail boundaries.
 """Torch-native Muse 1.2 / Muse Spark text model for SGLang.
 
 BF16 checkpoints run a plain ``torch.nn.functional.linear`` expert loop.
@@ -9,6 +11,7 @@ in ``sglang_meta_common/ops`` (with a torch fallback).
 """
 
 from __future__ import annotations
+
 
 import contextlib
 import functools
@@ -95,7 +98,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import get_flags, get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -547,7 +550,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -811,7 +814,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device) in ((9, 0), (10, 3))
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -895,6 +898,27 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
+        if get_flags().sp.plain_collectives:
+            # Preserve once-only route evidence for capture, after eager warmup.
+            num_tokens = layernorm_sp.sp_num_tokens()
+            expert_input = layernorm_sp.sp_exit_gather(expert_input, num_tokens)
+            topk_ids = layernorm_sp.sp_exit_gather(topk_ids, num_tokens)
+            topk_scores = layernorm_sp.sp_exit_gather(topk_scores, num_tokens)
+            if self.nvfp4_checkpoint:
+                output = self.experts(
+                    expert_input, topk_scores, topk_ids, self.experts.post_expert_norm,
+                    pre_expert_norm=None,
+                )
+            else:
+                output = self.experts(
+                    expert_input, topk_scores, topk_ids, self.experts.post_expert_norm,
+                )
+            tp_group = get_parallel().tp_group
+            local_output = output.new_empty(
+                (num_tokens // tp_group.world_size, *output.shape[1:])
+            )
+            tp_group.reduce_scatter_tensor(local_output, output)
+            return local_output
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
@@ -1158,7 +1182,7 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
-        if layernorm_sp.layernorm_sp_enabled():
+        if layernorm_sp.layernorm_sp_enabled() and not get_flags().sp.plain_collectives:
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
@@ -1210,7 +1234,9 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
-        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        sp_active = layernorm_sp.runs_sp(
+            forward_batch.forward_mode, hidden_states.shape[0]
+        )
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
@@ -1224,6 +1250,9 @@ class MuseSpark1xModel(nn.Module):
                 aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        # T046: body-only capture has no eager tail to clear this persistent flag.
+        if get_flags().sp.plain_collectives:
+            get_forward().set("sp_active", False)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1300,15 +1329,22 @@ class MuseSparkTextForCausalLM(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
-        if aux_hidden_states is not None and layernorm_sp.runs_sp(
-            forward_batch.forward_mode
-        ):
+        num_tokens = (
+            input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
+        )
+        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
+        if get_flags().sp.enabled and get_flags().sp.plain_collectives:
+            tail_ok = layernorm_sp.validate_sp_tail(hidden_states, num_tokens, sp_active)
+            if aux_hidden_states is not None:
+                tail_ok = tail_ok and all(layernorm_sp.validate_sp_tail(tap, num_tokens, sp_active)
+                                          for tap in aux_hidden_states)
+            if not tail_ok:
+                with layernorm_sp.without_sp():
+                    return self.forward(input_ids, positions, forward_batch, input_embeds=input_embeds)
+        if aux_hidden_states is not None and sp_active:
             # DFLASH consumes every prompt token in replicated token order.
             # Gather the taps before logits pruning applies full-token indices;
             # FULL capture also needs the entry-scatter padding removed.
-            num_tokens = (
-                input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
-            )
             # Pack while sequence-sharded so the logits processor does not
             # duplicate the full replicated draft context with torch.cat.
             # Release the tap list before allocating the gathered output.
@@ -1323,7 +1359,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         if (
             input_ids is None
             and input_embeds is not None
-            and layernorm_sp.runs_sp(forward_batch.forward_mode)
+            and layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
         ):
             hidden_states = layernorm_sp.sp_exit_gather(
                 hidden_states, num_tokens=input_embeds.shape[0]
