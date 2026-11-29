@@ -131,6 +131,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self._muse_marlin_state = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -538,6 +539,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._muse_marlin_state is not None:
+            from sglang.srt.layers.moe.muse_marlin import can_run, forward
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if can_run(self, hidden_states, topk_scores, topk_ids):
+                return forward(self, hidden_states, topk_scores, topk_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
