@@ -937,6 +937,8 @@ class LogitsProcessor(nn.Module):
         expected = self.expected_aux_hidden_states
         if aux_hidden_states is None:
             captured = 0
+        elif getattr(aux_hidden_states, "draft_projected", False):
+            captured = expected  # all taps, already projected for the drafter on token shards
         elif isinstance(aux_hidden_states, torch.Tensor):
             captured = aux_hidden_states.shape[-1] / hidden_states.shape[-1]
         else:

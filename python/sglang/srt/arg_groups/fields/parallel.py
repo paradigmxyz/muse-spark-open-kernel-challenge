@@ -247,9 +247,40 @@ class Parallel(msgspec.Struct):
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "Muse Spark requires NVLink/NVSwitch and either the FlashInfer TRT-LLM MoE "
+        "runner or Marlin experts without A2A (the experts then gather the sequence "
+        "and reduce-scatter their output).",
     ] = False
+    # Sharding pays only above the point where the reduce-scatter + all-gather cost less than the 1/TP projection
+    # GEMMs save; the threshold is a flag because it depends on the interconnect and the tensor-parallel size.
+    moe_proj_shard_min_tokens: A[
+        int,
+        "Muse Spark under pure tensor parallelism: compute the replicated pre- and "
+        "post-expert projections on token shards for batches of at least this many "
+        "tokens. Each rank multiplies 1/TP of the rows and an all-gather restores the "
+        "full rows; the post-expert all-reduce becomes a reduce-scatter. Checked against "
+        "the replicated path at load (any failure keeps it). 0 disables.",
+    ] = 0
+    draft_proj_shard_min_tokens: A[
+        int,
+        "DFlash drafter under tensor parallelism: project the target's captured layers into the drafter's "
+        "context on token shards for batches of at least this many prompt rows. Each rank projects 1/TP of "
+        "the rows and an all-gather restores them; under LayerNorm SP the projection runs before the exit "
+        "gather. Checked against the replicated projection at load (any failure keeps it). 0 disables.",
+    ] = 0
+    enable_moe_pre_proj_gather: A[
+        bool,
+        "Muse Spark under pure tensor parallelism: at small token counts, compute the replicated pre-expert projection "
+        "column-parallel (each rank multiplies 1/TP of the weight rows) and multicast-gather the slices, as the "
+        "post-expert projection already does. Needs the custom all-reduce's multicast mapping; checked against the "
+        "replicated GEMM at load (any failure keeps it replicated).",
+    ] = False
+    moe_proj_gather_max_tokens: A[
+        int,
+        "Muse Spark: the largest token count for which the pre/post-expert projections take the column-parallel "
+        "multicast all-gather path (default 8, the speculative block width: a verify step projects 8 tokens per request). "
+        "Kept below --moe-proj-shard-min-tokens when that is set; checked at load (any failure keeps 8).",
+    ] = 8
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

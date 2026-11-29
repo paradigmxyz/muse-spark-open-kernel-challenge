@@ -889,6 +889,46 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    muse_spark_kernel_moe_marlin_layout: A[
+        bool,
+        "Muse Spark NVFP4: the decode expert kernel that reads stock Marlin's tensors (nothing is repacked), set up "
+        "before CUDA-graph capture: each kernel variant is self-tested against Marlin on one layer at 8 to 768 tokens "
+        "and checked inside a captured graph, then timed against Marlin inside captured graphs; every layer uses, per "
+        "batch size, the fastest variant that is faster than Marlin on every rank, and Marlin serves every other size. "
+        "Off by default.",
+    ] = False
+    muse_spark_kernel_moe_marlin_layout_table: A[
+        Optional[str],
+        "With --muse-spark-kernel-moe-marlin-layout: a fixed dispatch table instead of the load-time timing, as "
+        "comma-separated size:variant pairs (variant a number, or M for Marlin), e.g. \"32:11,256:12\". Each size is the "
+        "upper bound of a row-count class: a batch of m rows uses the first entry whose size is >= m, and batches larger "
+        "than the last size use Marlin. Only the variants named are self-tested and graph-checked, at every size of the "
+        "table; a class whose variant fails uses Marlin.",
+    ] = None
+    muse_spark_kernel_moe_large: A[
+        bool,
+        "Muse Spark NVFP4: expert calls of at least --muse-spark-kernel-moe-large-min-rows tokens (prefill chunks) run on "
+        "the large-batch expert kernel, which reads stock Marlin's tensors (nothing is repacked); smaller calls are "
+        "unchanged. At load it is checked against Marlin on one layer at 512 to 16384 tokens and inside a "
+        "captured graph, agreed over ranks; any failure keeps Marlin (muse_spark_fused.moe_large). Off by default.",
+    ] = False
+    muse_spark_kernel_moe_large_min_rows: A[
+        int,
+        "With --muse-spark-kernel-moe-large: the smallest expert call (tokens) that uses the large-batch kernel "
+        "(at least 2048 when variant 0 serves).",
+    ] = 2048
+    muse_spark_kernel_moe_large_variant: A[
+        str,
+        "With --muse-spark-kernel-moe-large: the kernel variant, or auto (default): every variant of the module, the "
+        "highest first, each checked against Marlin at load; the first that passes serves.",
+    ] = "auto"
+    muse_spark_kernel_attn_verify: A[
+        bool,
+        "Muse Spark: target-verify attention (8 tokens per request) on the fused verify attention kernel, which also "
+        "writes the new K/V rows, instead of FA3. Hopper (sm_90a) only. Before CUDA-graph capture each layer type "
+        "(sliding, full) is checked against the stock path on synthetic FP8 pools and inside a captured graph, agreed "
+        "over ranks; a failing type stays on FA3 (muse_spark_fused.attn_verify). Off by default.",
+    ] = False
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

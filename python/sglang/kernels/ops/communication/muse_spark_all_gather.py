@@ -48,7 +48,10 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    small_max_tokens: int = SMALL_PROJECTION_MAX_TOKENS,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -68,7 +71,7 @@ def gemm_ag_supported(
     return (
         1 <= m <= MAX_TOKENS
         and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
+            m <= small_max_tokens
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
