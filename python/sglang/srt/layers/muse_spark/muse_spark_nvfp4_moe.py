@@ -125,17 +125,31 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark.muse_spark_sm90_experts import (
+            enable_sm90_prefill_experts,
+            try_prepare_unified_sm90_moe,
+        )
+
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        if try_prepare_unified_sm90_moe(layer):
+            for alias, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    param = layer._parameters.pop(native)
+                    layer.register_parameter(alias, param)
+            for unused in ("gate_up_proj_input_scale", "down_proj_input_scale"):
+                if unused in layer._parameters:
+                    del layer._parameters[unused]
+                elif hasattr(layer, unused):
+                    delattr(layer, unused)
+            return None
         result = super().process_weights_after_loading(layer)
-        # Marlin repacks into freshly allocated parameters. Drop the native
-        # names so the unpacked originals are freed instead of being kept
-        # alive at full size alongside the repacked copies.
         for _, native in self._MARLIN_PARAM_ALIASES:
             if native in layer._parameters:
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        enable_sm90_prefill_experts(layer)
         return result
 
     def process_weights_after_loading(self, layer):

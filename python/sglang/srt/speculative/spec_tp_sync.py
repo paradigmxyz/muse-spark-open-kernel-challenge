@@ -137,6 +137,19 @@ class SpecTpSync:
             self._tp_group.broadcast(values, src=0)
         return values
 
+    def all_ranks(self, ok: bool) -> bool:
+        """Whether ``ok`` holds on every rank of the group.
+
+        A CPU all-reduce, so setup only; every rank must call it at the same point.
+        """
+        if self._tp_group.world_size == 1:
+            return ok
+        verdict = torch.tensor([int(ok)], dtype=torch.int32)
+        torch.distributed.all_reduce(
+            verdict, op=torch.distributed.ReduceOp.MIN, group=self._tp_group.cpu_group
+        )
+        return bool(verdict.item())
+
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
         distributed = self.enabled(site) and group.world_size > 1

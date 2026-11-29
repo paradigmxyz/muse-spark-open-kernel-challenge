@@ -544,7 +544,11 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+        rows_pruned: bool = False,  # hidden_states holds only the rows_read() rows, replicated
     ) -> LogitsProcessorOutput:
+        if rows_pruned and (hidden_states_before_norm is not None or not isinstance(logits_metadata, ForwardBatch)
+                            or self.rows_read(logits_metadata, aux_hidden_states is not None) is None):
+            raise RuntimeError("final rows pruned for a batch that reads other rows")
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
@@ -561,7 +565,7 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
-        hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
+        hidden_states, hidden_states_before_norm = (hidden_states, None) if rows_pruned else layernorm_sp.maybe_exit_gather(
             hidden_states=hidden_states,
             hidden_states_before_norm=hidden_states_before_norm,
             input_ids=input_ids,
@@ -612,6 +616,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm,
             aux_hidden_states,
             logits_metadata,
+            rows_pruned,
         )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
@@ -664,12 +669,27 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
+    def rows_read(self, forward_batch, has_aux):
+        md = LogitsMetadata.from_forward_batch(forward_batch)
+        if (
+            md.forward_mode != ForwardMode.EXTEND
+            or md.extend_return_logprob
+            or forward_batch.token_indices_to_pool is not None
+            or forward_batch.multi_item_delimiter_indices is not None
+            or (md.capture_hidden_mode.is_full() and (not has_aux or self.keep_last_hidden_states))
+            or self.do_tensor_parallel_all_gather_dp_attn
+            or md.extend_seq_lens is None
+        ):
+            return None
+        return torch.cumsum(md.extend_seq_lens, dim=0) - 1
+
     def _get_pruned_states(
         self,
         hidden_states: torch.Tensor,
         hidden_states_before_norm: Optional[torch.Tensor],
         aux_hidden_states: Optional[AuxHiddenStates],
         logits_metadata: LogitsMetadata,
+        rows_pruned=False,
     ):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
@@ -720,7 +740,7 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
+            pruned_states = hidden_states if rows_pruned else hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
             if aux_hidden_states is not None:

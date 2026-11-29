@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -28,6 +29,14 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+
+
+def write_back_staging_pages(page_size: int) -> int:
+    """Write-back staging chunk in pages. 64 one-token pages turn a long
+    write-back into thousands of chunk calls on the scheduler thread, so size
+    the chunk in tokens (SGLANG_HICACHE_WB_STAGING_TOKENS=0 keeps 64 pages)."""
+    tokens = int(os.environ.get("SGLANG_HICACHE_WB_STAGING_TOKENS", "1024"))
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, tokens // max(page_size, 1))
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

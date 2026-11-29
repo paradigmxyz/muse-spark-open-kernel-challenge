@@ -2,6 +2,7 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#include <cstdlib>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -61,6 +62,25 @@ inline auto call_cuda_memcpy_batch_async(
 }
 #endif
 
+// Calls fn(first_page, num_pages) for each run of pages whose host slots are
+// contiguous. Staging pages are contiguous by construction, so one copy moves
+// the whole run. SGLANG_HICACHE_WB_COALESCE=0 restores one copy per page.
+template <typename F>
+inline void for_each_contiguous_dst_run(const int64_t* dst_indices_ptr, int64_t num_pages, int64_t page_size, F&& fn) {
+  static const bool coalesce = [] {
+    const char* v = std::getenv("SGLANG_HICACHE_WB_COALESCE");
+    return !(v != nullptr && v[0] == '0');
+  }();
+  int64_t begin = 0;
+  for (int64_t p = 1; p <= num_pages; ++p) {
+    if (!coalesce || p == num_pages ||
+        dst_indices_ptr[p * page_size] != dst_indices_ptr[(p - 1) * page_size] + page_size) {
+      fn(begin, p - begin);
+      begin = p;
+    }
+  }
+}
+
 inline void copy_page_first_pages_fallback(
     const std::vector<tvm::ffi::TensorView>& src_ptrs,
     std::vector<tvm::ffi::TensorView> dst_ptrs,
@@ -81,13 +101,13 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for_each_contiguous_dst_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run) {
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
-    }
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    });
   }
 }
 
@@ -141,15 +161,15 @@ inline bool try_copy_page_first_pages_batch(
     if (tensor_id == 0) {
       first_page_bytes = src_page_bytes;
     }
-    for (const auto page_offset : host::irange(num_pages)) {
+    for_each_contiguous_dst_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run) {
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes);
-    }
+      batch_sizes.push_back(run * src_page_bytes);
+    });
   }
   if (first_page_bytes < kLargeCopyThresholdBytes) {
     return false;
@@ -169,7 +189,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_dsts.data(),
       batch_srcs.data(),
       batch_sizes.data(),
-      num_copies,
+      batch_srcs.size(),
       &attrs,
       attrs_idxs.data(),
       1,

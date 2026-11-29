@@ -195,6 +195,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._sm90_prefill_experts_min_tokens = float("inf")
+        self._sm90_repacked = False
+        self._post_expert_norm_weight_fp32: Optional[torch.Tensor] = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -218,6 +221,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._post_expert_norm_weight_fp32 = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -226,13 +230,21 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         weight = post_expert_norm._get_effective_weight()
         if weight is None:
+            dev = (
+                self.w13_weight.device
+                if hasattr(self, "w13_weight")
+                else self.gate_up_proj.device
+            )
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=dev,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._post_expert_norm_weight_fp32 = (
+            self._post_expert_norm_weight.float().contiguous()
+        )
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -408,7 +420,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -524,6 +536,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        push_ar_comm=None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,12 +553,68 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            getattr(self, "_sm90_repacked", False)
+            and hidden_states.shape[0] > 0
+            and self._post_expert_norm_weight_fp32 is not None
+            and self._post_expert_norm_weight_first
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.moe.muse_moe_w4a16_sm90 import (
+                muse_moe_w4a16_forward,
+            )
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                _map_topk_ids_to_local_experts,
+            )
+
+            from sglang.kernels.ops.moe.muse_moe_w4a16_sm90 import TMA_MOE_MAX_M
+
+            dr_mgr = getattr(self, "_dr_mgr", None)
+            dr = (
+                dr_mgr.decode_replicas(self._dr_layer, topk_ids)
+                if dr_mgr is not None and hidden_states.shape[0] <= TMA_MOE_MAX_M
+                else None
+            )
+            lids = topk_ids.to(torch.int32)
+            if self._expert_map is not None and dr is None:
+                lids = _map_topk_ids_to_local_experts(lids, self._expert_map)
+            return muse_moe_w4a16_forward(
+                hidden_states=hidden_states,
+                local_topk_ids=lids,
+                topk_scores=topk_scores,
+                w13_weight=self.w13_weight,
+                w13_weight_scale=self.w13_weight_scale,
+                gs13_gate=self._sm90_gs13_gate,
+                gs13_up=self._sm90_gs13_up,
+                w2_weight=self.w2_weight,
+                w2_weight_scale=self.w2_weight_scale,
+                gs2=self._sm90_gs2,
+                nw1_fp32=self._post_expert_norm_weight_fp32,
+                eps=self._post_expert_norm_eps,
+                push_ar_comm=push_ar_comm,
+                out=out,
+                decode_replicas=dr,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
+            if push_ar_comm is not None:
+                from sglang.kernels.ops.communication.muse_spark_marlin_finalize_ar import (
+                    marlin_finalize_push_ar,
+                )
+
+                return marlin_finalize_push_ar(
+                    push_ar_comm,
+                    expert_outputs,
+                    topk_scores,
+                    local_topk_ids,
+                    self._post_expert_norm_weight,
+                    self._post_expert_norm_eps,
+                    self._post_expert_norm_weight_first,
+                )
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
@@ -551,6 +622,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -558,6 +630,48 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def forward_with_copies(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        local_ids: torch.Tensor,
+        copy_weights: dict,
+        post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        """SP prefill experts with hot-expert copies: ``local_ids`` already holds this rank's ids (own experts 0..31,
+        copies 32..; see muse_spark_hot_experts). Same arithmetic per route as forward()."""
+        from sglang.kernels.ops.moe.muse_moe_w4a16_sm90 import muse_moe_w4a16_forward
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return muse_moe_w4a16_forward(
+            hidden_states=hidden_states,
+            local_topk_ids=local_ids,
+            topk_scores=topk_scores,
+            w13_weight=self.w13_weight,
+            w13_weight_scale=self.w13_weight_scale,
+            gs13_gate=self._sm90_gs13_gate,
+            gs13_up=self._sm90_gs13_up,
+            w2_weight=self.w2_weight,
+            w2_weight_scale=self.w2_weight_scale,
+            gs2=self._sm90_gs2,
+            nw1_fp32=self._post_expert_norm_weight_fp32,
+            eps=self._post_expert_norm_eps,
+            copy_weights=copy_weights,
+        )
+
+    def forward_fc(self, m: int, topk_scores: torch.Tensor, local_ids: torch.Tensor, copy_weights: dict,
+                   post_expert_norm: Optional[nn.Module], fc: dict) -> torch.Tensor:
+        from sglang.kernels.ops.moe.muse_moe_w4a16_sm90 import muse_moe_l256_fc
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return muse_moe_l256_fc(
+            m, local_ids, topk_scores, self.w13_weight, self.w13_weight_scale, self._sm90_gs13_gate, self._sm90_gs13_up,
+            self.w2_weight, self.w2_weight_scale, self._sm90_gs2, self._post_expert_norm_weight_fp32,
+            self._post_expert_norm_eps, copy_weights, fc,
         )
 
     def prepare_input(
@@ -644,6 +758,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        push_ar_comm=None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +768,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                push_ar_comm=push_ar_comm,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

@@ -143,6 +143,27 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    from sglang.srt.environ import envs
+
+    if (
+        lse is None
+        and vals.is_cuda
+        and envs.SGLANG_OPT_DFLASH_PACKED_CANDIDATE_AG.get()
+    ):
+        global_i32 = ids.to(torch.int32) + int(
+            lm_head.shard_indices.org_vocab_start_index
+        )
+        packed = torch.cat(
+            (vals.float().contiguous().view(torch.int32), global_i32.contiguous()),
+            dim=-1,
+        )
+        gathered = tensor_model_parallel_all_gather(packed, dim=-1)
+        tp_size = get_parallel().tp_size
+        chunks = gathered.view(*vals.shape[:-1], tp_size, 2 * k)
+        gathered_vals = chunks[..., :k].contiguous().view(torch.float32).flatten(-2)
+        gathered_ids = chunks[..., k:].reshape(*vals.shape[:-1], tp_size * k)
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        return torch.gather(gathered_ids, -1, sel).long(), top_vals, None
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
@@ -827,7 +848,32 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def can_tp_split_fc(
+        self, target_hidden: torch.Tensor, *, replicated: bool = False
+    ) -> bool:
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_forward
+
+        if (
+            not replicated
+            or self.quantizable
+            or target_hidden is None
+            or not envs.SGLANG_OPT_DFLASH_TP_SPLIT_FC.get()
+            or getattr(get_forward(), "sp_active", False)
+        ):
+            return False
+        parallel = get_parallel()
+        if parallel is None or parallel.tp_size <= 1:
+            return False
+        comm = getattr(parallel.tp_group, "ca_comm", None)
+        return gemm_ag_supported(comm, target_hidden, self.fc.weight)
+
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, *, replicated: bool = False
+    ) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
@@ -839,6 +885,12 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if self.can_tp_split_fc(target_hidden, replicated=replicated):
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+            comm = get_parallel().tp_group.ca_comm
+            projected = gemm_ag(comm, target_hidden, self.fc.weight)
+            return self.hidden_norm(projected)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]

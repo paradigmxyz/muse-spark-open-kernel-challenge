@@ -463,6 +463,15 @@ def _prepare_fused_moe_run(
 
     num_tokens = hidden_states.shape[0]
     E = w1.shape[0]
+    config_num_tokens = num_tokens
+    try:
+        parallel = get_parallel()
+        if parallel is not None and parallel.moe_ep_size > 1:
+            config_num_tokens = max(
+                1, (num_tokens + parallel.moe_ep_size - 1) // parallel.moe_ep_size
+            )
+    except Exception:
+        pass
     config_dtype = get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
@@ -476,7 +485,7 @@ def _prepare_fused_moe_run(
         (w2.shape[0], w2.shape[1], w2.shape[2] - padded_size),
         topk_ids.shape[1],
         config_dtype,
-        num_tokens,
+        config_num_tokens,
         block_shape=block_shape,
         per_channel_quant=per_channel_quant,
         return_down_config=True,
