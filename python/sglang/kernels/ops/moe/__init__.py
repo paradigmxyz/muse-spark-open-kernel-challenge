@@ -73,6 +73,26 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="moe.muse_spark_ep_steal",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_ep_steal:ep_steal_expert_outputs",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_w4a16",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_w4a16:w4a16_expert_outputs",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.cutlass_prepare_moe_input",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.cutlass_prepare_moe_input:cutlass_prepare_moe_input",

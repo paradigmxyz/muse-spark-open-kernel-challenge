@@ -93,7 +93,12 @@ class AttentionBackend(ABC):
     def get_fused_kv_write_buffers(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return token-major K/V buffers and physical slots for a fused writer."""
+        """Return token-major K/V buffers and physical slots for a fused writer.
+
+        The buffers may be FP8 when the backend would itself run attention on
+        an FP8 q; callers must check the buffer dtype and hand over q in that
+        dtype.
+        """
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

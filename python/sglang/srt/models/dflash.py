@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from functools import partial
 from typing import Iterable, Optional, Tuple
 
@@ -12,11 +13,21 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.gemm.column_slice_linear import (
+    OPERAND_ALIGNMENT_BYTES,
+    column_slice_linear,
+    prepare_column_slice_linear,
+    prepare_row_block_linear,
+    row_block_linear,
+    verify_column_slice_linear,
+    verify_row_block_linear,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -668,6 +679,126 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _plan_exact_split_fc(
+    *,
+    weight: torch.Tensor,
+    world_size: int,
+    check_num_tokens: Iterable[int],
+    max_num_tokens: int,
+) -> Tuple[bytearray, int, Optional[str]]:
+    """Per token count 1..max: 1 if this rank has a cuBLASLt plan and the bitwise check passed;
+    also the number of counts checked, and why everything was cleared (any mismatch clears all).
+    """
+    planned = bytearray(max_num_tokens + 1)
+    for m in range(1, max_num_tokens + 1):
+        planned[m] = prepare_column_slice_linear(weight, world_size, m)
+    counts = [m for m in sorted(set(check_num_tokens)) if 0 < m <= max_num_tokens]
+    counts = [m for m in counts if planned[m]]
+    if verify_column_slice_linear(weight, world_size, counts) != counts:
+        return (
+            bytearray(len(planned)),
+            len(counts),
+            "a column slice differed from F.linear at a checked token count",
+        )
+    return planned, len(counts), None
+
+
+def _plan_exact_row_fc(
+    *,
+    weight: torch.Tensor,
+    world_size: int,
+    check_num_tokens: Iterable[int],
+    max_num_tokens: int,
+) -> Tuple[bytearray, int, Optional[str]]:
+    """As ``_plan_exact_split_fc``, for the fc on SP row blocks: count m is split into
+    ``world_size`` blocks of ``ceil(m / world_size)`` rows (``layernorm_sp.sp_local_shard``)."""
+    planned = bytearray(max_num_tokens + 1)
+    for m in range(1, max_num_tokens + 1):
+        planned[m] = prepare_row_block_linear(weight, m, -(-m // world_size))
+    blocks = [
+        (m, -(-m // world_size))
+        for m in sorted(set(check_num_tokens))
+        if 0 < m <= max_num_tokens and planned[m]
+    ]
+    if verify_row_block_linear(weight, blocks) != blocks:
+        return (
+            bytearray(len(planned)),
+            len(blocks),
+            "a row block differed from F.linear at a checked token count",
+        )
+    return planned, len(blocks), None
+
+
+def _agree_on_counts(local: bytearray, *, cpu_group) -> bytes:
+    """The counts every rank can split; a batch split on one rank only would hang the gather."""
+    from sglang.srt.disaggregation.utils import all_reduce_flags
+
+    min_op = torch.distributed.ReduceOp.MIN
+    return bytes(all_reduce_flags(list(local), cpu_group, min_op))
+
+
+def _plan_and_agree(
+    *,
+    plan,
+    name: str,
+    weight: torch.Tensor,
+    group,
+    check_num_tokens: Iterable[int],
+    max_num_tokens: int,
+) -> bytes:
+    """Run ``plan`` on this rank and return the counts every TP rank planned and checked."""
+    start = time.perf_counter()
+    try:
+        local, num_checked, failure = plan(
+            weight=weight,
+            world_size=group.world_size,
+            check_num_tokens=check_num_tokens,
+            max_num_tokens=max_num_tokens,
+        )
+    except Exception as e:
+        # Every rank must still reach the agreement below, or the others wait out its timeout.
+        local, num_checked = bytearray(max_num_tokens + 1), 0
+        failure = f"the startup check raised {type(e).__name__}: {e}"
+        logger.warning("DFLASH exact %s fc check failed.", name, exc_info=True)
+    finally:
+        # Return the check's activations before KV sizing measures free memory.
+        torch.cuda.empty_cache()
+    counts = _agree_on_counts(local, cpu_group=group.cpu_group)
+    num_split = sum(counts)
+    if failure is None and num_split < sum(local):
+        failure = "another TP rank's check failed or planned fewer token counts"
+    if failure is not None:
+        logger.warning(
+            "DFLASH exact %s fc: TP rank %d keeps the replicated fc for %d of %d "
+            "token counts: %s.",
+            name,
+            group.rank_in_group,
+            max_num_tokens - num_split,
+            max_num_tokens,
+            failure,
+        )
+    if group.rank_in_group == 0:
+        seconds = time.perf_counter() - start
+        if num_split:
+            logger.info(
+                "DFLASH exact %s fc: on (%d of %d token counts, %d checked bitwise, "
+                "%.1f s)",
+                name,
+                num_split,
+                max_num_tokens,
+                num_checked,
+                seconds,
+            )
+        else:
+            logger.info(
+                "DFLASH exact %s fc: off (%s, %.1f s)",
+                name,
+                failure or "no token count has a cuBLASLt plan on every rank",
+                seconds,
+            )
+    return counts
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +814,11 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Empty until enable_exact_split_fc / enable_exact_row_fc plan them (the values __init__
+    # assigns): a model built with __new__, as unit tests do, keeps the plain fc.
+    exact_split_fc_counts = b""  # token counts whose fc runs as exact TP column slices
+    exact_split_fc_group = None  # the TP group of those column slices
+    exact_row_fc_counts = b""  # token counts whose fc rows come from SP blocks
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -705,6 +841,11 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        # Counts m with exact_split_fc_counts[m] == 1 run the fc as TP column slices (enable_exact_split_fc).
+        self.exact_split_fc_counts = b""
+        self.exact_split_fc_group = None
+        # Counts m with exact_row_fc_counts[m] == 1 accept the target's SP-block fc rows (enable_exact_row_fc).
+        self.exact_row_fc_counts = b""
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -829,6 +970,14 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.exact_row_fc_counts
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # The target gathered project_target_rows' output; enable_exact_row_fc
+            # requires in_features != out_features, so the width tells them apart.
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +988,120 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        num_tokens = target_hidden.shape[0]
+        if (
+            num_tokens < len(self.exact_split_fc_counts)
+            and self.exact_split_fc_counts[num_tokens]
+        ):
+            projected = self._exact_split_fc(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _exact_split_fc(self, x: torch.Tensor) -> torch.Tensor:
+        """``self.fc(x)`` bit for bit, from this rank's column slice and an all-gather."""
+        # Imported here: a generic model module must not import a Muse Spark module at load time.
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            all_gather,
+            gemm_ag_supported,
+        )
+
+        group = self.exact_split_fc_group
+        # The split must not depend on per-rank pointers, so realign instead of falling back.
+        if not x.is_contiguous() or x.data_ptr() % OPERAND_ALIGNMENT_BYTES:
+            x = x.clone(memory_format=torch.contiguous_format)
+        local = column_slice_linear(
+            x, self.fc.weight, group.rank_in_group, group.world_size
+        )
+        if gemm_ag_supported(group.ca_comm, x, self.fc.weight):
+            out = torch.empty(
+                (x.shape[0], self.fc.out_features), dtype=x.dtype, device=x.device
+            )
+            return all_gather(group.ca_comm, local, out)
+        return group.all_gather(local, dim=-1)
+
+    def project_target_rows(
+        self, target_rows: torch.Tensor, num_tokens: int
+    ) -> Optional[torch.Tensor]:
+        """The fc's rows for this rank's SP block of a ``num_tokens``-row target context, bit for
+        bit those of ``self.fc`` on the whole context; None for a count that was not planned."""
+        if not (
+            num_tokens < len(self.exact_row_fc_counts)
+            and self.exact_row_fc_counts[num_tokens]
+        ):
+            return None
+        if (
+            not target_rows.is_contiguous()
+            or target_rows.data_ptr() % OPERAND_ALIGNMENT_BYTES
+        ):
+            target_rows = target_rows.clone(memory_format=torch.contiguous_format)
+        return row_block_linear(target_rows, self.fc.weight, num_tokens)
+
+    def _exact_fc_supported(self) -> bool:
+        """Whether the fc is a replicated bf16 linear the exact TP splits can stand in for."""
+        parallel = get_parallel()
+        return not (
+            not envs.SGLANG_OPT_DFLASH_EXACT_SPLIT_FC.get()
+            or self.quantizable
+            # A subclass with its own projection never reaches the split.
+            or type(self).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+            or not self.fc.weight.is_cuda
+            or self.fc.weight.dtype != torch.bfloat16
+            or parallel.attn_dp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.tp_group.world_size == 1
+        )
+
+    def enable_exact_split_fc(
+        self, *, check_num_tokens: Iterable[int], max_num_tokens: int
+    ) -> None:
+        """Split the replicated fc over TP ranks for batches of up to ``max_num_tokens`` rows.
+
+        Each rank computes its columns with the cuBLASLt plan of the full problem
+        (column_slice_linear.cuh). Every rank plans each count (no plan on any rank keeps the
+        replicated fc) and checks its slices against ``F.linear`` on the real weight at
+        ``check_num_tokens``; a mismatch on any rank keeps the replicated fc everywhere.
+        Call outside the draft scope, once the weights are loaded.
+        """
+        group = get_parallel().tp_group
+        if not self._exact_fc_supported() or self.fc.out_features % group.world_size:
+            return
+        self.exact_split_fc_counts = _plan_and_agree(
+            plan=_plan_exact_split_fc,
+            name="split",
+            weight=self.fc.weight,
+            group=group,
+            check_num_tokens=check_num_tokens,
+            max_num_tokens=max_num_tokens,
+        )
+        self.exact_split_fc_group = group
+
+    def enable_exact_row_fc(
+        self, *, check_num_tokens: Iterable[int], max_num_tokens: int
+    ) -> None:
+        """Let ``project_target_rows`` serve SP prefills of up to ``max_num_tokens`` rows: the fc on
+        a rank's ``ceil(m / world)`` rows with the full problem's cuBLASLt plan gives the replicated
+        fc's rows bit for bit. Planned, checked and agreed like ``enable_exact_split_fc``.
+        """
+        group = get_parallel().tp_group
+        if (
+            not self._exact_fc_supported()
+            or self.fc.in_features == self.fc.out_features
+        ):
+            return
+        self.exact_row_fc_counts = _plan_and_agree(
+            plan=_plan_exact_row_fc,
+            name="row",
+            weight=self.fc.weight,
+            group=group,
+            check_num_tokens=check_num_tokens,
+            max_num_tokens=max_num_tokens,
+        )
+        if not any(self.exact_row_fc_counts):
+            self.exact_row_fc_counts = b""
 
     @torch.no_grad()
     def forward(

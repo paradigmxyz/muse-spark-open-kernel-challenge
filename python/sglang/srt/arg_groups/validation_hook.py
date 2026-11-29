@@ -575,6 +575,38 @@ def validate_experimental_sgl_marlin(server_args: Any):
     validate_experimental_sgl_marlin_server_args(server_args, view)
 
 
+def validate_muse_spark_w4a16(server_args: Any):
+    """The muse_spark_w4a16 experts repack ModelOpt NVFP4 weights (E2M1 codes, E4M3
+    block-16 scales, a global scale per expert); other weight formats have no repack."""
+    view = resolved_view(server_args)
+    for flag, backend in (
+        ("--moe-runner-backend", view.moe_runner_backend),
+        ("--speculative-moe-runner-backend", view.speculative_moe_runner_backend),
+    ):
+        if backend == "muse_spark_w4a16" and view.quantization != "modelopt_fp4":
+            raise ValueError(
+                f"{flag} muse_spark_w4a16 runs ModelOpt NVFP4 experts "
+                "(--quantization modelopt_fp4) only; use marlin for other weight formats."
+            )
+
+
+def validate_moe_ep_work_stealing(server_args: Any):
+    """EP work stealing runs borrowed experts through the muse_spark_w4a16 kernel's second weight table, and helpers
+    add them to partial sums that the TP group reduces; refuse the flag where either does not hold instead of
+    ignoring it."""
+    view = resolved_view(server_args)
+    if not view.enable_moe_ep_work_stealing:
+        return
+    if view.moe_runner_backend != "muse_spark_w4a16":
+        raise ValueError(
+            "--enable-moe-ep-work-stealing requires --moe-runner-backend muse_spark_w4a16."
+        )
+    if view.ep_size != view.tp_size:
+        raise ValueError(
+            "--enable-moe-ep-work-stealing requires --ep-size equal to --tp-size (no expert tensor parallelism)."
+        )
+
+
 def validate_mps_model_config(
     model_config: Any,
     *,

@@ -150,6 +150,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "marlin",
     "humming",
     "experimental_sgl_marlin",
+    "muse_spark_w4a16",  # Muse Spark NVFP4 experts on SM90; Marlin where unsupported; other MoE layers refuse it
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",

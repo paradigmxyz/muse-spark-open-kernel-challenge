@@ -78,6 +78,8 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_shared_experts_tp",
         "handle_elastic_ep",
         "validate_experimental_sgl_marlin",
+        "validate_muse_spark_w4a16",
+        "validate_moe_ep_work_stealing",
         "handle_speculative_decoding",
         "handle_layernorm_sp",
         "validate_flashinfer_a2a_token_budget",

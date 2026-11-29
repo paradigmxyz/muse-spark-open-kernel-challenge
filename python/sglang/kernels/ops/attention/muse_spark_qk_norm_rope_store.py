@@ -107,7 +107,9 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            # Saturate like Tensor.to(float8_e4m3fn), which keeps NaN.
+            x = tl.maximum(x, -FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
+            x = tl.minimum(x, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -140,6 +142,11 @@ def _triton_config(n_rows: int) -> tuple[int, int]:
     return 32, 4
 
 
+# Largest tile the fused store runs at (covered by the every-count bitwise test): at 32 rows the
+# store build reduces each row's RMS sum in another order than the plain build (Triton 3.8).
+_STORE_SAME_TILE_MAX_BLOCK_M = 8
+
+
 class FusedQKNorm(BaseFusedOp):
     """Per-head RMS norm of the Q and K slices of a QKV projection output."""
 
@@ -166,6 +173,19 @@ class FusedQKNorm(BaseFusedOp):
         self._num_kv_heads = num_kv_heads
         self._eps = eps
 
+    def _launch_config(self, num_tokens: int) -> tuple[int, int]:
+        # The plain build's tile, from its q and k rows. The store build adds V rows;
+        # run at this tile, each row's RMS sum keeps the plain build's order.
+        return _triton_config(num_tokens * (self._num_q_heads + self._num_kv_heads))
+
+    def kv_store_matches_plain(self, num_tokens: int) -> bool:
+        """Whether a cache-storing Triton launch with ``plain_tile`` for ``num_tokens``
+        rows gives the bits of the plain launch, then the separate FP8 casts and store."""
+        return (
+            self._head_dim == 64
+            and self._launch_config(num_tokens)[0] <= _STORE_SAME_TILE_MAX_BLOCK_M
+        )
+
     def _slices(self, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         q_size = self._num_q_heads * self._head_dim
         kv_size = self._num_kv_heads * self._head_dim
@@ -177,6 +197,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
@@ -233,6 +254,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -276,11 +298,14 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
         if backend is KernelBackend.HELION:
-            return self._helion_eligible(qkv, positions, cos_sin_cache, kv_store)
+            return not plain_tile and self._helion_eligible(
+                qkv, positions, cos_sin_cache, kv_store
+            )
         if backend is not KernelBackend.TRITON:
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
@@ -306,8 +331,11 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(
+            qkv, positions, cos_sin_cache, kv_store, plain_tile=plain_tile
+        )
 
     def _forward_triton(
         self,
@@ -315,6 +343,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -333,7 +362,11 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # plain_tile (the FA3 store path only): size the tile like the plain launch, so
+        # the fused store produces the same bits. Other callers keep the stock sizing.
+        block_m, num_warps = (
+            self._launch_config(tokens) if plain_tile else _triton_config(n_rows)
+        )
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -402,8 +435,11 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        plain_tile: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
+        if plain_tile:
+            raise NotImplementedError(f"{self._op_label()}: plain_tile is Triton-only")
 
         from sglang.kernels.jit.utils.helion_runtime import (
             run_pinned_helion,

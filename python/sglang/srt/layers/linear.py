@@ -245,6 +245,10 @@ class LinearBase(torch.nn.Module):
     # VocabParallelEmbedding and FusedMoE carry the same default.
     scheme = None
     tp_group: GroupCoordinator | _LogicalGroup | _ReplicatedGroup | None = None
+    # Layernorm SP (layers/layernorm_sp.py): a model may set the sequence-shard rows
+    # per rank (min, max) for which the Torch symmetric-memory fused matmul +
+    # collective runs; None runs it at every size, max 0 never.
+    sp_fused_rows: Optional[Tuple[int, int]] = None
 
     def __init__(
         self,
@@ -1578,6 +1582,11 @@ class RowParallelLinear(LinearBase):
                         Reduction and allocation policies remain independent.
     """
 
+    # Layernorm SP: keep the ordinary all-reduce of the unpadded output, then this rank's
+    # rows (the replicated path's sums), unless the model registers a reduce-scatter for
+    # them (layernorm_sp.set_sp_reduce_scatter_factory).
+    sp_keep_all_reduce = False
+
     def __init__(
         self,
         input_size: int,
@@ -1765,12 +1774,13 @@ class RowParallelLinear(LinearBase):
         # all-reduce, leaving the output sharded for the next SP LayerNorm region.
         # Fires regardless of reduce_results: o_proj / down are built
         # reduce_results=False, so under SP the linear owns the reduction.
-        if (
+        sp_gbar = (
             get_forward().sp_active
             and tp_size > 1
             and not skip_all_reduce
             and output_tensor is None
-        ):
+        )
+        if sp_gbar and not self.sp_keep_all_reduce:
             output = layernorm_sp.row_parallel_gbar_matmul(self, input_parallel, bias_)
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
@@ -1797,10 +1807,20 @@ class RowParallelLinear(LinearBase):
                     self, input_parallel, output_tensor, bias=bias_
                 )
 
+        if sp_gbar and (
+            # The reduce-scatter runs on the TP group.
+            not self.use_dp_attention_reduce
+            or get_parallel().attn_tp_group is get_parallel().tp_group
+        ):
+            # A kept all-reduce the reduce-scatter covers: only this rank's rows of the sum.
+            shard = layernorm_sp.sp_reduce_scatter_shard(output_parallel)
+            if shard is not None:
+                return shard, (self.bias if self.skip_bias_add else None)
+
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
         # should not thread it into modules.
-        if (
+        if sp_gbar or (
             ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
             and not skip_all_reduce
             and not should_skip_mlp_all_reduce()
@@ -1824,6 +1844,8 @@ class RowParallelLinear(LinearBase):
                     output = tensor_model_parallel_all_reduce(output_parallel)
         else:
             output = output_parallel
+        if sp_gbar:
+            output = layernorm_sp.sp_local_shard(output)
 
         output_bias = self.bias if self.skip_bias_add else None
 

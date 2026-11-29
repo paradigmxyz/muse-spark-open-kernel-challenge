@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -117,6 +118,25 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+# Prefill-size counts the exact split fc checks at startup: each split-K regime of the full
+# plan on H200 (4, 3, 2 splits, none from 512 rows), odd sizes, and sizes up to a 16K chunk.
+_EXACT_SPLIT_FC_CHECK_NUM_TOKENS = (
+    1,
+    7,
+    512,
+    753,
+    1024,
+    2048,
+    2049,
+    3001,
+    4096,
+    8192,
+    12345,
+)
+# Arbitrary floor on the split's token range: it keeps the 512 and 1024 check counts (the
+# no-split-K plans) in range when chunked prefill is off.
+_EXACT_SPLIT_FC_MIN_MAX_TOKENS = 1024
 
 _FusedKVMaterializeHelper = None
 
@@ -796,9 +816,47 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.cuda.synchronize()
         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
 
+    def _init_exact_split_fc_after_memory_pools(self) -> None:
+        """Plan and check the draft fc's exact TP split; runs after ``alloc_memory_pool`` (the
+        request pool ``_prewarm_batch_size`` reads) and before post-capture KV sizing."""
+        if not envs.SGLANG_OPT_DFLASH_EXACT_SPLIT_FC.get():
+            return
+        # Decode materializes one verify block per running request, prefill up to a chunk.
+        decode_num_tokens = [
+            self.block_size * bs
+            for bs in range(1, self._prewarm_batch_size(self.block_size) + 1)
+        ]
+        chunk = get_schedule().chunked_prefill_size
+        max_num_tokens = max(
+            decode_num_tokens
+            + [_EXACT_SPLIT_FC_MIN_MAX_TOKENS]
+            + ([chunk] if chunk and chunk > 0 else [])
+        )
+        self.draft_model.enable_exact_split_fc(
+            check_num_tokens=decode_num_tokens
+            + list(_EXACT_SPLIT_FC_CHECK_NUM_TOKENS)
+            + [max_num_tokens],
+            max_num_tokens=max_num_tokens,
+        )
+        target_model = self._target_worker.model_runner.model
+        if layernorm_sp_enabled() and hasattr(
+            target_model, "set_dflash_context_projection"
+        ):
+            # Only SP prefills (up to a chunk) take the row blocks.
+            self.draft_model.enable_exact_row_fc(
+                check_num_tokens=list(_EXACT_SPLIT_FC_CHECK_NUM_TOKENS)
+                + [max_num_tokens],
+                max_num_tokens=max_num_tokens,
+            )
+            if self.draft_model.exact_row_fc_counts:
+                target_model.set_dflash_context_projection(
+                    self.draft_model.project_target_rows
+                )
+
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        self._init_exact_split_fc_after_memory_pools()
         if not is_cuda() or not is_dflash_sampling_verify_available():
             return self.model_runner.prewarm_sampling()
 

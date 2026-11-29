@@ -125,15 +125,23 @@ def get_or_create_global_graph_capture_stream() -> Any:
 
 
 class GraphPoolPrecarve:
-    """Pre-carve the memory pool to reduce fragmentation."""
+    """Pre-carve the private graph pool so the first capture fits in one segment.
+
+    ``measure`` wraps the eager warmups of the first captured shape. The first one runs
+    in the default pool and must create every lazily built persistent tensor (weight
+    copies, workspaces); the later ones run in an empty pool and may allocate only
+    temporaries and their output, since a tensor that outlives them pins that pool's
+    segment. The last warmup before ``mint`` sets the size.
+    """
 
     def __init__(self) -> None:
         self.nbytes = 0
         self.minted = False
+        self._primed = False
 
     @contextmanager
     def measure(self) -> Iterator[None]:
-        """Wrap one eager warmup. the last one before ``mint`` sets the size."""
+        """Wrap one eager warmup; see the class docstring for which one sets the size."""
         if self.minted or not envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.get():
             yield
             return
@@ -145,7 +153,16 @@ class GraphPoolPrecarve:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_stats()["reserved_bytes.all.current"]
-        yield
+        if not self._primed:
+            self._primed = True
+            yield
+        else:
+            # In the default pool the warmup could also fill free space of segments
+            # pinned by live tensors, which the empty capture pool cannot reuse.
+            pool = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool):
+                yield
+            del pool
         torch.cuda.synchronize()
         self.nbytes = torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base
 
@@ -156,9 +173,17 @@ class GraphPoolPrecarve:
         self.minted = True
         if self.nbytes <= 0:
             return
+        reserved = torch.cuda.memory_reserved()
         span = torch.empty(self.nbytes, dtype=torch.uint8, device="cuda")
         del span
-        logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
+        # Reserved grows only when the carve needs a new segment, not when it fits
+        # into free space the shared pool already holds.
+        logger.info(
+            "Graph pool pre-carved: %.2f GB (reserved %.2f -> %.2f GB)",
+            self.nbytes / 2**30,
+            reserved / 2**30,
+            torch.cuda.memory_reserved() / 2**30,
+        )
 
 
 def graph_pool_borrow_enabled() -> bool:

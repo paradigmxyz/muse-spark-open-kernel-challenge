@@ -14,11 +14,14 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch import nn
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
@@ -28,13 +31,16 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
+    fused_post_expert_norm_weighted_sum_push,
 )
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_exec, get_forward
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -45,6 +51,8 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -60,6 +68,34 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+def _resolve_w4a16_backend(
+    backend,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+):
+    """muse_spark_w4a16 where its kernels support this GPU and layer, else Marlin."""
+    if not backend.is_muse_spark_w4a16():
+        return backend
+    from sglang.kernels.ops.moe import muse_spark_w4a16 as w4a16
+
+    reason = w4a16.w4a16_experts_unsupported_reason(
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+    )
+    if reason is None:
+        # One "on" line per server; a rank that falls back says so on its own (no vote here).
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            logger.info_once("Muse Spark W4A16 experts: on (muse_spark_w4a16 kernels)")
+        return MoeRunnerBackend.MUSE_SPARK_W4A16
+    logger.warning_once(f"Muse Spark W4A16 experts: off ({reason}; using Marlin)")
+    return MoeRunnerBackend.MARLIN
 
 
 class _DirectDispatcher:
@@ -85,6 +121,14 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    sp_scatter = False  # set by the MoE layer: SP prefills' expert sums are reduce-scattered here
+
+    # Marlin unless __init__ selects muse_spark_w4a16 for this GPU and layer.
+    use_w4a16 = False
+    # EP work stealing: requested by the server flag (read in __init__); set up after the repack (init_ep_steal).
+    enable_ep_steal = False
+    ep_steal = None
+
     def __init__(
         self,
         *,
@@ -109,7 +153,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.top_k = top_k
         self.params_dtype = params_dtype or torch.get_default_dtype()
         self.quant_config = quant_config
-        self.moe_runner_backend = _resolve_moe_runner_backend()
+        self.moe_runner_backend = _resolve_w4a16_backend(
+            _resolve_moe_runner_backend(),
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+        )
         # SwiGLU, and no routed_scaling here -- Muse folds its route_scale into
         # the topk weights before they reach us.
         self.moe_runner_config = MoeRunnerConfig(
@@ -130,6 +180,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.dispatcher = _DirectDispatcher()
 
         capability = get_device_capability() if is_cuda() else None
+        # is_marlin() covers muse_spark_w4a16: its experts keep the Marlin path's surroundings.
+        self.use_w4a16 = self.moe_runner_backend.is_muse_spark_w4a16()
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
@@ -166,6 +218,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.enable_ep_steal = get_exec().moe.enable_moe_ep_work_stealing
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -517,6 +570,99 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def init_ep_steal(self) -> None:
+        """Enable EP work stealing for large calls (--enable-moe-ep-work-stealing) when experts are split evenly over
+        EP ranks that all see every token, on one fully NVLinked node. Collective over the MoE-EP group."""
+        from sglang.kernels.ops.moe.muse_spark_ep_steal import ep_steal_applies
+        from sglang.kernels.ops.moe.muse_spark_w4a16 import (
+            _LONG_CHAIN_MIN_TOKENS,
+            prepare_w4a16_experts,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_ep_steal import ep_steal_state
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().moe_ep_group
+        if group.world_size < 2:
+            return
+        # The stealing call's kernel is prebuilt for calls of >= _LONG_CHAIN_MIN_TOKENS only. Same shapes on every
+        # rank, so every rank takes this branch together.
+        if ep_steal_applies(
+            num_tokens=_LONG_CHAIN_MIN_TOKENS - 1,
+            top_k=self.top_k,
+            num_experts=self.global_num_experts,
+        ):
+            logger.warning(
+                "Muse Spark EP work stealing: off (it would engage below %d tokens)",
+                _LONG_CHAIN_MIN_TOKENS,
+            )
+            return
+        self.ep_steal = ep_steal_state(
+            # Voted across ranks inside: experts split evenly in rank order.
+            layout_ok=self.num_local_experts * group.world_size
+            == self.global_num_experts
+            and self.local_expert_offset
+            == group.rank_in_group * self.num_local_experts,
+            w13_units=self.w13_units,
+            w13_scale=self.w13_units_scale,
+            w2_units=self.w2_units,
+            w2_scale=self.w2_units_scale,
+            rank=group.rank_in_group,
+            cpu_group=group.cpu_group,
+            device_group=group.device_group,
+            # The stealing call's build (own + staged experts), before graph capture; inside, so a failure is voted.
+            build=functools.partial(
+                prepare_w4a16_experts,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+                top_k=self.top_k,
+                second_table=True,
+            ),
+        )
+        # Rank-uniform (voted): the weight updater refuses on every rank, as peers read these weights in place.
+        if self.ep_steal is not None:
+            self._derived_weight_cache_error = "Online weight updates are not supported with --enable-moe-ep-work-stealing."
+
+    def _w4a16_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rows and slot ids for this rank's finalize. Without work stealing, the outputs of _marlin_expert_outputs up
+        to the FP32 summation order; with it, minus the routes lent to helpers, plus the routes borrowed."""
+        from sglang.kernels.ops.moe.muse_spark_ep_steal import (
+            ep_steal_applies,
+            ep_steal_expert_outputs,
+        )
+        from sglang.kernels.ops.moe.muse_spark_w4a16 import w4a16_expert_outputs
+
+        weights = dict(
+            w13_units=self.w13_units,
+            w13_scale=self.w13_units_scale,
+            w2_units=self.w2_units,
+            w2_scale=self.w2_units_scale,
+        )
+        if self.ep_steal is not None and ep_steal_applies(
+            num_tokens=hidden_states.shape[0],
+            top_k=topk_ids.shape[1],
+            num_experts=self.global_num_experts,
+        ):
+            comm, experts = self.ep_steal
+            expert_outputs, local_topk_ids = ep_steal_expert_outputs(
+                hidden_states,
+                topk_ids,
+                weights=weights,
+                experts=experts,
+                comm=comm,
+                local_offset=self.local_expert_offset,
+            )
+        else:
+            expert_outputs, local_topk_ids = w4a16_expert_outputs(
+                hidden_states,
+                topk_ids,
+                local_expert_offset=self.local_expert_offset,
+                **weights,
+            )
+        num_tokens, topk = topk_ids.shape
+        return expert_outputs.view(num_tokens, topk, -1), local_topk_ids
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,7 +670,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``out``, when given, may receive the result; callers use the return value."""
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
@@ -538,11 +686,36 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.use_w4a16:
+            expert_outputs, local_topk_ids = self._w4a16_expert_outputs(
+                hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if (
+            self.sp_scatter
+            and self._post_expert_norm_weight is not None
+            and get_forward().sp_active
+        ):
+            # The finalize stores straight into the SP reduce-scatter's stagings.
+            shard = layernorm_sp.sp_reduce_scatter_with(
+                expert_outputs,
+                functools.partial(
+                    fused_post_expert_norm_weighted_sum_push,
+                    expert_outputs,
+                    topk_scores,
+                    self._post_expert_norm_weight,
+                    self._post_expert_norm_eps,
+                    self._post_expert_norm_weight_first,
+                    local_topk_ids,
+                ),
+            )
+            if shard is not None:
+                return shard
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -551,6 +724,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                # The W4A16 expert kernels trigger their dependents early.
+                launch_pdl=self.use_w4a16 and is_arch_support_pdl(),
+                out=out,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -644,6 +820,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +829,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

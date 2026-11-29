@@ -820,6 +820,9 @@ class Envs:
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
+    # Bytes per tensor of one write-back staging round of an MHA page_first host pool
+    # (at least 64 pages); 0 keeps fixed 64-page rounds. Muse Spark sets 8 MiB.
+    SGLANG_HICACHE_WRITE_BACK_STAGING_BYTES = EnvInt(0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1494,6 +1497,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 extends of >= 2,048 tokens per request on a page-size-1 FP8 cache (head_dim 64,
+    # grouped-query heads, SM90) run on gathered contiguous K / V, with the paged call's bits.
+    SGLANG_OPT_FA3_CONTIGUOUS_KV_EXTEND = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1573,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Run the unquantized DFLASH draft fc as per-TP-rank column slices plus an all-gather,
+    # at the token counts where the slices are verified bit-identical to the replicated fc.
+    SGLANG_OPT_DFLASH_EXACT_SPLIT_FC = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2035,18 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Layernorm SP: reduce-scatter the kept all-reduces over symmetric memory (FP32
+    # sum in rank order). Off by default; on through MUSE_SPARK_ENV_DEFAULTS.
+    SGLANG_ENABLE_MUSE_SPARK_SP_REDUCE_SCATTER = EnvBool(False)
+    # Layernorm SP: gather the expert inputs and routing by multicast stores into
+    # symmetric memory. Off by default; on through MUSE_SPARK_ENV_DEFAULTS.
+    SGLANG_ENABLE_MUSE_SPARK_SP_MULTICAST_ALL_GATHER = EnvBool(False)
+    # EP work stealing debug check (a collective: set it on every rank): count calls whose plan differs
+    # across ranks, which would silently corrupt the call; logged every 256 calls.
+    SGLANG_DEBUG_EP_STEAL_PLAN_CHECK = EnvBool(False)
+    # Layernorm SP: o_proj on this rank's token rows with the full weight (replicated at load,
+    # +6.8 GiB per GPU at TP8). Off by default; on through MUSE_SPARK_ENV_DEFAULTS.
+    SGLANG_ENABLE_MUSE_SPARK_SP_GATHERED_O_PROJ = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

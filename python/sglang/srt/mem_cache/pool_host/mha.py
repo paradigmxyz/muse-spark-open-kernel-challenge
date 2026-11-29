@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
@@ -93,12 +94,29 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def mha_write_back_staging_pages(
+    buffer_info: MHABufferInfo, *, layer_num: int, page_size: int
+) -> int:
+    """Pages per staging round: at least 64, else as many as fit in the byte budget.
+
+    Each round queues a relayout and K/V copies behind the running forward; with
+    small pages, 64-page rounds reach the ~1K queued operations at which launches
+    block the host (H200, CUDA 13). Staging is at most 2 x max(budget, 64 pages) per host pool.
+    """
+    width = max(buffer_info.head_dim, buffer_info.v_head_dim)
+    page_bytes = (
+        page_size * layer_num * buffer_info.head_num * width
+    ) * buffer_info.dtype.itemsize
+    budget = envs.SGLANG_HICACHE_WRITE_BACK_STAGING_BYTES.get()
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, budget // page_bytes)
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +129,12 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    round_pages = mha_write_back_staging_pages(
+        buffer_info, layer_num=layer_num, page_size=page_size
+    )
+    if page_capacity is not None:
+        round_pages = min(page_capacity, round_pages)
+    token_capacity = round_pages * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +395,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(
+            self.page_num,
+            mha_write_back_staging_pages(
+                buffer_info, layer_num=self.layer_num, page_size=self.page_size
+            ),
+        )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,

@@ -1,7 +1,9 @@
-"""Muse-specific gated alignment for FlashInfer's TRT-LLM FP4 MoE kernel."""
+"""Muse Spark NVFP4 experts: gated alignment for FlashInfer's TRT-LLM FP4 MoE kernel,
+and the Marlin and muse_spark_w4a16 weight repacks."""
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +13,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,8 +142,66 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_w4a16(self, layer) -> None:
+        """Repack the native experts into muse_spark_w4a16 units, replacing them byte for byte."""
+        from sglang.kernels.ops.moe.muse_spark_w4a16 import prepare_w4a16_experts
+        from sglang.kernels.ops.moe.muse_spark_w4a16_units import (
+            repack_experts,
+            units_global_scale,
+        )
+
+        # The loader frees the previous layer's natives only after its hook returned; without
+        # this release w2_units is carved out of that freed gate_up block and the rest of the
+        # segment (224 MiB per layer at Muse's shapes) stays reserved for good.
+        torch.cuda.empty_cache()
+        w13_units, w2_units = repack_experts(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+        )
+        # One global scale per expert, the gate column, as the Marlin branch collapses it;
+        # the post-expert RMSNorm cancels the gate/up gain ratio (see _forward_marlin).
+        gate_scale_2 = layer.gate_up_proj_weight_scale_2.data
+        if gate_scale_2.dim() == 2:
+            if gate_scale_2.shape[1] >= 2 and not torch.allclose(
+                gate_scale_2[:, 0], gate_scale_2[:, 1]
+            ):
+                logger.warning_once(
+                    "w1_weight_scale_2 must match w3_weight_scale_2. "
+                    "Accuracy may be affected."
+                )
+            gate_scale_2 = gate_scale_2[:, 0]
+        params = {
+            "w13_units": w13_units,
+            "w13_units_scale": units_global_scale(gate_scale_2),
+            "w2_units": w2_units,
+            "w2_units_scale": units_global_scale(layer.down_proj_weight_scale_2.data),
+        }
+        for name, tensor in params.items():
+            layer.register_parameter(
+                name, torch.nn.Parameter(tensor, requires_grad=False)
+            )
+        # The alias table's second column names the native expert tensors the units replace;
+        # the small input scales stay registered, unused on this path.
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            delattr(layer, native)
+        prepare_w4a16_experts(
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+            MuseSpark1xFp4Experts,
+        )
+
+        if isinstance(layer, MuseSpark1xFp4Experts) and layer.enable_ep_steal:
+            layer.init_ep_steal()
+
     def process_weights_after_loading(self, layer):
-        """Prepare the TRT-LLM layout from native HF parameters in place."""
+        """Prepare the native HF parameters for the selected runner: W4A16 units, Marlin or TRT-LLM."""
+        if layer.use_w4a16:
+            return self._process_weights_for_w4a16(layer)
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)

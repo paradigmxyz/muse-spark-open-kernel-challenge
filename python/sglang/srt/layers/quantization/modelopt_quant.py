@@ -3146,6 +3146,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "moe_runner_backend=cutlass is not supported for NVFP4 MoE. "
                 "Use --moe-runner-backend flashinfer_cutlass instead."
             )
+        if moe_runner_backend.is_muse_spark_w4a16():
+            raise NotImplementedError(
+                "moe_runner_backend=muse_spark_w4a16 supports only Muse Spark's expert "
+                "layers; use --moe-runner-backend marlin for this model."
+            )
 
         self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
 
