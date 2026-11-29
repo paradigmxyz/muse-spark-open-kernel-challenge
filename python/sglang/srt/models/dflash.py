@@ -17,6 +17,12 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemAllGatherer,
+    recommended_max_tokens,
+)
+from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -759,6 +765,8 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self._fc_gatherer: Optional[MultimemAllGatherer] = None
+        self._shard_projects = False
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -768,6 +776,25 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif (
+            envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            and get_parallel().tp_group.world_size > 1
+            and type(self).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+        ):
+            # Replicated rows: each rank projects its columns, the gather rebuilds rows
+            # (SINGLE_GROUP); an SP pass's rows take the whole weight on their rank.
+            self.fc = nn.Linear(
+                self.num_context_features * hidden_size, hidden_size, bias=False
+            )
+            rank, size = get_group_rank_size(get_parallel().tp_group)
+            self._fc_columns = slice(
+                rank * hidden_size // size, (rank + 1) * hidden_size // size
+            )
+            # Rows an SP pass did not project; the cap is arbitrary, larger gathers take the
+            # NCCL path (same values).
+            rows = min(recommended_max_tokens(include_prefill=True, floor=512), 8192)
+            self._fc_gatherer = MultimemAllGatherer(max_tokens=rows)
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -829,7 +856,14 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.in_features
+            if isinstance(self.fc, nn.Linear)
+            else self.fc.input_size
+        )
+        if self._shard_projects and target_hidden.shape[-1] == self.fc.out_features:
+            # Rows an SP pass projected on their ranks (shard_projection).
+            return target_hidden
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +873,23 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._fc_gatherer is not None:
+            projected = self._fc_gatherer(
+                F.linear(target_hidden, self.fc.weight[self._fc_columns])
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def shard_projection(self):
+        """Projection of an SP pass's captured rows on their rank before the gather, or
+        None: they then reach ``project_target_hidden`` raw."""
+        if self._fc_gatherer is None or self.num_context_features == 1:
+            return None
+        self._shard_projects = True
+        return lambda target_hidden: self.hidden_norm(self.fc(target_hidden))
 
     @torch.no_grad()
     def forward(

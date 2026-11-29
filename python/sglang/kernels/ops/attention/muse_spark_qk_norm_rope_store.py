@@ -126,7 +126,7 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
-def _triton_config(n_rows: int) -> tuple[int, int]:
+def qk_norm_triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
     num_warps was flat at 4 across the sweep.
@@ -300,6 +300,33 @@ class FusedQKNorm(BaseFusedOp):
             and self._head_dim % 2 == 0
         )
 
+    @torch.no_grad()
+    def warm_up(
+        self, *, device: torch.device, cos_sin_cache: Optional[torch.Tensor] = None
+    ) -> None:
+        """Compile and load the Triton specializations only eager prefill (no KV store)
+        reaches: the two largest row blocks (Triton specializes on divisibility by 16)."""
+        d = self._head_dim
+        heads = self._num_q_heads + self._num_kv_heads
+        width = (self._num_q_heads + 2 * self._num_kv_heads) * d
+        for rows in (8192, 65536):
+            first = -(-2 * rows // heads)
+            window = range(first, first + 16)
+            # One row count that is a multiple of 16 (always within 16 counts) and,
+            # unless heads is a multiple of 16, one that is not.
+            even = next(n for n in window if n * heads % 16 == 0)
+            odd = next((n for n in window if n * heads % 16), None)
+            for count in (even,) if odd is None else (even, odd):
+                qkv = torch.zeros((count, width), dtype=torch.bfloat16, device=device)
+                positions = (
+                    torch.zeros(count, dtype=torch.int64, device=device)
+                    if cos_sin_cache is not None
+                    else None
+                )
+                self._forward_triton(
+                    qkv=qkv, positions=positions, cos_sin_cache=cos_sin_cache
+                )
+
     def forward_triton(
         self,
         qkv: torch.Tensor,
@@ -333,7 +360,7 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        block_m, num_warps = qk_norm_triton_config(n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

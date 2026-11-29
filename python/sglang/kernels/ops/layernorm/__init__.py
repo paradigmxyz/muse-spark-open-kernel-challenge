@@ -65,6 +65,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="layernorm.muse_spark_rms_norm_torch_order",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.muse_spark_rms_norm:rms_norm_torch_order",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="layernorm.grouped_gemma_rmsnorm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm:grouped_gemma_rmsnorm",

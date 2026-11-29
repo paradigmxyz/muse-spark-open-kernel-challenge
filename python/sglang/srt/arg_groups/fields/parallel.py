@@ -246,10 +246,50 @@ class Parallel(msgspec.Struct):
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "TP4/EP4 or TP8/EP8 on NVLink/NVSwitch, with the FlashInfer TRT-LLM MoE "
+        "runner and FlashInfer A2A or MegaMoE, or with the Marlin runner.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        Optional[int],
+        "Muse Spark with --enable-layernorm-sp and the Marlin MoE runner: prefill "
+        "forwards of fewer tokens run replicated, without SP. Default: 4096. Other "
+        "SP configurations run every prefill forward with SP.",
+    ] = None
+    layernorm_sp_pipeline_part_tokens: A[
+        Optional[int],
+        "Muse Spark with --enable-layernorm-sp and the Marlin MoE runner: an SP "
+        "prefill forward longer than this many tokens runs as parts of this size "
+        "whose layers take turns, each part's collectives in flight while the "
+        "others compute. The forward computes what prefill chunks of this size "
+        "would. Default: off. Not compatible with --enable-unified-memory or DP "
+        "attention.",
+    ] = None
+    layernorm_sp_pipeline_pull: A[
+        bool,
+        "With --layernorm-sp-pipeline-part-tokens: the parts exchange rows as "
+        "copies over CUDA IPC ordered by interprocess events, not collectives. Not "
+        "compatible with --enable-deterministic-inference, --cpu-offload-gb or "
+        "--enable-memory-saver.",
+    ] = False
+    layernorm_sp_lend_experts: A[
+        bool,
+        "Muse Spark with --enable-layernorm-sp and the Marlin MoE runner, on the "
+        "Hopper NVFP4 expert kernel: in SP prefill forwards of 5,120 or more tokens, "
+        "each MoE layer's busiest ranks lend experts to its least loaded ranks, which "
+        "read the weights over CUDA IPC. Every route is still computed once; only the "
+        "rank whose partial sum it joins changes. From 4,096 tokens, BF16 expert layers "
+        "run as GEMMs per expert. Needs 32 routed experts per EP rank "
+        "(TP8/EP8 for 256 experts). Not compatible with --enable-eplb, "
+        "--enable-deterministic-inference, --cpu-offload-gb or --enable-memory-saver.",
+    ] = False
+    layernorm_sp_expert_replicas: A[
+        int,
+        "With --layernorm-sp-lend-experts: expert slots per rank and MoE layer (1-4, "
+        "28 MB each) holding copies of other ranks' experts, chosen from the routing "
+        "of the layer's first lending forward. In forwards of up to 1,024 tokens a "
+        "routed expert then runs on the rank holding its copy when that leaves the "
+        "rank with fewer routed experts than the owner had. 0 disables.",
+    ] = 0
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

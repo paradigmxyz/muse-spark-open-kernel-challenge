@@ -342,6 +342,27 @@ for _bk in ("torch", "jit", "triton"):
         )
     )
 del _bk
+for _name in ("mask_lent_routes", "pack_borrowed_rows"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_expert_lending.{_name}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.muse_spark_expert_lending:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_experts:muse_spark_nvfp4_experts",
+        # BF16 wgmma with TMA weight streams: Hopper only.
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 register_kernel(
     KernelSpec(
         op="moe.muse_spark_post_expert_finalize",

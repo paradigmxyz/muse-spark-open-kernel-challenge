@@ -20,13 +20,80 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """
     cfg = resolving_view(server_args)
     use_megamoe = getattr(cfg, "enable_megamoe_for_layernorm_sp", False)
+    if cfg.layernorm_sp_expert_replicas and not (
+        cfg.layernorm_sp_lend_experts and 0 < cfg.layernorm_sp_expert_replicas <= 4
+    ):
+        raise ValueError(
+            "--layernorm-sp-expert-replicas takes 1 to 4 and requires "
+            "--layernorm-sp-lend-experts."
+        )
     if not cfg.enable_layernorm_sp:
         if use_megamoe:
             raise ValueError(
                 "--enable-megamoe-for-layernorm-sp requires --enable-layernorm-sp."
             )
+        if cfg.layernorm_sp_lend_experts:
+            raise ValueError(
+                "--layernorm-sp-lend-experts requires --enable-layernorm-sp."
+            )
+        if (
+            cfg.layernorm_sp_pipeline_part_tokens is not None
+            or cfg.layernorm_sp_pipeline_pull
+        ):
+            raise ValueError(
+                "--layernorm-sp-pipeline-part-tokens and --layernorm-sp-pipeline-pull "
+                "require --enable-layernorm-sp."
+            )
         return
     architectures = model_config_of(server_args).hf_config.architectures
+    if cfg.layernorm_sp_pipeline_part_tokens is not None and (
+        # Every part but a pass's last is a whole number of rows per rank.
+        cfg.layernorm_sp_pipeline_part_tokens <= 0
+        or cfg.layernorm_sp_pipeline_part_tokens % cfg.tp_size
+        or not architectures
+        or architectures[0] != "MuseSparkForConditionalGeneration"
+        or cfg.moe_runner_backend != "marlin"
+        # The parts read the request-to-token table at their own rows.
+        or cfg.enable_unified_memory
+        # The parts are cut from one TP-wide batch.
+        or attn_dp_enabled_of(cfg)
+    ):
+        raise ValueError(
+            "--layernorm-sp-pipeline-part-tokens takes a multiple of tp_size and "
+            "Muse Spark with the Marlin runner, without --enable-unified-memory "
+            "and DP attention."
+        )
+    if cfg.layernorm_sp_pipeline_pull and (
+        cfg.layernorm_sp_pipeline_part_tokens is None
+        # The outboxes are sized by the largest prefill forward.
+        or max(cfg.chunked_prefill_size or 0, cfg.max_prefill_tokens or 0) <= 0
+        # A sum over the ranks in rank order is not the all-reduce's.
+        or cfg.enable_deterministic_inference
+        # CUDA IPC maps a rank's device memory into its peers.
+        or cfg.cpu_offload_gb
+        or cfg.enable_memory_saver
+    ):
+        raise ValueError(
+            "--layernorm-sp-pipeline-pull requires --layernorm-sp-pipeline-part-tokens "
+            "and a prefill chunk size, and none of --enable-deterministic-inference, "
+            "--cpu-offload-gb and --enable-memory-saver."
+        )
+    if cfg.layernorm_sp_lend_experts and (
+        not architectures
+        or architectures[0] != "MuseSparkForConditionalGeneration"
+        or cfg.moe_runner_backend != "marlin"
+        or cfg.enable_eplb
+        # A lent route joins another rank's sum: rounding depends on the batch's routing.
+        or cfg.enable_deterministic_inference
+        # Borrowers read the owners' weights in place on the GPU.
+        or cfg.cpu_offload_gb
+        or cfg.enable_memory_saver
+    ):
+        raise ValueError(
+            "--layernorm-sp-lend-experts supports Muse Spark with the Marlin runner "
+            "only, and none of --enable-eplb, --enable-deterministic-inference, "
+            "--cpu-offload-gb and --enable-memory-saver."
+        )
     validate_layernorm_sp(
         architecture=architectures[0] if architectures else None,
         tp_size=cfg.tp_size,
@@ -39,6 +106,17 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
     )
+    if cfg.layernorm_sp_lend_experts:
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_experts import NUM_LOCAL_EXPERTS
+
+        # Lending and replicas need the NVFP4 expert kernel: NUM_LOCAL_EXPERTS per rank.
+        num_experts = model_config_of(server_args).hf_text_config.num_local_experts
+        if num_experts != NUM_LOCAL_EXPERTS * cfg.ep_size:
+            raise ValueError(
+                "--layernorm-sp-lend-experts needs "
+                f"{NUM_LOCAL_EXPERTS} routed experts per expert-parallel rank; got "
+                f"{num_experts} experts over EP{cfg.ep_size}."
+            )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
 
@@ -98,6 +176,18 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            if cfg.cuda_graph_config.prefill.backend == Backend.FULL:
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with Marlin experts picks SP "
+                    "per forward from its row count, which the full prefill CUDA "
+                    "graph pads only inside the captured body; use the breakable "
+                    "prefill backend."
+                )
+            return
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -153,21 +243,33 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        # Marlin experts stay on their rank: SP gathers their input, reduce-scatters
+        # their output, no A2A dispatch.
+        marlin_experts = (
+            moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif marlin_experts:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin_experts:
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "Muse Spark --enable-layernorm-sp requires --moe-runner-backend "
+                "flashinfer_trtllm, or marlin without "
+                "--enable-megamoe-for-layernorm-sp."
             )
     if attn_dp_enabled:
         raise ValueError(
