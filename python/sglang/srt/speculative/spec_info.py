@@ -278,11 +278,16 @@ class SpeculativeAlgorithm(Enum):
             return cfg.speculative_num_draft_tokens
 
         from sglang.srt.speculative.adaptive_spec_params import (
+            adaptive_default_config,
             resolve_candidate_steps_from_config,
         )
 
         candidate_steps = resolve_candidate_steps_from_config(
             cfg_path=cfg.speculative_adaptive_config,
+            default_config=adaptive_default_config(
+                speculative_algorithm=cfg.speculative_algorithm,
+                speculative_num_draft_tokens=cfg.speculative_num_draft_tokens,
+            ),
         )
         # Adaptive spec requires topk=1 today, so each runtime state needs
         # steps + 1 draft-token slots. Revisit this if topk>1 is supported.

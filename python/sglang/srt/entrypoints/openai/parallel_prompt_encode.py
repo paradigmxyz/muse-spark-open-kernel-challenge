@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -56,6 +57,11 @@ _MAX_CHUNKS = 64
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+
+# Each piece (cut right after an added-token match) keeps its ids, so a conversation's next turn encodes only
+# its new pieces. The key is the exact piece text. Bounded in bytes (text plus 4 per id), LRU.
+_PIECE_CACHE_MAX_BYTES = 256 << 20
+_PIECE_CACHE_MAX_ENTRY_BYTES = _PIECE_CACHE_MAX_BYTES // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -256,6 +262,76 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
+class _PieceCache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = OrderedDict()
+        self.bytes = 0
+
+
+_piece_caches = weakref.WeakKeyDictionary()
+
+
+def _encode_pieces(tokenizer, text, plan):
+    """``tokenizer.encode(text)`` from the ids of text's pieces, each cut right
+    after an added-token match; None if no cache can be kept for tokenizer."""
+    backend, _, pattern, npattern, intra = plan
+    try:
+        cache = _piece_caches.get(tokenizer)
+        if cache is None:
+            cache = _piece_caches[tokenizer] = _PieceCache()
+    except TypeError:
+        return None
+    pieces, start = [], 0
+    for _, end in _added_spans(text, pattern, npattern):
+        if end > start:
+            pieces.append(text[start:end])
+            start = end
+    if start < len(text):
+        pieces.append(text[start:])
+    known = {}
+    with cache.lock:
+        for piece in pieces:
+            ids = cache.cache.get(piece)
+            if ids is not None:
+                cache.cache.move_to_end(piece)
+                known[piece] = ids
+    missing = list(dict.fromkeys(p for p in pieces if p not in known))
+    if missing:
+        min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        chunks, counts = [], []
+        for piece in missing:
+            parts = (
+                split_prompt(piece, pattern, npattern, intra)
+                if intra is not None and len(piece) >= min_chars
+                else [piece]
+            )
+            chunks.extend(parts)
+            counts.append(len(parts))
+        encodings = backend.encode_batch(chunks, add_special_tokens=False)
+        fresh, at = {}, 0
+        for piece, count in zip(missing, counts):
+            fresh[piece] = array(
+                "I", chain.from_iterable(e.ids for e in encodings[at : at + count])
+            )
+            at += count
+        known.update(fresh)
+        with cache.lock:
+            for piece, ids in fresh.items():
+                size = len(piece) + 4 * len(ids)
+                if piece in cache.cache or size > _PIECE_CACHE_MAX_ENTRY_BYTES:
+                    continue
+                cache.cache[piece] = ids
+                cache.bytes += size
+            while cache.bytes > _PIECE_CACHE_MAX_BYTES:
+                piece, ids = cache.cache.popitem(last=False)
+                cache.bytes -= len(piece) + 4 * len(ids)
+    ids = []
+    for piece in pieces:
+        ids.extend(known[piece])
+    return ids
+
+
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     global _parallel_ok, _parallel_pid
@@ -265,8 +341,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -283,6 +358,12 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.padding is not None
         or backend.encode_special_tokens
     ):
+        return tokenizer.encode(text, **encode_kwargs)
+    if pattern is not None or npattern is not None:
+        ids = _encode_pieces(tokenizer, text, plan)
+        if ids is not None:
+            return ids
+    if _parallel_ok is False:
         return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:

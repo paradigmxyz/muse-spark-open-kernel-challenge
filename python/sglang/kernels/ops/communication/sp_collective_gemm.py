@@ -1,8 +1,9 @@
-"""GEMM collectives for Blackwell prefill sequence parallelism.
+"""GEMM collectives for prefill sequence parallelism.
 
 Torch symmetric memory is used only to allocate/register NVLink-accessible
 buffers. AG dispatches between a tile-gated CUTLASS GEMM and per-shard cuBLAS
-GEMMs; RS uses a fused CUTLASS kernel.
+GEMMs; RS uses a fused CUTLASS kernel. The CUTLASS kernels are Blackwell
+kernels; the per-shard cuBLAS AG runs on any NVLink GPU.
 
 The symmetric-memory workspaces are owned by
 ``sglang.srt.layers.communication.sp_collective_gemm_workspace``: each entry
@@ -80,7 +81,7 @@ def _tensor(x):
     )
 
 
-def _check_inputs(x, weight, group):
+def _check_inputs(x, weight, group, *, blackwell_kernel: bool = True):
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -96,7 +97,7 @@ def _check_inputs(x, weight, group):
         raise ValueError(
             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
         )
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    if blackwell_kernel and torch.cuda.get_device_capability(x.device)[0] != 10:
         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
     world = dist.get_world_size(group)
     if world not in (2, 4, 8):
@@ -183,24 +184,19 @@ def all_gather_matmul(
 
     Backend overrides must agree across ranks and are fixed at graph capture.
     """
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-
-    from sglang.kernels.ops.communication.cutlass_all_gather_gemm import (
-        PersistentDenseGemmKernel,
-        ReleaseFlagSet,
-    )
-
     if backend not in ("auto", "cutlass", "cublas"):
         raise ValueError(f"Unknown SP AG backend: {backend}")
-    world, rank = _check_inputs(x, weight, group)
+    if backend == "auto":
+        backend = (
+            "cublas" if _use_ag_cublas(x, dist.get_world_size(group)) else "cutlass"
+        )
+    world, rank = _check_inputs(
+        x, weight, group, blackwell_kernel=backend == "cutlass"
+    )
     rows, k = x.shape
     n = weight.shape[0]
     if rows == 0:
         return x.new_empty((0, n))
-    if backend == "auto":
-        backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
     mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
     local = _pad_shards(x.contiguous(), 1, mma_m)
     padded = local.shape[0]
@@ -210,6 +206,15 @@ def all_gather_matmul(
         out = x.new_empty((rows * world, n))
         _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
         return out
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.communication.cutlass_all_gather_gemm import (
+        PersistentDenseGemmKernel,
+        ReleaseFlagSet,
+    )
 
     out = x.new_empty((padded * world, n))
     a, b, c = _tensor(gathered), _tensor(weight), _tensor(out)
@@ -331,3 +336,68 @@ def matmul_reduce_scatter(
     ws.handle.barrier(channel=0)
     _compiled[key](**args)
     return out[:rows]
+
+
+def matmul_reduce_scatter_p2p(x: torch.Tensor, weight: torch.Tensor, slots) -> torch.Tensor:
+    """``reduce_scatter(x @ weight.T)`` along dim 0, with the same partials and reduction as torch's
+    ``symm_mem.fused_matmul_reduce_scatter`` but synchronized point to point.
+
+    Each partial is written to its own per-destination slot and announced by one flag write; the destination
+    pulls it after that flag; one final barrier makes slots and flags reusable.
+    """
+
+    import cuda.bindings.driver as cuda
+    from torch.distributed._symmetric_memory import reduce_partials
+
+    world, rank = slots.world, slots.rank
+    rows = x.shape[0] // world
+    n = weight.shape[0]
+    shards = x.chunk(world)
+    b = weight.t()
+    stacked = x.new_empty((x.shape[0], n))
+    out_chunks = stacked.chunk(world)
+    nbytes = rows * n * x.element_size()
+    main = torch.cuda.current_stream()
+    slots.backend_stream.wait_stream(main)
+    slots.copy_stream.wait_stream(main)
+    flag_ptrs = slots.flag_handle.buffer_ptrs
+    flag_bytes = slots.flags.element_size()
+    for step in range(1, world):
+        dst = (rank + step) % world
+        stream = main if step % 2 == 0 else slots.backend_stream
+        with torch.cuda.stream(stream):
+            # As in torch's op: a short sleep on the main stream keeps the two producer streams in the same order
+            # on every rank.
+            if step == 2:
+                torch.cuda._sleep(100)
+            torch.ops.aten.mm.out(shards[dst], b, out=slots.slots[step - 1, :rows])
+            (status,) = cuda.cuStreamWriteValue32(
+                cuda.CUstream(stream.cuda_stream), cuda.CUdeviceptr(flag_ptrs[dst] + rank * flag_bytes), 1, 0
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"SP reduce-scatter ready flag failed: {status}")
+    with torch.cuda.stream(slots.copy_stream):
+        copy = cuda.CUstream(slots.copy_stream.cuda_stream)
+        local_flags = slots.flags.data_ptr()
+        for step in range(1, world):
+            src = (rank - step) % world
+            (status,) = cuda.cuStreamWaitValue32(
+                copy, cuda.CUdeviceptr(local_flags + src * flag_bytes), 1,
+                cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ,
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"SP reduce-scatter ready wait failed: {status}")
+            (status,) = cuda.cuMemcpyDtoDAsync(
+                out_chunks[src].data_ptr(), slots.handle.buffer_ptrs[src] + (step - 1) * slots.slot_bytes, nbytes, copy
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"SP reduce-scatter pull failed: {status}")
+    torch.ops.aten.mm.out(shards[rank], b, out=out_chunks[rank])
+    main.wait_stream(slots.backend_stream)
+    main.wait_stream(slots.copy_stream)
+    # Our flags are spent; once every rank is past this barrier, no peer still reads our slots or writes our flags.
+    slots.flags.zero_()
+    slots.handle.barrier(channel=0)
+    return reduce_partials(
+        stacked.view(world, rows, n), dim=0, reduce_op="sum", output_dtype=x.dtype, group_size=world
+    )

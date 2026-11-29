@@ -125,6 +125,15 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_expert_helpers
+        from sglang.srt.layers.muse_spark.muse_spark_w4a16 import prepare
+        from sglang.srt.runtime_context import get_parallel
+
+        ready = prepare(layer)
+        # Collective over the TP group: every rank calls it for every layer, in the same order.
+        muse_spark_expert_helpers.setup_layer(layer, tp_group=get_parallel().tp_group)
+        if ready:
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

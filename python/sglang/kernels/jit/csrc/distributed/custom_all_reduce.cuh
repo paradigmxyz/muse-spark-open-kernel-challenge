@@ -423,7 +423,8 @@ struct AllReduceKernel {
       const Tensor in,
       const std::string algo,
       const tvm::ffi::Optional<TensorView> graph_params_opt,
-      const bool use_multicast) {
+      const bool use_multicast,
+      const bool keep_in_workspace) {
     using namespace host;
     const auto& comm = *comm_ref.get();
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
@@ -468,7 +469,10 @@ struct AllReduceKernel {
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
     // only 2shot pull + graph mode forces inplace implementation
     const auto is_inplace = use_graph && algo == "2shot_pull";
-    Tensor out = is_inplace ? in : ffi::empty_like(in);
+    // The multicast 2-shot result lands in the local pull workspace; with keep_in_workspace the caller reads it
+    // there (before its next pull all-reduce) instead of from a copy, and the returned tensor is not written.
+    CHECK_HOST(!keep_in_workspace || (use_multicast && algo == "2shot_pull")) << "keep_in_workspace needs multicast";
+    Tensor out = (is_inplace || keep_in_workspace) ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
@@ -535,7 +539,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !keep_in_workspace) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

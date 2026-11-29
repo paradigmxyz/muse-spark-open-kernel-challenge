@@ -28,6 +28,16 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Each staging chunk costs three small ops (relayout kernel, DtoH copies of K and V), so 1-token pages need big
+# chunks: an H200 16K-token write-back took 16.7 ms in 64-token chunks, 6.9 ms in 2,048-token chunks.
+_WRITE_BACK_STAGING_MIN_TOKENS = 2048
+
+
+def write_back_staging_page_chunk(page_size: int) -> int:
+    """Pages per write-back staging chunk: 64 pages, and at least 2,048 tokens."""
+    return max(
+        _WRITE_BACK_STAGING_PAGE_CHUNK, -(-_WRITE_BACK_STAGING_MIN_TOKENS // page_size)
+    )
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

@@ -779,6 +779,27 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def all_reduce_read_once(self, input_: torch.Tensor) -> torch.Tensor:
+        """all_reduce for a caller that consumes the result before this group's next all-reduce.
+
+        Where custom all-reduce v2 takes its multicast path, the result is returned as a view of its workspace
+        instead of a copy; the view is overwritten by the group's next all-reduce. Everywhere else this is
+        all_reduce."""
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2
+
+        if (
+            self.world_size > 1
+            and not input_.is_cpu
+            and not torch.compiler.is_compiling()
+            and isinstance(self.ca_comm, CustomAllReduceV2)
+            and (self.hpu_communicator is None or self.hpu_communicator.disabled)
+            and (self.xpu_communicator is None or self.xpu_communicator.disabled)
+            and self._resolve_outplace_all_reduce_method(input_) == "ca"
+            and not self._can_use_flashinfer_allreduce(input_)
+        ):
+            return self.ca_comm.custom_all_reduce_read_once(input_)
+        return self.all_reduce(input_)
+
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)

@@ -248,6 +248,29 @@ def _lora_backend_skips_inactive(model_runner) -> bool:
     return manager is not None and manager.lora_backend.skip_inactive_dense_lora
 
 
+class _TreeGraphMetadata:
+    """DFLASH tree verify metadata the target verify graph reads ([max_bs, width] int32): bound at capture,
+    refilled per replay. Rows without a live tree hold the causal chain's (depth n, ancestors 0..n)."""
+
+    def __init__(self, *, max_bs, width, device):
+        node = torch.arange(width, dtype=torch.int32, device=device)
+        self.chain_depth = node
+        self.chain_ancestors = (1 << (node + 1)) - 1
+        self.depth = self.chain_depth.repeat(max_bs, 1)
+        self.ancestors = self.chain_ancestors.repeat(max_bs, 1)
+        self.tree_rows = 0  # leading rows that hold a tree from the last replay
+
+    def fill(self, spec_info, *, raw_bs):
+        live = 0 if spec_info is None or spec_info.tree_ancestors is None else raw_bs
+        if live:
+            self.ancestors[:live].copy_(spec_info.tree_ancestors)
+            self.depth[:live].copy_(spec_info.tree_depth)
+        if live < self.tree_rows:
+            self.ancestors[live : self.tree_rows].copy_(self.chain_ancestors)
+            self.depth[live : self.tree_rows].copy_(self.chain_depth)
+        self.tree_rows = live
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -427,6 +450,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else self.max_bs * self.captured_req_width
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
+        self.tree_metadata = None
+        if (
+            model_runner.spec_algorithm.is_dflash_family()
+            and not model_runner.is_draft_worker
+            and not self.ragged_verify_mode
+            and self.captured_req_width in self.attn_backend.dflash_tree_verify_widths
+            and self.max_bs <= self.attn_backend.dflash_tree_verify_max_bs.get(self.captured_req_width, 0)
+        ):
+            self.tree_metadata = _TreeGraphMetadata(
+                max_bs=self.max_bs, width=self.captured_req_width, device=model_runner.device
+            )
 
         # Init PDMux if needed
         self.maybe_init_pdmux()
@@ -1565,6 +1599,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
             self._copy_replay_inputs(forward_batch)
+            if self.tree_metadata is not None:
+                self.tree_metadata.fill(forward_batch.spec_info, raw_bs=self.raw_bs)
             if (
                 pp_proxy_tensors is not None
                 and self.buffers.pp_proxy_tensors is not None
@@ -1694,6 +1730,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.raw_bs = raw_bs
         self.raw_num_token = raw_num_token
         self.bs = bs
+        if self.tree_metadata is not None:
+            self.tree_metadata.fill(forward_batch.spec_info, raw_bs=raw_bs)
         if is_ragged:
             self._ragged_graph_size = graph_size_key
 
@@ -2130,6 +2168,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ),
                 ragged_verify_layout=self._capture_ragged_verify_layout(num_tokens),
             )
+            if self.tree_metadata is not None:
+                bs = num_tokens // self.captured_req_width
+                spec_info.tree_ancestors = self.tree_metadata.ancestors[:bs]
+                spec_info.tree_depth = self.tree_metadata.depth[:bs]
 
         elif self.model_runner.spec_algorithm.is_ngram():
             from sglang.srt.speculative.ngram_info import NgramVerifyInput

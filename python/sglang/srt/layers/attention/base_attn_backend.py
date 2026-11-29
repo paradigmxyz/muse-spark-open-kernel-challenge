@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from enum import Enum
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 import torch
 
@@ -63,6 +63,11 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # DFLASH tree verify: block widths (nodes per request) for which EVERY target layer's verify attention
+    # applies DFlashVerifyInput.tree_ancestors/tree_depth under this server's config. Set on the instance by the
+    # path that guarantees it; empty keeps the chain.
+    dflash_tree_verify_widths: Tuple[int, ...] = ()
+    dflash_tree_verify_max_bs: dict[int, int] = {}
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False
@@ -91,9 +96,16 @@ class AttentionBackend(ABC):
     kv_index_translator = None
 
     def get_fused_kv_write_buffers(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        kv_dtype: torch.dtype = torch.bfloat16,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return token-major K/V buffers and physical slots for a fused writer."""
+        return None
+
+    def get_fused_verify_attention_inputs(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> tuple | None:
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

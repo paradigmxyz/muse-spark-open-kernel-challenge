@@ -908,7 +908,7 @@ class ModelRunner:
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
         draft_token_counts = [max_speculative_num_draft_tokens()]
-        if spec.speculative_adaptive:
+        if spec.speculative_adaptive and not self.spec_algorithm.is_dflash():
             draft_token_counts.extend(
                 steps + 1
                 for steps in resolve_candidate_steps_from_config(

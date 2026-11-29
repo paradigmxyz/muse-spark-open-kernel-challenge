@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -31,11 +32,14 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_w4a16
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
@@ -158,12 +162,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm: Optional[nn.Module] = None
         self._post_expert_norm_eps = 1e-8
         self._post_expert_norm_weight_first = True
-        self._fused_finalize_op = (
-            None
-            if self.use_marlin
-            else FusedPostExpertNormWeightedSumTRTLLM(
-                topk=top_k, hidden_dim=hidden_size, eps=1e-8, weight_first=False
-            )
+        # The Marlin / SM90 W4A16 path finalizes [T, top_k, H] slots; the fused op
+        # runs there only when the model delegates the all-reduce (decode).
+        self._fused_finalize_op = FusedPostExpertNormWeightedSumTRTLLM(
+            topk=top_k,
+            hidden_dim=hidden_size,
+            eps=1e-8,
+            weight_first=False,
+            slot_major=self.use_marlin,
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
@@ -195,6 +201,48 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self._w4a16_ready = False
+        self._expert_helpers = None  # set by muse_spark_expert_helpers.setup_layer
+
+    @property
+    def fuses_finalize_ar(self) -> bool:
+        """Whether a decode forward given an AR workspace runs the fused finalize + all-reduce kernel."""
+        return not self.use_marlin or self._w4a16_ready
+
+    def apply_expert_placement(self, *, logical_to_physical: torch.Tensor) -> None:
+        # Written in place: captured CUDA graphs hold these buffers by address.
+        local_slot = logical_to_physical.to(torch.int32) - self.local_expert_offset
+        is_local = (local_slot >= 0) & (local_slot < self.num_local_experts)
+        self._expert_map.copy_(local_slot.masked_fill(~is_local, -1))
+        if self._w4a16_ready:
+            self._w4a16_local_map[1:].copy_(self._expert_map)
+        helpers = self._expert_helpers
+        if helpers is not None:
+            # Physical ids are contiguous per rank, so every rank derives the same owner and slot maps.
+            physical = logical_to_physical.to(
+                device=helpers.owner.device, dtype=torch.int32
+            )
+            helpers.owner.copy_(physical // self.num_local_experts)
+            helpers.slot.copy_(physical % self.num_local_experts)
+
+    def expert_weights_by_slot(self) -> Optional[list[torch.Tensor]]:
+        """Every per-expert tensor, first dimension the local slot, or None.
+
+        EPLB moves an expert by copying its row of each tensor, so the list has
+        to cover all per-expert state; the TRT-LLM layout is not covered.
+        """
+        if not self.use_marlin:
+            return None
+        if self._w4a16_ready:
+            return muse_spark_w4a16.expert_weights_by_slot(self)
+        return [
+            self.w13_weight.data,
+            self.w2_weight.data,
+            self.w13_weight_scale.data,
+            self.w2_weight_scale.data,
+            self.w13_weight_scale_2.data,
+            self.w2_weight_scale_2.data,
+        ]
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -248,6 +296,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 hidden_dim=self.hidden_size,
                 eps=eps,
                 weight_first=weight_first,
+                slot_major=self._fused_finalize_op.slot_major,
             )
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
@@ -524,6 +573,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,27 +589,68 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        slot_rows = None
+        if self._w4a16_ready:
+            expert_outputs, local_topk_ids, slot_rows = muse_spark_w4a16.expert_outputs(
+                self, hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        if (
+            ar_workspace is not None
+            and slot_rows is None
+            and self._post_expert_norm_weight is not None
+            and expert_outputs.dtype == torch.bfloat16
+        ):
+            # One kernel: per-slot norm, weighted sum, and the TP all-reduce.
+            num_tokens, top_k, hidden = expert_outputs.shape
+            output = torch.empty(
+                (num_tokens, hidden), dtype=torch.bfloat16, device=expert_outputs.device
+            )
+            self._fused_finalize_op(
+                gemm2_output=expert_outputs.view(num_tokens * top_k, hidden),
+                expert_weights=topk_scores.to(torch.float32).contiguous(),
+                expanded_idx_to_permuted_idx=local_topk_ids.to(torch.int32).contiguous(),
+                rms_norm_weight=self._post_expert_norm_weight,
+                output=output,
+                ar_workspace=ar_workspace,
+            )
+            return output
         if self._post_expert_norm_weight is not None:
-            return fused_post_expert_norm_weighted_sum(
+            output = fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
                 norm_weight=self._post_expert_norm_weight,
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                slot_rows=slot_rows,
             )
-        return finalize_identity_with_post_expert_norm(
-            expert_outputs=expert_outputs,
-            topk_scores=topk_scores,
-            post_expert_norm=post_expert_norm,
-            out_dtype=hidden_states.dtype,
-            slot_expert_ids=local_topk_ids,
-        )
+        else:
+            output = finalize_identity_with_post_expert_norm(
+                expert_outputs=expert_outputs,
+                topk_scores=topk_scores,
+                post_expert_norm=post_expert_norm,
+                out_dtype=hidden_states.dtype,
+                slot_expert_ids=local_topk_ids,
+            )
+        if ar_workspace is not None:
+            if not ar_workspace.fallback_logged:
+                logger.warning(
+                    "Fused finalize + all-reduce not used for this W4A16 batch "
+                    "(tokens=%s, grouped=%s, BF16=%s); finalizing, then all-reducing.",
+                    hidden_states.shape[0],
+                    slot_rows is not None,
+                    expert_outputs.dtype == torch.bfloat16,
+                )
+                ar_workspace.fallback_logged = True
+            # The model skips its own all-reduce when it delegates one.
+            torch.distributed.all_reduce(output, group=ar_workspace.group)
+        return output
 
     def prepare_input(
         self,
@@ -652,6 +744,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ar_workspace=ar_workspace,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

@@ -53,15 +53,36 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
 }
 
 
+def dflash_adaptive_config(*, block_size: int) -> dict[str, dict]:
+    """A single running request verifies a block twice the configured size; larger batches the configured size.
+
+    One request streams the same weights whatever its row count, so twice the rows cost little (H200: a 16-row
+    verify took ~0.5 ms more than 8 rows, on a ~12 ms step). With more requests the rows multiply the experts
+    touched and the attention work, and the extra drafted tokens stop paying for themselves.
+    """
+    return {
+        "1": {"candidate_steps": [2 * block_size - 1]},
+        "2": {"candidate_steps": [block_size - 1]},
+    }
+
+
+def adaptive_default_config(
+    *, speculative_algorithm: str | None, speculative_num_draft_tokens: int | None
+) -> dict[str, dict]:
+    if speculative_algorithm == "DFLASH" and speculative_num_draft_tokens:
+        return dflash_adaptive_config(block_size=speculative_num_draft_tokens)
+    return DEFAULT_ADAPTIVE_CONFIG
+
+
 def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
     """Return why adaptive spec cannot run under the given server args, or None if supported."""
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/DFLASH are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -102,14 +123,18 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
 def _load_adaptive_config(
     cfg_path: str | None,
+    default_config: dict[str, dict] | None = None,
 ) -> tuple[dict, dict[int, dict]]:
     """Load and validate adaptive config.
 
-    Uses ``DEFAULT_ADAPTIVE_CONFIG`` when *cfg_path* is ``None``.
+    Uses *default_config* (``DEFAULT_ADAPTIVE_CONFIG`` when not given) when
+    *cfg_path* is ``None``.
     """
     if cfg_path is not None:
         with open(cfg_path) as f:
             cfg = json.load(f)
+    elif default_config is not None:
+        cfg = default_config
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
 
@@ -141,9 +166,10 @@ def _load_adaptive_config(
 
 def resolve_candidate_steps_from_config(
     cfg_path: str | None = None,
+    default_config: dict[str, dict] | None = None,
 ) -> list[int]:
     """Union of every BS slot's candidate steps; sizes the runtime buffers."""
-    _, bs_entries = _load_adaptive_config(cfg_path)
+    _, bs_entries = _load_adaptive_config(cfg_path, default_config)
     all_steps: set[int] = set()
     for entry in bs_entries.values():
         all_steps.update(entry["candidate_steps"])
@@ -282,8 +308,9 @@ class AdaptiveSpeculativeParams:
         self,
         initial_steps: int,
         cfg_path: str | None = None,
+        default_config: dict[str, dict] | None = None,
     ):
-        cfg, bs_entries = _load_adaptive_config(cfg_path)
+        cfg, bs_entries = _load_adaptive_config(cfg_path, default_config)
         self._bs_list: list[int] = sorted(bs_entries)
         self._slots: dict[int, AdaptiveStepSlot] = {}
         self._cuda_graph_bs: list[int] | None = None

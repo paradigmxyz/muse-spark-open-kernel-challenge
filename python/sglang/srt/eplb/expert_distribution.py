@@ -195,6 +195,9 @@ class ExpertDistributionRecorder(ABC):
     def dump_record(self, output_mode: _OutputMode = "file"):
         self._on_not_implemented()
 
+    def buffered_route_total(self) -> Optional[torch.Tensor]:
+        return None
+
     @property
     def recording(self):
         return False
@@ -358,6 +361,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 "SGLang server has not been recording expert ids. Did you forget to start recording by sending request to the `/start_expert_distribution_record` endpoint?"
             )
         self._recording = False
+
+    def buffered_route_total(self) -> Optional[torch.Tensor]:
+        """This rank's routes recorded in the current window, as a device scalar; None if not tracked."""
+        return self._accumulator.buffered_route_total()
 
     def dump_record(self, output_mode: _OutputMode = "file"):
         """Dump the expert distribution record and reset the recorder after dumping."""
@@ -772,6 +779,9 @@ class _Accumulator(ABC):
     def dump(self, output_mode: _OutputMode):
         pass
 
+    def buffered_route_total(self) -> Optional[torch.Tensor]:
+        return None
+
 
 class _UtilizationRateAccumulatorMixin(_Accumulator):
     def __init__(self, *args, **kwargs):
@@ -978,6 +988,9 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     def reset(self):
         super().reset()
         self._global_physical_count_of_buffered_step.reset()
+
+    def buffered_route_total(self) -> Optional[torch.Tensor]:
+        return self._global_physical_count_of_buffered_step.get_all().sum()
 
     def dump(self, output_mode: _OutputMode):
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(

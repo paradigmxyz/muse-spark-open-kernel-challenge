@@ -33,6 +33,8 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    # 18 stays with the conversation lookup's block broadcast.
+    DFLASH_TREE = 19
 
     @property
     def slug(self) -> str:
