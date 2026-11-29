@@ -1,8 +1,10 @@
 import logging
 import math
 import os
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.cache_locs import (
@@ -17,7 +19,9 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.lookup_match import LOOKUP_WIDTHS
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.distributed.startup_vote import uniform_adoption
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import (
@@ -41,13 +45,19 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    dflash_width_gate_requested,
+    get_disagg,
     get_exec,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -68,6 +78,13 @@ from sglang.srt.speculative.dflash_utils import (
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
+)
+from sglang.srt.speculative.dflash_width import (
+    NARROW_WIDTH,
+    WIDE_MAX_BS,
+    WIDE_WIDTH,
+    block_view,
+    select_dflash_width,
 )
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
@@ -92,6 +109,12 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.lookup_draft import (
+    LookupDraftFailure,
+    initialize_lookup_pool,
+    lookup_supported,
+    note_skipped,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -109,6 +132,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
 )
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils.common import get_available_gpu_memory
 
 _is_npu = is_npu()
 
@@ -232,6 +256,20 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
 
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
+
+
+def _width_gate_greedy_request(req) -> bool:
+    sampling = req.sampling_params
+    return (
+        sampling.top_k <= 1
+        and not sampling.frequency_penalty
+        and not sampling.presence_penalty
+        and sampling.repetition_penalty == 1.0
+        and not sampling.min_new_tokens
+        and not sampling.logit_bias
+        and req.custom_logit_processor is None
+        and req.beam_group is None
+    )
 
 
 def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
@@ -375,6 +413,27 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+class DFlashWideDecode(msgspec.Struct, frozen=True):
+    target: DecodeCudaGraphRunner
+    draft: DecodeCudaGraphRunner
+    offsets: torch.Tensor
+    spec_info: DFlashVerifyInput
+    sampler: object
+
+
+@contextmanager
+def _decode_runner_scope(model_runner, runner):
+    old_backend = model_runner.attn_backend
+    old_runner = model_runner.decode_cuda_graph_runner
+    model_runner.attn_backend = runner.attn_backend
+    model_runner.decode_cuda_graph_runner = runner
+    try:
+        yield
+    finally:
+        model_runner.attn_backend = old_backend
+        model_runner.decode_cuda_graph_runner = old_runner
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
@@ -399,6 +458,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        self._wide_decode: Optional[DFlashWideDecode] = None
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
@@ -614,6 +674,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._lookup_draft = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -657,9 +718,15 @@ class DFlashWorkerV2(BaseSpecWorker):
     def spec_v2_attn_backends(self) -> tuple:
         # Every attn backend a spec_v2 forward touches; consumed by
         # decide_needs_cpu_seq_lens to gate the seq_lens_cpu D2H.
-        return (
+        narrow = (
             self._target_worker.model_runner.attn_backend,
             self.draft_model_runner.attn_backend,
+        )
+        wide = self._wide_decode
+        return (
+            narrow
+            if wide is None
+            else narrow + (wide.target.attn_backend, wide.draft.attn_backend)
         )
 
     def alloc_memory_pool(
@@ -681,6 +748,31 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._init_lookup_draft()
+
+    def _init_lookup_draft(self) -> None:
+        # All TP ranks initialize lookup after the target request pool is allocated.
+        lookup_k = get_spec().speculative_lookup_min_match
+        if not lookup_k:
+            return
+        sync_history = get_parallel().tp_size == 1 or (
+            self._tp_sync.enabled(SpecTpSyncSite.DFLASH_TARGET)
+            and self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+        )
+        capacity = self.model_runner.max_running_requests
+        self._lookup_draft = initialize_lookup_pool(
+            tp_size=get_parallel().tp_size,
+            supported=is_cuda()
+            and self.block_size in LOOKUP_WIDTHS
+            and sync_history
+            and capacity is not None,
+            capacity=capacity,
+            max_tokens=self.model_runner.model_config.context_len,
+            k=lookup_k,
+            device=self.device,
+            req_capacity=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+            width=self.block_size,
+        )
 
     def init_attention_backends(self):
         with (
@@ -750,6 +842,134 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        self._init_wide_decode()
+
+    def _can_capture_wide_decode(self) -> bool:
+        if not (is_cuda() and not current_platform.is_out_of_tree()):
+            return False
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+
+        parallel = get_parallel()
+        if (
+            parallel.attn_dp_enabled
+            or parallel.attn_cp_size != 1
+            or parallel.moe_dp_size != 1
+            or parallel.pp_size != 1
+            or get_disagg().disaggregation_mode != "null"
+            or get_exec().overlap.enable_two_batch_overlap
+            or get_exec().graph.cuda_graph_config.decode.backend != Backend.FULL
+            or get_observability().forward_hooks
+            or self._is_domino
+            or self.lilicorr is not None
+            or self._need_mamba_verify_commit
+        ):
+            return False
+        if parallel.tp_size > 1 and not (
+            self._tp_sync.enabled(SpecTpSyncSite.DFLASH_TARGET)
+            and self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+        ):
+            return False
+        for runner in (self.model_runner, self.draft_model_runner):
+            graph = runner.decode_cuda_graph_runner
+            max_bs = min(WIDE_MAX_BS, runner.max_running_requests)
+            if (
+                type(graph) is not DecodeCudaGraphRunner
+                or type(runner.attn_backend)
+                not in (FlashAttentionBackend, TritonAttnBackend)
+                or graph.enable_pdmux
+                or graph.ragged_verify_mode
+                or graph.disable_padding
+                or graph.enable_torch_compile
+                or runner.lora_manager is not None
+                or max_bs not in graph.capture_bs
+            ):
+                return False
+        return True
+
+    def _capture_wide_runner(self, runner):
+        backend = runner._get_attention_backend()
+        runner.kv_index_translator.bind_and_verify_backends([backend])
+        return DecodeCudaGraphRunner(
+            runner,
+            attn_backend=backend,
+            speculative_num_draft_tokens=WIDE_WIDTH,
+            max_capture_bs=WIDE_MAX_BS,
+        )
+
+    def _init_wide_decode(self) -> None:
+        if self.block_size != NARROW_WIDTH:
+            return
+        supported = dflash_width_gate_requested() and self._can_capture_wide_decode()
+        if get_spec().speculative_lookup_min_match:
+            supported = supported and self._lookup_draft is not None
+        free_before = (
+            get_available_gpu_memory(self.device, self.gpu_id) if supported else 0.0
+        )
+        if not uniform_adoption(supported and free_before >= 2.0):
+            if dflash_width_gate_requested():
+                logger.warning("DFLASH width gate disabled by startup admission")
+            return
+
+        lookup_ready = True
+        if self._lookup_draft is not None:
+            try:
+                self._lookup_draft.warmup_decode_width(WIDE_WIDTH)
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                logger.exception("DFLASH width-16 lookup warmup failed")
+                lookup_ready = False
+        if not uniform_adoption(lookup_ready):
+            return
+
+        draft_runner = self.draft_model_runner
+        narrow_hooks = draft_runner.capture_tail_hooks
+        with get_spec().override(speculative_num_draft_tokens=WIDE_WIDTH):
+            wide_target = self._capture_wide_runner(self.model_runner)
+            with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
+                self.block_size = WIDE_WIDTH
+                self.draft_model.set_block_size(WIDE_WIDTH)
+                try:
+                    sampler = self._maybe_build_draft_sampler(max_bs=WIDE_MAX_BS)
+                    draft_runner.capture_tail_hooks = (
+                        []
+                        if sampler is None
+                        else [make_draft_sampler_capture_hook(sampler)]
+                    )
+                    wide_draft = self._capture_wide_runner(draft_runner)
+                finally:
+                    draft_runner.capture_tail_hooks = narrow_hooks
+                    self.draft_model.set_block_size(NARROW_WIDTH)
+                    self.block_size = NARROW_WIDTH
+
+        self._wide_decode = DFlashWideDecode(
+            wide_target,
+            wide_draft,
+            build_block_pos_offsets(length=WIDE_WIDTH, device=self.device),
+            make_draft_block_spec_info(draft_token_num=WIDE_WIDTH, device=self.device),
+            sampler,
+        )
+        additional_gib = free_before - get_available_gpu_memory(
+            self.device, self.gpu_id
+        )
+        if not uniform_adoption(additional_gib <= 1.25):
+            raise RuntimeError(
+                "DFLASH width gate exceeded its 1.25 GiB resident budget"
+            )
+        self.model_runner.graph_memory_usage["target_verify"] += max(
+            0.0, additional_gib
+        )
+        logger.info(
+            "DFLASH width gate captures target=%s draft=%s at width %d; "
+            "lookup16=%s; additional resident memory %.3f GiB",
+            wide_target.capture_bs,
+            wide_draft.capture_bs,
+            WIDE_WIDTH,
+            self._lookup_draft is not None,
+            additional_gib,
+        )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -881,7 +1101,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         return result
 
-    def _maybe_build_draft_sampler(self):
+    def _maybe_build_draft_sampler(self, max_bs=None):
         def _eager(reason):
             if self._target_tp_rank == 0:
                 logger.info("DFLASH draft greedy head kept eager (reason=%s).", reason)
@@ -891,6 +1111,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             return _eager("SGLANG_DFLASH_EAGER_DRAFT_SAMPLER=1")
         if self.block_size <= 1:
             return _eager("block_size<=1")
+        if max_bs is None:
+            max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
         target_model = self._target_worker.model_runner.model
         lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
         if lm_head is None:
@@ -918,7 +1140,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return _SelectorDraftSampler(
                 draft_model=self.draft_model,
                 block_size=self.block_size,
-                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+                max_bs=max_bs,
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
             )
@@ -958,7 +1180,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 vocab_size=int(self.model_runner.model_config.vocab_size),
                 block_size=self.block_size,
                 shift_label=self.draft_model.shift_label,
-                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+                max_bs=max_bs,
                 candidate_pool_size=self.domino_candidate_pool_size,
                 tp_group=tp_group,
                 lm_head_org_vocab_start=(
@@ -993,7 +1215,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             block_size=self.block_size,
             num_org=num_org,
             org_vocab_start=org_vocab_start,
-            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+            max_bs=max_bs,
             tp_group=tp_group if tp_group.world_size > 1 else None,
         )
 
@@ -1093,26 +1315,26 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
             0
-            if self._draft_block_ids_buf is None
-            else int(self._draft_block_ids_buf.shape[0])
+            if self._draft_block_end_buf is None
+            else self._draft_block_end_buf.numel()
         )
         if cap >= int(bs):
             return
 
         new_cap = max(int(bs), cap * 2 if cap > 0 else int(bs))
         device = self.device
-        block_size = int(self.block_size)
+        num_rows = new_cap * self._block_buffer_width()
         self._draft_block_ids_buf = torch.empty(
-            (new_cap, block_size), dtype=torch.long, device=device
+            num_rows, dtype=torch.long, device=device
         )
         self._draft_block_positions_buf = torch.empty(
-            (new_cap, block_size), dtype=torch.int64, device=device
+            num_rows, dtype=torch.int64, device=device
         )
         self._draft_block_tokens_buf = torch.empty(
-            (new_cap, block_size), dtype=torch.long, device=device
+            num_rows, dtype=torch.long, device=device
         )
         self._draft_verify_out_cache_loc_buf = torch.empty(
-            (new_cap, block_size), dtype=torch.int64, device=device
+            num_rows, dtype=torch.int64, device=device
         )
         self._draft_block_end_buf = torch.empty(
             (new_cap,), dtype=torch.int32, device=device
@@ -1120,6 +1342,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_seq_lens_cpu_buf = torch.empty(
             (new_cap,), dtype=torch.int32, device="cpu"
         )
+
+    def _block_buffer_width(self) -> int:
+        return WIDE_WIDTH if self._wide_decode is not None else int(self.block_size)
 
     def __getattr__(self, name):
         # Delegate anything not implemented yet to the target worker. Guard
@@ -2145,7 +2370,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             ),
         )
         device = self.device
-        block_size = int(self.block_size)
+        block_size = self._block_buffer_width()
         self._accept_len_buf = torch.empty((new_cap,), dtype=torch.int32, device=device)
         self._commit_lens_bufs = [
             torch.empty((new_cap,), dtype=torch.int32, device=device) for _ in range(2)
@@ -2155,7 +2380,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.empty((new_cap,), dtype=torch.int64, device=device) for _ in range(2)
         ]
         self._out_tokens_bufs = [
-            torch.empty((new_cap, block_size), dtype=torch.int64, device=device)
+            torch.empty(new_cap * block_size, dtype=torch.int64, device=device)
             for _ in range(2)
         ]
         self._new_seq_lens_bufs = [
@@ -2180,7 +2405,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._accept_len_buf[:bs],
             self._commit_lens_bufs[slot][:bs],
             self._bonus_id_bufs[slot][:bs],
-            self._out_tokens_bufs[slot][:bs],
+            block_view(self._out_tokens_bufs[slot], bs, self.block_size),
             self._new_seq_lens_bufs[slot][:bs],
         )
 
@@ -2331,7 +2556,40 @@ class DFlashWorkerV2(BaseSpecWorker):
         bonus_tokens: torch.Tensor,
         new_seq_lens: torch.Tensor,
     ) -> DFlashDraftInputV2:
-        return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+        draft_input = make_draft_input_v2(
+            bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens
+        )
+        draft_input.last_verify_width = self.block_size
+        return draft_input
+
+    @contextmanager
+    def _wide_decode_scope(self, wide: DFlashWideDecode):
+        narrow = (
+            self._block_pos_offsets,
+            self._draft_block_spec_info,
+            self._draft_sampler,
+        )
+        self._block_pos_offsets, self._draft_block_spec_info, self._draft_sampler = (
+            wide.offsets,
+            wide.spec_info,
+            wide.sampler,
+        )
+        self.block_size = WIDE_WIDTH
+        self.draft_model.set_block_size(WIDE_WIDTH)
+        try:
+            with (
+                _decode_runner_scope(self.model_runner, wide.target),
+                _decode_runner_scope(self.draft_model_runner, wide.draft),
+            ):
+                yield
+        finally:
+            self.draft_model.set_block_size(NARROW_WIDTH)
+            self.block_size = NARROW_WIDTH
+            (
+                self._block_pos_offsets,
+                self._draft_block_spec_info,
+                self._draft_sampler,
+            ) = narrow
 
     def forward_batch_generation(
         self,
@@ -2358,6 +2616,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch_output.next_token_ids,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            if self._lookup_draft is not None and not batch.forward_mode.is_idle():
+                self._lookup_draft.prefill(
+                    reqs=batch.reqs,
+                    req_indices=batch.req_pool_indices,
+                    prefill_lens=[
+                        prefix + extend
+                        for prefix, extend in zip(batch.prefix_lens, batch.extend_lens)
+                    ],
+                    bonus_tokens=next_token_ids,
+                    supported=(
+                        not batch.is_extend_in_batch
+                        and lookup_supported(
+                            greedy=_is_all_greedy(batch.sampling_info),
+                            has_grammar=batch.has_grammar,
+                            has_proposal_probs=False,
+                            width=int(self.block_size),
+                        )
+                    ),
+                )
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
@@ -2476,6 +2753,30 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
+        if draft_input.verify_width == WIDE_WIDTH:
+            wide = self._wide_decode
+            assert wide is not None
+            with self._wide_decode_scope(wide):
+                return self._forward_decode(
+                    batch, draft_input, on_publish, grammar_barrier
+                )
+        return self._forward_decode(batch, draft_input, on_publish, grammar_barrier)
+
+    def prepare_decode_width(self, batch: ScheduleBatch) -> None:
+        if self._wide_decode is None:
+            return
+        batch_size = batch.batch_size()
+        batch.spec_info.verify_width = select_dflash_width(
+            batch_size,
+            eligible=(
+                0 < batch_size <= WIDE_MAX_BS
+                and not batch.has_grammar
+                and not batch.return_logprob
+                and all(_width_gate_greedy_request(req) for req in batch.reqs)
+            ),
+        )
+
+    def _forward_decode(self, batch, draft_input, on_publish, grammar_barrier):
         # `seq_lens` is carried over from the previous overlap iteration and may have been
         # produced on another stream.
         batch.seq_lens.record_stream(
@@ -2509,10 +2810,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._draft_block_end_buf is not None
         assert self._draft_seq_lens_cpu_buf is not None
 
-        block_ids = self._draft_block_ids_buf[:bs]
+        block_ids = block_view(self._draft_block_ids_buf, bs, block_size)
         prefix_lens = batch.seq_lens
-        positions_2d = self._draft_block_positions_buf[:bs]
-        verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        positions_2d = block_view(self._draft_block_positions_buf, bs, block_size)
+        verify_out_cache_loc_2d = block_view(
+            self._draft_verify_out_cache_loc_buf, bs, block_size
+        )
         if self._use_triton_prepare_block:
             try:
                 _prepare_dflash_draft_block_unchecked(
@@ -2807,9 +3110,35 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
+        draft_tokens = block_view(self._draft_block_tokens_buf, bs, block_size)
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+
+        lookup_slots = None
+        if self._lookup_draft is not None:
+            try:
+                if lookup_supported(
+                    greedy=_is_all_greedy(batch.sampling_info),
+                    has_grammar=batch.has_grammar,
+                    has_proposal_probs=self._selector_sample is not None,
+                    width=block_size,
+                ):
+                    lookup_slots = self._lookup_draft.slots(
+                        reqs=batch.reqs, req_indices=batch.req_pool_indices
+                    )
+                    self._lookup_draft.select(slots=lookup_slots, drafts=draft_tokens)
+                else:
+                    note_skipped("unsupported batch")
+                    for req in batch.reqs:
+                        if req.lookup_draft_state is not None:
+                            req.lookup_draft_state.release()
+                            req.lookup_draft_state = None
+            except LookupDraftFailure:
+                raise
+            except Exception:
+                self._lookup_draft.disable("selection error")
+                lookup_slots = None
+                draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +3263,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if lookup_slots is not None:
+            try:
+                self._lookup_draft.append(
+                    slots=lookup_slots,
+                    tokens=out_tokens,
+                    counts=commit_lens,
+                )
+            except LookupDraftFailure:
+                raise
+            except Exception:
+                self._lookup_draft.disable("append error")
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -3006,6 +3346,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.block_size),
+            speculative_proposals_per_req=block_size - 1,
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,

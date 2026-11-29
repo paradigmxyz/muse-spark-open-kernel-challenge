@@ -154,6 +154,7 @@ class GenerationBatchResult:
     fpm_scheduled_requests: Optional[ScheduledRequestMetrics] = None
 
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    speculative_proposals_per_req: Optional[int] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:

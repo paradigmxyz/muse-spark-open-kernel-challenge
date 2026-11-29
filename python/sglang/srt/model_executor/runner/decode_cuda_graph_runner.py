@@ -280,6 +280,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         speculative_num_steps: Optional[int] = None,
         speculative_num_draft_tokens: Optional[int] = None,
         record_nolora_graph: bool = False,
+        max_capture_bs: Optional[int] = None,
     ):
         super().__init__(model_runner)
         # Inactive dense LoRA batches replay a separate base-only graph.
@@ -390,6 +391,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
         )
+        if max_capture_bs is not None:
+            self.capture_bs = [bs for bs in self.capture_bs if bs <= max_capture_bs]
+            self.compile_bs = [bs for bs in self.compile_bs if bs <= max_capture_bs]
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)

@@ -443,6 +443,15 @@ def capture_cuda_graphs(
             capture_time=0,
         )
 
+    if not model_runner.is_draft_worker:
+        from sglang.srt.layers.muse_spark import sp_prefill
+
+        sp_prefill.log_ag_pipeline_status(
+            prefill.runner.capture_num_tokens
+            if isinstance(prefill.runner, PrefillCudaGraphRunner)
+            else ()
+        )
+
     if finalize:
         finalize_cuda_graph_capture(model_runner)
 

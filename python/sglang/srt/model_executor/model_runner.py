@@ -196,6 +196,7 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
+    dflash_width_gate_requested,
     get_context,
     get_device,
     get_exec,
@@ -222,6 +223,7 @@ from sglang.srt.server_args import (  # noqa: F401  (re-export)
 from sglang.srt.speculative.adaptive_spec_params import (
     resolve_candidate_steps_from_config,
 )
+from sglang.srt.speculative.dflash_width import WIDE_MAX_BS, WIDE_WIDTH
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.state_capturer.base import TopkCaptureOutput
@@ -907,7 +909,9 @@ class ModelRunner:
         # Resolution can turn speculative_adaptive off, so the effective value
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
-        draft_token_counts = [max_speculative_num_draft_tokens()]
+        draft_token_counts = [
+            max_speculative_num_draft_tokens(include_width_gate=False)
+        ]
         if spec.speculative_adaptive:
             draft_token_counts.extend(
                 steps + 1
@@ -916,7 +920,7 @@ class ModelRunner:
                 )
             )
 
-        max_rows = 0
+        max_rows = WIDE_MAX_BS * WIDE_WIDTH if dflash_width_gate_requested() else 0
         for draft_tokens in draft_token_counts:
             num_tokens_per_req = self.decode_num_tokens_per_req(
                 num_draft_tokens=draft_tokens

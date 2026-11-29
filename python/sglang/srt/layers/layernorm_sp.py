@@ -62,27 +62,54 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
+    from sglang.srt.layers.muse_spark import sp_prefill
+
     get_flags().sp.enabled = bool(
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
 
+    if (
+        not get_parallel().enable_layernorm_sp
+        and architectures
+        and is_muse_spark_architecture(architectures[0])
+    ):
+        get_flags().sp.enabled = sp_prefill.initialize()
+
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
-    Code outside the CUDA-graph-captured region must use this and not
-    ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    Use ``is_sp_output`` after replay, where the captured bucket may differ.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    from sglang.srt.layers.muse_spark import sp_prefill
+
+    active = layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if active and sp_prefill.enabled():
+        return num_tokens is not None and sp_prefill.use_sp(num_tokens)
+    return active
+
+
+def is_sp_output(hidden_states, forward_mode, num_tokens: int) -> bool:
+    """Detect sharded output from a prefill forward or graph replay."""
+    from sglang.srt.layers.muse_spark import sp_prefill
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    if sp_prefill.enabled():
+        # With at most 2x graph padding, a TP8 shard is shorter than the input.
+        return (
+            layernorm_sp_enabled()
+            and forward_mode == ForwardMode.EXTEND
+            and hidden_states.shape[0] < num_tokens
+        )
+    return runs_sp(forward_mode)
 
 
 class _SPForwardState:
@@ -153,10 +180,12 @@ def maybe_exit_gather(
     """Undo the sequence sharding before the LM head, and leave the region.
 
     No-op unless this forward runs SP. The token count comes from ``input_ids``
-    and the predicate from ``runs_sp``, so this stays correct on CUDA graph
+    and the predicate from ``is_sp_output``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not is_sp_output(
+        hidden_states, forward_mode, input_ids.shape[0]
+    ):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,6 +220,10 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    from sglang.srt.layers.muse_spark import sp_prefill
+
+    if sp_prefill.enabled():
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -214,6 +247,15 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    from sglang.srt.layers.muse_spark import sp_prefill
+
+    if sp_prefill.use_ag_pipeline(num_tokens):
+        from sglang.srt.layers.muse_spark import sp_ag_pipeline
+
+        if bias is None and sp_ag_pipeline.qkv_eligible(linear):
+            return sp_ag_pipeline.qkv(
+                linear, input_parallel, num_tokens, get_parallel().tp_group.device_group
+            )
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -250,6 +292,20 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
     multicast reduce-scatter epilogue; other models retain their existing path.
     """
+    from sglang.srt.layers.muse_spark import sp_prefill
+
+    if sp_prefill.enabled():
+        if (
+            getattr(linear, "_muse_sp_o_proj", False)
+            and sp_prefill.use_o_proj_pipeline(input_.shape[0])
+        ):
+            from sglang.srt.layers.muse_spark import sp_ag_pipeline
+
+            if bias is None and sp_ag_pipeline.o_proj_eligible(linear, input_):
+                return sp_ag_pipeline.o_proj(
+                    linear, input_, get_parallel().tp_group.device_group
+                )
+        return sp_prefill.reduce_rows(linear.quant_method.apply(linear, input_, bias))
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
     num_tokens = x.shape[0]

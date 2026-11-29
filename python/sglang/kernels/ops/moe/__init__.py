@@ -269,6 +269,17 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_moe_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90:muse_spark_nvfp4_moe_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 register_kernel(

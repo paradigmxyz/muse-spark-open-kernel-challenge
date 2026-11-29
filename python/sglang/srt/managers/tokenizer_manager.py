@@ -68,6 +68,10 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.jinja_prompt_encode import (
+    configure_jinja_prompt_reuse,
+    encode_text_prompt,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -647,6 +651,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenizer_backend=get_serving().tokenizer_backend,
                 )
 
+        # Processor initialization can register additional tokens.
+        configure_jinja_prompt_reuse(self.tokenizer)
+
         # Initialize async dynamic batch tokenizer if enabled (common for both multimodal and non-multimodal)
         if (
             get_serving().enable_dynamic_batch_tokenizer
@@ -1061,7 +1068,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            reused_ids = None
+            if (
+                input_format == InputFormat.SINGLE_STRING
+                and not is_cross_encoder
+                and getattr(self.tokenizer, "is_fast", False)
+            ):
+                try:
+                    reused_ids = encode_text_prompt(self.tokenizer, texts)
+                except Exception:
+                    if not getattr(self, "_text_reuse_error_logged", False):
+                        self._text_reuse_error_logged = True
+                        logger.warning(
+                            "Text prompt input reuse failed, using the default tokenizer call",
+                            exc_info=True,
+                        )
+            if reused_ids is not None:
+                input_ids = [reused_ids]
+                token_type_ids = None
+            elif not is_cross_encoder and (
+                not getattr(self.tokenizer, "is_fast", False)
+            ):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:
@@ -3156,6 +3183,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             num_proposed_drafts = recv_obj.spec_verify_ct[i] * (
                 get_spec().speculative_num_draft_tokens - 1
             )
+            proposed_counts = getattr(recv_obj, "spec_num_proposed_drafts", None)
+            if proposed_counts and i < len(proposed_counts) and proposed_counts[i] > 0:
+                num_proposed_drafts = proposed_counts[i]
             num_correct_drafts = recv_obj.spec_num_correct_drafts[i]
 
             # Calculate per-request acceptance rate and average acceptance length.

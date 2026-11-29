@@ -1202,9 +1202,14 @@ class UnifiedRadixCache(BasePrefixCache):
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
         radix_key = RadixKey(
-            token_ids[:effective_cache_len],
+            (
+                token_ids
+                if envs.SGLANG_ENABLE_HOST_PATH_SLICES.get()
+                else token_ids[:effective_cache_len]
+            ),
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
+            limit=effective_cache_len,
             cache_salt=req.cache_salt,
         )
 

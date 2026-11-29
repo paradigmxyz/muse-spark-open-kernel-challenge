@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -20,7 +21,9 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.fa3_split_policy import fa3_one_wave_num_splits
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -51,7 +54,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_device_capability, get_device_core_count
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -65,6 +68,8 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -108,6 +113,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_scheduler_metadata: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -351,6 +357,13 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._verify_split_cap_num_sms = (
+            get_device_core_count(torch.cuda.current_device())
+            if self.fa_impl_ver == 3
+            and device_capability[0] == 9
+            and envs.SGLANG_ENABLE_FA3_VERIFY_SPLIT_CAP.get()
+            else None
+        )
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -379,6 +392,15 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._enable_verify_scheduler_metadata = (
+            envs.SGLANG_ENABLE_FA3_VERIFY_METADATA.get()
+            and self.fa_impl_ver == 3
+            and device_capability[0] == 9
+            and not self.is_draft_runner
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+        )
+        self._verify_scheduler_metadata_logged = False
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -435,6 +457,95 @@ class FlashAttentionBackend(AttentionBackend):
             num_splits=self.num_splits,
         )
 
+    def _can_share_verify_scheduler_metadata(
+        self,
+        *,
+        forward_batch,
+        layer,
+        q,
+        value_cache,
+        cu_seqlens_q,
+        max_seqlen_q,
+        use_local_attn,
+        causal,
+    ):
+        # The standalone planner assumes row-major V and
+        # batch_size * max_seqlen_q query rows.
+        return (
+            self._enable_verify_scheduler_metadata
+            and forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and not use_local_attn
+            and not layer.is_cross_attention
+            and causal
+            and value_cache.stride(-1) == 1
+            and q.shape[0] == (cu_seqlens_q.shape[0] - 1) * max_seqlen_q
+        )
+
+    def _get_verify_scheduler_metadata(
+        self,
+        metadata,
+        *,
+        q,
+        key_cache,
+        value_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q,
+        window_size,
+        has_softcap,
+        num_splits,
+    ):
+        # FA3 derives the static K bound from page-table width and page size.
+        max_seqlen_k = page_table.shape[1] * key_cache.shape[1]
+        # Length tensor identities are valid keys within a single forward.
+        key = (
+            cu_seqlens_q.shape[0] - 1,
+            q.shape[-2],
+            key_cache.shape[-2],
+            q.shape[-1],
+            value_cache.shape[-1],
+            q.dtype,
+            key_cache.shape[1],
+            max_seqlen_k,
+            max_seqlen_q,
+            window_size,
+            has_softcap,
+            num_splits,
+            cache_seqlens,
+            cu_seqlens_q,
+        )
+        if metadata.verify_scheduler_metadata is None:
+            metadata.verify_scheduler_metadata = {}
+        if key not in metadata.verify_scheduler_metadata:
+            metadata.verify_scheduler_metadata[key] = self._get_scheduler_metadata(
+                batch_size=cu_seqlens_q.shape[0] - 1,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                num_heads=q.shape[-2],
+                num_heads_k=key_cache.shape[-2],
+                headdim=q.shape[-1],
+                headdim_v=value_cache.shape[-1],
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=q.dtype,
+                cu_seqlens_q=cu_seqlens_q,
+                page_size=key_cache.shape[1],
+                causal=True,
+                window_size=window_size,
+                has_softcap=has_softcap,
+                num_splits=num_splits,
+            )
+        if not self._verify_scheduler_metadata_logged:
+            self._verify_scheduler_metadata_logged = True
+            if get_parallel().tp_group.rank_in_group == 0:
+                logger.info(
+                    "FA3 target-verify metadata reuse active: per-forward reset, "
+                    "split cap SMs=%s",
+                    self._verify_split_cap_num_sms,
+                )
+        return metadata.verify_scheduler_metadata[key]
+
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
             raise ValueError(
@@ -476,6 +587,10 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if forward_batch.forward_mode.is_target_verify():
+            # Warmup and capture share metadata. Reset it so the graph records
+            # the FA3 planner with the live length tensors.
+            self.forward_metadata.verify_scheduler_metadata = None
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -1438,9 +1553,19 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # Match the FP8 query path in prepare_paged_mha_query.
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver == 3
+            and layer.head_dim <= 256
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1684,6 +1809,21 @@ class FlashAttentionBackend(AttentionBackend):
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
 
+        num_splits = self.num_splits
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and not use_cascade_attn
+            and not use_local_attn
+        ):
+            num_splits = fa3_one_wave_num_splits(
+                default=self.num_splits,
+                batch_size=cu_seqlens_q.shape[0] - 1,
+                num_q_heads=layer.tp_q_head_num,
+                num_kv_heads=layer.tp_k_head_num,
+                max_seqlen_q=max_seqlen_q,
+                num_sms=self._verify_split_cap_num_sms,
+            )
+
         # Use Flash Attention for prefill
         if not self.use_mla:
             # Do multi-head attention
@@ -1786,8 +1926,33 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_fa = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                sched_meta = None
+                if self._can_share_verify_scheduler_metadata(
+                    forward_batch=forward_batch,
+                    layer=layer,
+                    q=q_fa,
+                    value_cache=value_cache,
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    use_local_attn=use_local_attn,
+                    causal=causal,
+                ):
+                    sched_meta = self._get_verify_scheduler_metadata(
+                        metadata,
+                        q=q_fa,
+                        key_cache=key_cache,
+                        value_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        window_size=window_size,
+                        has_softcap=layer.logit_cap > 0,
+                        num_splits=num_splits,
+                    )
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_fa,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1800,7 +1965,8 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=num_splits,
+                    scheduler_metadata=sched_meta,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

@@ -11,6 +11,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import page_aligned_decode_alloc_lens
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.speculative.dflash_width import dflash_decode_reserve
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.common import is_pin_memory_available
 
@@ -56,6 +57,8 @@ class DFlashDraftInputV2(SpecInput):
     future_indices: Optional[torch.Tensor] = None
 
     verify_token_budget: Optional[int] = None
+    last_verify_width: int = 0
+    verify_width: Optional[int] = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_DRAFT)
@@ -138,13 +141,12 @@ class DFlashDraftInputV2(SpecInput):
         cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
         nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
 
-        # For DFLASH, each decode step needs a fixed-size verify block.
-        block_size = int(get_spec().speculative_num_draft_tokens)
+        block_size = self.verify_width or int(get_spec().speculative_num_draft_tokens)
         if block_size <= 0:
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        reserve = dflash_decode_reserve(block_size, self.last_verify_width)
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
@@ -153,27 +155,16 @@ class DFlashDraftInputV2(SpecInput):
             page_size=page_size,
         )
 
-        max_top_k = 1
-        uniform_top_k_value = None
-        uniform_top_k = True
-        nxt_kv_lens_sum = 0
-        committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
-            committed_len = int(req.kv.kv_committed_len)
-            committed_seq_lens_sum += committed_len
-            top_k = int(req.sampling_params.top_k)
-
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
-
-            nxt_kv_lens_sum += nxt
-            if top_k > max_top_k:
-                max_top_k = top_k
-            if i == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
+        committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
+        top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+        batch_seq_lens_cpu_t.numpy()[:] = committed_lens
+        cur_kv_lens_cpu_t.numpy()[:] = cur_kv_lens
+        nxt_kv_lens_cpu_t.numpy()[:] = nxt_kv_lens
+        committed_seq_lens_sum = sum(committed_lens)
+        nxt_kv_lens_sum = sum(nxt_kv_lens)
+        max_top_k = max(top_ks)
+        uniform_top_k = top_ks.count(top_ks[0]) == bs
+        uniform_top_k_value = top_ks[0]
 
         self.max_top_k = max(max_top_k, 1)
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
@@ -242,6 +233,9 @@ class DFlashDraftInputV2(SpecInput):
         self.hidden_states = self.hidden_states[new_indices]
 
     def merge_batch(self, spec_info: "DFlashDraftInputV2"):
+        self.last_verify_width = max(
+            self.last_verify_width, spec_info.last_verify_width
+        )
         if self.nxt_kv_lens_cpu is not None:
             assert spec_info.nxt_kv_lens_cpu is not None
             self.nxt_kv_lens_cpu = torch.cat(

@@ -643,6 +643,8 @@ class Envs:
     # Scheduler token budgeting and admission
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
+    SGLANG_ENABLE_HOST_PATH_SLICES = EnvBool(True)
+    SGLANG_ENABLE_HOST_PATH_CONTRACT = EnvBool(True)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
@@ -1494,6 +1496,8 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_FA3_VERIFY_SPLIT_CAP = EnvBool(True)
+    SGLANG_ENABLE_FA3_VERIFY_METADATA = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1571,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    SGLANG_ENABLE_DFLASH_WIDTH_GATE = EnvBool(True)
+    # Shard the DFlash context projection across TP ranks and gather its output.
+    SGLANG_ENABLE_DFLASH_SPLIT_FC = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1673,6 +1680,7 @@ class Envs:
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
+    SGLANG_JINJA_PROMPT_REUSE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
@@ -2026,6 +2034,22 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Raise the token limit for column-sharded projections on SM90.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_GATHER = EnvBool(True)
+    # Shard pooler and unpooler token rows across TP ranks.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_ROW_SPLIT = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SM90_SP_PREFILL = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SP_AG_PIPELINE_QKV = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SP_AG_PIPELINE_OPROJ = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SP_AG_PIPELINE_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_SP_PREFILL_MIN_TOKENS = EnvInt(1024)
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_LAYER_WORKSPACE = EnvBool(True)
+    # Unsupported NVFP4 layers fall back to Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_FUSED_MOE = EnvBool(True)
+    # Use 8- or 16-row tiles for experts with up to 16 routed tokens.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_MOE_SMALL_TILES = EnvBool(True)
+    # Fuse the FA3 FP8 KV write and query cast into QK norm and RoPE.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -71,4 +71,15 @@ register_kernel(
     )
 )
 
+for _fn in ("select_lookup", "append_lookup", "build_prompt_hashes"):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.lookup_match:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 __all__ = []

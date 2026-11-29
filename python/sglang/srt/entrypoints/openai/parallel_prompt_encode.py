@@ -38,9 +38,11 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -56,6 +58,10 @@ _MAX_CHUNKS = 64
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+_SEGMENT_CACHE_MAX_BYTES = 32 << 20
+_COMPACT_CACHE_MAX_TOKENS = 1 << 23
+_COMPACT_CACHE_MAX_BYTES = 96 << 20
+_COMPACT_TYPECODE = "I" if array("I").itemsize >= 4 else "L"
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -153,10 +159,38 @@ def _alternation(tokens):
     # Longest first: Python's leftmost-first alternation then equals the
     # backend's leftmost-longest added-token match.
     alts = sorted(set(tokens), key=len, reverse=True)
-    return re.compile("|".join(re.escape(t) for t in alts))
+    if len(alts) <= 256 or max(map(len, alts)) > 128:
+        return re.compile("|".join(re.escape(t) for t in alts))
+    # Factor shared prefixes. Greedy suffixes preserve the longest match.
+    root = {}
+    for token in alts:
+        node = root
+        for char in token:
+            node = node.setdefault(char, {})
+        node[None] = None
+
+    def emit(node):
+        groups = {}
+        for char, child in node.items():
+            if char is not None:
+                groups.setdefault(emit(child), []).append(char)
+        parts = []
+        for suffix, chars in groups.items():
+            head = (
+                re.escape(chars[0])
+                if len(chars) == 1
+                else "[" + "".join(re.escape(c) for c in sorted(chars)) + "]"
+            )
+            parts.append(head + suffix)
+        if not parts:
+            return ""
+        body = parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")"
+        return "(?:" + body + ")?" if None in node else body
+
+    return re.compile(emit(root))
 
 
-def _build_plan(tokenizer):
+def _build_plan(tokenizer, cfg=None):
     """Return (backend, specials_added, pattern, normalized_pattern, intra)
     or None."""
     try:
@@ -179,7 +213,8 @@ def _build_plan(tokenizer):
     if getattr(tokenizer, "split_special_tokens", False):
         return None
     try:
-        cfg = json.loads(backend.to_str())
+        if cfg is None:
+            cfg = json.loads(backend.to_str())
     except Exception:
         return None
     if not _pre_tokenizer_safe(cfg.get("pre_tokenizer")):
@@ -312,13 +347,15 @@ def _cuts_at(token, added_tokens):
     can begin in the text before it and end inside it."""
     prefixes = tuple(token[:i] for i in range(1, len(token) + 1))
     return not any(
-        (other != token and token in other) or other[1:].endswith(prefixes)
+        (other != token and token in other)
+        # A crossing suffix must start with token[0] after other[0].
+        or (other.find(token[:1], 1) >= 0 and other[1:].endswith(prefixes))
         for other in added_tokens
     )
 
 
 class _SegmentEncoder:
-    def __init__(self, plan):
+    def __init__(self, plan, compact=False):
         (
             self.backend,
             self.specials_added,
@@ -336,6 +373,14 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.cached_bytes = 0
+        self.compact = compact
+        self.max_cache_bytes = (
+            _COMPACT_CACHE_MAX_BYTES if compact else _SEGMENT_CACHE_MAX_BYTES
+        )
+        self.max_cache_tokens = (
+            _COMPACT_CACHE_MAX_TOKENS if compact else _SEGMENT_CACHE_MAX_TOKENS
+        )
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -396,22 +441,43 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            ids = chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = (
+                array(_COMPACT_TYPECODE, ids) if self.compact else tuple(ids)
             )
             start += count
 
         with self.lock:
             for text, ids in encoded.items():
+                size = self._entry_bytes(text, ids)
                 if (
                     text not in self.cache
                     and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and size <= self.max_cache_bytes
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                    self.cached_bytes += size
+            while (
+                self.cached_tokens > self.max_cache_tokens
+                or self.cached_bytes > self.max_cache_bytes
+            ):
+                text, ids = self.cache.popitem(last=False)
+                self.cached_tokens -= len(ids)
+                self.cached_bytes -= self._entry_bytes(text, ids)
         return encoded
+
+    @staticmethod
+    def _entry_bytes(text, ids):
+        # Include an allowance for OrderedDict overhead.
+        if isinstance(ids, array):
+            return sys.getsizeof(text) + sys.getsizeof(ids) + 256
+        return (
+            sys.getsizeof(text)
+            + sys.getsizeof(ids)
+            + sum(map(sys.getsizeof, ids))
+            + 256
+        )
 
 
 def _segment_encoder_for(tokenizer):

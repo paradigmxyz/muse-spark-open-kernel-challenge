@@ -4548,6 +4548,8 @@ class Scheduler(
             return batch
 
         # Update batch tensors
+        if self.spec_algorithm.is_dflash():
+            self.model_worker.prepare_decode_width(batch)
         batch.prepare_for_decode()
         return batch
 
