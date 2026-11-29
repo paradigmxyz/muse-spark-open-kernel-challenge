@@ -144,7 +144,8 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        # Twice the target's rows, as get_alloc_reserve_per_decode admits.
+        reserve = 2 * max(block_size, batch.spec_algorithm.long_verify_rows())
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(

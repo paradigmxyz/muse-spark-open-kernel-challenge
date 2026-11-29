@@ -115,6 +115,9 @@ class CustomSpecAlgo:
         # Conservative default: the larger KV reserve.
         return True
 
+    def long_verify_rows(self) -> int:
+        return 0
+
     def handle_server_args(self, server_args: ServerArgs) -> None:
         pass
 

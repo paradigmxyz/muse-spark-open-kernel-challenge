@@ -81,12 +81,32 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging rows are contiguous, so pages bound for adjacent host slots share one copy.
+    for (int64_t page_offset = 0, run = 1; page_offset < num_pages; page_offset += run, run = 1) {
+      const int64_t dst_index = dst_indices_ptr[page_offset * page_size];
+#ifndef USE_ROCM
+      while (page_offset + run < num_pages &&
+             dst_indices_ptr[(page_offset + run) * page_size] == dst_index + run * page_size) {
+        ++run;
+      }
+#endif
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(dst_index * dst_stride0 * elem_size);
+      cudaError_t rc = cudaMemcpyAsync(dst_ptr, src_ptr, run * src_page_bytes, cudaMemcpyDeviceToHost, stream);
+#ifndef USE_ROCM
+      if (rc == cudaErrorInvalidValue && run > 1) {
+        // CUDA refuses one copy that spans two host registrations: clear the error and copy the run page by page.
+        cudaGetLastError();
+        rc = cudaSuccess;
+        for (int64_t page = 0; page < run && rc == cudaSuccess; ++page) {
+          const size_t at = static_cast<size_t>(page) * src_page_bytes;
+          rc = cudaMemcpyAsync(dst_ptr + at, src_ptr + at, src_page_bytes, cudaMemcpyDeviceToHost, stream);
+        }
+      }
+#endif
+      RuntimeDeviceCheck(rc);
     }
   }
 }

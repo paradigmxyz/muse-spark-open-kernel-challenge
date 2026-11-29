@@ -12,11 +12,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    all_gather,
+    gemm_ag_supported,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -772,6 +777,17 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        self.fc_shard: Optional[Tuple[int, int]] = None
+        self.fc_shard_min_rows = envs.SGLANG_DFLASH_FC_SHARD_MIN_ROWS.get()
+        tp_size = get_parallel().tp_size
+        if (
+            envs.SGLANG_ENABLE_DFLASH_FC_SHARD.get()
+            and not self.quantizable
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+        ):
+            rows = hidden_size // tp_size
+            self.fc_shard = (get_parallel().tp_rank * rows, rows)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -827,6 +843,29 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def accepts_sp_taps(self, spec: tuple | None) -> bool:
+        fc = self.fc
+        return (
+            not self.quantizable
+            and type(self).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+            and self.projector_type is None
+            and type(fc) is nn.Linear
+            and fc.bias is None
+            and fc.weight.dtype == torch.bfloat16
+            and spec == (fc.weight.device, fc.weight.dtype, fc.weight.shape)
+        )
+
+    def _fc(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fc_shard is None or x.shape[0] < self.fc_shard_min_rows:
+            return self.fc(x)
+        local = F.linear(x, self.fc.weight.narrow(0, *self.fc_shard))
+        comm = get_parallel().tp_group.ca_comm
+        if gemm_ag_supported(comm, x, self.fc.weight):
+            out = local.new_empty(x.shape[0], self.fc.weight.shape[0])
+            return all_gather(comm, local, out)
+        return tensor_model_parallel_all_gather(local)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -839,7 +878,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        projected = self._fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -1098,7 +1137,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
+        projected = self._fc(fused)
         if self.is_nemotron_35_draft:
             projected = projected[0]
         return self.hidden_norm(projected)

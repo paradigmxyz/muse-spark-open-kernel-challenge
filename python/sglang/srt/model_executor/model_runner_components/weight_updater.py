@@ -309,6 +309,20 @@ class WeightUpdater:
         )
         return bucket.reconstruct_tensors()
 
+    def weight_update_error(self: WeightUpdater) -> Optional[str]:
+        """Why this runner's weights cannot be updated online, or None.
+
+        A weight-update session asks every runner it selects before it touches any
+        of them. The writes reject on their own, but a session also restores packed
+        weights when it opens and can rerun the post-load hook when it closes, and a
+        model whose derived-weight caches sit in captured CUDA graphs survives
+        neither: it sets refuse_weight_update_session (opt-in).
+        """
+        model = self.get_model()
+        if getattr(model, "refuse_weight_update_session", False):
+            return _unsupported_derived_weight_cache_error(model)
+        return None
+
     def begin_weight_update(self: WeightUpdater) -> None:
         DefaultModelLoader.restore_weights_before_loading(
             self.get_model(), torch.device(self.device)

@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +55,9 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Ids are kept as 4-byte arrays: with the text they are keyed by, about 8 bytes
+# per token, and room for the prompts of dozens of long conversations at once.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -396,8 +399,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -425,6 +429,28 @@ def _segment_encoder_for(tokenizer):
     encoder = None if plan is None else _SegmentEncoder(plan)
     _segment_encoders[tokenizer] = encoder
     return encoder
+
+
+def split_at_added_tokens(tokenizer, text):
+    """``text`` as segments for ``encode_prompt_segments``: every added-token
+    match on its own, and the text between them. None where
+    ``parallel_prompt_encode`` would keep the original encode of ``text``."""
+    if (
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        or not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return None
+    plan = _plan_for(tokenizer)
+    if plan is None or getattr(plan[0].model, "dropout", None):
+        return None
+    _, _, pattern, npattern, _ = plan
+    segments, pos = [], 0
+    for start, end in _added_spans(text, pattern, npattern):
+        segments += (text[pos:start], text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return segments
 
 
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/communication_op.py
 
+from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -137,3 +138,32 @@ def moe_tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
 def moe_expert_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     """All-reduce the input tensor across moe expert parallel group."""
     return get_moe_ep_group().all_reduce(input_)
+
+
+# Far above any weight-load skew between ranks; the group's own timeout is 120 min.
+_TP_VOTE_TIMEOUT_S = 900
+
+
+def all_tp_ranks(ok: bool, what: str) -> bool:
+    """True when every rank of the TP group reports ``ok``. Collective: every rank
+    calls it at the same point of the load. Raises when a rank does not answer
+    (the ranks could not agree on one kernel; waiting would hang the load)."""
+    tp_group = get_tp_group()
+    votes = torch.tensor([int(ok)], dtype=torch.int32)
+    if tp_group.world_size > 1:
+        work = torch.distributed.all_reduce(
+            votes, group=tp_group.cpu_group, async_op=True
+        )
+        try:
+            work.wait(timedelta(seconds=_TP_VOTE_TIMEOUT_S))
+        except Exception as exc:
+            raise RuntimeError(
+                f"{what}: no answer from all {tp_group.world_size} TP ranks, "
+                f"one is stuck or dead ({exc!r})"
+            ) from exc
+        if not work.is_completed():
+            raise RuntimeError(
+                f"{what}: no answer from all {tp_group.world_size} TP ranks in "
+                f"{_TP_VOTE_TIMEOUT_S} s, one is stuck or dead"
+            )
+    return int(votes) == tp_group.world_size

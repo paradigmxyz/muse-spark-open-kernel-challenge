@@ -1131,6 +1131,24 @@ class GroupCoordinator:
             reduce_scatter_single(output, input, group=self.device_group)
         return output
 
+    def all_reduce_is_plain_nccl(self, input_: torch.Tensor) -> bool:
+        """Whether ``all_reduce(input_)`` runs NCCL's plain collective, which adds in
+        the tensor's dtype per hop as ``reduce_scatter_tensor`` does.
+
+        An accelerated all-reduce (custom, PCIe-IPC, quick-reduce, mscclpp,
+        FlashInfer, symmetric memory, HPU / XPU) or NVLS may accumulate finer.
+        """
+        return (
+            (self.hpu_communicator is None or self.hpu_communicator.disabled)
+            and (self.xpu_communicator is None or self.xpu_communicator.disabled)
+            and self._resolve_outplace_all_reduce_method(input_=input_) is None
+            and not self._can_use_flashinfer_allreduce(input_)
+            and not (
+                self.pynccl_comm is not None and self.is_symmetric_memory_enabled()
+            )
+            and os.environ.get("NCCL_NVLS_ENABLE") == "0"
+        )
+
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             assert input.numel() == output.numel() * self.world_size

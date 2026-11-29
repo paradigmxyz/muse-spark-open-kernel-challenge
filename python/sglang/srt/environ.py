@@ -668,6 +668,12 @@ class Envs:
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
     SGLANG_EXACT_CHUNK_FILL = EnvBool(True)
+    # shortest-prefill-first: shorter requests prefill in a batch of their own
+    # between a long prompt's chunks, not in its next chunk (on for Muse Spark).
+    SGLANG_ENABLE_SHORT_PREFILL_AHEAD = EnvBool(False)
+    SGLANG_FA3_FUSED_KV_STORE = EnvBool(False)
+    # Muse Spark BF16 experts above 2,560 rows: gate/up weights load through TMA (stock's USE_TMA).
+    SGLANG_MUSE_SPARK_BF16_MOE_TMA = EnvBool(False)
 
     # ===================================================================
     # Scheduler polling, timeouts, and output
@@ -820,6 +826,9 @@ class Envs:
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
+    # Device pages staged per HiCache write-back pass: 64 = stock's size; 0 = 1/16 of the prefill
+    # chunk (64 to 1024 pages). Bit-exact.
+    SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES = EnvInt(64)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1494,6 +1503,13 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Full-layer target verify on sm_90: a 64-row kernel instead of FA3 (layers/attention/verify_attention_sm90.py).
+    SGLANG_ENABLE_VERIFY_ATTENTION_SM90 = EnvBool(False)
+    # FA3 prefill forwards with few query tiles (later turns): raise FA3's KV-split
+    # count so its thread blocks fill the SMs (layers/attention/fa3_split_fill.py).
+    SGLANG_ENABLE_FA3_SPLIT_FILL = EnvBool(False)
+    # The warp Split-K BF16 GEMM at its tuned sm_90 shapes (layers/quantization/unquant.py).
+    SGLANG_ENABLE_BF16_SPLITK_GEMM_SM90 = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1535,6 +1551,11 @@ class Envs:
     SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(16 * 1024)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
+    # Per-slot push capacity a model reserves once the communicator exists
+    # (reserve_push_capacity). Hopper TP 4 / 8 allocates it up front; 0 = none.
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MIN_PUSH_SIZE_KB = EnvInt(0)
+    # sm_90 TP 8: the 2shot_push graph row in configs/custom_all_reduce_v2.py.
+    SGLANG_CUSTOM_ALL_REDUCE_V2_SM90_TP8_PUSH_ROW = EnvBool(False)
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
@@ -1564,6 +1585,11 @@ class Envs:
     # avoiding a second blocking readback after generating the same indptr.
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
+    # Outside SP: shard FC outputs
+    # for calls with at least MIN_ROWS rows; smaller calls run the whole projection.
+    SGLANG_ENABLE_DFLASH_FC_SHARD = EnvBool(False)
+    SGLANG_DFLASH_FC_SHARD_MIN_ROWS = EnvInt(0)
+    SGLANG_DFLASH_SP_TAPS = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
@@ -1591,6 +1617,17 @@ class Envs:
     # debugging). Correctness is unaffected; this only changes performance.
     SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     SGLANG_NGRAM_FORCE_GREEDY_VERIFY = EnvBool(False)
+    # DFLASH: propose what follows the last N generated tokens in the prompt (0 = off).
+    SGLANG_DFLASH_PROMPT_LOOKUP_NGRAM = EnvInt(0)
+    # Lookup on: a copy accepted whole lets the next be longer, up to 64 target rows.
+    SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN = EnvBool(False)
+    # Chains only up to this batch size (0 = any); larger steps use the short lookup.
+    SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN_MAX_BS = EnvInt(0)
+    # With 2+ requests a chain grows past the block only after two whole block copies
+    # in a row: a failed try widens the whole batch's verify.
+    SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN_STRICT = EnvBool(False)
+    # A grown chain may run the longest while every request of a step could.
+    SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN_FAST = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -1646,6 +1683,8 @@ class Envs:
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(False)
+    # Prefill capture buckets every 64 tokens from 1,024 to 4,096 instead of every 256.
+    SGLANG_OPT_PREFILL_CUDA_GRAPH_FINE_BUCKETS = EnvBool(False)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -2023,9 +2062,35 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # --enable-layernorm-sp with the Marlin runner (sm_90): SP from MIN_TOKENS keeps stock's precision (to 2,048
+    # tokens the expert sum stays the custom all-reduce's FP32; above, NCCL and SP's reduce-scatter both add in
+    # BF16; attention stays on the custom all-reduce to 1,024). Torch's fused symmetric-memory collectives from
+    # FUSED_MIN_TOKENS (~0.4 ms a call: a loss below ~6K).
+    SGLANG_MUSE_SPARK_MARLIN_SP_MIN_TOKENS = EnvInt(1025)
+    SGLANG_MUSE_SPARK_MARLIN_SP_FUSED_MIN_TOKENS = EnvInt(8192)
+    SGLANG_MUSE_SPARK_SP_FUSED_WARMUP = EnvInt(0)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # NVFP4 expert MLP on Hopper (sm_90): WGMMA kernels in place of Marlin's, pre-expert norm via
+    # sgl_kernel.rmsnorm (FP32 math, one BF16 rounding). Not bit-exact with Marlin (sum order; FP32
+    # atomic order can vary run to run). BF16 experts only: FP16 layers and deterministic inference stay on Marlin.
+    SGLANG_ENABLE_MUSE_SPARK_NVFP4_MOE_SM90 = EnvBool(True)
+    # Expert sharing in long sm_90 NVFP4 prefill forwards: a light EP rank computes whole row runs of a heavy
+    # rank's hot expert on a copy of its weights. Each route is added once, but the cross-rank reduce groups
+    # terms differently, so last bits can differ (off under SGLANG_ENABLE_DETERMINISTIC_INFERENCE). SP,
+    # uncaptured forwards only: needs --enable-layernorm-sp and --cuda-graph-max-bs-prefill under 8192.
+    SGLANG_ENABLE_MUSE_SPARK_MOE_SHARE = EnvBool(True)
+    # The share's push: a token's partial goes to its row's owner beside the down GEMM (no reduce-scatter).
+    SGLANG_ENABLE_MUSE_SPARK_MOE_SHARE_PUSH = EnvBool(True)
+    # The share's pull: the experts read the rows they need from their owners (no all-gather).
+    SGLANG_ENABLE_MUSE_SPARK_MOE_SHARE_PULL = EnvBool(True)
+    # The pull beside the gate/up GEMM: its units start as their rows land (on for Muse Spark).
+    SGLANG_ENABLE_MUSE_SPARK_MOE_SHARE_PULL_U = EnvBool(False)
+    # Router logits on Hopper (sm_90): router_gemm (FP32) up to MAX_TOKENS for F.linear (TF32 from 2
+    # tokens if allowed), WGMMA kernels for forward_split2 in captured graphs (BF16 hi + lo weight,
+    # FP32 sums, fixed order). They copy the router weight: online weight updates are refused.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_GEMM_SM90 = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

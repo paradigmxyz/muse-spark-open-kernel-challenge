@@ -6,11 +6,15 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark import muse_spark_nvfp4_moe_sm90
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.common import is_sm90_supported
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +129,20 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if (
+            envs.SGLANG_ENABLE_MUSE_SPARK_NVFP4_MOE_SM90.get()
+            and is_sm90_supported()
+            # the kernels' atomic adds are not repeatable run to run: deterministic
+            # inference keeps the Marlin path
+            and not get_exec().deterministic.enable_deterministic_inference
+            and layer.post_expert_norm is not None
+            and muse_spark_nvfp4_moe_sm90.enable(layer)
+        ):
+            # The sm_90 kernels read their own packing of the native parameters (no Marlin
+            # repack); the first layer compiles every kernel variant here, before any request.
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                del layer._parameters[native]
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

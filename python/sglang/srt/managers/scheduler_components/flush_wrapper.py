@@ -19,6 +19,11 @@ class SchedulerFlushWrapper:
         self._send_output = send_output
         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
 
+    @property
+    def has_pending(self) -> bool:
+        """A flush is waiting for the server to go idle."""
+        return self._pending is not None
+
     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
         if self._pending is not None:
             return FlushCacheReqOutput(

@@ -55,6 +55,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Appended to a pass's requests by the broadcasting rank while its prefill delayer waits:
+# every rank then runs the delayer's gather on that pass, and none without it.
+PREFILL_DELAYER_IN_WAIT = "prefill_delayer_in_wait"
+
+
+# Size word of an empty request broadcast that also tells every TP rank to skip
+# this pass's HiCache ready-count round. broadcast_pyobj's own word is 0.
+HICACHE_ROUND_SKIP_WORD = -1
+
 
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
@@ -70,6 +79,11 @@ class SchedulerRequestReceiver:
     get_last_batch: Callable[[], Any]
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    # The HiCache ready-count round of a pass rides the request broadcast: asked
+    # on the broadcasting rank when it has no request to send, told to every rank.
+    hicache_round_skippable: Optional[Callable[[], bool]] = None
+    note_hicache_round_skip: Optional[Callable[[bool], None]] = None
+    prefill_delayer: Any = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
@@ -88,6 +102,10 @@ class SchedulerRequestReceiver:
 
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.step()
+
+        if self.prefill_delayer is not None:
+            # Only this pass's broadcast tells the delayer whether to gather.
+            self.prefill_delayer.source_in_wait = None
 
         if self.recv_skipper is not None:
             if not self.recv_skipper.handle(self.get_last_batch()):
@@ -203,12 +221,33 @@ class SchedulerRequestReceiver:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
+                delayer = self.prefill_delayer
+                # Only the broadcasting rank holds a list here.
+                if delayer is not None and recv_reqs is not None and delayer.in_wait:
+                    recv_reqs.append(PREFILL_DELAYER_IN_WAIT)
+                # Only the source holds a list here, so only it asks.
+                skip = (
+                    recv_reqs is not None
+                    and not recv_reqs
+                    and self.hicache_round_skippable is not None
+                    and self.hicache_round_skippable()
+                )
+                word = [HICACHE_ROUND_SKIP_WORD if skip else 0]
                 recv_reqs = broadcast_pyobj(
                     recv_reqs,
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
+                    empty_word=word,
                 )
+                skipped = word[0] == HICACHE_ROUND_SKIP_WORD
+                if delayer is not None:
+                    in_wait = recv_reqs[-1:] == [PREFILL_DELAYER_IN_WAIT]
+                    if in_wait:
+                        recv_reqs.pop()
+                    delayer.source_in_wait = in_wait
+                if self.note_hicache_round_skip is not None:
+                    self.note_hicache_round_skip(skipped)
         return recv_reqs
 
     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:

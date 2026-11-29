@@ -22,6 +22,35 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_DFLASH_SP_TAPS, True),
+    (envs.SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES, 0),
+    # Validated on Muse Spark's shapes only; other models keep stock's paths.
+    (envs.SGLANG_ENABLE_VERIFY_ATTENTION_SM90, True),
+    (envs.SGLANG_ENABLE_FA3_SPLIT_FILL, True),
+    (envs.SGLANG_ENABLE_BF16_SPLITK_GEMM_SM90, True),
+    (envs.SGLANG_ENABLE_DFLASH_FC_SHARD, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_MOE_SHARE_PULL_U, True),
+    (envs.SGLANG_ENABLE_SHORT_PREFILL_AHEAD, True),
+    (envs.SGLANG_FA3_FUSED_KV_STORE, True),
+    (envs.SGLANG_MUSE_SPARK_SP_FUSED_WARMUP, 4096),
+    (envs.SGLANG_MUSE_SPARK_BF16_MOE_TMA, True),
+    # Decode graph inputs are one int64 dtype pair: one launch fills them, and
+    # an unpadded replay skips the padding reset that would write nothing.
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
+    # With the graph pool shared (dedup + borrow above) the 36 extra prefill
+    # buckets add under 0.1 GB of graph memory and bound a 1,025..4,096-token
+    # prefill's padding by 6%.
+    (envs.SGLANG_OPT_PREFILL_CUDA_GRAPH_FINE_BUCKETS, True),
+    # The projection gather's push slots (512 tokens x 8192 x 2 B): on Hopper
+    # TP 4 / 8 they come with the communicator, not from a second rendezvous.
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MIN_PUSH_SIZE_KB, 8192),
+    (envs.SGLANG_CUSTOM_ALL_REDUCE_V2_SM90_TP8_PUSH_ROW, True),
+    # Prompt lookup with long copy chains; greedy verify commits the target's own
+    # tokens whatever is proposed.
+    (envs.SGLANG_DFLASH_PROMPT_LOOKUP_NGRAM, 8),  # the gain is flat from 6 to 10
+    (envs.SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN, True),
+    (envs.SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN_STRICT, True),
+    (envs.SGLANG_DFLASH_PROMPT_LOOKUP_CHAIN_FAST, True),
 )
 
 

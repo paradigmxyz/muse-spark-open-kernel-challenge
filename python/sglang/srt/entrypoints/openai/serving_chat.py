@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
+    split_at_added_tokens,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -468,9 +469,9 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        self._chat_template_cache: OrderedDict[
+            bytes, tuple[tuple[int, ...], Optional[str]]
+        ] = OrderedDict()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1244,6 +1245,13 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
+            if not processed_messages.prompt and isinstance(
+                processed_messages.prompt_ids, list
+            ):
+                # A text-only prompt is rendered to ids; this caller reads its text.
+                return "text", self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
             return "text", processed_messages.prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
@@ -2194,6 +2202,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # The MM processor tokenizes the prompt text of a request with media.
+            # A text-only prompt is decoded only if ``_engine_prompt`` is asked for it.
+            needs_text = is_multimodal and bool(image_data or video_data or audio_data)
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -2201,6 +2212,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal,
+                    decode_prompt=needs_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2218,6 +2230,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal,
+                        decode_prompt=needs_text,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2234,7 +2247,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_text:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2264,6 +2277,7 @@ class OpenAIServingChat(OpenAIServingBase):
         template_kwargs: Dict[str, Any],
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
+        decode_prompt: bool = True,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
@@ -2291,8 +2305,13 @@ class OpenAIServingChat(OpenAIServingBase):
             cached = self._chat_template_cache.get(cache_key)
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
-                prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                cached_ids, decoded_prompt = cached
+                prompt_ids = list(cached_ids)
+                if decoded_prompt is None and decode_prompt:
+                    # Stored by a request that did not read its text.
+                    decoded_prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
+                    self._chat_template_cache[cache_key] = (cached_ids, decoded_prompt)
+                return prompt_ids, decoded_prompt
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2315,11 +2334,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     add_generation_prompt=add_generation_prompt,
                     template_kwargs=template_kwargs,
                 )
-            if segments is not None:
-                prompt_ids = encode_prompt_segments(
-                    self.tokenizer_manager.tokenizer, segments, encode_kwargs
-                )
-            else:
+            if segments is None:
                 rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
                     messages,
                     tokenize=False,
@@ -2328,12 +2343,21 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
+                # Earlier turns of a long conversation are in the segment cache.
+                segments = split_at_added_tokens(
+                    self.tokenizer_manager.tokenizer, rendered_prompt
+                )
+            if segments is not None:
+                prompt_ids = encode_prompt_segments(
+                    self.tokenizer_manager.tokenizer, segments, encode_kwargs
+                )
+            else:
                 prompt_ids = parallel_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 

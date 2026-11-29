@@ -3401,6 +3401,41 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- HiCache: Async Event Management ----
 
+    # Longest run of skipped ready-count rounds: the cross-rank reclaim-digest check the
+    # round carries is at most this many passes late. A choice, not a measurement.
+    MAX_SKIPPED_READY_ROUNDS = 8
+    # TP rank 0's word for the coming pass, the rounds skipped in a row, and the
+    # reclaim digest the last round ran with.
+    _skip_ready_round = False
+    _ready_rounds_skipped = 0
+    _ready_round_digest: Optional[int] = None
+
+    def ready_round_skippable(self) -> bool:
+        """Asked on TP rank 0 before a pass: could its ready-count round reap nothing?
+
+        The round reaps the MIN over ranks of ready acks, so it reaps nothing on
+        any rank while this rank holds no ack and no operation that could become
+        one. The caller rules out work queued between asking and the round.
+        """
+        cc = self.cache_controller
+        return (
+            cc is not None
+            and self.linker is None
+            and not self.enable_storage
+            and self.buffer_pipeline is None
+            and type(self).check_hicache_events
+            is UnifiedRadixCache.check_hicache_events
+            and not (cc.write_queue or cc.load_queue)
+            and not (cc.ack_write_queue or cc.ack_load_queue)
+            and self._ready_round_digest
+            == self.tree_core.write_back_duplicate_reclaim_digest
+            and self._ready_rounds_skipped < self.MAX_SKIPPED_READY_ROUNDS
+        )
+
+    def set_skip_ready_round(self, skip: bool) -> None:
+        """Every TP rank hears rank 0's answer with the pass's request broadcast."""
+        self._skip_ready_round = skip
+
     def _count_ready_acks(self, ack_queue) -> int:
         ready_count = 0
         for ack in ack_queue:
@@ -3673,12 +3708,25 @@ class UnifiedRadixCache(BasePrefixCache):
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
 
-        (
-            write_finish_count,
-            load_finish_count,
-            storage_queue_sizes,
-            extra_pool_names,
-        ) = self._sync_hicache_ready_counts()
+        # One broadcast answers for one round. A pass that broadcasts but never
+        # gets here (a paused engine) leaves it set; the next broadcast overwrites it.
+        skip_ready_round, self._skip_ready_round = self._skip_ready_round, False
+        if skip_ready_round:
+            # The MIN round would return rank 0's zeros: reap nothing, as it would.
+            self._ready_rounds_skipped += 1
+            write_finish_count = load_finish_count = 0
+            storage_queue_sizes = extra_pool_names = ()
+        else:
+            (
+                write_finish_count,
+                load_finish_count,
+                storage_queue_sizes,
+                extra_pool_names,
+            ) = self._sync_hicache_ready_counts()
+            self._ready_rounds_skipped = 0
+            self._ready_round_digest = (
+                self.tree_core.write_back_duplicate_reclaim_digest
+            )
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 

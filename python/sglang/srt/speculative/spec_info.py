@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 import torch
 
 from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.runtime_context import get_spec as get_spec_config
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
@@ -162,6 +163,25 @@ class SpeculativeAlgorithm(Enum):
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
         return self.is_dspark()
+
+    def long_verify_rows(self) -> int:
+        """Max target rows per request where that can exceed the draft block, else 0."""
+        if not self.is_dflash():
+            return 0
+        from sglang.srt.speculative.dflash_prompt_lookup import chain_rows
+
+        if not chain_rows():
+            return 0
+        config = get_exec()
+        # Chains make a request's steps depend on its batch, so deterministic inference
+        # keeps the uniform verify; per-token side outputs read dense verify rows.
+        if (
+            config.deterministic.enable_deterministic_inference
+            or config.features.enable_return_routed_experts
+            or config.features.enable_return_indexer_topk
+        ):
+            return 0
+        return chain_rows()
 
     def supports_grammar_overlap(self) -> bool:
         # Whether the worker advances the grammar FSM inside verify() (via the

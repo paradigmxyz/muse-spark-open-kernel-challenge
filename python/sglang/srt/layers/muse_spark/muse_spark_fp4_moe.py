@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_nvfp4_moe_sm90
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -166,6 +167,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        # Packed weights of the sm_90 kernels; set at load by
+        # MuseSparkNvFp4FusedMoEMethod when they replace the Marlin fallback.
+        self._sm90_moe = None
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -535,6 +539,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if self._sm90_moe is not None:
+            return muse_spark_nvfp4_moe_sm90.forward(
+                self, hidden_states, topk_scores, topk_ids, pre_expert_norm
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)

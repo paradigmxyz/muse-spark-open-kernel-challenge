@@ -26,6 +26,7 @@ Backend selection comes from cuda_graph_config.decode:
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import inspect
 import logging
@@ -120,6 +121,7 @@ from sglang.srt.multiplex.pdmux_context import get_current_stream_idx, get_strea
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.utils import (
+    async_h2d,
     empty_context,
     get_available_gpu_memory,
     require_attn_tp_gather,
@@ -271,6 +273,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    # Rows a request may verify past captured_req_width (0: none); see _verify_blocks.
+    _long_verify_rows = 0
 
     def __init__(
         self,
@@ -399,9 +403,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
+        if not self.ragged_verify_mode:
+            self._long_verify_rows = self._resolve_long_verify_rows()
+        # Verify graph row tiers, also for long rows; None: one block per request.
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
-            if self.ragged_verify_mode
+            if self.ragged_verify_mode or self._long_verify_rows
             else None
         )
         self._ragged_graph_size = 0
@@ -696,6 +703,76 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             read_done.record()
             self.model_runner.shared_read_done_event = read_done
 
+    def _resolve_long_verify_rows(self) -> int:
+        # Blocks change the entry count, which DP sync, TBO, pdmux, LoRA, unpadded
+        # graphs and translated page tables count on. Eager forwards take the layout.
+        if (
+            self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            or self.model_runner.is_draft_worker
+            or not self.attn_backend.supports_ragged_verify_graph
+            or self.require_mlp_sync
+            or self.enable_two_batch_overlap
+            or self.enable_pdmux
+            or self.model_runner.lora_manager is not None
+            or self.disable_padding
+            or self.model_runner.kv_index_translator.reads_are_translated
+        ):
+            return 0
+        return self.model_runner.spec_algorithm.long_verify_rows()
+
+    def _block_plan(self, forward_batch) -> tuple[list[int], list[int], int]:
+        """Each block's (request, rows before it) and the tier's entry count. Raises
+        if the uniform graphs cannot hold the step: long rows have no other path."""
+        layout = resolve_ragged_verify_layout(forward_batch)
+        width, lens = self.captured_req_width, layout.verify_lens_cpu
+        entries = layout.graph_num_tokens // width
+        if (
+            lens is None
+            or any(n % width for n in lens)
+            or sum(lens) > entries * width
+            or forward_batch.input_ids.numel() != entries * width
+            or entries > self.max_bs
+            or forward_batch.replace_embeds is not None
+        ):
+            raise ValueError(
+                f"A verify with long rows must be whole blocks of {width} rows in "
+                f"a captured tier, without embedding overrides: rows {lens}, tier "
+                f"{layout.graph_num_tokens}."
+            )
+        owner = [i for i, n in enumerate(lens) for _ in range(0, n, width)]
+        ahead = [j for n in lens for j in range(0, n, width)]
+        return owner, ahead, entries
+
+    def _verify_blocks(self, forward_batch: ForwardBatch) -> ForwardBatch:
+        """Long rows as the uniform graphs take them: each captured_req_width block is
+        an entry on its request's pool row after its earlier blocks, so rows keep their
+        order and attention runs the short verify's graph. Spare blocks are padding."""
+        if (
+            not self._long_verify_rows
+            or resolve_ragged_verify_layout(forward_batch) is None
+        ):
+            return forward_batch
+        owner, ahead, entries = self._block_plan(forward_batch)
+        spare = entries - len(owner)
+        # A pinned, queued copy: torch.tensor(..., device=) would wait for the stream.
+        index = async_h2d(
+            [owner + [0] * spare, ahead + [0] * spare],
+            dtype=torch.long,
+            device=forward_batch.seq_lens.device,
+        )
+        blocks = copy.copy(forward_batch)
+        blocks.batch_size = entries
+        blocks.req_pool_indices = forward_batch.req_pool_indices[index[0]]
+        blocks.seq_lens = forward_batch.seq_lens[index[0]] + index[1]
+        if spare:
+            blocks.req_pool_indices[len(owner) :] = 0
+            blocks.seq_lens[len(owner) :] = self.seq_len_fill_value
+        # No host mirror: a stale one would size the page tables.
+        blocks.seq_lens_cpu = None
+        blocks.spec_info = copy.copy(forward_batch.spec_info)
+        blocks.spec_info.ragged_verify_layout = None
+        return blocks
+
     def _build_ragged_verify_token_buckets(self) -> list[int]:
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
@@ -843,6 +920,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return max(request_counts)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if (
+            self._long_verify_rows
+            and resolve_ragged_verify_layout(forward_batch) is not None
+        ):
+            # Long rows replay as blocks, or not at all: _block_plan raises.
+            self._block_plan(forward_batch)
+            return True
+
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
             return False
@@ -1600,6 +1685,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             return
 
+        # Below the pre-planned return: that path reads nothing the blocks change.
+        forward_batch = self._verify_blocks(forward_batch)
         buffers = self.buffers
         self._validate_capture_hidden_mode(forward_batch)
 
