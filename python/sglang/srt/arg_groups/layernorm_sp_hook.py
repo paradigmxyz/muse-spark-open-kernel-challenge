@@ -38,6 +38,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         speculative_algorithm=cfg.speculative_algorithm,
         pp_size=cfg.pp_size,
         enable_megamoe_for_layernorm_sp=use_megamoe,
+        nnodes=cfg.nnodes,
     )
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
@@ -118,6 +119,7 @@ def validate_layernorm_sp(
     moe_a2a_backend: str = "none",
     moe_runner_backend: str = "auto",
     enable_megamoe_for_layernorm_sp: bool = False,
+    nnodes: int = 1,
 ) -> None:
     """Fail loud for unsupported / incompatible configs. Callers gate on the flag."""
     from sglang.srt.layers.layernorm_sp import (
@@ -153,21 +155,30 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        marlin_sp = (
+            moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend != ("none" if marlin_sp else "flashinfer"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer (none with --moe-runner-backend marlin)."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not marlin_sp:
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
+            )
+        if marlin_sp and nnodes > 1:
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                "requires a single node: its symmetric-memory workspaces do not "
+                "span nodes."
             )
     if attn_dp_enabled:
         raise ValueError(

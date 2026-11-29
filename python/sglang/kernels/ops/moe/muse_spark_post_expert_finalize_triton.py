@@ -21,6 +21,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    HAS_ROWS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -38,6 +39,10 @@ def _post_expert_norm_weighted_sum_kernel(
         live = True
         if HAS_IDS:
             live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+        if HAS_ROWS:
+            row = tl.load(ids_ptr + tok * TOPK + k)
+            live = row >= 0
+            base = row.to(tl.int64) * H
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -73,18 +78,26 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
+    slot_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
-    when combining an already normalized low-precision tensor.
+    when combining an already normalized low-precision tensor. slot_rows: each
+    slot's row of a 2D expert_output (-1: inactive).
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if slot_rows is None:
+        tokens, topk, hidden = x.shape
+    else:
+        (tokens, topk), hidden = slot_rows.shape, x.shape[-1]
+    if out is None:
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
-    if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:
+    ids = slot_rows if slot_rows is not None else slot_expert_ids
+    if tokens < _MIN_TOKENS_FOR_FUSED and ids is None and not round_product:
         y = x
         if apply_norm:
             f = y.float()
@@ -100,7 +113,8 @@ def fused_post_expert_norm_weighted_sum(
         else:
             y = y.float()
         y = y * topk_scores.float().unsqueeze(-1)
-        return y.sum(dim=1).to(x.dtype)
+        out.copy_(y.sum(dim=1))
+        return out
 
     block_h = triton.next_power_of_2(hidden)
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
@@ -108,14 +122,15 @@ def fused_post_expert_norm_weighted_sum(
         norm_weight.contiguous() if norm_weight is not None else x,
         topk_scores.contiguous(),
         out,
-        slot_expert_ids.contiguous() if slot_expert_ids is not None else x,
+        ids.contiguous() if ids is not None else x,
         TOPK=topk,
         H=hidden,
         eps=eps,
         APPLY_NORM=apply_norm,
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
-        HAS_IDS=slot_expert_ids is not None,
+        HAS_IDS=slot_rows is None and slot_expert_ids is not None,
+        HAS_ROWS=slot_rows is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
@@ -124,4 +139,46 @@ def fused_post_expert_norm_weighted_sum(
     return out
 
 
-__all__ = ["fused_post_expert_norm_weighted_sum"]
+@triton.jit
+def _gather_sorted_rows_kernel(
+    x_ptr,
+    sorted_ptr,
+    num_padded_ptr,
+    rows_ptr,
+    slot_rows_ptr,
+    num_routes,
+    TOPK: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= tl.load(num_padded_ptr):
+        return
+    route = tl.load(sorted_ptr + row)
+    if route >= num_routes:
+        return
+    tl.store(slot_rows_ptr + route, row)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    src = tl.load(x_ptr + (route // TOPK).to(tl.int64) * H + offs, mask=mask)
+    tl.store(rows_ptr + row.to(tl.int64) * H + offs, src, mask=mask)
+
+
+def gather_sorted_rows(
+    hidden_states: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = hidden_states.contiguous()
+    tokens, hidden = x.shape
+    rows = x.new_empty((sorted_token_ids.shape[0], hidden))
+    slot_rows = torch.full((tokens, top_k), -1, dtype=torch.int32, device=x.device)
+    _gather_sorted_rows_kernel[(sorted_token_ids.shape[0],)](
+        x, sorted_token_ids, num_tokens_post_padded, rows, slot_rows, tokens * top_k,
+        TOPK=top_k, H=hidden, BLOCK_H=triton.next_power_of_2(hidden), num_warps=4,
+    )
+    return rows, slot_rows
+
+
+__all__ = ["fused_post_expert_norm_weighted_sum", "gather_sorted_rows"]

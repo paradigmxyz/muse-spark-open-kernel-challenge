@@ -2622,6 +2622,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Has grammar
     has_grammar: bool = False
 
+    ride_batch: Optional[ScheduleBatch] = None
+
     # The sum of all sequence lengths
     seq_lens_sum: int = None
     extend_num_tokens: Optional[int] = None

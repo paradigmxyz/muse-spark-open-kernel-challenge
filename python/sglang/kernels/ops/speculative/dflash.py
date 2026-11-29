@@ -1,8 +1,14 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _tree_perm(k, chain, parent, branch, last):
+    rotated = tl.where(k <= parent + last - chain, k + chain - parent, k - last + chain)
+    return tl.where((branch > 0) & (k > parent), rotated, k)
 
 
 @triton.jit
@@ -24,7 +30,10 @@ def _dflash_accept_bonus_contig_kernel(
     prefix_lens_stride,
     new_seq_lens_stride,
     block_size,
+    tree_ptr,
+    perm_out_ptr,
     BLOCK_SIZE: tl.constexpr,
+    TREE: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -46,8 +55,32 @@ def _dflash_accept_bonus_contig_kernel(
         accept_len += keep.to(tl.int32)
         prefix_live = tl.where(in_range, prefix_live & match_i32, prefix_live)
 
+    bonus_row = accept_len
+    if TREE:
+        # Code chain * 8 + parent: rows 1..chain are the chain, rows chain + 1.. a branch from row parent
+        # (dflash_tree.py). The branch's first row checks the target at the parent, each next one at its predecessor.
+        code = tl.load(tree_ptr + row)
+        chain = code // 8
+        parent = code % 8
+        accept_len = tl.minimum(accept_len, chain)
+        live = accept_len == parent
+        branch = accept_len * 0
+        for col in range(1, BLOCK_SIZE):
+            on = (col > chain) & (col < block_size)
+            src = tl.where(col == chain + 1, parent, col - 1)
+            candidate_id = tl.load(candidate_row_ptr + col, mask=on, other=0)
+            target_id = tl.load(target_row_ptr + src, mask=on, other=-1)
+            live = live & (~on | (candidate_id == target_id))
+            branch += (on & live).to(tl.int32)
+        bonus_row = tl.where(branch > 0, chain + branch, accept_len)
+        accept_len += branch
+        perm = _tree_perm(cols, chain, parent, branch, block_size - 1)
+        tl.store(perm_out_ptr + row * BLOCK_SIZE + cols, perm.to(tl.int64), mask=row_mask)
+        candidate_tail = tl.load(
+            candidate_row_ptr + _tree_perm(cols + 1, chain, parent, branch, block_size - 1), mask=draft_mask, other=0
+        )
     commit_len = accept_len + 1
-    bonus_id = tl.load(target_row_ptr + accept_len.to(tl.int64))
+    bonus_id = tl.load(target_row_ptr + bonus_row.to(tl.int64))
     new_seq_len = tl.load(prefix_lens_ptr + row * prefix_lens_stride) + commit_len
 
     tl.store(accept_lens_out_ptr + row * accept_stride, accept_len)
@@ -85,6 +118,8 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     out_tokens_out: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
+    tree: Optional[torch.Tensor] = None,
+    perm_out: Optional[torch.Tensor] = None,
 ) -> None:
     batch_size, block_size = candidates.shape
     if batch_size == 0:
@@ -137,7 +172,10 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         prefix_lens.stride(0),
         new_seq_lens_out.stride(0),
         block_size,
+        candidates if tree is None else tree,
+        candidates if perm_out is None else perm_out,
         BLOCK_SIZE=block,
+        TREE=tree is not None,
         num_warps=num_warps,
     )
 
@@ -399,3 +437,95 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _tree_fork_kernel(
+    scores, cand, tokens, ok, code_out, G: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr, LAM: tl.constexpr,
+    A: tl.constexpr
+):
+    b = tl.program_id(0)
+    c = tl.arange(0, K)
+    r = tl.arange(0, 8)
+    prev = 0
+    run = 1.0
+    cut = G
+    pick = 0
+    runs = tl.zeros((8,), tl.float32)
+    gains = tl.zeros((8,), tl.float32)
+    alts = tl.zeros((8,), tl.int32)
+    for e in tl.static_range(G):
+        base = (b * G + e) * K
+        idx = tl.sum(tl.where(tl.load(cand + base + c) == tl.load(tokens + b * G + e), c, 0), axis=0)
+        row = tl.load(scores + (base + prev) * K + c)
+        alt = tl.argmax(tl.where(c == idx, float("-inf"), row), axis=0)
+        if LAM > 0:
+            top = tl.sum(tl.where(c == idx, row, 0.0), axis=0)
+            p2 = tl.exp(tl.sum(tl.where(c == alt, row, 0.0), axis=0) - top) / tl.sum(tl.exp(row - top), axis=0)
+            gains = tl.where(r == e, run * p2, gains)
+            alts = tl.where(r == e, alt, alts)
+        run = run / tl.sum(tl.exp(row - tl.sum(tl.where(c == idx, row, 0.0), axis=0)), axis=0)
+        if LAM > 0:
+            runs = tl.where(r == e, run, runs)
+        first = (run < 0.5) & (cut == G)
+        pick = tl.where(first, alt, pick)
+        cut = tl.where(first, e, cut)
+        prev = idx
+    m = tl.minimum(tl.maximum(G - 1 - cut, 0), ROWS)
+    if LAM > 0:
+        best = 0.0
+        geo = 0.0
+        m = 0
+        for t in tl.static_range(ROWS):
+            geo = geo * A + 1.0
+            v = LAM * geo * gains - tl.sum(tl.where(r >= G - 1 - t, runs, 0.0), axis=0)
+            v = tl.where(r < G - 1 - t, v, float("-inf"))
+            better = tl.max(v, axis=0) > best
+            best = tl.where(better, tl.max(v, axis=0), best)
+            cut = tl.where(better, tl.minimum(tl.argmax(v, axis=0), G - 2 - t), cut)
+            m = tl.where(better, t + 1, m)
+        pick = tl.sum(tl.where(r == cut, alts, 0), axis=0)
+    m = m * tl.load(ok + b).to(tl.int32)
+    chain = G - m
+    slot = tl.minimum(cut, G - 1)
+    for t in tl.static_range(ROWS):
+        if t > 0:
+            slot = tl.minimum(slot + 1, G - 1)
+            pick = tl.argmax(tl.load(scores + ((b * G + slot) * K + pick) * K + c), axis=0)
+        tl.store(tokens + b * G + chain + t, tl.load(cand + (b * G + slot) * K + pick), mask=t < m)
+    tl.store(code_out + b, chain * 8 + tl.where(m > 0, cut, 0))
+
+
+@triton.jit
+def _tree_positions_kernel(code, use_suffix, positions, out, HAS_SUFFIX: tl.constexpr):
+    b = tl.program_id(0)
+    r = tl.arange(0, 8)
+    c = tl.load(code + b)
+    if HAS_SUFFIX:
+        c = tl.where(tl.load(use_suffix + b) != 0, 56, c)
+        tl.store(code + b, c)
+    pos = tl.load(positions + b * 8 + r)
+    tl.store(out + b * 8 + r, pos - tl.where(r > c // 8, c // 8 - c % 8, 0))
+
+
+@triton.jit
+def _tree_commit_kernel(
+    perm, req_to_token, r2t_stride, req_pool, prefix, loc, dloc, hidden, h_stride, H, BH: tl.constexpr
+):
+    b = tl.program_id(0)
+    r = tl.arange(0, 8)
+    p = tl.load(perm + b * 8 + r)
+    mv = p != r
+    if tl.sum(mv.to(tl.int32), axis=0) > 0:
+        rt = req_to_token + tl.load(req_pool + b).to(tl.int64) * r2t_stride + tl.load(prefix + b)
+        tl.store(rt + r, tl.load(loc + b * 8 + p).to(req_to_token.dtype.element_ty), mask=mv)
+        d = tl.load(dloc + b * 8 + p)
+        tl.debug_barrier()
+        tl.store(dloc + b * 8 + r, d, mask=mv)
+        for h in range(0, H, BH):
+            cols = h + tl.arange(0, BH)
+            x = tl.load(hidden + (b * 8 + p[:, None]).to(tl.int64) * h_stride + cols[None, :], mask=cols[None, :] < H)
+            tl.debug_barrier()
+            keep = mv[:, None] & (cols[None, :] < H)
+            tl.store(hidden + (b * 8 + r[:, None]).to(tl.int64) * h_stride + cols[None, :], x, mask=keep)
+            tl.debug_barrier()

@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -269,13 +270,29 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            input_embeds = self._text_input_embeds(input_ids, forward_batch)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )
 
     def get_input_embeddings(self) -> nn.Module:
         return self._normalized_embedding or super().get_input_embeddings()
+
+    def _text_input_embeds(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        language_model = self.model.language_model
+        if (
+            self.sp_embed_reduce_scatter
+            and input_ids.shape[0] > 0
+            and layernorm_sp.runs_sp(forward_batch.forward_mode)
+        ):
+            return layernorm_sp.sp_embed_rows(
+                input_ids,
+                embedding=language_model.embed_tokens,
+                norm=language_model.embed_norm,
+            )
+        return self.get_input_embeddings()(input_ids)
 
     def _encode_vision(self, inputs: list[torch.Tensor]) -> torch.Tensor:
         if not inputs:

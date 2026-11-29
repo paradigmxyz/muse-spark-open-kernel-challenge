@@ -497,7 +497,7 @@ def _to_entries(
             if candidate.is_absolute()
             else (build_dir / candidate).resolve()
         )
-        if path.is_relative_to(build_dir) or not path.is_file():
+        if path.is_relative_to(build_dir.resolve()) or not path.is_file():
             continue
         digest = _file_digest(path)
         if digest is None:

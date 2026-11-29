@@ -302,6 +302,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -331,6 +332,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_ride import can_ride, ride_enabled
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -1694,6 +1696,27 @@ class Scheduler(
             self._confidence_budget_prepare = (
                 self.draft_worker.get_confidence_budget_prepare()
             )
+
+        prefill_graph = get_exec().graph.cuda_graph_config
+        self.ride_along = (
+            ride_enabled()
+            and self.enable_overlap
+            and not use_mlx()
+            and self.spec_algorithm.is_dflash()
+            and self._confidence_budget_prepare is None
+            and not self.require_mlp_sync
+            and get_parallel().pp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not self.enable_pdmux
+            and not self.enable_unified_memory
+            and not _is_hip
+            and (
+                prefill_graph is None
+                or prefill_graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
+            )
+        )
+        if self.ride_along:
+            logger.info("DFLASH ride-along: on")
 
         # If enable async D2H copy when overlap is enabled
         # Currently used by NVIDIA Confidential Computing (CC) only
@@ -3992,6 +4015,8 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            if self.ride_along and not running_batch.is_prefill_only:
+                ret.ride_batch = self._maybe_ride(ret, running_batch)
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -4447,7 +4472,10 @@ class Scheduler(
             return []
         # At scheduling time the overlap loop has processed every result but the last.
         assert len(self.result_queue) == 1
-        queued_reqs = set(self.result_queue[0][0].reqs)
+        queued_batch, queued_result = self.result_queue[0]
+        queued_reqs = set(queued_batch.reqs)
+        if isinstance(queued_result, GenerationBatchResult) and queued_result.ride:
+            queued_reqs.update(queued_result.ride[0].reqs)
         return [
             req
             for req in batch.reqs
@@ -4455,6 +4483,56 @@ class Scheduler(
             and req.beam_group is None
             and req.next_output_finishes_by_length()
         ]
+
+    def _maybe_ride(
+        self, extend: ScheduleBatch, running: ScheduleBatch
+    ) -> Optional[ScheduleBatch]:
+        if not can_ride(extend, running) or not running.check_decode_mem():
+            return None
+        riders = self.update_running_batch(running)
+        return None if riders is None or riders.is_empty() else riders
+
+    @contextmanager
+    def _ride_isolation(self, riders: Optional[ScheduleBatch]):
+        if riders is None:
+            yield
+            return
+        self.future_map.resolve_seq_lens_cpu(riders)
+        resolve_forward_inputs(riders, self.future_map)
+        with self._forward_isolation(riders, overlap=False):
+            self.batch_record_buf[self.batch_record_ct].extend(
+                [riders, [getattr(riders, f.name) for f in dataclasses.fields(riders)]]
+            )
+            yield
+
+    def _forward_ride(self, batch: ScheduleBatch, fwd_kwargs) -> GenerationBatchResult:
+        riders = batch.ride_batch
+        batch_result, riders_result = self.model_worker.forward_ride(
+            batch,
+            riders=riders,
+            on_publish=fwd_kwargs["on_publish"],
+            riders_on_publish=partial(self.future_map.publish, riders.req_pool_indices),
+        )
+        if riders_result.extra_keep_alive_refs:
+            self.batch_record_buf[self.batch_record_ct].extend(
+                riders_result.extra_keep_alive_refs
+            )
+        riders_result.copy_done = self.device_module.Event()
+        self._relay_forward_payload(riders, riders.req_pool_indices, riders_result)
+        self._copy_result_to_cpu(riders_result, riders)
+        batch_result.ride = (riders, riders_result)
+        return batch_result
+
+    def _finish_ride(self, batch: ScheduleBatch, batch_result: GenerationBatchResult):
+        riders, riders_result = batch_result.ride
+        batch.ride_batch = None
+        riders.input_ids = None
+        riders.spec_info = riders_result.next_draft_input
+        riders.spec_info.future_dsa_topk_indices_available = (
+            riders.spec_info.dsa_topk_indices is not None
+        )
+        riders.spec_info.future_indices = riders.req_pool_indices
+        batch_result.ride = (riders.copy(), riders_result)
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
@@ -4680,7 +4758,10 @@ class Scheduler(
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
 
-                    with self._forward_isolation(batch, overlap=True):
+                    with (
+                        self._forward_isolation(batch, overlap=True),
+                        self._ride_isolation(batch.ride_batch),
+                    ):
                         future_indices = batch.req_pool_indices
 
                         # Spec_v2 fires on_publish mid-worker (between verify and
@@ -4701,9 +4782,12 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        if batch.ride_batch is None:
+                            batch_result = self.model_worker.forward_batch_generation(
+                                batch, **fwd_kwargs
+                            )
+                        else:
+                            batch_result = self._forward_ride(batch, fwd_kwargs)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4754,6 +4838,8 @@ class Scheduler(
                         batch.spec_info.dsa_topk_indices is not None
                     )
                     batch.spec_info.future_indices = future_indices
+                if batch.ride_batch is not None:
+                    self._finish_ride(batch, batch_result)
             elif self.enable_pdmux and batch.forward_mode.is_split_prefill():
                 resolve_forward_inputs(batch, self.future_map)
                 batch_result = self.tp_worker.forward_batch_split_prefill(batch)
@@ -5076,6 +5162,8 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        if isinstance(result, GenerationBatchResult) and result.ride:
+            self.process_batch_result(*result.ride)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)

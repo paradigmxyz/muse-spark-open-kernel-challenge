@@ -1240,6 +1240,10 @@ class ModelConfig:
                         self.hf_text_config,
                     )
                 )
+        elif dflash_draft_kv_on_swa(self):
+            self.is_hybrid_swa, self.is_deepseek_v4_arch = True, False
+            self.full_attention_layer_ids = []
+            self.swa_attention_layer_ids = list(range(self.num_hidden_layers))
 
         self.has_attention_sinks = self._detect_attention_sinks()
 
@@ -2646,6 +2650,60 @@ def compute_mla_mscale_scaling(rope_scaling: dict, base_scaling: float) -> float
     scaling_factor = rope_scaling.get("factor", 1.0)
     mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
     return base_scaling * mscale * mscale
+
+
+def dflash_draft_kv_on_swa(
+    draft: ModelConfig, target: Optional[ModelConfig] = None
+) -> bool:
+    if not (
+        envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_ON_SWA.get()
+        and draft.is_draft_model
+        and draft.speculative_algorithm == "DFLASH"
+        and not draft.disable_hybrid_swa_memory
+        and draft.num_hidden_layers
+    ):
+        return False
+    from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+    layer_types = list(get_dflash_layer_types(draft.hf_config) or ())
+    if layer_types != ["sliding_attention"] * draft.num_hidden_layers:
+        return False
+    if target is None:
+        return True
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_memory,
+        get_parallel,
+        get_spec,
+    )
+
+    spec, parallel = get_spec(), get_parallel()
+    draft_window = draft.sliding_window_size or 0
+    target_window = target.sliding_window_size or 0
+    unserved = []
+    if not target.is_hybrid_swa or target.is_deepseek_v4_arch:
+        unserved.append("a target without a paged SWA pool")
+    if not 0 < draft_window <= target_window:
+        unserved.append(f"draft window {draft_window} > target window {target_window}")
+    if spec.speculative_draft_attention_backend != "fa4":
+        unserved.append(f"drafter backend {spec.speculative_draft_attention_backend}")
+    if spec.speculative_draft_window_size is not None:
+        unserved.append("--speculative-draft-window-size")
+    if get_memory().enable_unified_memory:
+        unserved.append("--enable-unified-memory")
+    if (
+        parallel.attn_dp_enabled
+        or parallel.attn_cp_size > 1
+        or parallel.attn_dcp_size > 1
+    ):
+        unserved.append("DP / CP / DCP attention")
+    if get_disagg().disaggregation_mode != "null":
+        unserved.append("PD disaggregation")
+    if unserved:
+        raise ValueError(
+            "DFLASH draft KV on SWA slots cannot serve: " + "; ".join(unserved)
+        )
+    return True
 
 
 def is_hybrid_swa_model(

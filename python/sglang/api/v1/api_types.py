@@ -88,6 +88,15 @@ def _expect_seq(v: Any, expected: str) -> List[Any]:
     raise _invalid_type(v, expected=expected)
 
 
+def _expect_int_seq(v: Any, expected: str) -> List[int]:
+    s = _expect_seq(v, expected="a sequence")
+    try:
+        msgspec.convert(s, List[int])
+    except msgspec.ValidationError:
+        return [_expect_int(e, expected=expected) for e in s]
+    return list(s)
+
+
 def _expect_map(v: Any, expected: str) -> Dict[str, Any]:
     if isinstance(v, dict):
         return v
@@ -936,7 +945,7 @@ KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
 
 
 def decode_TokenIds(value: Any) -> TokenIds:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_seq(value, expected="i64")
 
 
 def encode_TokenIds(v: TokenIds) -> List[Any]:
@@ -1019,7 +1028,7 @@ def encode_Int64OrList(v: Int64OrList) -> Any:
 
 
 def decode_Int64List(value: Any) -> Int64List:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_seq(value, expected="i64")
 
 
 def encode_Int64List(v: Int64List) -> List[Any]:
@@ -1144,7 +1153,7 @@ def encode_Matched(v: Matched) -> Any:
 
 
 def decode_MatchedTokens(value: Any) -> MatchedTokens:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    return _expect_int_seq(value, expected="i64")
 
 
 def encode_MatchedTokens(v: MatchedTokens) -> List[Any]:
@@ -2209,7 +2218,7 @@ def decode_DetokenizeRequest(value: Any) -> DetokenizeRequest:
     kw: Dict[str, Any] = {}
     for key, x in m.items():
         if key == "tokens":
-            kw["tokens"] = [] if x is None else [_expect_int(e, expected="i64") for e in _expect_seq(x, expected="a sequence")]
+            kw["tokens"] = [] if x is None else _expect_int_seq(x, expected="i64")
     return DetokenizeRequest(**kw)
 
 

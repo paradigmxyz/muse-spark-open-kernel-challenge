@@ -704,6 +704,7 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        "unread_prompt_rows": (),
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,

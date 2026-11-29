@@ -491,6 +491,14 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
         + list(range(1280, 4096 + 1, 256))
         + list(range(4608, max_bs + 1, 512))
     )
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_GRAPH_LADDER.get():
+        # Pads by at most 1/16 from 512 to 8K tokens. None just below 4K / 6K / 8K, where Muse Spark
+        # switches kernels at >= that many tokens: every replay keeps today's path.
+        for p in (512, 1024, 2048, 4096):
+            capture_sizes += range(p, 2 * p, p // 16)
+        capture_sizes = sorted({*capture_sizes} - {3968, 5888, 7936})
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 

@@ -20,8 +20,49 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
+    (envs.SGLANG_ENABLE_PRECARVE_BORROW_FLOOR, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SM90_COLLECTIVES, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_KERNELS, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_ATTENTION_KERNELS, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_QK_PROLOGUE, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_FA3_SPLIT_FILL, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_KV_SIZING, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_MOE_S6, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_SKIP_REMOTE, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_BF16_MOE_GROUPED, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_GRAPH_LADDER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_REPLICAS, True),
+    (envs.SGLANG_MUSE_SPARK_DECODE_EXPERT_COPIES, 4),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_WIDE_DECODE_COPIES, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_SPEED_WEIGHTS, True),
+    (envs.SGLANG_MUSE_SPARK_MOE_GATHER_PIECES, 4),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_MOE_GATHER_ROUTING_FIRST, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_EXPERT_PLAN_FIRST, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_WGO_RES, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_REDUCE_SCATTER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_REDUCE_SCATTER_FULL_SLOT, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_ALL_GATHER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_EXIT_GATHER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_PUSH_PACKED_GATHER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_EMBED_REDUCE_SCATTER, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_WARMUP, True),
+    (envs.SGLANG_ENABLE_SP_LAST_ROWS_EXIT_GATHER, True),
+    (envs.SGLANG_MIN_FREE_SLOTS_MAX_HOLD_STEPS, 16),
+    (envs.SGLANG_ENABLE_DFLASH_SUFFIX_DRAFT, True),
+    (envs.SGLANG_ENABLE_DFLASH_TP_SPLIT_PROJ, True),
+    (envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_ON_SWA, True),
+    (envs.SGLANG_ENABLE_DFLASH_SKIP_UNREAD_DRAFT_KV, True),
+    (envs.SGLANG_ENABLE_DFLASH_SKIP_UNREAD_TARGET_ROWS, True),
+    (envs.SGLANG_ENABLE_DFLASH_RIDE_ALONG, True),
+    (envs.SGLANG_DFLASH_RIDE_MAX_EXTEND_TOKENS, 8192),
+    (envs.SGLANG_DFLASH_FORK_ROWS, 3),
+)
+
+MUSE_SPARK_KV_SIZING_ENV_DEFAULTS = (
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    (envs.SGLANG_SWA_OUT_OF_WINDOW_RETAIN_MARGIN, 256),
 )
 
 
@@ -51,10 +92,27 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         return
 
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS:
+    env_defaults = MUSE_SPARK_ENV_DEFAULTS
+    kv_sizing = envs.SGLANG_ENABLE_MUSE_SPARK_KV_SIZING
+    if not kv_sizing.is_set() or kv_sizing.get():
+        env_defaults = MUSE_SPARK_KV_SIZING_ENV_DEFAULTS + env_defaults
+    for field, value in env_defaults:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    bf16_moe_max_tokens = envs.SGLANG_MUSE_SPARK_BF16_MOE_MAX_TOKENS
+    if not bf16_moe_max_tokens.is_set() and (cfg.chunked_prefill_size or 0) > 16384:
+        bf16_moe_max_tokens.set(16384)
+        applied.append(f"{bf16_moe_max_tokens.name}=16384")
+    if (
+        cfg.tp_size > 1
+        and cfg.nnodes == 1
+        and envs.SGLANG_ENABLE_MUSE_SPARK_SM90_COLLECTIVES.get()
+    ):
+        for name in ("NCCL_CUMEM_ENABLE", "NCCL_NVLS_ENABLE"):
+            if name not in os.environ:
+                os.environ[name] = "1"
+                applied.append(f"{name}=1")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"

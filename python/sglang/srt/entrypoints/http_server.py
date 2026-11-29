@@ -86,6 +86,7 @@ from sglang.srt.entrypoints.engine import (
     run_detokenizer_process,
     run_scheduler_process,
 )
+from sglang.srt.entrypoints.muse_spark_warmup import run_warmup_battery
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaGenerateRequest,
@@ -531,6 +532,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_schedule,
     get_serving,
     publish,
 )
@@ -2499,6 +2501,18 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if (
+                envs.SGLANG_ENABLE_MUSE_SPARK_WARMUP.get()
+                and model_info["is_generation"]
+            ):
+                run_warmup_battery(
+                    url=url,
+                    headers=headers,
+                    ssl_verify=ssl_verify,
+                    timeout_s=warmup_timeout if warmup_timeout > 0 else 600,
+                    max_running_requests=get_schedule().max_running_requests,
+                    chunked_prefill_size=get_schedule().chunked_prefill_size,
+                )
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

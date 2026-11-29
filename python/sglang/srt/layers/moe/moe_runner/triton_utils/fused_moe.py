@@ -263,6 +263,7 @@ def outplace_fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     no_combine_keep_router_weight: bool = False,
+    ignore_invalid_expert: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -298,6 +299,7 @@ def outplace_fused_experts(
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
+        ignore_invalid_expert=ignore_invalid_expert,
     )
 
 
@@ -323,6 +325,7 @@ def fused_experts(
     block_shape: Optional[List[int]] = None,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
+    ignore_invalid_expert: bool = False,
 ):
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
@@ -398,6 +401,7 @@ def fused_experts(
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
+            ignore_invalid_expert=ignore_invalid_expert,
         )
 
 
@@ -451,6 +455,7 @@ def _prepare_fused_moe_run(
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
+    ignore_invalid_expert: bool = False,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
@@ -503,7 +508,7 @@ def _prepare_fused_moe_run(
         )
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, config["BLOCK_SIZE_M"], E
+        topk_ids, config["BLOCK_SIZE_M"], E, ignore_invalid_expert=ignore_invalid_expert
     )
 
     return (
@@ -1107,6 +1112,7 @@ def fused_experts_impl(
     fuse_swiglu_interleaved: bool = False,
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
+    ignore_invalid_expert: bool = False,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1144,6 +1150,7 @@ def fused_experts_impl(
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
+        ignore_invalid_expert=ignore_invalid_expert,
     )
 
     return _fused_moe_kernel_sequence(

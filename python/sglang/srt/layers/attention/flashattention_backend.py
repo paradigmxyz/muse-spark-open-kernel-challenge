@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -29,6 +30,10 @@ from sglang.srt.layers.attention.local_attention import (
     LocalAttentionMetadata,
     LocalAttentionMetadataBuilder,
 )
+from sglang.srt.layers.attention.muse_spark_prefill_attention import (
+    contiguous_prefill_kv,
+    split_fill_sm_margin,
+)
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -40,6 +45,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_memory,
     get_model,
     get_parallel,
@@ -51,7 +57,10 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import (
+    async_h2d,
+    get_device_capability,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -208,6 +217,7 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self.num_hidden_layers = model_runner.model_config.num_hidden_layers
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
@@ -1494,6 +1504,10 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_event=None,
         return_lse: bool = False,
     ):
+        if forward_batch.ride is not None:
+            return forward_batch.ride.attention(
+                self, q, k, v, layer, forward_batch, save_kv_cache
+            )
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -1786,6 +1800,67 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                key_cache, value_cache, page_table = contiguous_prefill_kv(
+                    forward_batch=forward_batch,
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    page_table=page_table,
+                    plain_fa3=self.fa_impl_ver == 3
+                    and not (
+                        is_swa_layer
+                        or use_local_attn
+                        or use_cascade_attn
+                        or return_lse
+                        or layer.is_cross_attention
+                    ),
+                )
+                # Last layer: leading prompt rows nothing reads (only last rows are sampled) are zero-filled.
+                rows, skips = get_forward().unread_prompt_rows, ()
+                if (
+                    _fa_out is not None
+                    and layer.layer_id == self.num_hidden_layers - 1
+                    and len(rows) == cu_seqlens_q.shape[0] - 1
+                    and self.fa_impl_ver == 3
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # Measured on H100 (FA3, torch 2.14.1+cu130): any multiple of 128 was
+                    # bitwise; 384 (lcm of SM90 tile heights 64/128/192) is the safe choice.
+                    skips = [k // 384 * 384 for _, k in rows]
+                kept = None
+                if any(skips):
+                    lens = [n - k for (n, _), k in zip(rows, skips)]
+                    max_seqlen_q = max(lens)
+                    if not any(skips[1:]):
+                        _fa_out[: skips[0]].zero_()
+                        q, cu_seqlens_q = q[skips[0] :], (cu_seqlens_q - skips[0]).clamp_(min=0)
+                        fa_out = _fa_out[skips[0] :]
+                    else:
+                        meta = async_h2d(
+                            [*itertools.accumulate(skips, initial=0), *lens],
+                            dtype=torch.int64,
+                            device=q.device,
+                        )
+                        n = len(skips)
+                        kept = torch.arange(sum(lens), device=q.device)
+                        kept += meta[1 : n + 1].repeat_interleave(
+                            meta[n + 1 :], output_size=sum(lens)
+                        )
+                        q = q.index_select(0, kept)
+                        cu_seqlens_q = (cu_seqlens_q - meta[: n + 1]).int()
+                        fa_out = _fa_out.new_empty((sum(lens), *_fa_out.shape[1:]))
+                sm_margin = 0
+                if self.fa_impl_ver == 3 and causal and not (
+                    is_swa_layer or use_local_attn or use_cascade_attn
+                ):
+                    sm_margin = split_fill_sm_margin(
+                        forward_batch,
+                        q.shape[0],
+                        cu_seqlens_q.shape[0] - 1,
+                        layer.tp_q_head_num,
+                        layer.tp_k_head_num,
+                    )
+                if sm_margin:
+                    kwargs["sm_margin"] = sm_margin
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1801,10 +1876,14 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
-                    out=_fa_out,
+                    out=fa_out if any(skips) else _fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+                if kept is not None:
+                    _fa_out.zero_().index_copy_(0, kept, fa_out)
+                if any(skips):
+                    result = _fa_out
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):

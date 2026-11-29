@@ -51,6 +51,7 @@ class GraphPoolBorrowState:
     check_pending: bool = False
     extents_total: int = 0
     largest_logged_borrow: int = 0
+    planned_bytes: int = 0
     snapshot_free_runs: Any = field(
         default_factory=lambda: cache(find_free_graph_pool_runs), init=False, repr=False
     )
@@ -154,11 +155,27 @@ class GraphPoolPrecarve:
         if self.minted:
             return
         self.minted = True
+        if self.nbytes > 0 and envs.SGLANG_ENABLE_PRECARVE_BORROW_FLOOR.get():
+            # Floor: the largest planned borrow + 1 GiB for the block a capture keeps in use (up to 440 MiB seen).
+            state = _get_graph_pool_borrow_state()
+            need, margin = state.planned_bytes, (1 << 30 if state.planned_bytes else 0)
+            carve = max(self.nbytes, need + margin)
+            gb = 2**30
+            logger.info(
+                "Graph pool pre-carve: measured %.2f GB, borrow need %.2f GB + margin %.2f GB, carved %.2f GB",
+                *(x / gb for x in (self.nbytes, need, margin, carve)),
+            )
+            self.nbytes, state.planned_bytes = carve, 0
         if self.nbytes <= 0:
             return
         span = torch.empty(self.nbytes, dtype=torch.uint8, device="cuda")
         del span
         logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
+
+
+def plan_graph_pool_borrow(nbytes: int) -> None:
+    state = _get_graph_pool_borrow_state()
+    state.planned_bytes = max(state.planned_bytes, nbytes)
 
 
 def graph_pool_borrow_enabled() -> bool:

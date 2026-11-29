@@ -92,6 +92,8 @@ class SWAComponent(TreeComponent):
         # it does not change the model's attention window.
         self.sliding_window_size = params.swa_retain_window
         self.gates_prefix_match = params.swa_gates_prefix_match
+        self._retain_margin = envs.SGLANG_SWA_OUT_OF_WINDOW_RETAIN_MARGIN.get()
+        assert self._retain_margin >= 0, self._retain_margin
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
         ) // params.page_size
@@ -1032,7 +1034,7 @@ class SWAComponent(TreeComponent):
             return
         free_swa_out_of_window_slots(
             req,
-            pre_len,
+            pre_len - self._retain_margin,
             sliding_window_size=self.sliding_window_size,
             page_size=self.cache.page_size,
             req_to_token_pool=self.cache.req_to_token_pool,

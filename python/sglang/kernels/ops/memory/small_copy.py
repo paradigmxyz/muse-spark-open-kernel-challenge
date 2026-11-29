@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+
 
 @triton.jit(
     do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
@@ -48,6 +50,8 @@ def _small_copy_kernel(
 
 
 def try_small_copy(dsts, srcs):
+    if envs.SGLANG_ENABLE_MUSE_SPARK_WARMUP.get():
+        return False
     if len(dsts) < 2 or len(dsts) != len(srcs):
         return False
     supported = (

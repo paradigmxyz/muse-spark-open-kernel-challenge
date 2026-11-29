@@ -19,10 +19,21 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
+from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.layernorm import _muse_spark_tuning
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
+
+
+@cache_once
+def small_batch_kernels_enabled() -> bool:
+    return (
+        envs.SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_KERNELS.get()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
 
 
 def _fused_norm_residual_config(
@@ -191,6 +202,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         self._post_norm_is_input_scale = post_norm_is_input_scale
         self._use_residual_gate = use_residual_gate
         self._hidden_size = post_norm.hidden_size
+        self._entry_trigger = small_batch_kernels_enabled()
 
     def backend_eligible(
         self,
@@ -448,6 +460,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
             fused_norm_residual as _jit_fused_norm_residual,
         )
+        from sglang.srt.runtime_context import get_forward
 
         return _jit_fused_norm_residual(
             branch,
@@ -455,6 +468,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             **self.jit_kernel_kwargs(branch_dtype),
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+            entry_trigger=self._entry_trigger and not get_forward().sp_active,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

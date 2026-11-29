@@ -12,6 +12,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -22,6 +23,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -30,14 +32,21 @@ if TYPE_CHECKING:
         CustomAllReduceV2,
     )
 
+logger = logging.getLogger(__name__)
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+_WIDE_BLOCK_THREADS = 512
+
+
+def _sm90_collectives() -> bool:
+    return envs.SGLANG_ENABLE_MUSE_SPARK_SM90_COLLECTIVES.get()
 
 
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
-    args = make_cpp_args(n, world_size, is_arch_support_pdl())
+    threads = _WIDE_BLOCK_THREADS if _sm90_collectives() else 128
+    args = make_cpp_args(n, world_size, is_arch_support_pdl(), threads)
     return load_jit(
         "muse_spark_all_gather",
         *args,
@@ -45,6 +54,33 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def large_m_gemm_ag_arch_supported(device: torch.device | int) -> bool:
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or (capability == (9, 0) and _sm90_collectives())
+
+
+def agree_multicast(comm: Optional[CustomAllReduceV2], cpu_group) -> bool:
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+    from sglang.srt.layers.muse_spark.muse_spark_rank_agree import all_ranks
+
+    is_v2 = isinstance(comm, CustomAllReduceV2)
+    local = is_v2 and not comm.disabled and comm.has_multicast
+    agreed = all_ranks(local, cpu_group)
+    if is_v2:
+        comm.multicast_agreed = agreed
+    if local and not agreed:
+        logger.warning("Multicast is not up on every TP rank: gemm_ag paths off")
+    return agreed
+
+
+def multicast_ok(comm: CustomAllReduceV2) -> bool:
+    if comm.multicast_agreed is None:
+        return comm.has_multicast
+    return comm.multicast_agreed
 
 
 def gemm_ag_supported(
@@ -57,7 +93,7 @@ def gemm_ag_supported(
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
+        or not multicast_ok(comm)
         or comm.world_size < 2
     ):
         return False
@@ -71,8 +107,8 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and n in ((2048, 4096, 8192) if _sm90_collectives() else (4096, 8192))
+                and large_m_gemm_ag_arch_supported(x.device)
             )
         )
         and weight.shape[1] == k

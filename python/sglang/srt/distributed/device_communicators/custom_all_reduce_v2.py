@@ -136,6 +136,7 @@ class CustomAllReduceV2:
         priority and override all of the size parameters above.
         """
         self.disabled = True
+        self.multicast_agreed: Optional[bool] = None
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
