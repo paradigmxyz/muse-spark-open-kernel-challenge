@@ -71,6 +71,143 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+# WAVEFIT-RIDERS v3: FA3 split count of a full-attention extend call chosen by a tile-round model of the call's own
+# shape (each segment's q rows and key length, kv heads, SM count); never keyed to the load level or the workload.
+#   "cap": a short fresh prefill carrying long-context one-token riders: num_splits = 8, FA3 picks each split itself.
+#   "fit": every prefill segment has >= 32K prefix keys and the call <= 8,192 q rows (each segment <= 5,120): cost
+#          each split count s = 1..8 (all segments s) and stock's own split (FA3's static cap + per-row split, as
+#          flash_api.cpp get_num_splits / prepare_varlen_num_blocks compute it) as the call's 192 x 160 work tiles
+#          (per segment 4 causal bins of m-blocks at the bin's last key, x splits, x kv heads) placed deepest first,
+#          one round at a time on the least-loaded SMs, plus the FP32 split partials written; take the cheapest s
+#          when it saves >= 4 % of stock's modelled cost. Constants are v2's least-squares fits to the MEASURED 1-GPU
+#          micro tables (WAVEFIT_RIDERS a1 GATE + REALSHAPES, WAVEFIT a2), unchanged.
+# Every FA3 op and dtype is kept (FP8 Q/K/V, FP8 P, FP32 accumulators, FP32 split partials and LSE combine); only
+# the KV split boundaries move. Organiser: FA3 split count "This is fine" (Nov 16), attention reorder at stock
+# precision with FP32 accumulation "Yes" (Nov 17).
+import functools
+import heapq
+import math
+import struct
+WFR_CAP = 8
+WFR_US_BLOCK, WFR_US_MB, WFR_MIN_GAIN = 1.65, 1.65, 0.04
+def _wfr_f32(x):
+ return struct.unpack("f", struct.pack("f", float(x)))[0]
+@functools.lru_cache(maxsize=None)
+def _wfr_static_cap(mt, sms):
+ """FA3's static split cap for mt m-block tiles on sms SMs (efficiency scan in FP32; a function of two ints)."""
+ effs = [x / math.ceil(x) for x in (_wfr_f32(_wfr_f32(mt * s) / _wfr_f32(sms)) for s in range(1, min(128, sms) + 1))]
+ return next(i + 1 for i, e in enumerate(effs) if e >= 0.85 * max(effs))
+def wfr_stock_splits(q, kv, g, hk, sms):
+ """FA3's per-segment split count for this call at num_splits = 0 (static cap, then the per-row dynamic split)."""
+ mt = (sum(q) * g + 191) // 192 * hk
+ if mt >= 0.8 * sms:
+  return [1] * len(q)
+ cap = _wfr_static_cap(mt, sms)
+ if cap == 1:
+  return [1] * len(q)
+ v = _wfr_f32(_wfr_f32(sum((x * g + 191) // 192 * ((k + 159) // 160) for x, k in zip(q, kv))) * _wfr_f32(1.1))
+ bps = max(1, math.ceil(_wfr_f32(_wfr_f32(v * _wfr_f32(hk)) / _wfr_f32(sms))))
+ return [max(min(((k + 159) // 160 + bps - 1) // bps, cap), 1) for k in kv]
+def _wfr_bins(q, kv, g, hk):
+ """[(segment, key blocks, tiles)]: each segment's 192-row m-blocks in <= 4 causal bins, each bin at its last row's
+    key length, x kv heads (one entry per bin; the split is applied by the caller)."""
+ out = []
+ for i, (x, k) in enumerate(zip(q, kv)):
+  p, nmb = k - x, (x * g + 191) // 192
+  nb = min(4, nmb)
+  for b in range(nb):
+   lo, hi = b * nmb // nb, (b + 1) * nmb // nb
+   out.append((i, (p + min(x, hi * 192 // g) + 159) // 160, (hi - lo) * hk))
+ return out
+def _wfr_classes(t):
+ """{tile depth (160-key blocks): tile count} of {(key blocks, splits): tiles before the split}."""
+ cl = {}
+ for (kb, s), n in t.items():
+  per = -(-kb // s)
+  full = kb // per
+  cl[per] = cl.get(per, 0) + n * full
+  if kb - full * per:
+   cl[kb - full * per] = cl.get(kb - full * per, 0) + n
+ return cl
+def _wfr_makespan(cl, sms, push=heapq.heappush, pop=heapq.heappop):
+ """Integer block-steps: the depth classes placed deepest first, one round at a time on the least-loaded SMs (whole
+    rounds add to every SM; a partial round of r tiles goes to the r least-loaded, one tile each)."""
+ base, v0, m0, h = 0, 0, sms, []
+ for d, r in sorted(cl.items(), reverse=True):
+  base += r // sms * d
+  r %= sms
+  if r < m0:  # the least-loaded group alone takes the round
+   if r:
+    m0 -= r
+    push(h, (v0 + d, r))
+   continue
+  up = [(v0 + d, m0)]
+  r -= m0
+  while r:
+   v, m = pop(h)
+   if m > r:
+    push(h, (v, m - r))
+    up.append((v + d, r))
+    break
+   up.append((v + d, m))
+   r -= m
+  for e in up:  # pushed after the round: no SM takes two tiles of one round
+   push(h, e)
+  v0, m0 = pop(h)
+ return base + (max(h)[0] if h else v0)
+def _wfr_us(ms, q, sp, g, hk):
+ mb = sum(x * s for x, s in zip(q, sp) if s > 1) * g * hk * 256e-6  # FP32 partials of 64-dim heads, MB
+ return WFR_US_BLOCK * ms + WFR_US_MB * mb
+def wfr_cost(q, kv, sp, g, hk, sms):
+ """MODELLED us of one call: round-by-round makespan of its tiles over the SMs (integer), + split partials."""
+ t = {}
+ for i, kb, m in _wfr_bins(q, kv, g, hk):
+  t[kb, sp[i]] = t.get((kb, sp[i]), 0) + m
+ return _wfr_us(_wfr_makespan(_wfr_classes(t), sms), q, sp, g, hk)
+@functools.lru_cache(maxsize=4096)
+def _wfr_fit(q, kv, g, hk, sms):
+ """The fit branch's pick for one shape key (tuples of ints): the s of min (cost, s) over s = 1..8, or None when it
+    saves < 4 % of stock's cost. Exact shortcut (same pick as costing every s): each s gets a lower bound of its
+    makespan (the mean SM load; and k * sms + 1 tiles of depth >= d put k + 1 tiles on one SM), the s are costed in
+    the order of their bounds, and the scan stops once a bound reaches the best (cost, s) found or misses the floor."""
+ n, t, one = len(q), {}, {}
+ sp = wfr_stock_splits(q, kv, g, hk, sms)
+ for i, kb, m in _wfr_bins(q, kv, g, hk):
+  t[kb, sp[i]] = t.get((kb, sp[i]), 0) + m
+  one[kb] = one.get(kb, 0) + m
+ st = _wfr_us(_wfr_makespan(_wfr_classes(t), sms), q, sp, g, hk)
+ w, kbs, bounds = -(-sum(kb * m for kb, m in one.items()) // sms), sorted(one.items(), reverse=True), []
+ for s in range(1, WFR_CAP + 1):
+  lb, c = w, 0
+  for kb, m in kbs:
+   per = -(-kb // s)
+   c += m * (kb // per)
+   x = -(-c // sms) * per
+   if x > lb:
+    lb = x
+  bounds.append((_wfr_us(lb, q, (s,) * n, g, hk), s))
+ best = None
+ for lbc, s in sorted(bounds):
+  if (best is not None and (lbc, s) >= best) or st - lbc < WFR_MIN_GAIN * st:
+   break
+  c = (_wfr_us(_wfr_makespan(_wfr_classes({(kb, s): m for kb, m in kbs}), sms), q, (s,) * n, g, hk), s)
+  if best is None or c < best:
+   best = c
+ return best[1] if best is not None and st - best[0] >= WFR_MIN_GAIN * st else None
+def wfr_plan(q_lens, prefix_lens, g=8, hk=2, sms=132):
+ """("cap" | "fit", splits) or None, from host ints per segment of one extend call (prefill rows first)."""
+ n, npf = len(q_lens), 0
+ while npf < n and q_lens[npf] > 1:
+  npf += 1
+ if npf == 0 or any(x != 1 for x in q_lens[npf:]):
+  return None
+ rows, pre = q_lens[:npf], prefix_lens[:npf]
+ if npf == 1 < n <= 16 and pre[0] == 0 and 512 <= rows[0] <= 2048 and min(prefix_lens[1:]) >= 32768:
+  return ("cap", WFR_CAP)
+ if min(pre) < 32768 or max(rows) > 5120 or sum(rows) > 8192 or max(rows) * g <= 64:
+  return None
+ s = _wfr_fit(tuple(q_lens), tuple(p + x for p, x in zip(prefix_lens, q_lens)), g, hk, sms)
+ return None if s is None else ("fit", s)
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -108,6 +245,14 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    swa_scheduler_metadata: torch.Tensor = None
+    # WAVEFIT-RIDERS (wfr_plan): explicit FA3 num_splits for full-attention extend calls (0 = stock), the
+    # split-count metadata of a "fit" plan, and the cu_seqlens_q / cache_seqlens tensors the plan was made for (a
+    # copy of this metadata with other segments, e.g. a micro-batch split, has other tensors and runs stock).
+    wfr_num_splits: int = 0
+    wfr_sched: torch.Tensor = None
+    wfr_cu: torch.Tensor = None
+    wfr_kv: torch.Tensor = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -407,9 +552,15 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self,
+        batch_size,
+        max_seq_len_k,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q=1,
+        window_size=(-1, -1),
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata (decode, or target verify).
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +568,10 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
         # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -431,10 +581,107 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
             causal=True,
+            window_size=window_size,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
 
+    # Target verify, one candidate per position: FA3's scheduler metadata is computed once per step by FA3's own
+    # get_scheduler_metadata (with the step's real q length and window), as decode already does, instead of
+    # inside every attention call. The attention call and its dtypes are unchanged.
+    def _wants_verify_scheduler_metadata(self, forward_batch: ForwardBatch) -> bool:
+     return (
+      forward_batch.forward_mode.is_target_verify()
+      and self.topk <= 1
+      and not self.is_draft_runner
+      and self.local_attn_builder is None
+      and forward_batch.encoder_lens is None
+      and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+     )
+    def _wfr_metadata(self, forward_batch: ForwardBatch, metadata: FlashAttentionMetadata):
+     fm = forward_batch.forward_mode
+     if (
+      fm not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+      or self.is_draft_runner
+      or self.fa_impl_ver != 3
+      or self.use_mla
+      or self.num_splits != 0
+      or self.fa_skip_kv_cache
+      or self.local_attn_builder is not None
+      or forward_batch.encoder_lens is not None
+      or forward_batch.extend_seq_lens_cpu is None
+      or forward_batch.extend_prefix_lens_cpu is None
+      or self.head_dim != 64
+      or self.kv_cache_dtype != torch.float8_e4m3fn
+     ):
+      return 0, None
+     if not hasattr(self, "_wfr_sms"):
+      self._wfr_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+     plan = wfr_plan(
+      [int(x) for x in forward_batch.extend_seq_lens_cpu],
+      [int(x) for x in forward_batch.extend_prefix_lens_cpu],
+      self.num_attention_heads // self.num_kv_heads,
+      self.num_kv_heads,
+      self._wfr_sms,
+     )
+     if plan is None:
+      return 0, None
+     if plan[0] == "cap":
+      return WFR_CAP, None
+     if self._get_scheduler_metadata is None or self._disable_scheduler_metadata_precompute:
+      return 0, None
+     b = metadata.cache_seqlens_int32.shape[0]
+     sched = self._get_scheduler_metadata(
+      batch_size=b,
+      max_seqlen_q=metadata.max_seq_len_q,
+      max_seqlen_k=metadata.max_seq_len_k,
+      num_heads=self.num_attention_heads,
+      num_heads_k=self.num_kv_heads,
+      headdim=self.head_dim,
+      cache_seqlens=metadata.cache_seqlens_int32,
+      qkv_dtype=self.kv_cache_dtype,
+      cu_seqlens_q=metadata.cu_seqlens_q,
+      page_size=self.page_size,
+      causal=True,
+      window_size=(-1, -1),
+      has_softcap=self.has_softcap,
+      num_splits=WFR_CAP,
+     )
+     sched[:b] = plan[1]
+     return WFR_CAP, sched
+    def _set_verify_scheduler_metadata(self, metadata: FlashAttentionMetadata):
+     common = dict(
+      batch_size=metadata.cache_seqlens_int32.shape[0],
+      cache_seqlens=metadata.cache_seqlens_int32,
+      cu_seqlens_q=metadata.cu_seqlens_q,
+      max_seqlen_q=metadata.max_seq_len_q,
+     )
+     metadata.scheduler_metadata = self._compute_scheduler_metadata(
+      max_seq_len_k=metadata.page_table.shape[1] * self.page_size, **common
+     )
+     if self.has_swa:
+      swa_page_table = (metadata.swa_page_table if metadata.swa_page_table is not None else metadata.page_table)
+      metadata.swa_scheduler_metadata = self._compute_scheduler_metadata(
+       max_seq_len_k=swa_page_table.shape[1] * self.page_size,
+       window_size=(self.sliding_window_size, 0),
+       **common,
+      )
+    def _verify_scheduler_metadata(
+     self,
+     metadata: FlashAttentionMetadata,
+     layer: RadixAttention,
+     causal: bool,
+     window_size: tuple,
+     use_local_attn: bool,
+     use_cascade_attn: bool,
+    ) -> Optional[torch.Tensor]:
+     if not causal or use_local_attn or use_cascade_attn or layer.is_cross_attention:
+      return None
+     if window_size == (-1, -1):
+      return metadata.scheduler_metadata
+     if window_size == (self.sliding_window_size, 0):
+      return metadata.swa_scheduler_metadata
+     return None
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
             raise ValueError(
@@ -496,6 +743,9 @@ class FlashAttentionBackend(AttentionBackend):
                 zero_tail=True,
             )
             return
+        if self._wants_verify_scheduler_metadata(forward_batch):
+         self._set_verify_scheduler_metadata(self.target_verify_metadata[forward_batch.batch_size])
+         return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
         if not forward_batch.forward_mode.is_draft_extend_v2():
@@ -1217,6 +1467,9 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
 
+            metadata.wfr_num_splits, metadata.wfr_sched = self._wfr_metadata(forward_batch, metadata)
+            metadata.wfr_cu = metadata.cu_seqlens_q
+            metadata.wfr_kv = metadata.cache_seqlens_int32
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
@@ -1368,6 +1621,8 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        if self._wants_verify_scheduler_metadata(forward_batch):
+         self._set_verify_scheduler_metadata(metadata)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1438,9 +1693,16 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, fp8_e4m3=False):
+        fp8_ok = (
+            fp8_e4m3
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,6 +2048,20 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                # WAVEFIT-RIDERS: the plan set in init_forward_metadata, used only on full-attention causal calls
+                # over the very segments it was made for (never the full-graph prefill metadata, a re-cut copy,
+                # local, cascade or cross attention).
+                wfr = (
+                    metadata.wfr_num_splits > 0
+                    and metadata.wfr_cu is cu_seqlens_q
+                    and metadata.wfr_kv is cache_seqlens
+                    and window_size == (-1, -1)
+                    and causal
+                    and not use_local_attn
+                    and not use_cascade_attn
+                    and not layer.is_cross_attention
+                    and metadata is not self.full_cg_prefill_metadata
+                )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,9 +2076,19 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=metadata.wfr_num_splits if wfr else self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=metadata.wfr_sched
+                    if wfr
+                    else self._verify_scheduler_metadata(
+                        metadata=metadata,
+                        layer=layer,
+                        causal=causal,
+                        window_size=window_size,
+                        use_local_attn=use_local_attn,
+                        use_cascade_attn=use_cascade_attn,
+                    ),
                     **kwargs,
                 )
 

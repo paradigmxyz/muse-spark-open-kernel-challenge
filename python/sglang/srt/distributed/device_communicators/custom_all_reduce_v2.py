@@ -307,6 +307,7 @@ class CustomAllReduceV2:
         def mc_at(offset: int) -> Optional[int]:
             return multicast_ptr + offset if self.has_multicast else None
 
+        self._pull_local_workspace = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         self._push_counter = torch.zeros(
             (cfg.num_push_blocks,), dtype=torch.uint32, device=self.device
         )
@@ -398,6 +399,17 @@ class CustomAllReduceV2:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         return None
 
+    def mc_staged_input(self, num_rows: int, row_elems: int, dtype: torch.dtype) -> Optional[torch.Tensor]:
+     if self.disabled or not self.pull_enabled or self.override_algo is not None:
+      return None
+     nbytes = num_rows * row_elems * dtype.itemsize
+     if nbytes <= 0 or nbytes % 16 or nbytes > self.max_pull_size:
+      return None
+     config = self._pick_config(nbytes, self._can_use_graph())
+     if config is None or not config.use_multicast:
+      return None
+     ws = self._pull_local_workspace[:nbytes]
+     return ws.view(dtype).view(num_rows, row_elems)
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""
         if self.disabled:

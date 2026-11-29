@@ -33,11 +33,35 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# CTA width of the all-gather copy kernel: a wider block for prefill-size gathers. Bytes copied are the same.
+GATHER_BLOCK = 128
+PREFILL_GATHER_BLOCK = 1024
+_PROJECTION_SPLIT_ARCHES = ((9, 0), (10, 3))
+def projection_split_arch_supported(device: Optional[torch.device] = None) -> bool:
+ return torch.cuda.get_device_capability(device) in _PROJECTION_SPLIT_ARCHES
+_PREFILL_SPLIT_ARCHES = ((9, 0),)
+PREFILL_SPLIT_MIN_TOKENS = MAX_TOKENS + 1
+def gather_chunk_rows(comm: CustomAllReduceV2, n: int) -> int:
+ return comm.max_push_size // (n * 2)
+def _prefill_split_supported(comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor) -> bool:
+ m, k = x.shape
+ n = weight.shape[0]
+ return (
+  m >= PREFILL_SPLIT_MIN_TOKENS
+  and comm.world_size in (4, 8)
+  and n in (4096, 8192)
+  and torch.cuda.get_device_capability(x.device) in _PREFILL_SPLIT_ARCHES
+  and weight.shape[1] == k
+  and n % (comm.world_size * _VEC) == 0
+  and gather_chunk_rows(comm, n) >= MAX_TOKENS
+  and comm.config.num_push_blocks >= 2
+  and weight.is_contiguous()
+ )
 
 
 @cache_once
-def _jit_module(n: int, world_size: int) -> Module:
-    args = make_cpp_args(n, world_size, is_arch_support_pdl())
+def _jit_module(n: int, world_size: int, block: int = GATHER_BLOCK) -> Module:
+    args = make_cpp_args(n, world_size, is_arch_support_pdl(), block)
     return load_jit(
         "muse_spark_all_gather",
         *args,
@@ -65,6 +89,8 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    if m > MAX_TOKENS:
+     return _prefill_split_supported(comm, x, weight)
     return (
         1 <= m <= MAX_TOKENS
         and (
@@ -72,7 +98,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_split_arch_supported(x.device)
             )
         )
         and weight.shape[1] == k
@@ -89,9 +115,10 @@ def all_gather(
     out: torch.Tensor,
     b: Optional[torch.Tensor] = None,
     c: Optional[torch.Tensor] = None,
+    block: int = GATHER_BLOCK,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
+    _jit_module(out.shape[1], comm.world_size, block).run(
         comm.obj, local.contiguous(), b, c, out
     )
     return out

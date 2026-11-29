@@ -579,7 +579,11 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        from sglang.srt.layers.quantization.unquant import _sm90_warp_splitk_linear
+        c = _sm90_warp_splitk_linear(hidden_states, self.kernel_projection.weight.data, None)
+        if c is None:
+         c = self.kernel_projection(hidden_states)
+        coefficients = c.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
