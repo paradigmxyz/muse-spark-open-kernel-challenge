@@ -306,6 +306,32 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     return list(chain.from_iterable(e.ids for e in encodings))
 
 
+def split_at_added_tokens(tokenizer, text):
+    """``text`` as the segments ``encode_prompt_segments`` takes: every raw
+    added-token match on its own, the text between two of them as one segment.
+    A rendered chat prompt then reuses the ids of the messages earlier requests
+    encoded. None for a prompt under the parallel threshold or a tokenizer
+    without a plan: the caller keeps ``parallel_prompt_encode``."""
+    if (
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        or not isinstance(text, str)
+        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return None
+    plan = _plan_for(tokenizer)
+    if plan is None or plan[2] is None:
+        return None
+    segments, pos = [], 0
+    for match in plan[2].finditer(text):
+        if match.start() > pos:
+            segments.append(text[pos : match.start()])
+        segments.append(match.group())
+        pos = match.end()
+    if pos < len(text):
+        segments.append(text[pos:])
+    return segments
+
+
 def _cuts_at(token, added_tokens):
     """Whether encoding the whole prompt matches ``token`` wherever a renderer
     put it, whatever text surrounds it: no added token contains it, and none
@@ -317,8 +343,37 @@ def _cuts_at(token, added_tokens):
     )
 
 
+def _decodes_by_parts(tokenizer, backend):
+    """Whether ``tokenizer.decode`` of concatenated ids is the concatenation of
+    the parts' decodes when each part decodes to valid UTF-8: the stock fast
+    decode (the backend's, with no clean-up) and a ByteLevel decoder, which turns
+    every token into its own bytes."""
+    try:
+        from transformers import PreTrainedTokenizerBase
+    except ImportError:
+        return False
+    if type(tokenizer).decode is not PreTrainedTokenizerBase.decode:
+        return False
+    if "decode" in vars(tokenizer) or "_decode" in vars(tokenizer):
+        return False
+    if (
+        type(tokenizer)._decode.__module__
+        != "transformers.tokenization_utils_tokenizers"
+    ):
+        return False
+    if type(backend.decoder).__name__ != "ByteLevel":
+        return False
+    # Clean-up rewrites " ." and the like, also across part boundaries.
+    probe = "a . b , c ' d ?"
+    try:
+        ids = backend.encode(probe, add_special_tokens=False).ids
+        return tokenizer.decode(ids) == probe
+    except Exception:
+        return False
+
+
 class _SegmentEncoder:
-    def __init__(self, plan):
+    def __init__(self, plan, decodes_by_parts=False):
         (
             self.backend,
             self.specials_added,
@@ -336,6 +391,10 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.decodes_by_parts = decodes_by_parts
+        # Whether a cached text's ids, or a cut token's id, decode back to it.
+        self.text_round_trips = {}
+        self.id_round_trips = {}
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -346,7 +405,9 @@ class _SegmentEncoder:
             cuts = self.cuts[segment] = _cuts_at(segment, self.added_tokens)
         return token_id if cuts else None
 
-    def encode(self, segments):
+    def encode(self, segments, check_round_trip=False):
+        """The ids, and with check_round_trip whether decoding them is known to
+        give "".join(segments) back (False: not shown)."""
         layout, run = [], []
         for segment in segments:
             if len(segment) <= self.max_cut_len:
@@ -380,7 +441,43 @@ class _SegmentEncoder:
                 ids.extend(known[item])
             else:
                 ids.append(item)
-        return ids
+        return ids, check_round_trip and self._round_trips(layout, known)
+
+    def _round_trips(self, layout, known):
+        if not self.decodes_by_parts:
+            return False
+        for item in layout:
+            if isinstance(item, str):
+                if not self._text_round_trips(item, known[item]):
+                    return False
+            elif not self._id_round_trips(item):
+                return False
+        return True
+
+    def _text_round_trips(self, text, ids):
+        with self.lock:
+            ok = self.text_round_trips.get(text)
+        if ok is None:
+            # No U+FFFD in a text that its decode equals: the ids' bytes are valid UTF-8.
+            ok = "\ufffd" not in text and (
+                self.backend.decode(list(ids), skip_special_tokens=False) == text
+            )
+            with self.lock:
+                if text in self.cache:
+                    self.text_round_trips[text] = ok
+        return ok
+
+    def _id_round_trips(self, token_id):
+        ok = self.id_round_trips.get(token_id)
+        if ok is None:
+            content = self.backend.id_to_token(token_id)
+            ok = self.id_round_trips[token_id] = (
+                content is not None
+                and "\ufffd" not in content
+                and self.backend.decode([token_id], skip_special_tokens=False)
+                == content
+            )
+        return ok
 
     def _encode(self, texts):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
@@ -410,7 +507,9 @@ class _SegmentEncoder:
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
             while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                text, ids = self.cache.popitem(last=False)
+                self.cached_tokens -= len(ids)
+                self.text_round_trips.pop(text, None)
         return encoded
 
 
@@ -422,7 +521,9 @@ def _segment_encoder_for(tokenizer):
     except TypeError:
         return None
     plan = _plan_for(tokenizer)
-    encoder = None if plan is None else _SegmentEncoder(plan)
+    encoder = None
+    if plan is not None:
+        encoder = _SegmentEncoder(plan, _decodes_by_parts(tokenizer, plan[0]))
     _segment_encoders[tokenizer] = encoder
     return encoder
 
@@ -430,6 +531,15 @@ def _segment_encoder_for(tokenizer):
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
     encode_kwargs)``."""
+    return encode_prompt_segments_round_trip(tokenizer, segments, encode_kwargs)[0]
+
+
+def encode_prompt_segments_round_trip(
+    tokenizer, segments, encode_kwargs=None, check=False
+):
+    """``encode_prompt_segments``'s ids, and with ``check`` whether
+    ``tokenizer.decode`` of them is known to give "".join(segments) back, shown
+    part by part without decoding them all (False: not shown, decode to know)."""
     encode_kwargs = encode_kwargs or {}
     encoder = None
     if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and not (
@@ -443,5 +553,7 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
-        return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
-    return encoder.encode(segments)
+        return parallel_prompt_encode(
+            tokenizer, "".join(segments), encode_kwargs
+        ), False
+    return encoder.encode(segments, check_round_trip=check)

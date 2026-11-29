@@ -1118,6 +1118,54 @@ class LogitsProcessor(nn.Module):
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
+    # Below this many verify rows the full gather is small and one torch.topk over
+    # the gathered rows is cheaper than the shard top-k and its merge.
+    DEFERRED_TOPK_MIN_ROWS = 64
+
+    def deferred_topk_supported(self, logits: torch.Tensor, k: int) -> bool:
+        """Whether deferred_topk serves this target-verify vocab shard: enough rows,
+        and ``k`` within every rank's shard (the same answer on every rank)."""
+        num_tokens, shard_width = logits.shape
+        world_size = get_parallel().tp_group.world_size
+        last_width = self.vocab_size - (world_size - 1) * shard_width
+        return num_tokens >= self.DEFERRED_TOPK_MIN_ROWS and 0 < k <= last_width
+
+    def deferred_topk(
+        self, logits: torch.Tensor, temperatures: torch.Tensor, k: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, int]:
+        """Top ``k`` of the full softcapped logits divided by ``temperatures``
+        (``[rows, 1]``) from a target-verify vocab shard, gathering only each rank's
+        top ``k``: the global top ``k`` always lie among them, and the values are
+        those ``torch.topk`` gives over the gathered rows, in the same order.
+        Returns (values, vocab indices, vocab width)."""
+        group = get_parallel().tp_group
+        num_tokens, shard_width = logits.shape
+        col_offset = group.rank_in_group * shard_width
+        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        local = torch.empty(
+            (num_tokens, valid_width), dtype=torch.float32, device=logits.device
+        )
+        gathered_softcap_logits(
+            logits.view(1, num_tokens, shard_width), self.final_logit_softcapping, local
+        )
+        values, indices = torch.topk(local / temperatures, k, dim=-1)
+        packed = torch.stack(
+            (values.view(torch.int32), indices.to(torch.int32) + col_offset), dim=-1
+        )
+        gathered = torch.empty(
+            (group.world_size, num_tokens, k, 2),
+            dtype=torch.int32,
+            device=logits.device,
+        )
+        group.all_gather_into_tensor(
+            gathered.view(-1, 2 * k), packed.view(num_tokens, 2 * k)
+        )
+        candidates = gathered.permute(1, 0, 2, 3).reshape(num_tokens, -1, 2)
+        top_values, pos = torch.topk(candidates[..., 0].view(torch.float32), k, dim=-1)
+        top_indices = candidates[..., 1].gather(1, pos).long()
+        width = min(self.vocab_size, group.world_size * shard_width)
+        return top_values, top_indices, width
+
     def _gather_softcap_fused(
         self,
         logits: torch.Tensor,

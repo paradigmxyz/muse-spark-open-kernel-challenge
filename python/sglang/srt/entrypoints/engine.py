@@ -1902,16 +1902,23 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "KV-shard prefix gather can use a symmetric window. Set "
                 "SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER=0 to keep it off."
             )
+        # NVLS hands its multicast buffers between ranks as cuMem handles.
         os.environ["NCCL_CUMEM_ENABLE"] = str(
-            int(cfg.enable_symm_mem or kv_shard_symmetric_scratch)
+            int(
+                cfg.enable_symm_mem
+                or cfg.enable_nccl_nvls
+                or kv_shard_symmetric_scratch
+            )
         )
     if (
         "NCCL_NVLS_ENABLE" not in os.environ
         or cfg.enable_nccl_nvls
         or cfg.enable_symm_mem
     ):
+        # 1 makes a failed NVLS allocation fatal, which symmetric memory needs;
+        # the NVLS flag alone takes NCCL's "use it when available" (2).
         os.environ["NCCL_NVLS_ENABLE"] = str(
-            int(cfg.enable_nccl_nvls or cfg.enable_symm_mem)
+            1 if cfg.enable_symm_mem else 2 if cfg.enable_nccl_nvls else 0
         )
     if "NCCL_GRAPH_MIXING_SUPPORT" not in os.environ or cfg.enable_symm_mem:
         # Note(wh): NCCL_GRAPH_MIXING_SUPPORT=0 can help improve performance for symmetric kernels.

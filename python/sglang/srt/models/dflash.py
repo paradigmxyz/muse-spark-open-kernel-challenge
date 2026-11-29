@@ -12,12 +12,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -773,6 +776,10 @@ class DFlashDraftModel(nn.Module):
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # Set by the spec worker from the target topology; see enable_split_fc.
+        self.split_fc = False
+        # Set when the target projects its SP shard rows itself; see attach_to_target.
+        self.target_projects_context = False
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -829,6 +836,13 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.target_projects_context
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == self.fc.out_features
+        ):
+            # The target projected its SP shard rows before gathering them.
+            return target_hidden
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +853,65 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self.split_fc:
+            projected = self._fc_split_gather(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _fc_split_gather(self, x: torch.Tensor) -> torch.Tensor:
+        """``self.fc(x)`` as this rank's column slice of the replicated weight plus an
+        all-gather, so each rank reads and multiplies 1/TP of it: the multicast
+        gemm_ag at decode sizes, else a slice GEMM and an NCCL all-gather."""
+        group = get_parallel().tp_group
+        weight = self.fc.weight
+        if gemm_ag_supported(group.ca_comm, x, weight):
+            return gemm_ag(group.ca_comm, x, weight)
+        n_local = weight.shape[0] // group.world_size
+        start = group.rank_in_group * n_local
+        return tensor_model_parallel_all_gather(
+            F.linear(x, weight[start : start + n_local]), dim=-1
+        )
+
+    def enable_split_fc(self) -> None:
+        """Turn on the split fc when SGLANG_OPT_DFLASH_SPLIT_FC is set (the default),
+        the fc is unquantized and every TP rank projects the same rows (no attention
+        DP, no prefill CP). Call outside the draft scope, where the TP group is the
+        target's."""
+        parallel = get_parallel()
+        world = parallel.tp_group.world_size
+        self.split_fc = (
+            not self.quantizable
+            and envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            and world > 1
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and self.fc.weight.shape[0] % world == 0
+        )
+
+    def project_context_rows(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """project_target_hidden of any subset of rows, with this rank's whole fc:
+        every output row reads only its own input row."""
+        return self.hidden_norm(self.fc(target_hidden))
+
+    def attach_to_target(self, target_model) -> None:
+        """Let a target that runs prefill SP project the taps on each rank's shard
+        rows, so its exit gather moves hidden_size-wide rows instead of the taps.
+        Needs the split fc (every rank holds the whole fc and projects the same
+        rows) and this class's projection. Call before CUDA graph capture."""
+        setter = getattr(target_model, "set_dflash_context_projector", None)
+        if (
+            setter is None
+            or not self.split_fc
+            or type(self).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+            or self.fc.in_features == self.fc.out_features
+        ):
+            return
+        setter(self.project_context_rows)
+        self.target_projects_context = True
 
     @torch.no_grad()
     def forward(
