@@ -60,6 +60,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.eplb_manager import EPLBManager
+from sglang.srt.eplb.expert_relocation import ExpertRelocator
 from sglang.srt.eplb.expert_distribution import (
     ExpertDistributionMetrics,
     ExpertDistributionRecorder,
@@ -708,6 +709,7 @@ class ModelRunner:
         self.maybe_init_expert_location_metadata()
         self.maybe_init_lplb_solvers()
         self.maybe_init_eplb_manager()
+        self.expert_relocator = None
         self.expert_location_updater = ExpertLocationUpdater()
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
@@ -1218,6 +1220,12 @@ class ModelRunner:
             self._finalize_elastic_ep_joiner(target_size)
 
         prebuild_deepep_v2_buffer(model=self.model)
+        interval = get_exec().moe.expert_relocation_interval
+        if interval > 0 and not self.is_draft_worker and self.expert_relocator is None:
+            # After capture: the graphs route through the placement tables.
+            self.expert_relocator = ExpertRelocator.create(
+                self.model, interval, get_parallel().tp_group
+            )
 
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
@@ -1822,6 +1830,8 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if self.expert_relocator is not None:
+            self.expert_relocator.on_forward(forward_batch)
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:

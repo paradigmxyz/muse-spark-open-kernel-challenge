@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark import muse_spark_prefill_attention
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -1784,6 +1785,27 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif muse_spark_prefill_attention.applies(
+                self,
+                layer,
+                q,
+                key_cache,
+                page_table,
+                causal and not (use_cascade_attn or use_local_attn or return_lse),
+                window_size,
+                kwargs,
+            ):
+                result = muse_spark_prefill_attention.run(
+                    q,
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    layer.scaling,
+                    _fa_out,
+                    window_size[0],
                 )
             else:
                 result = flash_attn_with_kvcache(

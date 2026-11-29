@@ -932,6 +932,10 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    expert_relocation_interval: A[
+        int,
+        "Every N prefill batches of at least 1024 tokens, swap routed experts between EP ranks to balance the routes counted meanwhile (supporting models, no redundant experts). 0 disables.",
+    ] = 0
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",
@@ -1055,6 +1059,10 @@ class ExecOverlap(msgspec.Struct):
         float,
         "The threshold of token distribution between two batches in micro-batch-overlap, determines whether to two-batch-overlap or two-chunk-overlap. Set to 0 denote disable two-chunk-overlap.",
     ] = 0.48
+    disable_prefill_two_batch_overlap: A[
+        bool,
+        "Run large row-sharded prefill batches (supporting models) as one batch instead of two micro-batches whose collectives overlap each other's compute.",
+    ] = False
 
 
 class ExecOffload(msgspec.Struct):

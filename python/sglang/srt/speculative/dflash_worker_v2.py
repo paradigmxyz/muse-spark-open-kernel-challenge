@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -59,6 +60,10 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_ngram import (
+    DFlashNgramProposer,
+    max_prefix_len_bound,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +619,36 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt-lookup chains from the requests' own tokens (dflash_ngram.py);
+        # they change which tokens are verified; acceptance is the stock rule.
+        # Built with the memory pools (alloc_memory_pool).
+        self._ngram: Optional[DFlashNgramProposer] = None
+        self._ngram_wanted = (
+            supports_gpu_triton
+            and self.block_size >= 2
+            and get_disagg().disaggregation_mode != "decode"
+        )
+
+    def _maybe_build_ngram_proposer(self, req_to_token_pool) -> None:
+        if not self._ngram_wanted or self._ngram is not None:
+            return
+        if req_to_token_pool is None:
+            req_to_token_pool = self.model_runner.req_to_token_pool
+        if req_to_token_pool is None:
+            return
+        req_to_token = req_to_token_pool.req_to_token
+        proposer = DFlashNgramProposer(
+            num_slots=int(req_to_token.shape[0]),
+            max_context_len=int(req_to_token.shape[1]),
+            block_size=self.block_size,
+            device=self.device,
+        )
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH prompt-lookup chains enabled (history %.1f MB).",
+                proposer.tokens.numel() * proposer.tokens.element_size() / 2**20,
+            )
+        self._ngram = proposer
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +716,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._maybe_build_ngram_proposer(req_to_token_pool)
 
     def init_attention_backends(self):
         with (
@@ -2415,6 +2451,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._ngram is not None:
+                self._ngram.record_prefill(
+                    batch.reqs, batch.prefix_lens, batch.extend_lens
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2811,6 +2852,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        if (
+            self._ngram is not None
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+            and SIMULATE_ACC_LEN <= 0
+        ):
+            # Greedy verification accepts any proposal losslessly; the lookup
+            # chain may replace the DFLASH drafts.
+            self._ngram.propose(
+                draft_tokens,
+                batch.req_pool_indices,
+                prefix_lens,
+                max_prefix_len_bound(
+                    batch.seq_lens_cpu,
+                    draft_input.nxt_kv_lens_cpu,
+                    batch.reqs,
+                    block_size,
+                ),
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2934,6 +2995,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._ngram is not None:
+            self._ngram.commit(
+                draft_tokens,
+                batch.req_pool_indices,
+                prefix_lens,
+                out_tokens,
+                accept_len,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

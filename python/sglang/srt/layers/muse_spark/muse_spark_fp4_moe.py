@@ -517,6 +517,17 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    @staticmethod
+    def marlin_pre_norm(hidden_states: torch.Tensor, pre_expert_norm: nn.Module) -> torch.Tensor:
+        """Row-wise: a row's result does not depend on the other rows."""
+        w = pre_expert_norm._get_effective_weight()
+        if w is not None and w.dtype == hidden_states.dtype == torch.bfloat16 and hidden_states.dim() == 2 and hidden_states.numel():
+            # layers.layernorm.RMSNorm's kernel: FP32 sum of squares, x * rstd * w in FP32, one rounding.
+            from sgl_kernel import rmsnorm
+
+            return rmsnorm(hidden_states.contiguous(), w, pre_expert_norm.eps)
+        return pre_expert_norm(hidden_states)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -537,7 +548,28 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            hidden_states = self.marlin_pre_norm(hidden_states, pre_expert_norm)
+        if getattr(self, "use_stream_moe", False):
+            from sglang.srt.layers.muse_spark import (
+                muse_spark_w4a16_prefill_moe,
+                muse_spark_w4a16_stream_moe,
+            )
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            # Large (prefill) batches: grouped GEMMs over the same weight tiles.
+            stream_moe = (
+                muse_spark_w4a16_prefill_moe
+                if muse_spark_w4a16_prefill_moe.applies(self, hidden_states.shape[0])
+                else muse_spark_w4a16_stream_moe
+            )
+            return stream_moe.forward(
+                self,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                self._post_expert_norm_weight,
+            ).to(hidden_states.dtype)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

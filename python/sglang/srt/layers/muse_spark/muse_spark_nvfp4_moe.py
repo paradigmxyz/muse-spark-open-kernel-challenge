@@ -125,6 +125,16 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import (
+            muse_spark_w4a16_prefill_moe,
+            muse_spark_w4a16_stream_moe,
+        )
+
+        if muse_spark_w4a16_stream_moe.supports(layer):
+            muse_spark_w4a16_stream_moe.repack(layer)
+            # Build the large-batch kernel at load time, not at the first prefill.
+            muse_spark_w4a16_prefill_moe.prepare(layer)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

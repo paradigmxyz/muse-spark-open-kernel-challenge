@@ -320,6 +320,7 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_local = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
@@ -482,6 +483,17 @@ class CustomAllReduceV2:
             graph_params=graph_params,
             use_multicast=use_multicast,
         )
+
+    def staging_buffer(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """This rank's pull buffer as ``shape`` if an all-reduce of that size copies its input there; the
+        all-reduce of the view runs in place, its result valid until the next one staged here."""
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if self.disabled or self.override_algo is not None or not 0 < nbytes <= self._pull_local.numel() or nbytes % 16:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.algo != AllReduceAlgo.TWO_SHOT_PULL or config.use_graph:
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._graph_counter + len(self._graph_inputs)
