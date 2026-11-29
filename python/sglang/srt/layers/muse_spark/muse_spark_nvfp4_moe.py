@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +85,20 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+def _all_tp_ranks_ok(ok: bool) -> bool:
+    """True only if ``ok`` holds on every TP rank (MIN over the CPU group)."""
+    from sglang.srt.distributed.parallel_state import get_tp_group
+
+    tp_group = get_tp_group()
+    if tp_group.world_size == 1:
+        return ok
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    return bool(flag.item())
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -124,7 +142,128 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    # Whether this process's W4A16 kernels passed their self-test (None: not run yet).
+    _w4a16_ok = None
+    # MoE layers this process prepared for W4A16 and for Marlin.
+    w4a16_layers = 0
+    marlin_layers = 0
+
+    def _prepare_w4a16(self, layer) -> bool:
+        """On SM90, repack the experts for the weight-streaming W4A16 kernels.
+
+        Returns False (and leaves the layer for Marlin) when the kernels do not
+        cover this layer or fail their one-time self-test on this GPU.
+        """
+        if (
+            not envs.SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE.get()
+            or MuseSparkNvFp4FusedMoEMethod._w4a16_ok is False
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() != (9, 0)
+        ):
+            return False
+        from sglang.kernels.ops.moe import muse_spark_w4a16 as w4a16
+
+        if not w4a16.shapes_supported(
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.num_local_experts,
+            layer.top_k,
+        ):
+            return False
+        tensors = (
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.gate_up_proj_weight_scale_2.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.data,
+        )
+        # Every check below can differ between ranks (the scales and the
+        # repack depend on this rank's own experts; the self-test and compile
+        # run per GPU). A layer on W4A16 on some ranks and Marlin on others
+        # would mismatch the per-break TP barriers during prefill graph
+        # capture and hang, so each layer's verdict is agreed across the TP
+        # group (MIN) before it is used.
+        ok = True
+        reason = None
+        experts = None
+        if not (
+            w4a16.scales_supported(tensors[1]) and w4a16.scales_supported(tensors[4])
+        ):
+            reason = (
+                "FP8 block scales the W4A16 kernels cannot use: gate_up "
+                f"{w4a16.bad_scale_counts(tensors[1])}, down "
+                f"{w4a16.bad_scale_counts(tensors[4])}"
+            )
+            ok = False
+        if ok:
+            try:
+                experts = w4a16.W4A16Experts(*tensors)
+            except Exception:
+                logger.exception("W4A16 MoE: repacking failed on this rank.")
+                reason = "repacking raised"
+                ok = False
+        first = MuseSparkNvFp4FusedMoEMethod._w4a16_ok is None
+        if ok and first:
+            # Compile and test once, before CUDA graph capture, for both norm
+            # forms (MuseSpark1xFp4Experts picks one when the norm is attached).
+            eps = float(getattr(getattr(layer, "post_expert_norm", None), "eps", 1e-8))
+            try:
+                for weight_first in (True, False):
+                    w4a16.W4A16Experts.precompile(eps, weight_first)
+            except Exception:
+                logger.exception("W4A16 MoE: kernel compile failed on this rank.")
+                reason = "kernel compile raised"
+                ok = False
+            for weight_first in (True, False):
+                ok = ok and w4a16.self_test(
+                    experts,
+                    *tensors,
+                    local_start=layer.local_expert_offset,
+                    eps=eps,
+                    weight_first=weight_first,
+                )
+            if not ok and reason is None:
+                reason = "self-test failed"
+        if first:
+            # The prefill path's compile and self-test ran per rank above; a rank
+            # without it would run large batches on the decode kernel while the
+            # others wait, so every rank keeps it only if all of them do.
+            from sglang.kernels.ops.moe import muse_spark_w4a16_prefill as prefill
+
+            if not _all_tp_ranks_ok(prefill.enabled()) and prefill.enabled():
+                prefill.disable("another TP rank disabled it")
+        local_ok = ok
+        ok = _all_tp_ranks_ok(ok)
+        if not ok:
+            # Marlin for this layer and every later one, on every rank.
+            MuseSparkNvFp4FusedMoEMethod._w4a16_ok = False
+            del experts
+            logger.error(
+                "W4A16 MoE disabled at MoE layer %s: Marlin for it and every later "
+                "MoE layer on all ranks. Reason on this rank: %s",
+                getattr(layer, "layer_idx", "?"),
+                reason if not local_ok else "another TP rank failed its checks",
+            )
+            return False
+        if first:
+            MuseSparkNvFp4FusedMoEMethod._w4a16_ok = True
+            logger.info("W4A16 MoE: using the weight-streaming kernels on SM90.")
+        layer.w4a16_experts = experts
+        for name in (
+            "gate_up_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj",
+            "down_proj_weight_scale",
+        ):
+            del layer._parameters[name]
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if self._prepare_w4a16(layer):
+            MuseSparkNvFp4FusedMoEMethod.w4a16_layers += 1
+            return
+        MuseSparkNvFp4FusedMoEMethod.marlin_layers += 1
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

@@ -128,6 +128,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_hopper_bf16_splitk_gemm = None
+_use_hopper_bf16_splitk = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -295,6 +297,26 @@ def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
 
 
+def _init_hopper_bf16_splitk(backend: Bf16GemmBackend) -> None:
+    """Small-M BF16 GEMMs on SM90 with a tuned config go to the split-K Triton kernel."""
+    global _hopper_bf16_splitk_gemm, _use_hopper_bf16_splitk
+    _hopper_bf16_splitk_gemm = _use_hopper_bf16_splitk = None
+    if (
+        not _is_cuda
+        or not (backend.is_auto() or backend.is_gemv())
+        or torch.cuda.get_device_capability()[0] != 9
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return
+    from sglang.kernels.ops.gemm.hopper_bf16_splitk import (
+        hopper_bf16_splitk_gemm,
+        use_hopper_bf16_splitk_tuned,
+    )
+
+    _hopper_bf16_splitk_gemm = hopper_bf16_splitk_gemm
+    _use_hopper_bf16_splitk = use_hopper_bf16_splitk_tuned
+
+
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -346,6 +368,8 @@ def initialize_bf16_gemm_config() -> None:
 
         _cutedsl_bf16_gemm = cutedsl_bf16_gemm
         _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
+
+    _init_hopper_bf16_splitk(backend)
 
     _enable_bf16_splitk_gemm = False
     if should_enable_bf16_splitk_gemm(backend):
@@ -441,6 +465,19 @@ def _bf16_gemm_dispatch_impl(
         and weight.data_ptr() % 16 == 0
     ):
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+    elif (
+        _use_hopper_bf16_splitk is not None
+        and bias is None
+        and addend is None
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.stride(1) == 1
+        and _use_hopper_bf16_splitk(m, weight.shape[0], weight.shape[1])
+    ):
+        output = _hopper_bf16_splitk_gemm(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
     elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
@@ -595,7 +632,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                # torch.compile keeps stock's F.linear (fusable by Inductor).
+                or (
+                    _use_hopper_bf16_splitk is not None
+                    and not torch.compiler.is_compiling()
+                )
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

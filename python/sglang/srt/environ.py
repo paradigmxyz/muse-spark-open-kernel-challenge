@@ -2024,6 +2024,9 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    # On SM90, run the routed experts with the weight-streaming W4A16 kernels
+    # instead of Marlin (kernels/ops/moe/muse_spark_w4a16.py).
+    SGLANG_ENABLE_MUSE_SPARK_W4A16_MOE = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

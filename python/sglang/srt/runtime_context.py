@@ -616,6 +616,9 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Prefill forwards of at most this many tokens stay replicated. With a capture
+    # bucket as the value, a raw count and its padded bucket fall on the same side.
+    max_replicated_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):
