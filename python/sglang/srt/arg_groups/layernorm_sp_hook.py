@@ -98,7 +98,10 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if (
+            cfg.moe_a2a_backend == "flashinfer"
+            and envs.SGLANG_MOE_NVFP4_DISPATCH.get()
+        ):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -153,7 +156,15 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
+        packed_hopper_sp = (
+            moe_runner_backend == "nvfp4_w4a16_sm90" and not enable_megamoe_for_layernorm_sp
+        )
+        if packed_hopper_sp:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Hopper W4A16 LayerNorm SP requires --moe-a2a-backend none."
+                )
+        elif enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
@@ -164,7 +175,7 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not packed_hopper_sp and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

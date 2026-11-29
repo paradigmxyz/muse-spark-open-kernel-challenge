@@ -455,6 +455,10 @@ class LogitsMetadata:
 
 
 class LogitsProcessor(nn.Module):
+    # Shortest prefill forward the owning model runs sequence parallel; zero is
+    # every one. A model that gates its SP path by forward size sets its own.
+    sp_min_tokens: int = 0
+
     def __init__(
         self,
         config,
@@ -566,6 +570,7 @@ class LogitsProcessor(nn.Module):
             hidden_states_before_norm=hidden_states_before_norm,
             input_ids=input_ids,
             forward_mode=logits_metadata.forward_mode,
+            min_tokens=self.sp_min_tokens,
         )
 
         if self.expected_aux_hidden_states is not None:

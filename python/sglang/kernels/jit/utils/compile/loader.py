@@ -9,6 +9,7 @@ import os
 import pathlib
 import shutil
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, List, Tuple
 
 import torch
@@ -58,12 +59,15 @@ def load_jit(
     extra_include_paths: List[str] | None = None,
     extra_dependencies: List[str] | None = None,
     header_only: bool = True,
+    post_build: Callable[[pathlib.Path], None] | None = None,
 ) -> Module:
     """Load a JIT module, compiling it if no cached build still applies.
 
     A wrapper is a ``(export_name, kernel_name)`` pair: ``export_name`` is what
     Python calls, ``kernel_name`` is the C++ class or function it resolves to.
 
+    :param post_build: Validate freshly built code before loading and publishing it.
+                       Include the validation version in the module markers.
     :param args: Unique marker of the module. Must differ between kernels.
     :param cpp_files: C++ sources. Relative names resolve against the in-tree
                       ``csrc/`` directory; pass an absolute path for a source
@@ -189,6 +193,8 @@ def load_jit(
             library = ninja.build(spec=spec, build_dir=staging, build_file=build_file)
             # Loaded before publishing, so a broken artifact never becomes a
             # leaf that later runs have to discover and discard.
+            if post_build is not None:
+                post_build(library)
             module = _load(library)
             cache.commit_build(
                 spec,

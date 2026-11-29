@@ -39,7 +39,7 @@ def _qk_rms_norm_fwd_kernel(
     CACHE_LOC,  # [T] pool row per token
     eps,
     stride_qkv,  # row stride of QKV, in elements
-    n_rows,  # T * (NUM_Q_HEADS + NUM_KV_HEADS [+ NUM_KV_HEADS for V])
+    n_rows,  # T * (NUM_Q_HEADS + NUM_KV_HEADS)
     kv_capacity,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -64,17 +64,13 @@ def _qk_rms_norm_fwd_kernel(
     col_mask = cols < D
     mask = row_mask[:, None] & col_mask[None, :]
 
-    # Q, K (and V when storing the cache) are adjacent in the projection, so
-    # one combined head index addresses all of them with one offset.
-    if HAS_KV_STORE:
-        HEADS: tl.constexpr = NUM_Q_HEADS + 2 * NUM_KV_HEADS
-    else:
-        HEADS: tl.constexpr = NUM_Q_HEADS + NUM_KV_HEADS
+    # Only Q and K need normalization. Each K row can copy its adjacent V
+    # head to the same cache slot without a second reduction or rotation.
+    HEADS: tl.constexpr = NUM_Q_HEADS + NUM_KV_HEADS
     token = rows // HEADS
     head = rows % HEADS
     is_q = head < NUM_Q_HEADS
-    is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
-    is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
+    is_k = head >= NUM_Q_HEADS
 
     src = token * stride_qkv + head * D
     raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
@@ -86,39 +82,38 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
-        xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
-        ).to(tl.float32)
-        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+        even, odd = tl.split(tl.reshape(x, (BLOCK_M, BD // 2, 2)))
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
+        freq = tl.arange(0, BD // 2)
+        cs_mask = row_mask[:, None] & (freq < D // 2)[None, :]
         cos = tl.load(
             COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
         )
         sin = tl.load(
             COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
         )
-        is_even = (cols % 2 == 0)[None, :]
-        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+        x = tl.reshape(
+            tl.join(even * cos - odd * sin, even * sin + odd * cos), (BLOCK_M, BD)
+        )
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
-        x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            x = tl.clamp(x, -FP8_MAX, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
-        kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
-        kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
-        tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
+        kv_mask = mask & (is_k & (loc != 0))[:, None]
+        kv_dst = loc * (NUM_KV_HEADS * D) + (head - NUM_Q_HEADS) * D
+        v = tl.load(
+            QKV + src[:, None] + NUM_KV_HEADS * D + cols[None, :],
+            mask=kv_mask, other=0.0,
         )
-        tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
-        )
+        if FP8_KV_STORE:
+            v = tl.clamp(
+                v.to(tl.float32), -FP8_MAX, FP8_MAX, propagate_nan=tl.PropagateNan.ALL
+            )
+        tl.store(K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask)
+        tl.store(V_CACHE + kv_dst[:, None] + cols[None, :], v, mask=kv_mask)
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
@@ -331,8 +326,7 @@ class FusedQKNorm(BaseFusedOp):
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
         )
         has_kv = kv_store is not None
-        heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
-        n_rows = tokens * heads
+        n_rows = tokens * (self._num_q_heads + self._num_kv_heads)
         block_m, num_warps = _triton_config(n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}

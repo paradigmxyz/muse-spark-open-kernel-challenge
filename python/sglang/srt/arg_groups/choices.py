@@ -148,6 +148,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
     "aiter",
     "marlin",
+    "nvfp4_w4a16_sm90",
     "humming",
     "experimental_sgl_marlin",
     "lora_cutedsl",

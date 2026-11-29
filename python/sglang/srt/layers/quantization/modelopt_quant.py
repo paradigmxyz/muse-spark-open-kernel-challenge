@@ -2366,6 +2366,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    supports_nvfp4_w4a16_sm90 = False
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2379,7 +2381,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        if moe_runner_backend.is_nvfp4_w4a16_sm90():
+            # A layer that cannot use the Hopper kernel selects Marlin, so the device must be one Marlin serves.
+            if not (
+                self.supports_nvfp4_w4a16_sm90
+                and is_cuda()
+                and (8, 0) <= get_device_capability() < (10, 0)
+            ):
+                raise ValueError(
+                    "nvfp4_w4a16_sm90 requires supported NVFP4 experts on an SM80-SM90 "
+                    "device. Launch with --moe-runner-backend marlin or auto."
+                )
+        elif not get_platform().is_blackwell and not use_marlin_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "

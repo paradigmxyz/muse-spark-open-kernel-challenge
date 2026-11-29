@@ -143,6 +143,29 @@ def _update_expert_weights_raw(
     nnodes: int,
     rank: int,
 ):
+    from sglang.srt.eplb.expert_slot_exchange import (
+        exchange_expert_slots,
+        uses_tp_slot_exchange,
+    )
+
+    if uses_tp_slot_exchange():
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().tp_group
+        if rank == 0:
+            logger.info("EPLB moving %d layers using TP all-gather", len(update_layer_ids))
+        for layer_id in update_layer_ids:
+            exchange_expert_slots(
+                routed_experts_weights_of_layer[layer_id],
+                old_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist(),
+                new_expert_location_metadata.physical_to_logical_map_cpu[layer_id].tolist(),
+                num_local_physical_experts=old_expert_location_metadata.num_local_physical_experts,
+                rank=rank,
+                world_size=group.world_size,
+                gather=lambda tensor: group.all_gather(tensor, dim=0),
+            )
+        return {}
+
     log_metrics = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS")
 
     temp_buffers = create_temp_buffers(

@@ -159,6 +159,9 @@ class _MoeRunnerBackendPredicates:
     def is_cutlass(self):
         return self.value == MoeRunnerBackend.CUTLASS.value
 
+    def is_nvfp4_w4a16_sm90(self):
+        return self.value == MoeRunnerBackend.NVFP4_W4A16_SM90.value
+
     def is_marlin(self):
         # experimental_sgl_marlin shares the marlin weight repack, quant-method
         # selection, and base fused path; divergent sites (the LoRA MoE dispatch)
@@ -206,6 +209,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
+    NVFP4_W4A16_SM90 = "nvfp4_w4a16_sm90"
     HUMMING = "humming"
     EXPERIMENTAL_SGL_MARLIN = "experimental_sgl_marlin"
     LORA_CUTEDSL = "lora_cutedsl"

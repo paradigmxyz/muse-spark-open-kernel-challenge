@@ -73,16 +73,29 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(
+    forward_mode, num_tokens: Optional[int] = None, min_tokens: int = 0
+) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+
+    A model whose SP path only pays for long forwards holds its own
+    ``min_tokens`` and passes it with the forward's row count at its entry and
+    at every exit. The captured body decides once per bucket from the bucket
+    size, and the eager tail of a breakable replay runs on that same static
+    batch, so both see one count and agree. Every other caller keeps the
+    default of zero: every prefill forward.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (num_tokens is None or num_tokens >= min_tokens)
+    )
 
 
 class _SPForwardState:
@@ -149,14 +162,16 @@ def maybe_exit_gather(
     hidden_states_before_norm: Optional[torch.Tensor],
     input_ids: Optional[torch.Tensor],
     forward_mode,
+    min_tokens: int = 0,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Undo the sequence sharding before the LM head, and leave the region.
 
     No-op unless this forward runs SP. The token count comes from ``input_ids``
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
+    ``min_tokens`` is the calling model's own minimum forward size.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0], min_tokens):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,17 +199,50 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def reserve_hopper_attention_workspace(hidden_size: int, min_tokens: int) -> int:
+    """Reserve once before graph capture. All attention layers reuse this workspace."""
+    if not _HAS_TORCH_SYMM_MEM_FUSED or not torch.cuda.is_available():
+        return 0
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+    from sglang.srt.runtime_context import max_prefill_buffer_tokens
+
+    group = get_parallel().tp_group
+    comm = group.ca_comm
+    # A working V2 communicator already established symmetric memory on these ranks.
+    if not isinstance(comm, CustomAllReduceV2) or comm.disabled:
+        return 0
+    if torch.cuda.get_device_capability(comm.device)[0] != 9:
+        return 0
+    ceiling = max_prefill_buffer_tokens()
+    if ceiling < min_tokens:
+        return 0
+    padded = ceil_align(ceiling, group.world_size)
+    # QKV gathers one BF16 input shard. Output projection uses two BF16
+    # output shards for its pipelined reduce-scatter. Both widths are hidden_size.
+    shard_bytes = (padded // group.world_size) * hidden_size * 2
+    torch.distributed._symmetric_memory.get_symm_mem_workspace(
+        group.device_group.group_name, min_size=2 * shard_bytes
+    )
+    return padded
+
+
+def sp_fused_matmul_eligible(linear, num_tokens: int) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse uses CUTLASS on Blackwell. Its Hopper attention projections use Torch
+    symmetric memory within their preallocated token ceiling. All ranks use
+    the same global token count before padding.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_separate_collectives", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
+        return False
+    token_range = getattr(linear, "_sp_symm_token_range", None)
+    if token_range is not None and not token_range[0] <= num_tokens <= token_range[1]:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -210,11 +258,11 @@ def column_parallel_g_matmul(
 
     The input is this rank's sequence shard ``[M_pad/tp, K]``; all-gather it back
     to the full sequence, matmul, and narrow to the real token count (recorded at
-    the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
-    tile-gated all-gather; other models retain their existing implementation.
+    the entry scatter). Eligible Hopper layers pipeline the gather with PyTorch
+    shard GEMMs. Blackwell uses a tile-gated CUTLASS GEMM.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -235,6 +283,7 @@ def column_parallel_g_matmul(
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=not hasattr(linear, "_sp_symm_token_range"),
         )
         return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
@@ -247,8 +296,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     Computes ``input_ @ weight.T`` and reduce-scatters (sum) the result across the
     TP group along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. The token
     dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
-    exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
-    multicast reduce-scatter epilogue; other models retain their existing path.
+    exit gather). Eligible Hopper layers pipeline the shard GEMMs and transport.
+    Blackwell uses a CUTLASS GEMM with a multicast reduce-scatter epilogue.
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
@@ -256,7 +305,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

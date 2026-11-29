@@ -120,10 +120,29 @@ class EPLBManager:
             torch.get_device_module().synchronize()
             time_start = time.time()
 
+        placement = get_global_expert_location_metadata()
+        mode = "object"
+        if (
+            not is_post_scale_rebalance
+            and placement is not None
+            and placement.prefill_only_local_map is not None
+        ):
+            from sglang.srt.eplb.expert_slot_exchange import uses_tp_slot_exchange
+
+            if uses_tp_slot_exchange():
+                mode = "placement"
         dump_record_output = get_global_expert_distribution_recorder().dump_record(
-            output_mode="object"
+            output_mode=mode
         )
         logical_count = dump_record_output["logical_count"]
+        if (
+            not is_post_scale_rebalance
+            and placement is not None
+            and placement.prefill_only_local_map is not None
+            and not logical_count.any().item()
+        ):
+            logger.info("[EPLBManager] No prefill routes in this window; keeping expert placement")
+            return
         average_utilization_rate_over_window = dump_record_output[
             "average_utilization_rate_over_window"
         ]
