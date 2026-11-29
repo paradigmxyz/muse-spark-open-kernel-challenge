@@ -257,6 +257,7 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    confidence_ptr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
 ):
@@ -272,6 +273,10 @@ def _selector_walk_kernel(
         scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(
             tl.float32
         )
+        if confidence_ptr is not None:
+            top = tl.max(scores, axis=0)
+            confidence = 1.0 / tl.sum(tl.exp(scores - top), axis=0)
+            tl.store(confidence_ptr + row * slots + slot, confidence)
         if greedy:
             # Same pick as torch.argmax: the first NaN if any, else the first max.
             is_nan = scores != scores
@@ -301,6 +306,7 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    confidence_out=None,
 ):
     batch, slots, top_k = candidate_ids.shape
     tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
@@ -315,6 +321,7 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        confidence_out,
         slots=slots,
         top_k=top_k,
         num_warps=1,

@@ -35,10 +35,12 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
@@ -46,6 +48,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.common import ceil_align
 
+logger = logging.getLogger(__name__)
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
 # has been validated. Other models reject --enable-layernorm-sp at construction.
@@ -67,12 +70,28 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    if muse_sp_gather_path() and is_muse_spark_architecture(architectures[0]):
+        tp_size = get_parallel().tp_group.world_size
+        qkv_width = 2 * model_config.head_dim * (model_config.num_attention_heads // tp_size
+            + model_config.get_num_kv_heads(tp_size))
+        _init_copy_engine_gather(hidden_size=model_config.hidden_size, qkv_width=qkv_width, dtype=model_config.dtype)
+        _reserve_pull_plane(_CE_GATHER_MIN_ROWS * model_config.hidden_size * 2)
+_sp_pull_limit = None
+def _reserve_pull_plane(nbytes: int) -> None:
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as v2
+    global _sp_pull_limit
+    ca = get_parallel().tp_group.ca_comm
+    if isinstance(ca, v2.CustomAllReduceV2) and not ca.disabled:
+        _sp_pull_limit = ca.max_pull_size
+        ca.reserve_pull_capacity(nbytes)
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
+def muse_sp_gather_path() -> bool:
+    return (layernorm_sp_enabled() and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9)
 def runs_sp(forward_mode) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
@@ -97,6 +116,7 @@ class _SPForwardState:
 
 
 _sp_state = _SPForwardState()
+sp_tap_projector = None
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -139,10 +159,54 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
-    tp_group.all_gather_into_tensor(output, hidden_states)
+    if not sp_pull([hidden_states], [output], wide=True):
+        tp_group.all_gather_into_tensor(output, hidden_states)
     return output[:num_tokens]
 
 
+def sp_own_rows(rows: torch.Tensor, spans, shard_rows: int):
+    first = shard_rows * get_parallel().tp_group.rank_in_group
+    lo, hi = (sum(max(0, min(stop, x) - a) for a, stop in spans) for x in (first, first + shard_rows))
+    return slice(lo, hi), rows[lo:hi] - first
+def sp_exit_rows(picked: torch.Tensor, own: slice, rows: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    block = picked.new_zeros((rows.numel(), picked.shape[1]))
+    block[own] = picked
+    output = picked.new_zeros((num_tokens, picked.shape[1]))
+    if rows.numel():
+        output[rows] = get_parallel().tp_group.all_reduce(block)
+    return output
+_sp_pull_state = None
+def sp_pull(ins: list, outs: list, wide: bool = False) -> bool:
+    global _sp_pull_state
+    if _sp_pull_state is None:
+        _sp_pull_state = _init_sp_pull()
+    if not _sp_pull_state:
+        return False
+    ca, module = _sp_pull_state
+    need = max(sum(t.nbytes for t in ins), sum(t.nbytes for t in outs))
+    rs = ins[0].nbytes > outs[0].nbytes
+    limit = ca.max_pull_size if wide or _sp_pull_limit is None else _sp_pull_limit
+    if need > limit or (rs and ins[0].dtype != torch.bfloat16):
+        return False
+    pad = [ins[0].new_empty(0)]
+    module.sp_collective(ca.obj, ins[0], outs[0], (ins + pad)[1], (outs + pad)[1], False)
+    return True
+def _init_sp_pull():
+    from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as v2
+    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+    group = get_parallel().tp_group
+    ca, module = group.ca_comm, None
+    on = isinstance(ca, v2.CustomAllReduceV2)
+    if not on or ca.disabled or not ca.pull_enabled:
+        return False
+    args = make_cpp_args(torch.bfloat16, ca.world_size, is_arch_support_pdl())
+    try:
+        module = load_jit("custom_all_reduce_sp", *args, cuda_files=["distributed/custom_all_reduce.cuh"],
+                          cuda_wrappers=[("sp_collective", f"AllReduceKernel<{args}>::sp")])
+    except Exception as e:
+        logger.warning("SP pull off, using NCCL: %r", e)
+    return all_ranks_ok(group.cpu_group, module is not None) and (ca, module)
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -192,7 +256,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     depends only on static layer properties and is identical across TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_plain", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
@@ -203,6 +268,105 @@ def sp_fused_matmul_eligible(linear) -> bool:
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
 
 
+class _CopyEngineGather:
+    ws = None
+    rs = None
+_ce_gather = _CopyEngineGather()
+_CE_GATHER_MIN_ROWS = 2048
+def _init_copy_engine_gather(*, hidden_size: int, qkv_width: int, dtype: torch.dtype) -> None:
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (sp_collective_gemm_workspace,)
+    from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
+    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+    tp_group = get_parallel().tp_group
+    max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    if (dtype != torch.bfloat16 or tp_group.world_size not in (2, 4, 8) or not max_tokens):
+        return
+    rows = -(-max_tokens // tp_group.world_size)
+    ws, error = None, None
+    try:
+        ws = sp_collective_gemm_workspace("ag", tp_group.device_group, rows, hidden_size,
+            torch.empty(0, dtype=dtype, device=torch.cuda.current_device()))
+    except Exception as e:
+        error = e
+    if not all_ranks_ok(tp_group.cpu_group, ws is not None):
+        logger.warning("SP copy-engine all-gather disabled, using NCCL: %s",
+            error or "workspace allocation failed on another TP rank")
+        return
+    logger.info("SP copy-engine all-gather: %d rows per rank, %.0f MiB", ws.capacity,
+        (ws.storage.nbytes + ws.gathered.nbytes) / (1 << 20))
+    ws.tail = ws.c1h0 = None
+    ws.c1 = envs.SGLANG_MUSE_SPARK_C1H0.get() and tuple(torch.cuda.Stream() for _ in range(ws.world - 1))
+    _ce_gather.ws, _ce_gather.rs = _fastest(ws, n=-(-qkv_width // 128) * 128)
+def _fastest(ws, *, n: int):
+    from contextlib import nullcontext
+    tp_group = get_parallel().tp_group
+    like = {"dtype": ws.storage.dtype, "device": ws.storage.device}
+    gen = torch.Generator(ws.storage.device).manual_seed(0)
+    x = torch.randn(ws.storage.shape, generator=gen, **like)
+    weight = torch.randn((n, x.shape[1]), generator=gen, **like)
+    serial = (ws.copy_stream,)
+    concurrent = serial + tuple(torch.cuda.Stream() for _ in range(ws.world - 2))
+    def nccl():
+        pynccl = tp_group.pynccl_comm
+        with pynccl.change_state(enable=True) if pynccl else nullcontext():
+            gathered = sp_exit_gather(x, num_tokens=x.shape[0] * ws.world)
+        torch.nn.functional.linear(gathered, weight)
+    def copy_engine(streams):
+        ws.copy_streams = streams
+        _copy_engine_all_gather_matmul(x, weight)
+    x_o = x.view(-1, x.shape[1] // ws.world)
+    w_o = torch.randn((x.shape[1], x_o.shape[1]), generator=gen, **like)
+    def nccl_rs():
+        full = torch.nn.functional.linear(x_o, w_o)
+        pynccl = tp_group.pynccl_comm
+        with pynccl.change_state(enable=True) if pynccl else nullcontext():
+            tp_group.reduce_scatter_tensor(torch.empty_like(x), full)
+    options = {"NCCL": nccl, "serial copy-engine": lambda: copy_engine(serial),
+        "concurrent copy-engine": lambda: copy_engine(concurrent), "NCCL RS": nccl_rs,
+        "serial push": lambda: _copy_engine_matmul_rs(x_o, w_o, ws, serial),
+        "concurrent push": lambda: _copy_engine_matmul_rs(x_o, w_o, ws, concurrent)}
+    for fn in options.values():
+        fn()
+    times = torch.tensor([_median_ms(fn) for fn in options.values()])
+    torch.distributed.all_reduce(times, torch.distributed.ReduceOp.MAX, group=tp_group.cpu_group)
+    choice = list(options)[int(times[:3].argmin())]
+    rs = int(times[3:].argmin())
+    ws.copy_streams = concurrent if choice.startswith("concurrent") else serial
+    del x, weight, x_o, w_o
+    torch.cuda.empty_cache()
+    logger.info("SP all-gather + matmul at %d rows per rank, n=%d (ms): %s; using %s", ws.capacity, n,
+        ", ".join(f"{name} {t:.3f}" for name, t in zip(options, times.tolist())), f"{choice}, {list(options)[3 + rs]}")
+    rs_path = (ws, (serial, concurrent)[rs - 1]) if rs else None
+    return None if choice == "NCCL" else ws, rs_path
+def _copy_engine_matmul_rs(x, weight, ws, copy_streams, reduce=True):
+    from sglang.kernels.ops.communication.sp_collective_gemm import (matmul_reduce_scatter_cublas,)
+    return matmul_reduce_scatter_cublas(x, weight, ws=ws, copy_streams=copy_streams, reduce=reduce)
+def copy_engine_gather_begin(rows, row_nbytes, aux_row_nbytes, dtype):
+    from sglang.kernels.ops.communication.sp_collective_gemm import CopyEngineGather
+    ws, rs = _ce_gather.ws, _ce_gather.rs
+    if not (ws and rs) or dtype != ws.storage.dtype or rows * (row_nbytes + aux_row_nbytes) > ws.storage.nbytes:
+        return None
+    return CopyEngineGather(ws, rows, row_nbytes, pull_streams=ws.copy_streams, push_streams=rs[1])
+def _copy_engine_gather_eligible(linear, input_parallel, ws, rows, width) -> bool:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    return (ws is not None and getattr(linear, "_sp_plain", False) and width == ws.storage.shape[1]
+        and _CE_GATHER_MIN_ROWS <= rows * ws.world and rows <= ws.capacity and linear.bias is None
+        and input_parallel.dtype == linear.weight.dtype == torch.bfloat16 and linear.weight.shape[0] % 128 == 0
+        and linear.weight.is_contiguous() and isinstance(linear.quant_method, UnquantizedLinearMethod))
+def _median_ms(fn, reps: int = 3) -> float:
+    events = [[torch.cuda.Event(enable_timing=True) for _ in range(2)] for _ in range(reps)]
+    fn()
+    for start, end in events:
+        start.record()
+        fn()
+        end.record()
+    torch.cuda.synchronize()
+    return sorted(start.elapsed_time(end) for start, end in events)[reps // 2]
+def _copy_engine_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor):
+    from sglang.kernels.ops.communication.sp_collective_gemm import (all_gather_matmul,)
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (sp_collective_gemm_workspace,)
+    return all_gather_matmul(x, weight, get_parallel().tp_group.device_group, workspace=sp_collective_gemm_workspace,
+        backend="cublas")
 def column_parallel_g_matmul(
     linear, input_parallel: torch.Tensor, bias
 ) -> torch.Tensor:
@@ -237,6 +401,8 @@ def column_parallel_g_matmul(
             group_name=group_name,
         )
         return mm_outputs[0][:num_tokens]
+    if _copy_engine_gather_eligible(linear, input_parallel, _ce_gather.ws, *input_parallel.shape):
+        return _copy_engine_all_gather_matmul(input_parallel, linear.weight)[:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -279,7 +445,17 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
+    ws, copy_streams = _ce_gather.rs or (None, None)
+    n = linear.weight.shape[0]
+    if _copy_engine_gather_eligible(linear, x, ws, padded // tp_size, n):
+        unsummed = getattr(linear, "_sp_unsummed", False)
+        return _copy_engine_matmul_rs(x, linear.weight, ws, copy_streams, not unsummed)
+    state, nbytes = _sp_pull_state, padded * n * 2
+    if state and bias is None and x.dim() == 2 and x.dtype == torch.bfloat16 and nbytes <= state[0].max_pull_size and hasattr(linear.quant_method, "apply_into"):
+        full = linear.quant_method.apply_into(linear, x, state[0]._pull_local[:nbytes].view(x.dtype).view(padded, n))
+    else:
+        full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    if not sp_pull([full], [output], wide=True):
+        get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output

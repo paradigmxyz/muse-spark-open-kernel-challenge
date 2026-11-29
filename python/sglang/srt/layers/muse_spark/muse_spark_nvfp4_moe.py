@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -124,7 +125,56 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_sm90_experts_kernel(self, layer) -> bool:
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_experts_sm90 as sm90
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (MuseSpark1xRMSNormWithInputScale,)
+        from sglang.srt.utils.common import (get_device_capability, is_cuda, print_info_once, print_warning_once)
+        if not (envs.SGLANG_ENABLE_MUSE_SPARK_SM90_EXPERTS_KERNEL.get() and is_cuda() and get_device_capability()
+                == (9, 0)):
+            return False
+        requirements = ((layer.gate_up_proj.is_cuda, "weights are not on a CUDA device"),
+            (layer.hidden_size == sm90.HIDDEN_SIZE and layer.intermediate_size_per_partition == sm90.HIDDEN_SIZE,
+            f"expert sizes other than {sm90.HIDDEN_SIZE}"), (layer.top_k == sm90.TOP_K,
+            f"top-k other than {sm90.TOP_K}"), (layer.num_local_experts <= sm90.MAX_LOCAL_EXPERTS,
+            f"more than {sm90.MAX_LOCAL_EXPERTS} local experts"),
+            (layer.params_dtype == torch.bfloat16, "activations are not BF16"),
+            (layer.quant_config.group_size == 16, "NVFP4 group size other than 16"),
+            (isinstance(layer.post_expert_norm, MuseSpark1xRMSNormWithInputScale),
+            "post-expert norm is not the weight-first form"),
+            (sm90.block_scales_packable(layer.gate_up_proj_weight_scale.data)
+            and sm90.block_scales_packable(layer.down_proj_weight_scale.data),
+            "a block scale is not a finite E4M3 value"))
+        blocker = next((reason for ok, reason in requirements if not ok), None)
+        if blocker is not None:
+            print_info_once(f"Muse Spark NVFP4 experts: using Marlin ({blocker}).")
+            return False
+        try:
+            sm90.load_kernel()
+        except RuntimeError as error:
+            print_warning_once(
+                "Muse Spark NVFP4 experts: using Marlin, the SM90 routed-experts kernel " f"did not build: {error}")
+            return False
+        w13_codes, w13_scales = sm90.pack_nvfp4_expert_weights(layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data, gated=True)
+        w2_codes, w2_scales = sm90.pack_nvfp4_expert_weights(layer.down_proj.data, layer.down_proj_weight_scale.data,
+            gated=False)
+        w13_global_scale = layer.gate_up_proj_weight_scale_2.data.float() * 128.0
+        w2_global_scale = layer.down_proj_weight_scale_2.data.float() * 128.0
+        for name, value in (("sm90_w13_codes", w13_codes), ("sm90_w13_scales", w13_scales), ("sm90_w2_codes", w2_codes),
+                ("sm90_w2_scales", w2_scales), ("sm90_w13_global_scale", w13_global_scale.reshape(-1, 2).contiguous()),
+                ("sm90_w2_global_scale", w2_global_scale.reshape(-1).contiguous())):
+            layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+        layer.sm90_num_sms = torch.cuda.get_device_properties(w13_codes.device).multi_processor_count
+        layer.use_sm90_experts_kernel = True
+        print_info_once("Muse Spark NVFP4 experts: using the SM90 routed-experts kernel instead of Marlin.")
+        torch.cuda.empty_cache()
+        return True
     def _process_weights_for_marlin(self, layer):
+        if self._process_weights_for_sm90_experts_kernel(layer):
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if hasattr(layer, native):
+                    delattr(layer, native)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

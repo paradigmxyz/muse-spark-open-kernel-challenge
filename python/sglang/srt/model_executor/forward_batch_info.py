@@ -1237,6 +1237,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = torch.tensor(
                     extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
                 ).to(device, non_blocking=True)
+                n_tails = _spec_mixed_tails(batch)
+                if n_tails:
+                    ret.extend_prefix_lens[-n_tails:] = (batch.seq_lens[-n_tails:] - batch.spec_mix_width)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
             else:
@@ -2375,6 +2378,11 @@ class PPProxyTensors:
         return f"PPProxyTensors(tensors={self.tensors})"
 
 
+def _spec_mixed_tails(batch) -> int:
+    spec = getattr(batch, "spec_algorithm", None)
+    if spec is None or spec.is_none() or not batch.forward_mode.is_mixed():
+        return 0
+    return len(getattr(batch, "decoding_reqs", None) or ())
 def compute_position(
     attn_backend: str,
     extend_prefix_lens: torch.Tensor,

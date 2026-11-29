@@ -1,4 +1,5 @@
-"""Column-parallel bf16 GEMM + all-gather for a replicated projection at decode M.
+"""Split bf16 GEMM + all-gather for a replicated projection: column slices and the
+multicast gather at decode sizes, row blocks and NCCL (``gemm_row_split``) above.
 
 ``out = x @ weight.T (+ b) (+ c)`` where ``x`` is identical on every TP rank
 (e.g. an all-reduced tensor) and every rank needs the full result. Each rank
@@ -38,7 +39,6 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
     if (
         isinstance(comm, CustomAllReduceV2)
         and not comm.disabled
-        and comm.has_multicast
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
@@ -69,3 +69,20 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+ROW_SPLIT_MIN_TOKENS = 2048
+ROW_SPLIT_MIN_WORLD = 4
+ROW_SPLIT_MAX_WIDTH = 4096
+def gemm_row_split_supported(tp_group, x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (tp_group is not None and tp_group.world_size >= ROW_SPLIT_MIN_WORLD and tp_group.pynccl_comm is not None
+        and tp_group.pynccl_comm.available and x.dim() == 2 and x.shape[0] >= ROW_SPLIT_MIN_TOKENS and weight.shape[0]
+        <= ROW_SPLIT_MAX_WIDTH and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16)
+def gemm_row_split(tp_group, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+    world, rank = tp_group.world_size, tp_group.rank_in_group
+    base, extra = divmod(x.shape[0], world)
+    sizes = [base + (r < extra) for r in range(world)]
+    start = sum(sizes[:rank])
+    block = bf16_gemm_dispatch(x[start : start + sizes[rank]].contiguous(), weight, None)
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    tp_group.all_gatherv(block, sizes=sizes, output=out)
+    return out

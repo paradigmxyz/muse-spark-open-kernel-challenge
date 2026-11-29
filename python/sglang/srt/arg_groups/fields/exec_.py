@@ -944,6 +944,10 @@ class ExecMoe(msgspec.Struct):
         Literal["off", "server_log", "prometheus", "both"],
         "Where to report expert balancedness. Options: off, server_log, prometheus, both.",
     ] = "off"
+    muse_spark_expert_rebalance: A[
+        Literal["off", "on"],
+        "Muse Spark, --ep-size == --tp-size, no all-to-all only: swap routed experts between EP ranks in place to balance prefill routing counts (no redundant experts). Independent of --enable-eplb.",
+    ] = "off"
     deepep_config: A[
         Optional[str],
         "Tuned DeepEP config suitable for your own cluster. It can be either a string with JSON content or a file path.",

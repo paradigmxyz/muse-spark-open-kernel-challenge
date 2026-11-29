@@ -2,7 +2,7 @@
 
 ``out[:, rank slice] = local`` (+ b) (+ c) for every rank's ``[M, N / world]``
 slice: one kernel multicast-stores the slice into every peer's push workspace
-and Lamport-spins the full rows together. Any TP world size; needs the plane's
+and Lamport-spins the full rows together. Any TP world size; one store per peer without the
 multicast mapping. The column-parallel projection that produces the slices
 lives in ``sglang.srt.layers.communication.muse_spark_gemm_ag``.
 
@@ -33,6 +33,9 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+_LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
+def large_projection_gather_capable(device=None) -> bool:
+    return (torch.cuda.is_available() and torch.cuda.get_device_capability(device) in _LARGE_PROJECTION_CAPABILITIES)
 
 
 @cache_once
@@ -57,7 +60,6 @@ def gemm_ag_supported(
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
         or comm.world_size < 2
     ):
         return False
@@ -72,7 +74,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_gather_capable(x.device)
             )
         )
         and weight.shape[1] == k

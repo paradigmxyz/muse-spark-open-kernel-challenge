@@ -386,6 +386,13 @@ class FusedKVMaterializeHelper:
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
+    @torch.no_grad()
+    def warm_up(self, max_tokens: int) -> None:
+        weight = self.flat_kv_weight_t
+        self._ensure_workspace(max_tokens, weight.dtype)
+        x = weight.new_empty((max_tokens, weight.shape[0]))
+        for m in range(1, max_tokens + 1):
+            torch.mm(x[:m], weight, out=self._proj_workspace[:m])
     def materialize(
         self,
         ctx_hidden: torch.Tensor,

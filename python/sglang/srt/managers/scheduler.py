@@ -4110,6 +4110,7 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting=len(self.waiting_queue),
             )
         ):
             return None, running_batch
@@ -4154,6 +4155,8 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        mix_width = (self.draft_worker.spec_mix_tail_width(running_batch) if self.is_mixed_chunk
+            and self.spec_algorithm.is_dflash() else 1)
         adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -4162,7 +4165,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * mix_width if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4392,7 +4395,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, mix_width)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -6164,6 +6167,9 @@ class Scheduler(
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
         freeze_gc("Scheduler", recv_req.gc_threshold)
+        hook = getattr(self.tp_worker.model_runner.model, "after_server_warmup", None)
+        if hook is not None:
+            hook()
         self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
         return None
 

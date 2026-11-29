@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
+    prepare_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -471,6 +472,7 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        prepare_prompt_encode(self.tokenizer_manager.tokenizer)
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -572,7 +574,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
             encoded = encoded[1:]
-        return prompt_ids + encoded
+        return [*prompt_ids, *encoded]
 
     def _resolve_inline_system_support(self) -> bool:
         if self.chat_encoding_spec is not None:
@@ -1265,7 +1267,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
-            and isinstance(processed_messages.prompt_ids, list)
+            and not isinstance(processed_messages.prompt_ids, str)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
             and not processed_messages.video_data

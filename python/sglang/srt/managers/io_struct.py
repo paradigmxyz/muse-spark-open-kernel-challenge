@@ -621,7 +621,7 @@ class GenerateReqInput:
             self.text = self.text * self.parallel_sample_num
         elif self.input_ids is not None:
             if not isinstance(self.input_ids, list) or not isinstance(
-                self.input_ids[0], list
+                self.input_ids[0], (list, array)
             ):
                 raise ValueError(
                     "input_ids should be a list of lists for batch processing."

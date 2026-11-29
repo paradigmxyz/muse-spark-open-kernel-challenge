@@ -12,12 +12,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -57,6 +60,7 @@ if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
 
+DFLASH_FC_ROW_SPLIT_MIN_TOKENS = 2048
 try:
     from flashinfer import top_k as _flashinfer_top_k
 except ImportError:
@@ -830,6 +834,8 @@ class DFlashDraftModel(nn.Module):
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        if target_hidden.ndim == 2 and target_hidden.shape[-1] == self.config.hidden_size < expected:
+            return self.hidden_norm(target_hidden)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,11 +845,68 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = self._fc_tp_split(target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
+    @torch.no_grad()
+    def warm_up_fc(self, max_tokens: int) -> None:
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        if self.quantizable and not isinstance(self.fc.quant_method, UnquantizedLinearMethod):
+            return
+        weight = self.fc.weight
+        if weight.dtype not in (torch.bfloat16, torch.float16):
+            return
+        group = get_parallel().tp_group
+        world = 1 if group is None else group.world_size
+        rows = -(-max_tokens // world) if world >= 4 else max_tokens
+        x = weight.new_empty((rows, weight.shape[1]))
+        for m in range(1, rows + 1):
+            F.linear(x[:m], weight)
+            if world > 1 and m < DFLASH_FC_ROW_SPLIT_MIN_TOKENS and weight.shape[0] % world == 0:
+                F.linear(x[:m], weight[: weight.shape[0] // world])
+    def sp_tap_weight(self, taps: torch.Tensor, num_tokens: int) -> Optional[torch.Tensor]:
+        g, w = get_parallel().tp_group, self.fc.weight
+        if (num_tokens >= DFLASH_FC_ROW_SPLIT_MIN_TOKENS and g.world_size >= 4 and (g.world_size, g.rank_in_group)
+                == self._fc_rank and w.dtype == taps.dtype and w.shape[1] == taps.shape[1]):
+            return w
+    def _fc_tp_split(self, target_hidden: torch.Tensor) -> Optional[torch.Tensor]:
+        if target_hidden.shape[0] == 0:
+            return None
+        weight = getattr(self.fc, "weight", None)
+        if (weight is None or weight.dtype not in (torch.bfloat16, torch.float16) or target_hidden.dtype != weight.dtype
+                or weight.ndim != 2 or weight.shape[1] != target_hidden.shape[1]):
+            return None
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        if self.quantizable and not isinstance(self.fc.quant_method, UnquantizedLinearMethod):
+            return None
+        group = get_parallel().tp_group
+        if group is None or group.world_size < 2:
+            return None
+        world, rank = group.world_size, group.rank_in_group
+        num_tokens = target_hidden.shape[0]
+        if num_tokens < DFLASH_FC_ROW_SPLIT_MIN_TOKENS:
+            if gemm_ag_supported(group.ca_comm, target_hidden, weight):
+                return gemm_ag(group.ca_comm, target_hidden, weight)
+            if weight.shape[0] % world != 0:
+                return None
+            cols = weight.shape[0] // world
+            local = F.linear(target_hidden, weight[rank * cols : (rank + 1) * cols])
+            return group.all_gather(local, dim=-1)
+        if world < 4:
+            return None
+        rows = -(-num_tokens // world)
+        start = min(rank * rows, num_tokens)
+        stop = min(start + rows, num_tokens)
+        local = target_hidden.new_zeros((rows, weight.shape[0]))
+        if stop > start:
+            local[: stop - start] = F.linear(target_hidden[start:stop], weight)
+        gathered = target_hidden.new_empty((rows * world, weight.shape[0]))
+        group.all_gather_into_tensor(gathered, local)
+        return gathered[:num_tokens]
     @torch.no_grad()
     def forward(
         self,
@@ -997,6 +1060,12 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod as U
+        g, fc = get_parallel().tp_group, self.fc
+        if (type(self).project_target_hidden is DFlashDraftModel.project_target_hidden and g is not None
+                and (not self.quantizable or isinstance(fc.quant_method, U))):
+            self._fc_rank = g.world_size, g.rank_in_group
+            layernorm_sp.sp_tap_projector = self
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1207,6 +1276,7 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        confidence_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
@@ -1218,6 +1288,7 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                confidence_out=confidence_out,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)

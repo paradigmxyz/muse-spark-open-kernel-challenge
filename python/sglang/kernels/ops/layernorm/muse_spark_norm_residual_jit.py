@@ -76,8 +76,8 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _cluster_size_for_shape(hidden_size: int, num_tokens: int, hopper=False) -> int:
+    cluster_size = ((8 if 0 < num_tokens <= 32 else 1) if hopper else cluster_size_for_num_tokens(num_tokens))
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -111,11 +111,19 @@ def _cluster_launch_config(
 
 
 @cache_once
+def supports_clusters(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] >= 9
+@cache_once
+def cluster_exact_pre_norm(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] < 10
+@cache_once
 def _jit_module(
     hidden_size: int,
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    exact_pre_norm: bool,
+    num_slots: int,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,6 +131,8 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        exact_pre_norm,
+        num_slots,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -165,6 +175,8 @@ def fused_norm_residual(
     ``(num_threads, prefetch_weights)`` choice, for benchmarking.
     """
     assert branch.dtype == torch.bfloat16 and stream.dtype == torch.float32
+    slots = branch[None] if branch.dim() == 2 else branch
+    branch = slots[0]
     assert branch.dim() == 2 and stream.shape == branch.shape
     assert branch.is_contiguous() and stream.is_contiguous()
 
@@ -182,12 +194,12 @@ def fused_norm_residual(
     if m == 0:
         return output, new_stream_out, router_out
 
+    exact_pre_norm = cluster_exact_pre_norm(branch.device)
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            _cluster_size_for_shape(hidden_size, m, hopper=exact_pre_norm)
+            if supports_clusters(branch.device) and not pre_norm_bf16
             else 1
         )
 
@@ -203,14 +215,15 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size, exact_pre_norm and cluster_size > 1,
+        slots.shape[0])
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")
         + ("_router" if want_router else ""),
     )
     fn(
-        branch,
+        slots,
         stream,
         output,
         new_stream_out,

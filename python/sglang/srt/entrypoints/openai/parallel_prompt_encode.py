@@ -31,9 +31,14 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``_PrefixCache`` reuses a recent prompt's ids (chat clients re-send the conversation)
+up to the last added-token end the two share, and encodes only the rest.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
+Prefix cache size: SGLANG_PARALLEL_PROMPT_ENCODE_PREFIX_CACHE_MB (0 disables it).
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -41,6 +46,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -85,8 +91,11 @@ _INTRA_SPLIT_REGEX = (
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
+_PREFIX_CHECKPOINT_MIN_CHARS = 512
+_PREFIX_MAX_FIRST_CHARS = 8
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_prefix_caches = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -150,10 +159,20 @@ def _intra_cut_safe(cfg):
 def _alternation(tokens):
     if not tokens:
         return None
-    # Longest first: Python's leftmost-first alternation then equals the
-    # backend's leftmost-longest added-token match.
-    alts = sorted(set(tokens), key=len, reverse=True)
-    return re.compile("|".join(re.escape(t) for t in alts))
+    tree = {}
+    for token in set(tokens):
+        node = tree
+        for char in token:
+            node = node.setdefault(char, {})
+        node[""] = None
+    def pattern(node):
+        branches = [re.escape(char) + pattern(child) for char, child in node.items() if char]
+        if "" in node:
+            branches.append("")
+        if len(branches) == 1:
+            return branches[0]
+        return "(?:" + "|".join(branches) + ")"
+    return re.compile(pattern(tree))
 
 
 def _build_plan(tokenizer):
@@ -216,6 +235,10 @@ def _plan_for(tokenizer):
     return plan
 
 
+def prepare_prompt_encode(tokenizer):
+    if tokenizer is not None and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get():
+        if (plan := _plan_for(tokenizer)) is not None:
+            _prefix_cache_for(tokenizer, plan)
 def _added_spans(text, pattern, npattern):
     """(start, end) of the backend's added-token matches (first pass, then
     second pass inside the gaps), in ascending order."""
@@ -265,8 +288,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -284,11 +306,20 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    prefix_cache = _prefix_cache_for(tokenizer, plan)
+    if prefix_cache is not None and (ids := prefix_cache.encode(text)) is not None:
+        return ids
+    if _parallel_ok is False:
+        return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
+    encodings = _encode_chunks(backend, chunks, probe=True)
+    return list(chain.from_iterable(e.ids for e in encodings))
 
-    check = _parallel_ok is None
+def _encode_chunks(backend, chunks, *, probe):
+    global _parallel_ok
+    check = probe and _parallel_ok is None
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
     encodings = backend.encode_batch(chunks, add_special_tokens=False)
@@ -303,7 +334,114 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "this process (TOKENIZERS_PARALLELISM off or process forked after "
                 "tokenizers used its pool); using the original encode."
             )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    return encodings
+class _CachedPrompt:
+    __slots__ = ("ids", "checkpoints", "nbytes", "indexed")
+    def __init__(self, ids, checkpoints):
+        self.ids = ids
+        self.checkpoints = checkpoints
+        self.nbytes = ids.itemsize * len(ids) + 160 * len(checkpoints)
+        self.indexed = 0
+class _PrefixCache:
+    def __init__(self, plan):
+        self.backend, _, self.pattern, self.npattern, self.intra = plan
+        self.pid = os.getpid()
+        self.lock = threading.Lock()
+        self.index = {}
+        self.prompts = OrderedDict()
+        self.nbytes = 0
+    def _candidates(self, text):
+        candidates, last = [], 0
+        hasher = hashlib.blake2b(digest_size=32)
+        for _, end in _added_spans(text, self.pattern, self.npattern):
+            if end - last < _PREFIX_CHECKPOINT_MIN_CHARS:
+                continue
+            hasher.update(text[last:end].encode("utf-8", "surrogatepass"))
+            candidates.append((end, hasher.digest()))
+            last = end
+        return candidates
+    def _lookup(self, candidates):
+        with self.lock:
+            for end, digest in reversed(candidates):
+                prompt = self.index.get(digest)
+                if prompt is not None:
+                    self.prompts.move_to_end(id(prompt))
+                    return end, prompt, prompt.checkpoints[digest]
+        return 0, None, 0
+    def _store(self, prompt, max_bytes):
+        if prompt.nbytes > max_bytes:
+            return
+        with self.lock:
+            for digest in prompt.checkpoints:
+                previous = self.index.get(digest)
+                if previous is not None:
+                    previous.indexed -= 1
+                    if previous.indexed == 0:
+                        self._drop(previous)
+                self.index[digest] = prompt
+            prompt.indexed = len(prompt.checkpoints)
+            self.prompts[id(prompt)] = prompt
+            self.nbytes += prompt.nbytes
+            while self.nbytes > max_bytes:
+                self._drop(next(iter(self.prompts.values())))
+    def _drop(self, prompt):
+        if self.prompts.pop(id(prompt), None) is None:
+            return
+        self.nbytes -= prompt.nbytes
+        for digest in prompt.checkpoints:
+            if self.index.get(digest) is prompt:
+                del self.index[digest]
+    def encode(self, text):
+        candidates = self._candidates(text)
+        if not candidates:
+            return None
+        start, cached, num_reused_ids = self._lookup(candidates)
+        ids = array("q") if cached is None else cached.ids[:num_reused_ids]
+        stored = {}
+        target = max(_MIN_CHUNK_CHARS, -(-(len(text) - start) // _MAX_CHUNKS))
+        piece_ends, last = [], start
+        for end, digest in candidates:
+            if end <= start:
+                if cached is not None and digest in cached.checkpoints:
+                    stored[digest] = cached.checkpoints[digest]
+            elif end - last >= target:
+                piece_ends.append((end, digest))
+                last = end
+        min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        chunks, chunk_ends, piece_start = [], [], start
+        for piece_end in [end for end, _ in piece_ends] + [len(text)]:
+            piece = text[piece_start:piece_end]
+            pieces = (split_prompt(piece, self.pattern, self.npattern, self.intra) if len(piece) >= min_chars
+                and _parallel_ok is not False else [piece])
+            chunks.extend(pieces)
+            chunk_ends.append(len(chunks))
+            piece_start = piece_end
+        if sum(map(len, chunks)) - max(map(len, chunks)) < min_chars:
+            encodings = [self.backend.encode_batch([chunk], add_special_tokens=False)[0] for chunk in chunks]
+        else:
+            encodings = _encode_chunks(self.backend, chunks, probe=False)
+        digests = dict(zip(chunk_ends, (digest for _, digest in piece_ends)))
+        for chunk, encoding in enumerate(encodings, 1):
+            ids.extend(encoding.ids)
+            if chunk in digests:
+                stored[digests[chunk]] = len(ids)
+        max_bytes = envs.SGLANG_PARALLEL_PROMPT_ENCODE_PREFIX_CACHE_MB.get() << 20
+        self._store(_CachedPrompt(ids, stored), max_bytes)
+        return ids[:]
+def _prefix_cache_for(tokenizer, plan):
+    if envs.SGLANG_PARALLEL_PROMPT_ENCODE_PREFIX_CACHE_MB.get() <= 0:
+        return None
+    try:
+        cache = _prefix_caches.get(tokenizer, False)
+        if cache is not False and (cache is None or cache.pid == os.getpid()):
+            return cache
+        added = plan[0].get_added_tokens_decoder().values()
+        first_chars = {token.content[0] for token in added if token.content}
+        cache = _PrefixCache(plan) if len(first_chars) <= _PREFIX_MAX_FIRST_CHARS else None
+        _prefix_caches[tokenizer] = cache
+    except TypeError:
+        return None
+    return cache
 
 
 def _cuts_at(token, added_tokens):

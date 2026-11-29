@@ -262,6 +262,19 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_pull_capacity(self, nbytes: int) -> None:
+        if self.disabled or not self.pull_enabled or nbytes <= self.max_pull_size:
+            return
+        if _FORCE_PULL_SIZE_KB is not None:
+            return
+        if (self._capture_started or self._graph_mode_allowed or self._graph_counter or self._graph_inputs
+                or torch.cuda.is_current_stream_capturing()):
+            raise RuntimeError("Reserve pull capacity before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = _ceil_align(nbytes, _ALIGN_BYTES)
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        self._init_workspace()
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
@@ -321,6 +334,7 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            self._pull_local = slabs[self.rank][pull_offset : pull_offset + pull_bytes]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -398,6 +412,14 @@ class CustomAllReduceV2:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         return None
 
+    def staged_input(self, m: int, n: int, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        nbytes = m * n * dtype.itemsize
+        if self.disabled or not self.pull_enabled or self.override_algo is not None or nbytes % 16 or nbytes > self.max_pull_size:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or config.algo != AllReduceAlgo.TWO_SHOT_PULL or config.use_graph:
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(m, n)
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""
         if self.disabled:

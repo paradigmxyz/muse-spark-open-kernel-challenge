@@ -14,9 +14,11 @@ namespace muse_ag_norm {
 
 using device::distributed::Counter;
 
+template <uint32_t kWorld>
 struct Params {
   uint8_t* ws_local;      // LOCAL VA of the push workspace base (poll + reset)
   uint8_t* ws_mc;         // multicast VA of the push workspace base (push)
+  uint8_t* ws_peers[kWorld];
   Counter* counter;       // per-block phase counters
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
@@ -37,8 +39,8 @@ SGL_DEVICE fp32x2_t fma_pair(fp32x2_t a, fp32x2_t b, fp32x2_t c) {
 }
 
 // Reads this block's phase and advances the counters no block of this grid owns.
-template <int kNumThreads>
-SGL_DEVICE uint32_t begin_phase(const Params& params) {
+template <int kNumThreads, uint32_t kWorld>
+SGL_DEVICE uint32_t begin_phase(const Params<kWorld>& params) {
   const uint32_t phase = params.counter[blockIdx.x].get() & 1;
   if (blockIdx.x == 0) {
     for (uint32_t i = gridDim.x + threadIdx.x; i < params.num_counters; i += kNumThreads) {
@@ -48,8 +50,8 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
   return phase;
 }
 
-template <uint32_t kNLocal, int kNumThreads>
-SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
+template <uint32_t kNLocal, int kNumThreads, uint32_t kWorld>
+SGL_DEVICE void push_local_slice(const Params<kWorld>& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
   const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
   const uint32_t stride = gridDim.x * kNumThreads * kVec;
@@ -62,7 +64,13 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
       if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
     }
     const uint32_t byte_off = half_off + (params.rank * num_local + elem) * sizeof(bf16_t);
-    device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    if (params.ws_mc != nullptr) {
+      device::ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    } else {
+#pragma unroll
+      for (uint32_t p = 0; p < kWorld; ++p)
+        device::ptx::st_relaxed_16B(raw, params.ws_peers[p] + byte_off, 0);
+    }
   }
 }
 
@@ -120,12 +128,13 @@ template <
     uint32_t kWorld,
     int kNumThreads,
     int kClusterSize,
+    bool kExactPreNorm,
     bool kUsePDL,
     bool kPostNormIsInputScale,
     bool kPostWeight,
     bool kGate>
 __global__ void __launch_bounds__(kNumThreads)
-    muse_spark_all_gather_norm_residual_cluster_kernel(const __grid_constant__ muse_ag_norm::Params params) {
+    muse_spark_all_gather_norm_residual_cluster_kernel(const __grid_constant__ muse_ag_norm::Params<kWorld> params) {
   using namespace device;
   using namespace device::norm_residual;
   using namespace device::norm_residual_cluster;
@@ -156,10 +165,14 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool channel_wise = kGate && norm.gate_channel_wise;
   const bool has_pre_weight = norm.has_pre_weight;
 
-  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+  constexpr int kRounds = kExactPreNorm ? 2 : 1;
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction[kRounds];
   if (threadIdx.x == 0) {
-    ptx::mbar_init(&reduction.barrier, 1);
-    ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+#pragma unroll
+    for (int round = 0; round < kRounds; ++round) {
+      ptx::mbar_init(&reduction[round].barrier, 1);
+      ptx::mbar_arrive_expect_tx(&reduction[round].barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -257,12 +270,36 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
-  ptx::cluster_wait();
-  dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
-  const float post_rstd = math::rsqrt(branch_sum * kInvHidden + norm.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
-  const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + norm.pre_eps);
+  float post_rstd, pre_rstd;
+  if constexpr (kExactPreNorm) {
+    branch_sum = block_sum(branch_sum, reduction[0]);
+    ptx::cluster_wait();
+    branch_sum = dsmem_sum(branch_sum, reduction[0], cluster_rank);
+    post_rstd = math::rsqrt(branch_sum / kHidden + norm.post_eps);
+    float pre_sum = 0.0f;
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        auto normed = muse_ag_norm::mul_pair(values[pack][pair], {post_rstd, post_rstd});
+        if constexpr (!kPostNormIsInputScale && kPostWeight) {
+          normed = muse_ag_norm::mul_pair(normed, post_w[pack][pair]);
+        }
+        const auto v = muse_ag_norm::fma_pair(beta_values[pack][pair], round_bf16(normed), residual_terms[pack][pair]);
+        pre_sum = fmaf(v.x, v.x, pre_sum);
+        pre_sum = fmaf(v.y, v.y, pre_sum);
+      }
+    }
+    pre_sum = dsmem_sum(block_sum(pre_sum, reduction[1]), reduction[1], cluster_rank);
+    pre_rstd = math::rsqrt(pre_sum / kHidden + norm.pre_eps);
+  } else {
+    local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0]);
+    ptx::cluster_wait();
+    dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction[0], cluster_rank);
+    post_rstd = math::rsqrt(branch_sum * kInvHidden + norm.post_eps);
+    const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+    pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + norm.pre_eps);
+  }
 
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
@@ -314,7 +351,7 @@ template <
     bool kPostWeight,
     bool kGate>
 __global__ void __launch_bounds__(kNumThreads)
-    muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params params) {
+    muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params<kWorld> params) {
   using namespace device;
   using namespace device::norm_residual;
 
@@ -500,6 +537,68 @@ __global__ void __launch_bounds__(kNumThreads)
   if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
 }
 
+template <int64_t kHidden, uint32_t kWorld, int kNumThreads, bool kUsePDL, bool kHasWeight>
+__global__ void __launch_bounds__(kNumThreads)
+    muse_spark_all_gather_rms_norm_kernel(const __grid_constant__ muse_ag_norm::Params<kWorld> params) {
+  using namespace device;
+  using namespace device::norm_residual;
+  constexpr int kPacks = kHidden / (kNumThreads * kVec);
+  constexpr int kNumWarps = kNumThreads / kWarpThreads;
+  constexpr uint32_t kNLocal = static_cast<uint32_t>(kHidden) / kWorld;
+  static_assert(kHidden % (kNumThreads * kVec) == 0);
+  static_assert(kNLocal % kVec == 0, "a vector must never cross a rank block");
+  using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
+  const auto& norm = params.norm;
+  __shared__ float smem[2][kNumWarps];
+  BF16Vec weight_v[kHasWeight ? kPacks : 1];
+  if constexpr (kHasWeight) {
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+      weight_v[p].load(static_cast<const bf16_t*>(norm.pre_weight), threadIdx.x + p * kNumThreads);
+  }
+  PDLWaitPrimary<kUsePDL>();
+  const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
+  const uint32_t half_off = phase * params.half_bytes;
+  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  PDLTriggerSecondary<kUsePDL>();
+  const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
+  int area = 0;
+  for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x, area ^= 1) {
+    const auto out = static_cast<bf16_t*>(norm.output) + static_cast<int64_t>(row) * kHidden;
+    fp32x2_t vals[kPacks][kPairs];
+    uint4 receive_cache[2];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int idx = threadIdx.x + p * kNumThreads;
+      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q) {
+        const auto v = cast<fp32x2_t>(branch_v[q]);
+        vals[p][q] = v;
+        sum_sq = fmaf(v.x, v.x, sum_sq);
+        sum_sq = fmaf(v.y, v.y, sum_sq);
+      }
+    }
+    sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem[area]);
+    const float rstd = math::rsqrt(sum_sq / kHidden + norm.pre_eps);
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      BF16Vec out_v;
+#pragma unroll
+      for (int q = 0; q < kPairs; ++q) {
+        fp32x2_t v = muse_ag_norm::mul_pair(vals[p][q], {rstd, rstd});
+        if constexpr (kHasWeight) v = muse_ag_norm::mul_pair(v, cast<fp32x2_t>(weight_v[p][q]));
+        out_v[q] = cast<bf16x2_t>(v);
+      }
+      out_v.store(out, threadIdx.x + p * kNumThreads);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) params.counter[blockIdx.x].set(phase ^ 1);
+}
 using host::distributed::CommunicatorRef;
 
 template <
@@ -507,6 +606,7 @@ template <
     uint32_t kWorld,
     int kNumThreads,
     int kClusterSize,
+    bool kExactPreNorm,
     bool kUsePDL,
     bool kPostNormIsInputScale,
     bool kPrefetchWeights,
@@ -565,7 +665,6 @@ struct MuseSparkAllGatherNormResidual {
     const auto num_rows = static_cast<uint32_t>(M.unwrap());
     RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
     RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
-    RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
     RuntimeCheck(
         int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
     uint32_t grid = num_rows * kClusterSize;
@@ -577,7 +676,7 @@ struct MuseSparkAllGatherNormResidual {
           "M * cluster_size exceeds the push plane's block counters");
     }
 
-    const auto params = muse_ag_norm::Params{
+    auto params = muse_ag_norm::Params<kWorld>{
         .ws_local = push.workspaces[push.rank],
         .ws_mc = push.mc_workspace,
         .counter = push.counter,
@@ -605,6 +704,8 @@ struct MuseSparkAllGatherNormResidual {
                 .pre_norm_bf16 = false,
             },
     };
+    for (uint32_t p = 0; p < kWorld; ++p)
+      params.ws_peers[p] = push.workspaces[p];
     const auto device = device_.unwrap();
     if constexpr (kClusterSize == 1) {
       LaunchKernel(grid, kNumThreads, device)
@@ -625,6 +726,7 @@ struct MuseSparkAllGatherNormResidual {
           kWorld,
           kNumThreads,
           kClusterSize,
+          kExactPreNorm,
           kUsePDL,
           kPostNormIsInputScale,
           kHasPostWeight,
@@ -655,4 +757,48 @@ struct MuseSparkAllGatherNormResidual {
   }
 };
 
+template <int64_t kHidden, uint32_t kWorld, int kNumThreads, bool kUsePDL, bool kHasWeight>
+struct MuseSparkAllGatherRmsNorm {
+  static void
+  run(CommunicatorRef ref, const tvm::ffi::TensorView local, const tvm::ffi::TensorView output,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> weight, double eps) {
+    using namespace host;
+    const auto& push = ref.get()->get_push_obj();
+    auto M = SymbolicSize{"num_tokens"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLCUDA>();
+    TensorMatcher({M, kHidden / kWorld}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    TensorMatcher({M, kHidden}).with_dtype<bf16_t>().with_device(device_).verify(output);
+    RuntimeCheck(weight.has_value() == kHasWeight, "weight presence must match kHasWeight");
+    if constexpr (kHasWeight) {
+      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device_).verify(weight.value());
+    }
+    const auto num_rows = static_cast<uint32_t>(M.unwrap());
+    RuntimeCheck(num_rows >= 1, "fused all-gather norm requires M >= 1");
+    RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
+    RuntimeCheck(
+        int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
+    auto params = muse_ag_norm::Params<kWorld>{
+        .ws_local = push.workspaces[push.rank],
+        .ws_mc = push.mc_workspace,
+        .counter = push.counter,
+        .num_counters = push.num_blocks,
+        .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
+        .rank = push.rank,
+        .num_rows = num_rows,
+        .local = static_cast<const bf16_t*>(local.data_ptr()),
+        .norm =
+            NormResidualParams{
+                .output = output.data_ptr(),
+                .pre_weight = kHasWeight ? weight.value().data_ptr() : nullptr,
+                .pre_eps = static_cast<float>(eps),
+            },
+    };
+    for (uint32_t p = 0; p < kWorld; ++p)
+      params.ws_peers[p] = push.workspaces[p];
+    LaunchKernel(std::min<uint32_t>(num_rows, push.num_blocks), kNumThreads, device_.unwrap())
+        .config({.use_pdl = kUsePDL})(
+            muse_spark_all_gather_rms_norm_kernel<kHidden, kWorld, kNumThreads, kUsePDL, kHasWeight>, params);
+  }
+};
 }  // namespace sglang

@@ -276,9 +276,8 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             and stream.dtype == torch.float32
             and (router_dtype is None or router_dtype == torch.float32)
             and (pre_norm_dtype is None or pre_norm_dtype == torch.bfloat16)
-            and branch.dim() == 2
             and stream.dim() == 2
-            and branch.shape == stream.shape
+            and branch.shape[-2:] == stream.shape
             and branch.is_contiguous()
             and stream.is_contiguous()
         )

@@ -166,6 +166,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.use_sm90_experts_kernel = False
+        self.post_expert_norm: Optional[nn.Module] = None
+        self.register_buffer("_post_expert_norm_weight_fp32", None, persistent=False)
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -218,6 +221,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._post_expert_norm_weight_fp32 = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -233,6 +237,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        if self.use_sm90_experts_kernel:
+            self._post_expert_norm_weight_fp32 = self._post_expert_norm_weight.float()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -517,6 +523,32 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_sm90_experts_kernel(self, hidden_states: torch.Tensor, topk_scores: torch.Tensor,
+            topk_ids: torch.Tensor, post_expert_norm: Optional[nn.Module],
+            pre_expert_norm: Optional[nn.Module]) -> torch.Tensor:
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_experts_sm90 as sm90
+        if post_expert_norm is None:
+            raise ValueError(
+                "The experts were packed for the SM90 routed-experts kernel, which "
+                "applies the post-expert norm itself and cannot run without one."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        if (self._post_expert_norm is not post_expert_norm or self._post_expert_norm_weight_fp32 is None):
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise ValueError(
+                "The experts were packed for the SM90 routed-experts kernel, which "
+                "implements the weight-first post-expert norm only."
+            )
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        return sm90.muse_spark_nvfp4_experts(hidden_states.contiguous(), topk_ids.to(torch.int32).contiguous(),
+            topk_scores.to(torch.float32).contiguous(), w13=(self.sm90_w13_codes, self.sm90_w13_scales),
+            w2=(self.sm90_w2_codes, self.sm90_w2_scales), w13_global_scale=self.sm90_w13_global_scale,
+            w2_global_scale=self.sm90_w2_global_scale, norm_weight=self._post_expert_norm_weight_fp32,
+            eps=self._post_expert_norm_eps, local_start=self.local_expert_offset,
+            local_fraction=self.num_local_experts / self.global_num_experts, num_sms=self.sm90_num_sms)
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +677,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_sm90_experts_kernel:
+            return self._forward_sm90_experts_kernel(hidden_states, topk_scores, topk_ids, post_expert_norm,
+                pre_expert_norm)
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
