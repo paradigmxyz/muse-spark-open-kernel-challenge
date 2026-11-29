@@ -19,12 +19,14 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.kernels.ops.moe import muse_spark_nvfp4_prefill_moe as prefill_moe
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+    _use_prefill_grouped_experts,
     finalize_with_post_expert_norm,
 )
 from sglang.srt.utils.common import next_power_of_2, set_weight_attrs
@@ -520,6 +522,61 @@ class MuseSpark1xBf16Experts(nn.Module):
             -1,
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+
+        if _use_prefill_grouped_experts(
+            hidden_states, self.intermediate_size, prefill_moe.MIN_BF16_TOKENS
+        ):
+            if prefill_moe.use_captured_route_windows(
+                hidden_states, local_topk_ids, self.num_local_experts, self.num_experts
+            ):
+                from sglang.kernels.ops.moe.muse_spark_prefill_windows import (
+                    grouped_windows,
+                )
+
+                x = hidden_states.contiguous()
+
+                def project(window):
+                    return prefill_moe.prefill_bf16_expert_outputs(
+                        x,
+                        self.gate_up_proj,
+                        self.down_proj,
+                        local_topk_ids,
+                        compact=True,
+                        window_layout=window,
+                    )
+
+                return grouped_windows(
+                    x,
+                    topk_scores.contiguous(),
+                    local_topk_ids,
+                    self.num_local_experts,
+                    prefill_moe._BLOCK_M,
+                    project,
+                    norm_weight=weight,
+                    eps=eps,
+                    weight_first=weight_first,
+                    apply_norm=post_expert_norm is not None,
+                )
+            projected, route_rows = prefill_moe.prefill_bf16_expert_outputs(
+                hidden_states.contiguous(),
+                self.gate_up_proj,
+                self.down_proj,
+                local_topk_ids,
+                # Compact buffers are sized on the host, which graph capture cannot do.
+                compact=not torch.cuda.is_current_stream_capturing(),
+            )
+            # Inactive slots are undefined here (stock writes zeros), so they are skipped.
+            return fused_post_expert_norm_weighted_sum(
+                projected,
+                topk_scores,
+                norm_weight=weight,
+                eps=eps,
+                weight_first=weight_first,
+                apply_norm=post_expert_norm is not None,
+                slot_expert_ids=local_topk_ids,
+                route_rows=route_rows,
+            ).to(hidden_states.dtype)
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -533,7 +590,6 @@ class MuseSpark1xBf16Experts(nn.Module):
             moe_runner_config=self._triton_runner_config,
         )
 
-        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,

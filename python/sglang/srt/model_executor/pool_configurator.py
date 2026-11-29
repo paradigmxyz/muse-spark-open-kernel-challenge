@@ -91,6 +91,8 @@ class MemoryPoolConfig:
     # instead of re-summing token counts; None when a user token cap is the budget.
     unified_total_bytes: Optional[int] = None
 
+    dflash_native_swa: bool = False
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -653,6 +655,38 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
 
 
+def _dflash_fits_target_window(kvc) -> bool:
+    # Only the static paged hybrid allocator has the shared mapping used below.
+    # FA3/FA4 apply the native window to the noncausal DFLASH block as well.
+    if (
+        kvc.is_draft_worker or not kvc.spec_algorithm.is_dflash()
+        or not kvc.device.startswith("cuda")
+        or kvc.pp_size != 1 or kvc.attn_dp_size != 1
+        or get_parallel().attn_cp_size != 1 or get_parallel().attn_dcp_size != 1
+        or get_parallel().enable_kv_cache_sharding or get_memory().enable_unified_memory
+        or get_memory().enable_hisparse or get_memory().disable_radix_cache
+        or get_memory().enable_unified_cache_external_linker
+        or get_disagg().disaggregation_mode != "null"
+        or get_spec().speculative_draft_attention_backend not in ("fa3", "fa4")
+        or get_spec().speculative_draft_window_size is not None
+        or kvc.sliding_window_size is None or kvc.use_mla_backend
+        or kvc.mambaish_config is not None or not kvc.layer_info.full_attention_layer_ids
+    ):
+        return False
+    draft = kvc.spec_aux_config.draft_model_config
+    if draft is None or draft.hf_config.architectures != ["DFlash2DraftModel"]:
+        return False
+    text = draft.hf_text_config
+    layers = getattr(text, "layer_types", None)
+    window = getattr(text, "sliding_window", None)
+    return bool(
+        layers and len(layers) == text.num_hidden_layers
+        and all(layer == "sliding_attention" for layer in layers)
+        and window and 0 < window - 1 <= kvc.sliding_window_size
+        and getattr(kvc.model_config.hf_config, "architectures", ()) == ["MuseSparkForConditionalGeneration"]
+    )
+
+
 class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     """Splits memory between the full and SWA pools of MHA/MLA sliding-window models."""
 
@@ -759,6 +793,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._dflash_swa_cell_size = 0
+        if self._draft_cell_size and _dflash_fits_target_window(kvc):
+            self._dflash_swa_cell_size = self._draft_cell_size
+            self._draft_cell_size = 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -781,7 +819,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num) + self._dflash_swa_cell_size
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -897,6 +935,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             max_total_num_tokens=full_tokens,
             full_max_total_num_tokens=full_tokens,
             swa_max_total_num_tokens=swa_tokens,
+            dflash_native_swa=bool(self._dflash_swa_cell_size),
             unified_memory_pool_bytes=(
                 self._unified_pool_bytes(full_tokens, swa_tokens)
                 if self._enable_unified_memory

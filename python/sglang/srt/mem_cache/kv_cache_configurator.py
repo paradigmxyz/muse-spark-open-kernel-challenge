@@ -95,7 +95,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.swa_memory_pool import DFlashWindowKVPool, SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -530,7 +530,7 @@ class KVCacheConfigurator:
         max_running_requests = config.max_running_requests
         full_max_total_num_tokens = None
         swa_max_total_num_tokens = None
-        if self.is_hybrid_swa:
+        if self.is_hybrid_swa or config.dflash_native_swa:
             full_max_total_num_tokens = config.full_max_total_num_tokens
             swa_max_total_num_tokens = config.swa_max_total_num_tokens
 
@@ -1881,6 +1881,23 @@ class KVCacheConfigurator:
                     mla_pool_class=mla_pool_class,
                 )
         else:
+            if self.is_draft_worker and self.memory_pool_config.dflash_native_swa:
+                pool = DFlashWindowKVPool(
+                    size=sizes.full_max_total_num_tokens,
+                    size_swa=sizes.swa_max_total_num_tokens,
+                    page_size=self.pool_page_size,
+                    dtype=self.kv_cache_dtype,
+                    post_capture_active=self.post_capture_kv_active,
+                    head_num=self.model_config.get_num_kv_heads(get_parallel().attn_tp_size),
+                    head_dim=self.model_config.head_dim,
+                    full_attention_layer_ids=[],
+                    swa_attention_layer_ids=list(range(self.layer_info.num_effective_layers)),
+                    device=self.device,
+                    token_to_kv_pool_class=mha_pool_class,
+                    enable_memory_saver=get_exec().features.enable_memory_saver,
+                )
+                pool.register_mapping(self.token_to_kv_pool_allocator.full_to_swa_index_mapping)
+                return pool
             if self.is_hybrid_swa:
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,

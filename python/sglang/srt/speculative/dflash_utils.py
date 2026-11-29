@@ -1035,6 +1035,26 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
+def build_speculative_verify_topk_probs(
+    scaled_logits: torch.Tensor,
+    max_top_k: int,
+    repeated_top_ks: Optional[torch.Tensor] = None,
+    repeated_top_ps: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Top-k-first probabilities before optional dense materialization."""
+    topk_logits, topk_indices = torch.topk(scaled_logits, k=max_top_k, dim=-1)
+    if repeated_top_ks is not None:
+        ranks = torch.arange(
+            max_top_k, device=scaled_logits.device, dtype=torch.int64
+        )[None, :]
+        valid = ranks < repeated_top_ks.unsqueeze(1)
+        topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
+    topk_probs = F.softmax(topk_logits, dim=-1)
+    if repeated_top_ps is not None:
+        topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
+    return topk_indices, topk_probs
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1045,7 +1065,6 @@ def build_speculative_verify_target_probs(
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
 ) -> torch.Tensor:
-    device = next_token_logits.device
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
     expanded_temperature = torch.repeat_interleave(
@@ -1071,20 +1090,21 @@ def build_speculative_verify_target_probs(
 
         # Sparse exact path for top-k/top-p (top-k-first semantics), then scatter to dense.
         if 0 < max_top_k < vocab_size:
-            topk_logits, topk_indices = torch.topk(scaled_logits, k=max_top_k, dim=-1)
-            if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
-                ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[
-                    None, :
-                ]
-                valid = ranks < repeated_top_ks.unsqueeze(1)
-                topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
-
-            topk_probs = F.softmax(topk_logits, dim=-1)
-            if need_top_p:
-                repeated_top_ps = torch.repeat_interleave(
+            masked_top_ks = (
+                repeated_top_ks
+                if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k
+                else None
+            )
+            repeated_top_ps = (
+                torch.repeat_interleave(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
+                if need_top_p
+                else None
+            )
+            topk_indices, topk_probs = build_speculative_verify_topk_probs(
+                scaled_logits, max_top_k, masked_top_ks, repeated_top_ps
+            )
 
             target_probs = torch.zeros_like(scaled_logits, dtype=topk_probs.dtype)
             target_probs.scatter_(1, topk_indices, topk_probs)
