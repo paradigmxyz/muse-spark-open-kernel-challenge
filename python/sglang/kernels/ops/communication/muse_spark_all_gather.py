@@ -33,6 +33,12 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+_COLUMN_SPLIT_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def column_split_supported(device: Optional[torch.device] = None) -> bool:
+    """Whether the replicated projections run column-split up to MAX_TOKENS."""
+    return torch.cuda.get_device_capability(device) in _COLUMN_SPLIT_CAPABILITIES
 
 
 @cache_once
@@ -72,7 +78,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and column_split_supported(x.device)
             )
         )
         and weight.shape[1] == k

@@ -237,8 +237,11 @@ def build_kv_host_pool(
 
 
 def _split_hicache_size(
-    hicache_size: int, kv_pools: tuple[Any, ...]
+    hicache_size: int, kv_pools: tuple[Any, ...], reserved_bytes: int = 0
 ) -> tuple[float, ...]:
+    """Split --hicache-size over kv_pools by their device bytes; reserved_bytes
+    (device bytes of pools whose host copies are sized elsewhere) take their
+    share of the budget without a pool of their own here."""
     device_pool_sizes = []
     for kv_pool in kv_pools:
         size_bytes = getattr(kv_pool, "host_capacity_bytes", None)
@@ -247,7 +250,7 @@ def _split_hicache_size(
         device_pool_sizes.append(
             sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
         )
-    total_device_pool_size = sum(device_pool_sizes)
+    total_device_pool_size = sum(device_pool_sizes) + reserved_bytes
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
@@ -566,6 +569,17 @@ def build_kv_only_stack(
     return host_pool_group, cache_controller
 
 
+def _sidecar_draft_bytes(params: CacheInitParams) -> int:
+    """Device bytes of the draft sidecar pools, scaled to the target slots they mirror."""
+    drafts = getattr(params, "sidecar_draft_device_pools", ())
+    if not drafts:
+        return 0
+    from sglang.srt.mem_cache.hicache_auto_size import _draft_bytes
+
+    target = params.token_to_kv_pool_allocator.get_kvcache()
+    return sum(_draft_bytes(target, draft) for draft in drafts)
+
+
 def build_hybrid_swa_stack(
     *,
     params: CacheInitParams,
@@ -600,8 +614,15 @@ def build_hybrid_swa_stack(
     if memory.hicache_size > 0 and not _uses_unified_page_envelope_host(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
+        # The draft sidecars (build_hicache_draft_sidecars) get one host slot per
+        # target slot, so an explicit --hicache-size covers their bytes too, as
+        # for the other sidecars and for HiCache auto-sizing; otherwise a smaller
+        # SWA pool (e.g. --swa-full-tokens-ratio) grows the full host pool and the
+        # draft host pool with it, past the requested size.
         kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
+            memory.hicache_size,
+            (full_kv_pool, swa_kv_pool),
+            reserved_bytes=_sidecar_draft_bytes(params),
         )
 
     host_pool_group = build_hybrid_swa_group(

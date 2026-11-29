@@ -119,6 +119,10 @@ __global__ void __launch_bounds__(kNumThreads)
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // Hopper: let the dependent kernel launch now; it waits (PDL) before reading our output.
+  PDLTriggerSecondary<kUsePDL>();
+#endif
 
   float sum_sq = 0.0f;
 #pragma unroll
@@ -268,7 +272,9 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900)
   PDLTriggerSecondary<kUsePDL>();
+#endif
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -459,6 +465,10 @@ __global__ void __launch_bounds__(kNumThreads)
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // Hopper: let the dependent kernel launch now; it waits (PDL) before reading our output.
+  PDLTriggerSecondary<kUsePDL>();
+#endif
 
   float branch_sum = 0.0f;
   float residual_sum = 0.0f;
@@ -547,8 +557,10 @@ __global__ void __launch_bounds__(kNumThreads)
       scaled_branch_sum = fmaf(scaled_branch.y, scaled_branch.y, scaled_branch_sum);
     }
   }
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900)
   // ---- PDL: Trigger next kernel here to increase overlap
   PDLTriggerSecondary<kUsePDL>();
+#endif
 
   local_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction);
   ptx::cluster_wait();

@@ -23,6 +23,7 @@ from sglang.srt.layers.muse_spark.muse_spark_navit import (
     get_navit_patch_count,
     get_navit_video_patch_count,
 )
+from sglang.srt.layers.muse_spark_hopper import prefill_sp2 as hopper_prefill_sp2
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.managers.schedule_batch import (
     Modality,
@@ -269,7 +270,9 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             # forwards input_ids alone, the replay buffer retains its
             # capture-time zeros and every prefill logit is invalid.  Use the
             # same normalized embedding path as multimodal requests.
-            input_embeds = self.get_input_embeddings()(input_ids)
+            input_embeds = hopper_prefill_sp2.embed_sp_full(self.model.language_model, input_ids, forward_batch)
+            if input_embeds is None:
+                input_embeds = self.get_input_embeddings()(input_ids)
         return super().forward(
             input_ids, positions, forward_batch, input_embeds=input_embeds
         )

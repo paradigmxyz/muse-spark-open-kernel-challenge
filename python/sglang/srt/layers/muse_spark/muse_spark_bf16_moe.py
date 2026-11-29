@@ -192,6 +192,14 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                from sglang.srt.layers import muse_spark_hopper
+
+                if muse_spark_hopper.enabled("moe"):
+                    # Prefill-size calls run on the Hopper grouped-GEMM path.
+                    from sglang.srt.layers.muse_spark_hopper.kernels import moe_bf16
+
+                    state = moe_bf16.prepare_layer(self.gate_up_proj, self.down_proj)
+                    object.__setattr__(self, "_hopper_bf16_state", state)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -521,6 +529,16 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
+        hopper_state = getattr(self, "_hopper_bf16_state", None)
+        if hopper_state is not None:
+            from sglang.srt.layers.muse_spark_hopper.kernels import moe_bf16
+
+            if moe_bf16.active(hidden_states.shape[0]):
+                return self._forward_hopper_bf16(
+                    moe_bf16, hopper_state, hidden_states, topk_scores, topk_ids,
+                    local_topk_ids, post_expert_norm,
+                )
+
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
             w1=self.gate_up_proj,
@@ -542,6 +560,33 @@ class MuseSpark1xBf16Experts(nn.Module):
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
         ).to(hidden_states.dtype)
+
+    def _forward_hopper_bf16(
+        self,
+        moe_bf16,
+        state,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        """_forward_triton's result, with the experts on moe_bf16's grouped GEMMs."""
+        x = hidden_states.contiguous()
+        expert_output = moe_bf16.run_no_combine(
+            state, x, topk_ids.to(torch.int32).contiguous(), self.local_expert_offset
+        )
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        output = fused_post_expert_norm_weighted_sum(
+            expert_output,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
+        )
+        return output.to(hidden_states.dtype)
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

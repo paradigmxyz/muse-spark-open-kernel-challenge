@@ -21,6 +21,7 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    column_split_supported,
     gemm_ag_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
@@ -47,7 +48,7 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, muse_spark_hopper
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -79,6 +80,9 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNormWithInputScale,
     QKVOGateParallelLinear,
 )
+from sglang.srt.layers.muse_spark_hopper import attention as hopper_attention
+from sglang.srt.layers.muse_spark_hopper import placement as hopper_placement
+from sglang.srt.layers.muse_spark_hopper import prefill_sp2 as hopper_prefill_sp2
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -410,6 +414,13 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        # On SM90 with an FP8 KV cache the Hopper attention engine computes the
+        # same result as the path below (up to o_proj) in one fused kernel; None
+        # means it does not cover this batch.
+        ours = hopper_attention.forward(self, positions, qkv, forward_batch)
+        if ours is not None:
+            output, _ = self.o_proj(ours)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -547,7 +558,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and column_split_supported()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -630,7 +641,7 @@ class MuseSpark1xMoE(nn.Module):
 
     def _side_stream(self) -> torch.cuda.Stream:
         if self.side_stream is None:
-            self.side_stream = torch.cuda.Stream()
+            self.side_stream = muse_spark_hopper.fork_stream()
         return self.side_stream
 
     def _routing_op(self) -> FusedMuseSparkRouting:
@@ -811,10 +822,14 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and column_split_supported(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif sp_active:
+                expert_input = hopper_prefill_sp2.pooler(
+                    self, hidden_states, bf16_gemm_dispatch
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -828,11 +843,12 @@ class MuseSpark1xMoE(nn.Module):
             if use_side_stream
             else contextlib.nullcontext()
         ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
+            if not use_split2:
+                router_logits = self.gate(router_input)
+            elif sp_active:
+                router_logits = hopper_prefill_sp2.router(self.gate, hidden_states)
+            else:
+                router_logits = self.gate.forward_split2(hidden_states)
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
@@ -893,6 +909,8 @@ class MuseSpark1xMoE(nn.Module):
         router_logits: torch.Tensor,
     ) -> torch.Tensor:
         """Return combined source-token shards, before the nonlinear FFN tail."""
+        if self.sp_dispatcher is None and hopper_prefill_sp2.active():
+            return hopper_prefill_sp2.experts(self, expert_input, topk_scores, topk_ids)
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
         if self.use_megamoe:
@@ -1041,7 +1059,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
             return self.post_feedforward_residual_gate(
                 stream, self.post_feedforward_layernorm(ffn_output)
             ), None
-        next_attn_input, stream, _ = self._fused_ffn_boundary(
+        fused = None
+        if get_forward().sp_active:
+            # Sequence-parallel prefill: the boundary norm runs on this rank's rows.
+            fused = hopper_prefill_sp2.ffn_boundary(self, stream, ffn_output)
+        next_attn_input, stream, _ = fused or self._fused_ffn_boundary(
             stream, ffn_output, branch_dtype=self.operator_dtype
         )
         return stream, next_attn_input
@@ -1071,6 +1093,8 @@ class MuseSpark1xModel(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        # Lets the Hopper engines (layers/muse_spark_hopper) run for this model.
+        muse_spark_hopper.activate()
         self.config = config
         self.operator_dtype = config.dtype
         self.residual_dtype = torch.float32
@@ -1088,7 +1112,7 @@ class MuseSpark1xModel(nn.Module):
         # Safe to share: each MoE joins its side work before returning.
         # torch.cuda.Stream() raises outright in a CPU-only build, so the CPU
         # path never builds one; _forward_experts skips the overlap there.
-        side_stream = None if _is_cpu else torch.cuda.Stream()
+        side_stream = None if _is_cpu else muse_spark_hopper.fork_stream()
         for layer_idx in range(config.num_hidden_layers):
             layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
             layer = MuseSpark1xDecoderLayer(
@@ -1158,7 +1182,9 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
-        if layernorm_sp.layernorm_sp_enabled():
+        if layernorm_sp.layernorm_sp_enabled() and hopper_prefill_sp2.active():
+            hopper_prefill_sp2.setup_model(self.layers)
+        elif layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
@@ -1210,7 +1236,7 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
-        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode, hidden_states.shape[0])
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
@@ -1224,6 +1250,8 @@ class MuseSpark1xModel(nn.Module):
                 aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if sp_active and hopper_prefill_sp2.active():
+            get_forward().set("sp_active", False)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1301,7 +1329,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
         if aux_hidden_states is not None and layernorm_sp.runs_sp(
-            forward_batch.forward_mode
+            forward_batch.forward_mode,
+            input_ids.shape[0] if input_ids is not None else input_embeds.shape[0],
         ):
             # DFLASH consumes every prompt token in replicated token order.
             # Gather the taps before logits pruning applies full-token indices;
@@ -1323,7 +1352,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         if (
             input_ids is None
             and input_embeds is not None
-            and layernorm_sp.runs_sp(forward_batch.forward_mode)
+            and layernorm_sp.runs_sp(forward_batch.forward_mode, input_embeds.shape[0])
         ):
             hidden_states = layernorm_sp.sp_exit_gather(
                 hidden_states, num_tokens=input_embeds.shape[0]
@@ -1615,6 +1644,30 @@ class MuseSparkTextForCausalLM(nn.Module):
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
 
+    def on_forward_pass_end(self, forward_batch) -> None:
+        """ModelRunner hook: route counting and staged moves of adaptive expert placement."""
+        hopper_placement.on_forward_pass_end(forward_batch)
+
+    @torch.no_grad()
+    def _prepare_hopper_kernels(self) -> None:
+        """Compile the enabled Hopper (SM90) engines once the weights are final.
+
+        A no-op on other GPUs and when every engine is switched off.
+        """
+        layers = self.model.language_model.layers
+        if not layers or not layers[0].self_attn.qkv_proj.weight.is_cuda:
+            return
+        if not muse_spark_hopper.supported_device():
+            return
+        device = layers[0].self_attn.qkv_proj.weight.device
+        muse_spark_hopper.precompile(device)
+        if muse_spark_hopper.enabled("attention"):
+            muse_spark_hopper.engine("attention").reserve(
+                device, layers[0].self_attn.num_kv_heads
+            )
+        hopper_prefill_sp2.a2ao_load(layers)
+        logger.info("Muse Spark Hopper engines: %s", muse_spark_hopper.describe())
+
     @torch.no_grad()
     def post_load_weights(self) -> None:
         for layer in self.model.language_model.layers:
@@ -1627,6 +1680,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+        self._prepare_hopper_kernels()
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (

@@ -125,6 +125,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers import muse_spark_hopper
+        from sglang.srt.layers.muse_spark_hopper import moe as hopper_moe
+
+        if muse_spark_hopper.enabled("moe") and hopper_moe.supported(layer):
+            # Repack for the Hopper (SM90) engine instead of Marlin.
+            return hopper_moe.prepare_in_place(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

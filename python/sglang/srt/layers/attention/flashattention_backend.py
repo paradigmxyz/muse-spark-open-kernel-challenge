@@ -71,6 +71,18 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+
+# A model can replace the FA3 call of long paged extends on full-attention layers:
+# fn(fa, key_cache, page_table, num_tokens) returns the callable to use (or fa itself).
+# Muse Spark on Hopper registers one (layers/muse_spark_hopper/attention.py).
+_EXTEND_OVERRIDE = None
+
+
+def register_extend_override(fn) -> None:
+    global _EXTEND_OVERRIDE
+    _EXTEND_OVERRIDE = fn
+
+
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -1786,7 +1798,14 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
-                result = flash_attn_with_kvcache(
+                fa = flash_attn_with_kvcache
+                if (
+                    _EXTEND_OVERRIDE is not None
+                    and self.fa_impl_ver == 3
+                    and not (is_swa_layer or use_local_attn or use_cascade_attn)
+                ):
+                    fa = _EXTEND_OVERRIDE(fa, key_cache, page_table, q.shape[0])
+                result = fa(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
                     v_cache=value_cache,
