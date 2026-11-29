@@ -154,6 +154,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    trigger_early: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -222,5 +223,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        bool(trigger_early),
     )
     return output, new_stream_out, router_out

@@ -449,6 +449,8 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif _hopper_small_m_gemm_applies(x, weight, bias):
+        output = _hopper_small_m_gemm(x, weight)
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -460,6 +462,34 @@ def _bf16_gemm_dispatch_impl(
     if addend is not None:
         output.add_(addend)
     return output
+
+
+def _hopper_small_m_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from sglang.kernels.ops.gemm.hopper_small_m_gemm import small_m_gemm
+
+    return small_m_gemm(x, weight)
+
+
+def _hopper_small_m_gemm_applies(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> bool:
+    """Speculative-verify-sized bf16 linears on Hopper (2..128 rows): the small-M
+    kernels instead of cuBLAS split-K + reduce, for the shapes where they win."""
+    if (
+        bias is not None
+        or not _is_cuda
+        or not x.is_cuda
+        or x.dim() != 2
+        or not 2 <= x.shape[0] <= 128
+        or x.dtype != torch.bfloat16
+        or not envs.SGLANG_HOPPER_SMALL_M_GEMM.get()
+        or torch.compiler.is_compiling()
+        or is_batch_invariant_mode_enabled()
+    ):
+        return False
+    from sglang.kernels.ops.gemm.hopper_small_m_gemm import small_m_gemm_eligible
+
+    return small_m_gemm_eligible(x, weight)
 
 
 @register_custom_op(fake_impl=_bf16_gemm_dispatch_fake)
@@ -611,6 +641,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if _hopper_small_m_gemm_applies(x, layer.weight, bias):
+            return _hopper_small_m_gemm(x, layer.weight)
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

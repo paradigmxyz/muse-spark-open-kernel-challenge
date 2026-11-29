@@ -472,6 +472,19 @@ def _deterministic_inference_enabled() -> bool:
 _GRAPH_POOL_BORROW_SLACK_BYTES = 64 << 20
 
 
+def input_logprob_borrow_bytes(vocab_size: int) -> int:
+    """Contiguous graph-pool bytes one full input-logprob chunk borrows on the
+    gathered-logits path (see ``InputLogprobProcessor._can_borrow_logprob_memory``),
+    or 0 when chunked logprobs or graph-pool borrowing are off."""
+    if not (
+        envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
+        and envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    ):
+        return 0
+    rows = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+    return rows * 3 * vocab_size * 4 + _GRAPH_POOL_BORROW_SLACK_BYTES
+
+
 class InputLogprobProcessor:
     """Input (prefill) logprob processing: single-pass or chunked.
 

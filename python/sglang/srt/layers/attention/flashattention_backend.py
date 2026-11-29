@@ -71,6 +71,9 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+_DENSE_PREFILL_MIN_TOKENS = 8192
+
+
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -127,6 +130,7 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+    dense_prefill_rows: Optional[tuple] = None  # see _dense_prefill_kv
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -1370,6 +1374,50 @@ class FlashAttentionBackend(AttentionBackend):
 
         self.forward_metadata = metadata
 
+    def _dense_prefill_kv(
+        self,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        num_q_tokens: int,
+    ) -> Optional[tuple]:
+        """A large prefill's K / V rows copied out of a page-size-one cache:
+        FA3 reads contiguous rows with TMA, ~5% faster than its paged gather
+        path, with bitwise-equal output. (k, v, cu_seqlens_k, max_seqlen_k)."""
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if not (
+            self.fa_impl_ver == 3
+            and self.page_size == 1
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and num_q_tokens >= _DENSE_PREFILL_MIN_TOKENS
+            and prefix_lens is not None
+            and sum(extend_lens or ()) == num_q_tokens
+            and len(extend_lens) == page_table.shape[0]
+            # Else a long prefix's copy costs more than the faster kernel saves.
+            and sum(prefix_lens) <= 3 * num_q_tokens
+            and not self.kv_index_translator.is_translating
+            and self._kv_shard_pool is None
+            and forward_batch.dcp_kv_mask is None
+        ):
+            return None
+        metadata = self.forward_metadata
+        if metadata.dense_prefill_rows is None:
+            lens = [p + n for p, n in zip(prefix_lens, extend_lens)]
+            rows = torch.cat([page_table[i, :n] for i, n in enumerate(lens)])
+            cu = torch.zeros(len(lens) + 1, dtype=torch.int32)
+            cu[1:] = torch.tensor(lens).cumsum(0)
+            metadata.dense_prefill_rows = rows.long(), cu.to(rows.device), max(lens)
+        rows, cu, max_len = metadata.dense_prefill_rows
+
+        def gather(paged: torch.Tensor) -> torch.Tensor:
+            flat = paged.view(paged.shape[0] * paged.shape[1], -1).view(torch.uint8)
+            dense = flat.index_select(0, rows).view(paged.dtype)
+            return dense.view(rows.shape[0], *paged.shape[2:])
+
+        return gather(key_cache), gather(value_cache), cu, max_len
+
     def get_paged_mha_kv_cache(
         self,
         layer: RadixAttention,
@@ -1472,6 +1520,62 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def fused_verify_attention_inputs(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[tuple]:
+        """``(cache_seqlens, q_len, cache_loc, k_cache, v_cache, page_table)`` as
+        this backend's verify uses them (``cache_seqlens`` includes ``q_len``),
+        for a kernel that writes the step's K / V and attends itself. None unless
+        a plain single-branch verify on an unscaled FP8 cache, page size 1, no
+        index translation."""
+        metadata = self.forward_metadata
+        if (
+            metadata is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or self.topk > 1
+            or self.page_size != 1
+            or self.use_mla
+            or self.fa_impl_ver != 3
+            or self.fa_skip_kv_cache
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or layer.is_cross_attention
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or (
+                self.local_attn_builder is not None
+                and self.local_attn_builder.applies(layer, metadata)
+            )
+        ):
+            return None
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        if is_swa_layer and metadata.swa_spec_metadata is not None:
+            return None
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+            cache_loc = metadata.swa_out_cache_loc
+        else:
+            page_table = metadata.page_table
+            cache_loc = forward_batch.out_cache_loc
+        if page_table is None or cache_loc is None:
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        return (
+            metadata.cache_seqlens_int32,
+            self.speculative_num_draft_tokens,
+            cache_loc,
+            k_cache,
+            v_cache,
+            page_table,
+        )
 
     def forward_extend(
         self,
@@ -1784,6 +1888,44 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif (
+                not (
+                    use_local_attn
+                    or use_cascade_attn
+                    or is_swa_layer
+                    or return_lse
+                    or kwargs
+                    or not causal
+                    or layer.is_cross_attention
+                    or metadata.swa_spec_metadata is not None
+                )
+                and (
+                    dense := self._dense_prefill_kv(
+                        forward_batch,
+                        page_table,
+                        key_cache,
+                        value_cache,
+                        q.shape[0],
+                    )
+                )
+                is not None
+            ):
+                result = flash_attn_varlen_func(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    dense[0],
+                    dense[1],
+                    cu_seqlens_q,
+                    dense[2],
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=dense[3],
+                    softmax_scale=layer.scaling,
+                    causal=True,
+                    window_size=window_size,
+                    softcap=layer.logit_cap,
+                    num_splits=self.num_splits,
+                    out=_fa_out,
+                    ver=self.fa_impl_ver,
                 )
             else:
                 result = flash_attn_with_kvcache(

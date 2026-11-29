@@ -99,16 +99,16 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
+/// One warp routes token `token` (< num_tokens); the body of routing_kernel, also
+/// called by kernels that produce the logits themselves.
 template <typename Trait, bool kUsePDL>
-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+SGL_DEVICE void route_token(const RoutingParams& params, const int token) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
   constexpr int kTopK = Trait::kTopK;
   constexpr int kGroupExperts = 4 * kWarpThreads;
 
   const int lane = threadIdx.x % kWarpThreads;
-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
-  if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
   if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
@@ -270,6 +270,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
     }
   }
+}
+
+template <typename Trait, bool kUsePDL>
+__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / device::kWarpThreads);
+  if (token >= params.num_tokens) return;
+  route_token<Trait, kUsePDL>(params, token);
 }
 
 }  // namespace muse_spark

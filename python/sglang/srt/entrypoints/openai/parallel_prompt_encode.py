@@ -8,15 +8,23 @@ ids, so the pieces go through the backend's ``encode_batch``, which runs on the
 tokenizers (rayon) thread pool.
 
 A single message is often most of the prompt, so long gaps between added
-tokens are also cut at pre-token boundaries, but only for the exact
-Split-regex + ByteLevel + BPE pipeline of GLM / Llama-3 style tokenizers
-(``_INTRA_SPLIT_REGEX``). For that regex, a match containing a letter ends at
-the last letter of a run (only the ``'s``-style and ``?\p{L}+`` alternatives
-contain letters) and a match containing ``\n`` never continues into a letter,
-so "letter|space letter" and "\n|letter" are always pre-token boundaries.
-Truncating a chunk after a letter cannot change any match; after ``\n`` the
-only lookahead that could flip (``\s+(?!\S)``) is shadowed by the earlier
-``\s*[\r\n]+`` alternative. BPE never merges across pre-tokens.
+tokens are also cut inside, at "letter|space letter" and "\n|letter" (ASCII
+letters), but only for the exact Split-regex + ByteLevel + BPE pipelines of
+GLM / Llama-3 and o200k (GPT-4o) style tokenizers (``_INTRA_SPLIT_REGEXES``).
+The Split pre-tokenizer scans left to right, each match starting where the
+last one ended, and neither regex has a lookbehind. A cut at c thus keeps
+every pre-token if each attempt that starts before c and reads text[c]
+decides as it would at the end of the text: the scan of text[:c] then makes
+the same matches, the last one ending at c, and the scan of the whole text
+goes on at c exactly like the scan of text[c:]. An attempt reads text[c] only
+after taking text[c-1]. Before " " (first cut) that is a letter, which only
+letter runs and apostrophe contractions take; " " is in no letter class and
+in no contraction ('s, 't, 're, ...), so they stop or fail on it as at the
+end of the text. Before a letter (second cut) it is a \n, which only
+punctuation runs (in their trailing newlines) and whitespace runs take; their
+classes exclude letters, and the one lookahead, ``\s+(?!\S)``, is never
+tried on a whitespace run holding \n, as the earlier ``\s*[\r\n]+``
+alternative matches it. BPE never merges across pre-tokens.
 
 Any configuration where that argument does not hold falls back to the original
 encode: slow or wrapped tokenizers, specials added by the post-processor,
@@ -30,6 +38,11 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` serves a long prompt rendered as one string (a
+Jinja chat template): it cuts the text at the same added-token matches the
+backend splits at and sends the pieces through that cache too, so a
+multi-turn conversation re-encodes only its new turns. This also holds where
+the tokenizers thread pool is off (multimodal servers).
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -41,7 +54,9 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 
 from sglang.srt.environ import envs
@@ -53,9 +68,10 @@ logger = logging.getLogger(__name__)
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
-# Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# Per tokenizer, as 4-byte ids; a text longer than the entry limit is encoded
+# but not kept.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
+_SEGMENT_CACHE_MAX_ENTRY_TOKENS = 1 << 18
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -77,11 +93,19 @@ _ID_PRESERVING_POST_PROCESSORS = {
     "RobertaProcessing",
 }
 
-# Pre-token regex for which the intra-gap cut points below were verified.
+# Pre-token regexes for which the intra-gap cut points below were verified:
+# GLM / Llama-3 and o200k (GPT-4o).
 _INTRA_SPLIT_REGEX = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+_O200K_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_INTRA_SPLIT_REGEXES = (_INTRA_SPLIT_REGEX, _O200K_SPLIT_REGEX)
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
@@ -91,6 +115,37 @@ _segment_encoders = weakref.WeakKeyDictionary()
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
+
+# encode_batch releases the GIL, so the segment cache encodes long text on a
+# few threads, also where the tokenizers (rayon) pool is off (multimodal
+# servers). Each thread encodes a run of consecutive chunks, so the ids are
+# concatenated in order. Text below SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS is
+# encoded inline.
+_ENCODE_THREADS = 8
+_encode_pool = None
+_encode_pool_pid = None
+_encode_pool_lock = threading.Lock()
+
+
+def _encode_batch(backend, chunks):
+    global _encode_pool, _encode_pool_pid
+    threads = min(_ENCODE_THREADS, os.cpu_count() or 1, len(chunks))
+    if (
+        threads < 2
+        or sum(map(len, chunks)) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        return backend.encode_batch(chunks, add_special_tokens=False)
+    with _encode_pool_lock:
+        # A forked child has the parent's pool object but none of its threads.
+        if _encode_pool is None or _encode_pool_pid != os.getpid():
+            _encode_pool = ThreadPoolExecutor(_ENCODE_THREADS, "prompt-encode")
+            _encode_pool_pid = os.getpid()
+    size = -(-len(chunks) // threads)
+    runs = [chunks[i : i + size] for i in range(0, len(chunks), size)]
+    encoded = _encode_pool.map(
+        lambda run: backend.encode_batch(run, add_special_tokens=False), runs
+    )
+    return list(chain.from_iterable(encoded))
 
 
 def _pre_tokenizer_safe(cfg):
@@ -136,7 +191,7 @@ def _intra_cut_safe(cfg):
     return (
         cfg.get("normalizer") is None
         and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("pattern") in [{"Regex": r} for r in _INTRA_SPLIT_REGEXES]
         and split.get("behavior") == "Isolated"
         and not split.get("invert")
         and bl.get("type") == "ByteLevel"
@@ -256,6 +311,20 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
+def _segments_at_added_tokens(text, pattern, npattern):
+    """``text`` as alternating gaps and added-token matches, as the backend
+    splits it before normalizing and pre-tokenizing each gap."""
+    segments, pos = [], 0
+    for s, e in _added_spans(text, pattern, npattern):
+        if s > pos:
+            segments.append(text[pos:s])
+        segments.append(text[s:e])
+        pos = e
+    if pos < len(text):
+        segments.append(text[pos:])
+    return segments
+
+
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     global _parallel_ok, _parallel_pid
@@ -304,6 +373,34 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "tokenizers used its pool); using the original encode."
             )
     return list(chain.from_iterable(e.ids for e in encodings))
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode`` for a prompt rendered as one
+    string; see the module docstring."""
+    encode_kwargs = encode_kwargs or {}
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        and not set(encode_kwargs) - {"add_special_tokens"}
+    ):
+        encoder = _segment_encoder_for(tokenizer)
+        if (
+            encoder is not None
+            and (encoder.pattern is not None or encoder.npattern is not None)
+            and not (
+                encode_kwargs.get("add_special_tokens", True)
+                and encoder.specials_added
+            )
+            and encoder.backend.truncation is None
+            and encoder.backend.padding is None
+            and not encoder.backend.encode_special_tokens
+        ):
+            return encoder.encode(
+                _segments_at_added_tokens(text, encoder.pattern, encoder.npattern)
+            )
+    return parallel_prompt_encode(tokenizer, text, encode_kwargs)
 
 
 def _cuts_at(token, added_tokens):
@@ -393,11 +490,11 @@ class _SegmentEncoder:
             )
             chunks.extend(pieces)
             counts.append(len(pieces))
-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
+        encodings = _encode_batch(self.backend, chunks)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i", chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count
 

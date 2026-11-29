@@ -125,7 +125,10 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = torch.nn.functional.pad(
             hidden_states, (0, 0, 0, padded - num_tokens)
         )
-    return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
+    # A row slice of a contiguous tensor is already contiguous, so contiguous()
+    # would return a view that keeps the whole replicated tensor alive for as
+    # long as the shard (the residual stream) lives. Copy the shard instead.
+    return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].clone()
 
 
 def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
@@ -193,6 +196,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_fused_disabled", False)
         or linear.bias is not None
     ):
         return False
@@ -201,6 +205,15 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+def _sp_fused_for(linear, num_tokens: int) -> bool:
+    """Static eligibility plus the layer's minimum token count for the fused
+    path (below it the plain collective and GEMM are faster). ``num_tokens`` is
+    the SP forward's global token count, identical on every TP rank."""
+    return sp_fused_matmul_eligible(linear) and num_tokens >= getattr(
+        linear, "_sp_fused_min_tokens", 0
+    )
 
 
 def column_parallel_g_matmul(
@@ -214,7 +227,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if _sp_fused_for(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +269,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if _sp_fused_for(linear, padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
