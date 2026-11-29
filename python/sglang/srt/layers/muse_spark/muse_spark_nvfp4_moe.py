@@ -127,10 +127,25 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
-        # Marlin repacks into freshly allocated parameters. Drop the native
-        # names so the unpacked originals are freed instead of being kept
-        # alive at full size alongside the repacked copies.
+        from sglang.srt.layers.moe import nvfp4_persistent
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        # The model attaches the post-expert norm before loading. The persistent
+        # Hopper kernel fuses its weight-first form and serves every batch size
+        # from one lossless NVFP4 repack, made in place of Marlin's.
+        norm = getattr(layer, "post_expert_norm", None)
+        if (
+            isinstance(norm, MuseSpark1xRMSNormWithInputScale)
+            and norm.eps == nvfp4_persistent.NORM_EPS
+            and nvfp4_persistent.supports(layer)
+        ):
+            result = nvfp4_persistent.prepare(layer)
+        else:
+            result = super().process_weights_after_loading(layer)
+        # Both repacks allocate new parameters. Release the native aliases
+        # so the layer holds a single copy of the expert weights.
         for _, native in self._MARLIN_PARAM_ALIASES:
             if native in layer._parameters:
                 del layer._parameters[native]

@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from enum import Enum
 from http import HTTPStatus
+from types import FunctionType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -149,6 +150,551 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+# The steps of tokenizer(text) and tokenizer.encode(text) on a Transformers fast
+# tokenizer; backend IDs stand in for either only if all are the library's own.
+_STOCK_CALL_STEPS = (
+    "__call__",
+    "encode",
+    "_get_padding_truncation_strategies",
+    "_encode_plus",
+    "set_truncation_and_padding",
+    "_convert_encoding",
+    "_eventual_warn_about_too_long_sequence",
+)
+_STOCK_CALL_MODULES = (
+    "transformers.tokenization_utils_base",
+    "transformers.tokenization_utils_tokenizers",
+)
+
+
+class RenderedPromptIds(list):
+    """Keep prompt IDs with the rendered text that produced them."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, ids, text):
+        super().__init__(ids)
+        self.text = text
+
+
+def _text_only_template_ids(
+    tokenizer_manager: TokenizerManager, processed_messages: MessageProcessingResult
+) -> Optional[List[int]]:
+    """Return the manager's prompt IDs for a text-only turn, or None to re-encode.
+
+    ``RenderedPromptIds`` reach here only from ``_render_and_encode_chat_template``:
+    IDs encoded with ``add_special_tokens=False`` when the text round-trips and the
+    tokenizer adds special tokens by itself. If the decoded and rendered text
+    match, ``tokenizer([text])`` on the same fast ``tokenizers.Tokenizer`` adds
+    only its post-processor's prefix and suffix, which a per-request probe reads.
+    """
+    prompt_ids = processed_messages.prompt_ids
+    if (
+        type(prompt_ids) is not RenderedPromptIds
+        # Moss-VL's processor needs the text even on a text-only turn.
+        or "MossVLForConditionalGeneration"
+        in tokenizer_manager.model_config.hf_config.architectures
+        or processed_messages.image_data
+        or processed_messages.video_data
+        or processed_messages.audio_data
+        or processed_messages.modalities
+        # A response template reads the prompt as text.
+        or processed_messages.uses_response_template
+        # The manager must encode one text as tokenizer([text]), with no async
+        # tokenizer path and no EOS appended for EmbeddingGemma.
+        or tokenizer_manager.async_dynamic_batch_tokenizer is not None
+        or tokenizer_manager.model_config.is_embedding_gemma
+        or prompt_ids.text != processed_messages.prompt
+    ):
+        return None
+    tokenizer = tokenizer_manager.tokenizer
+    try:
+        import tokenizers
+    except ImportError:
+        return None
+    if (
+        type(getattr(tokenizer, "_tokenizer", None)) is not tokenizers.Tokenizer
+        or not getattr(tokenizer, "is_fast", False)
+        # Seq2seq tokenizers switch their post-processor between source and target.
+        or hasattr(tokenizer, "_switch_to_input_mode")
+    ):
+        return None
+    cls, own = type(tokenizer), getattr(tokenizer, "__dict__", {})
+    for name in _STOCK_CALL_STEPS:
+        step = getattr(cls, name, None)
+        if (
+            name in own
+            or type(step) is not FunctionType
+            or step.__module__ not in _STOCK_CALL_MODULES
+        ):
+            return None
+    try:
+        probe_ids = tokenizer.encode("a", add_special_tokens=False)
+        encoded = tokenizer(["a"])
+        with_specials = encoded["input_ids"][0]
+        sequence_ids = encoded.sequence_ids(0)
+    except Exception:
+        # Use the normal prompt path if the probe cannot identify the added special tokens.
+        return None
+    if (
+        type(probe_ids) is not list
+        or type(with_specials) is not list
+        or not probe_ids
+        or len(sequence_ids) != len(with_specials)
+        or 0 not in sequence_ids
+    ):
+        return None
+    # Any probe with at least one token works: its tokens are sequence 0, and
+    # tokens the post-processor adds have no sequence ID.
+    start = sequence_ids.index(0)
+    end = start + len(probe_ids)
+    if (
+        with_specials[start:end] != probe_ids
+        or sequence_ids[start:end] != [0] * len(probe_ids)
+        or any(s is not None for s in sequence_ids[:start])
+        or any(s is not None for s in sequence_ids[end:])
+    ):
+        return None
+    return [*with_specials[:start], *prompt_ids, *with_specials[end:]]
+
+
+def _chat_fast_prompt_encode(tokenizer, text, encode_kwargs):
+    """Return encode(text, add_special_tokens=False), via encode_batch_fast when
+    the stock fast wrapper and flags make the two equal."""
+    import tokenizers
+
+    backend = getattr(tokenizer, "_tokenizer", None)
+    cls, own = type(tokenizer), getattr(tokenizer, "__dict__", ())
+    if (
+        type(text) is str
+        and type(encode_kwargs) is dict
+        and encode_kwargs == {"add_special_tokens": False}
+        and encode_kwargs["add_special_tokens"] is False
+        and type(backend) is tokenizers.Tokenizer
+        and hasattr(backend, "encode_batch_fast")
+        and getattr(tokenizer, "is_fast", False)
+        and not hasattr(tokenizer, "_switch_to_input_mode")
+        and all(
+            name not in own
+            and type(step := getattr(cls, name, None)) is FunctionType
+            and step.__module__ in _STOCK_CALL_MODULES
+            for name in _STOCK_CALL_STEPS
+        )
+        and getattr(tokenizer, "split_special_tokens", None) is False
+        and backend.truncation is None
+        and backend.padding is None
+        and not backend.encode_special_tokens
+    ):
+        ids = backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
+        tokenizer._eventual_warn_about_too_long_sequence(ids, None, True)
+        return ids
+    return tokenizer.encode(text, **encode_kwargs)
+
+
+import re
+
+_PROMPT_WORDS_MIN_CHARS = 1 << 15
+
+
+class _PromptWords:
+    """Hold a prefix's pre-token IDs on a chat template cache entry, evicted with it."""
+
+    __slots__ = (
+        "state",
+        "head",
+        "n",
+        "mwords",
+        "mids",
+        "flat_ids",
+        "flat_words",
+        "plan",
+        "ids",
+    )
+
+
+def _prompt_raw_state(tokenizer):
+    """Return the backend and a snapshot of its pre-tokenizer, post-processor and
+    added tokens, or (None, None).
+
+    Reusing a pre-token's IDs requires deterministic BPE with no normalizer
+    and a wrapper that delegates encoding to the backend.
+    """
+    import tokenizers
+
+    backend = getattr(tokenizer, "_tokenizer", None)
+    own = getattr(tokenizer, "__dict__", ())
+    cls = type(tokenizer)
+    if not (
+        type(backend) is tokenizers.Tokenizer
+        and hasattr(backend, "encode_batch_fast")
+        and getattr(tokenizer, "is_fast", False)
+        and not hasattr(tokenizer, "_switch_to_input_mode")
+        and all(
+            name not in own
+            and type(step := getattr(cls, name, None)) is FunctionType
+            and step.__module__ in _STOCK_CALL_MODULES
+            for name in _STOCK_CALL_STEPS[1:]
+        )
+        and getattr(tokenizer, "split_special_tokens", None) is False
+        and backend.truncation is None
+        and backend.padding is None
+        and not backend.encode_special_tokens
+        and backend.normalizer is None
+        and type(backend.model) is tokenizers.models.BPE
+        and backend.model.dropout is None
+        and backend.pre_tokenizer is not None
+    ):
+        return None, None
+    pre = backend.pre_tokenizer.__getstate__()
+    post = backend.post_processor
+    post = None if post is None else post.__getstate__()
+    return backend, (pre, post, backend.get_added_tokens_decoder())
+
+
+def _prompt_validate_state(raw):
+    """Freeze the state if it keeps IDs at added-token and pre-token cuts, else None."""
+    from types import MappingProxyType
+
+    from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+        _piecewise_pre_tokenizer,
+        _post_processor_safe,
+    )
+
+    pre, post, added = raw
+    if not (set(map(type, added)) <= {int}) or any(
+        t.normalized or t.lstrip or t.rstrip or t.single_word for t in added.values()
+    ):
+        return None
+    if (
+        b'"add_prefix_space":true' in pre
+        or not _piecewise_pre_tokenizer(json.loads(pre))
+        or not _post_processor_safe(post and json.loads(post))
+    ):
+        return None
+    return (pre, post, MappingProxyType(added))
+
+
+_PROMPT_ASCII_BYTES = {i: chr(256 + i) for i in range(33)} | {127: chr(289)}
+
+
+def _prompt_ascii_regex(pattern):
+    """Restrict either supported Split regex to its exact ASCII matches."""
+    pattern = pattern.replace(r"\p{N}{1,3}", "[0-9]{1,3}")
+    pattern = pattern.replace(r"\p{L}+", "[A-Za-z]+")
+    for category, chars in (
+        ("Lu", "A-Z"),
+        ("Ll", "a-z"),
+        ("Lt", ""),
+        ("Lm", ""),
+        ("Lo", ""),
+        ("M", ""),
+        ("L", "A-Za-z"),
+        ("N", "0-9"),
+    ):
+        pattern = pattern.replace("\\p{" + category + "}", chars)
+    return re.compile(pattern, re.ASCII)
+
+
+def _prompt_words_match(
+    model, words, ids, flat_ids=None, flat_words=None, *, busy=True
+):
+    """Check every pre-token's IDs against the live BPE model.
+
+    When dropout and tokenizer parallelism are off, ``busy`` permits a single
+    batched check for long tables. Comparing word indices checks each
+    pre-token's IDs, not only their concatenation.
+    """
+    import os
+    from itertools import chain, repeat
+
+    from tokenizers import Tokenizer
+
+    parallelism = os.environ.get("TOKENIZERS_PARALLELISM")
+    if (
+        not busy
+        or len(words) < 1024
+        or model.dropout is not None
+        or parallelism is None
+        or parallelism.lower() not in ("", "off", "false", "f", "no", "n", "0")
+    ):
+        tokenize = model.tokenize
+        for w, expected in zip(words, ids):
+            if tuple([t.id for t in tokenize(w)]) != expected:
+                return False
+        return True
+    encoded = Tokenizer(model).encode_batch(
+        [list(words)], is_pretokenized=True, add_special_tokens=False
+    )
+    if len(encoded) != 1 or encoded[0].n_sequences != 1:
+        return False
+    live_ids, live_words = encoded[0].ids, encoded[0].word_ids
+    if flat_ids is None:
+        flat_ids = tuple(chain.from_iterable(ids))
+        flat_words = tuple(
+            chain.from_iterable(repeat(i, len(w)) for i, w in enumerate(ids))
+        )
+    return (
+        len(live_ids) == len(flat_ids) == len(live_words)
+        and tuple(live_ids) == flat_ids
+        and tuple(live_words) == flat_words
+    )
+
+
+def _prompt_split_plan(state):
+    """Build the longest-first added-token matcher and ASCII regex for this state."""
+    from types import MappingProxyType
+
+    added = {t.content: i for i, t in state[2].items() if t.content}
+    contents = tuple(sorted(added, key=lambda t: (-len(t), t)))
+    pattern = re.compile("|".join(map(re.escape, contents))) if contents else None
+    pre = json.loads(state[0])
+    ascii_regex = _prompt_ascii_regex(pre["pretokenizers"][0]["pattern"]["Regex"])
+    return MappingProxyType(added), contents, pattern, ascii_regex
+
+
+_PROMPT_CUT_SUFFIX = re.compile(r"[ \n][A-Za-z]")
+_PROMPT_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+
+
+def _prompt_safe_cuts(text, begin, end=None):
+    for match in _PROMPT_CUT_SUFFIX.finditer(
+        text, begin, len(text) if end is None else end
+    ):
+        at = match.start()
+        if text[at] == "\n":
+            yield at + 1
+        elif (
+            at
+            and text[at - 1] in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        ):
+            yield at
+
+
+def _prompt_ascii_chunks(text):
+    """Keep ASCII runs together and isolate non-ASCII text at pre-token boundaries."""
+    out, start = [], 0
+    while (hit := _PROMPT_NON_ASCII.search(text, start)) is not None:
+        non_ascii = hit.start()
+        left = start
+        for cut in _prompt_safe_cuts(text, start, non_ascii):
+            left = cut
+        right = next(_prompt_safe_cuts(text, non_ascii + 1), len(text))
+        if left > start:
+            out.append(text[start:left])
+        out.append(text[left:right])
+        start = right
+    if start < len(text) or not out:
+        out.append(text[start:])
+    return out
+
+
+def _prompt_encode_words(backend, model, pre, text, old, plan=None):
+    """Memoize IDs per pre-token and extend flat integer tuples that CPython can untrack."""
+    from itertools import chain, islice, repeat
+
+    if plan is None:
+        plan = _prompt_split_plan(
+            (pre.__getstate__(), None, backend.get_added_tokens_decoder())
+        )
+    added, contents, pattern, ascii_regex = plan
+    matches = list(pattern.finditer(text)) if pattern is not None else []
+    segments, start, fast_chars, total_chars = [], 0, 0, 0
+    for match in matches + [None]:
+        end = match.start() if match is not None else len(text)
+        part = text[start:end]
+        chunks = [part] if part.isascii() else _prompt_ascii_chunks(part)
+        fast_chars += sum(len(c) for c in chunks if c.isascii())
+        total_chars += len(part)
+        segments.append((chunks, match))
+        start = match.end() if match is not None else end
+    if fast_chars * 4 < total_chars * 3:
+        return None
+    ascii_words = ascii_regex.findall
+    tokenize = model.tokenize
+    memo = dict(zip(old.mwords, old.mids)) if old is not None else {}
+    raw_memo, out, boundaries = {}, [], []
+    for chunks, match in segments:
+        for chunk in chunks:
+            if chunk.isascii():
+                words = ascii_words(chunk)
+                if "".join(words) != chunk:
+                    return None
+                for raw in dict.fromkeys(words):
+                    ids = raw_memo.get(raw)
+                    if ids is None:
+                        word = raw.translate(_PROMPT_ASCII_BYTES)
+                        ids = memo.get(word)
+                        if ids is None:
+                            ids = tuple([t.id for t in tokenize(word)])
+                            memo[word] = ids
+                        raw_memo[raw] = ids
+                out.extend(chain.from_iterable(map(raw_memo.__getitem__, words)))
+            else:
+                for word, _ in pre.pre_tokenize_str(chunk):
+                    ids = memo.get(word)
+                    if ids is None:
+                        ids = tuple([t.id for t in tokenize(word)])
+                        memo[word] = ids
+                    out.extend(ids)
+        if match is not None:
+            token = match.group()
+            out.append(added[token])
+            boundaries.append((match.end(), token, len(out), len(memo)))
+    for end, token, n, count in reversed(boundaries):
+        # If no other added token contains this one, appending text preserves the cut.
+        if sum(token in other for other in contents) == 1:
+            has_flat = old is not None and getattr(old, "flat_ids", None) is not None
+            base = len(old.mwords) if has_flat else 0
+            new_words = tuple(islice(memo, base, count))
+            new_ids = tuple(islice(memo.values(), base, count))
+            flat_tail = tuple(chain.from_iterable(new_ids))
+            word_tail = tuple(
+                chain.from_iterable(
+                    repeat(base + i, len(w)) for i, w in enumerate(new_ids)
+                )
+            )
+            if has_flat:
+                mwords, mids = old.mwords + new_words, old.mids + new_ids
+                flat_ids = old.flat_ids + flat_tail
+                flat_words = old.flat_words + word_tail
+            else:
+                mwords, mids = new_words, new_ids
+                flat_ids, flat_words = flat_tail, word_tail
+            return out, (n, end, mwords, mids, flat_ids, flat_words)
+    return out, None
+
+
+import tokenizers
+from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+
+def _shared_prompt_ids(old, ids):
+    """Return the common prefix length, or zero if the midpoint check fails.
+
+    Both inputs must extend past ``len(ids) // 2`` and match up to that point.
+    """
+    lo, hi = len(ids) >> 1, min(len(old), len(ids))
+    if hi <= lo or old[lo - 1] != ids[lo - 1] or old[:lo] != tuple(ids[:lo]):
+        return 0
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if old[lo:mid] == tuple(ids[lo:mid]):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _decode_chat_prompt(
+    serving, prompt_ids, note=None, reused=None, *, trusted_ints=False
+):
+    """Decode a list of plain integers directly when the standard Transformers
+    decode methods run with whitespace cleanup disabled.
+
+    For ByteLevel, ``note`` maps each distinct ID to its token string. An ASCII
+    token ends on a UTF-8 boundary. Reuse text up to that boundary if the prefix
+    IDs agree, the mappings are current and decoding the old tail reproduces the
+    cached suffix. ``reused`` supplies the entry and prefix length from encoding.
+    """
+    from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+    tokenizer = serving.tokenizer_manager.tokenizer
+    if not (
+        isinstance(prompt_ids, list)
+        and getattr(tokenizer.decode, "__func__", None)
+        is PreTrainedTokenizerBase.decode
+        and getattr(tokenizer._decode, "__func__", None)
+        is PreTrainedTokenizerFast._decode
+        and not tokenizer.clean_up_tokenization_spaces
+        and (trusted_ints or set(map(type, prompt_ids)) <= {int})
+    ):
+        return tokenizer.decode(prompt_ids)
+    backend, text, rest = tokenizer._tokenizer, "", prompt_ids
+    if note is not None and type(backend.decoder).__name__ == "ByteLevel":
+        try:
+            hit = reused
+            if hit is None:
+                for old, old_text in reversed(
+                    list(serving._chat_template_cache.values())
+                ):
+                    seen = getattr(old, "tokens", None)
+                    if not seen:
+                        continue
+                    has_words = getattr(old, "words", None) is not None
+                    n = (
+                        old.words.n
+                        if has_words
+                        else _shared_prompt_ids(
+                            old._ids if type(old) is _ChatCacheIds else old, rest
+                        )
+                    )
+                    if not n:
+                        continue
+                    if not has_words or (
+                        old[n - 1 : n] == tuple(rest[n - 1 : n])
+                        and old[:n] == tuple(rest[:n])
+                    ):
+                        hit = (old, old_text, n)
+                        break
+            if hit is not None:
+                old, old_text, n = hit
+                seen = getattr(old, "tokens", None)
+                tail = backend.decode(old[n:], skip_special_tokens=False)
+                if (
+                    seen
+                    and n
+                    and backend.decode(
+                        old[n - 1 : n], skip_special_tokens=False
+                    ).isascii()
+                    and old_text.endswith(tail)
+                    and list(map(backend.id_to_token, seen)) == list(seen.values())
+                ):
+                    note.update(seen)
+                    text, rest = old_text[: len(old_text) - len(tail)], rest[n:]
+        except Exception:
+            pass
+        new = set(rest).difference(note)
+        note.update(zip(new, map(backend.id_to_token, new)))
+    return text + backend.decode(rest, skip_special_tokens=False)
+
+
+class _ChatCacheIds:
+    """Keep IDs in a plain tuple that CPython can exclude from full GC scans.
+
+    The bounded cache stores completed encode and decode metadata with the IDs
+    and evicts them together. Cache hits return a fresh list of IDs.
+    """
+
+    __slots__ = ("_ids", "words", "decode_note", "tokens", "__weakref__")
+
+    def __init__(self, ids):
+        self._ids = tuple(ids)
+
+    def __len__(self):
+        return len(self._ids)
+
+    def __iter__(self):
+        return iter(self._ids)
+
+    def __getitem__(self, key):
+        return self._ids[key]
+
+    def __eq__(self, other):
+        if isinstance(other, _ChatCacheIds):
+            other = other._ids
+        return self._ids == other
+
+    def __hash__(self):
+        return hash(self._ids)
+
+    def __contains__(self, value):
+        return value in self._ids
+
+    def count(self, value):
+        return self._ids.count(value)
+
+    def index(self, value, *bounds):
+        return self._ids.index(value, *bounds)
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -1344,6 +1890,12 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages, is_multimodal
         ):
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
+        elif (
+            template_ids := _text_only_template_ids(
+                self.tokenizer_manager, processed_messages
+            )
+        ) is not None:
+            prompt_kwargs = {"input_ids": template_ids}
         else:
             prompt_key, prompt_value = self._engine_prompt(
                 processed_messages, is_multimodal
@@ -2238,7 +2790,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+                    else _decode_chat_prompt(self, prompt_ids)
                 )
 
         stop = request.stop
@@ -2255,6 +2807,142 @@ class OpenAIServingChat(OpenAIServingBase):
             modalities=modalities,
             stop=stop,
         )
+
+    def _encode_after_cached_words(
+        self,
+        rendered_prompt: str,
+        encode_kwargs: Dict[str, Any],
+        _with_prev: bool = False,
+    ):
+        """Reuse a prefix if the tokenizer settings and the live BPE IDs of
+        every distinct cached pre-token still match. Active requests can batch
+        these checks.
+
+        With ``_with_prev``, return the ID tuple, encode table, candidate decode
+        prefix and whether the IDs are known to be plain integers.
+        """
+        tokenizer = self.tokenizer_manager.tokenizer
+        try:
+            if not (
+                (self._tokenizer_auto_adds_specials or not tokenizer.encode(""))
+                and type(encode_kwargs) is dict
+                and encode_kwargs == {"add_special_tokens": False}
+                and encode_kwargs["add_special_tokens"] is False
+                and type(rendered_prompt) is str
+                and len(rendered_prompt) >= _PROMPT_WORDS_MIN_CHARS
+                and (
+                    rendered_prompt.isascii()
+                    or (len(rendered_prompt.encode()) - len(rendered_prompt)) * 4
+                    <= len(rendered_prompt) * 3
+                )
+            ):
+                return None
+            backend, raw = _prompt_raw_state(tokenizer)
+            if backend is None:
+                return None
+            entries: list = []
+            # Another conversion can update the cache during iteration.
+            for _ in range(4):
+                try:
+                    entries = list(self._chat_template_cache.values())
+                    break
+                except RuntimeError:
+                    pass
+            prev_ids = prev_text = old = state = None
+            best_len, prompt_len = 0, len(rendered_prompt)
+            for entry in reversed(entries):
+                words = getattr(entry[0], "words", None)
+                if words is not None:
+                    hlen = len(words.head)
+                    tail_at = hlen - 32 if hlen > 32 else 0
+                    if (
+                        best_len < hlen <= prompt_len
+                        and rendered_prompt[tail_at:hlen] == words.head[tail_at:]
+                        and rendered_prompt.startswith(words.head)
+                        and words.state == raw
+                    ):
+                        prev_ids, prev_text = entry
+                        old, state, best_len = words, words.state, hlen
+            if state is None:
+                state = _prompt_validate_state(raw)
+                if state is None:
+                    return None
+            text = rendered_prompt
+            model, pre = backend.model, backend.pre_tokenizer
+            busy = bool(getattr(self.tokenizer_manager, "rid_to_state", None))
+            if old is not None:
+                if _prompt_words_match(
+                    model,
+                    old.mwords,
+                    old.mids,
+                    getattr(old, "flat_ids", None),
+                    getattr(old, "flat_words", None),
+                    busy=busy,
+                ):
+                    text = rendered_prompt[best_len:]
+                else:
+                    old = None
+            if (
+                old is None
+                and not text.isascii()
+                and (len(text.encode()) - len(text)) * 4 > len(text) * 3
+            ):
+                return None
+            plan = getattr(old, "plan", None)
+            if plan is None:
+                plan = _prompt_split_plan(state)
+            built = _prompt_encode_words(backend, model, pre, text, old, plan)
+            if built is None:
+                if old is None:
+                    return None
+                tail_ids = backend.encode_batch_fast([text], add_special_tokens=False)[
+                    0
+                ].ids
+                found = None
+            else:
+                tail_ids, found = built
+            n, trusted_ints, reused = 0, True, None
+            if old is not None:
+                n = old.n
+                raw_prev = (
+                    prev_ids._ids if type(prev_ids) is _ChatCacheIds else prev_ids
+                )
+                ids_tuple = tuple(raw_prev[:n]) + tuple(tail_ids)
+                trusted_ints = (
+                    getattr(prev_ids, "_ids", None) is getattr(old, "ids", object())
+                ) or (set(map(type, raw_prev[:n])) <= {int})
+                if n and getattr(prev_ids, "tokens", None):
+                    reused = (prev_ids, prev_text, n)
+            else:
+                ids_tuple = tuple(tail_ids)
+            # The tokenizer can change while the suffix is being encoded.
+            if _prompt_raw_state(tokenizer)[1] != raw:
+                return None
+            tokenizer._eventual_warn_about_too_long_sequence(ids_tuple, None, True)
+            enote = None
+            if found is not None:
+                cut_n, end_char, mwords, mids, flat_ids, flat_words = found
+                enote = _PromptWords()
+                enote.state = state
+                enote.head = rendered_prompt[
+                    : len(rendered_prompt) - len(text) + end_char
+                ]
+                enote.n = n + cut_n
+                enote.mwords, enote.mids = mwords, mids
+                enote.flat_ids, enote.flat_words = flat_ids, flat_words
+                enote.plan = plan
+            elif old is not None:
+                enote = _PromptWords()
+                enote.state, enote.head, enote.n = old.state, old.head, old.n
+                enote.mwords, enote.mids = old.mwords, old.mids
+                enote.flat_ids = getattr(old, "flat_ids", None)
+                enote.flat_words = getattr(old, "flat_words", None)
+                enote.plan = plan
+            if _with_prev:
+                return ids_tuple, enote, reused, trusted_ints
+            return RenderedPromptIds(ids_tuple, rendered_prompt), enote
+        except Exception:
+            return None
 
     def _render_and_encode_chat_template(
         self,
@@ -2294,6 +2982,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
+        enote = ids_tuple = reused = None
+        trusted_ints = False
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
@@ -2328,17 +3018,60 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                tokenizer = self.tokenizer_manager.tokenizer
+                if (
+                    cache_key is not None
+                    and self._tokenizer_auto_adds_specials
+                    and encode_kwargs == {"add_special_tokens": False}
+                ):
+                    hit_enc = self._encode_after_cached_words(
+                        rendered_prompt, encode_kwargs, True
+                    )
+                    if hit_enc is not None:
+                        ids_tuple, enote, reused, trusted_ints = hit_enc
+                        prompt_ids = RenderedPromptIds(ids_tuple, rendered_prompt)
+                    else:
+                        prompt_ids = _chat_fast_prompt_encode(
+                            tokenizer, rendered_prompt, encode_kwargs
+                        )
+                        if type(prompt_ids) is list:
+                            prompt_ids = RenderedPromptIds(prompt_ids, rendered_prompt)
+                else:
+                    hit_enc = (
+                        self._encode_after_cached_words(
+                            rendered_prompt, {"add_special_tokens": False}, True
+                        )
+                        if (
+                            cache_key is not None
+                            and not encode_kwargs
+                            and not self._tokenizer_auto_adds_specials
+                        )
+                        else None
+                    )
+                    if hit_enc is not None:
+                        ids_tuple, enote, reused, trusted_ints = hit_enc
+                        prompt_ids = list(ids_tuple)
+                    else:
+                        prompt_ids = parallel_prompt_encode(
+                            tokenizer, rendered_prompt, encode_kwargs
+                        )
+        note = {}
         decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
+            _decode_chat_prompt(
+                self, prompt_ids, note, reused, trusted_ints=trusted_ints
+            )
             if cache_key is not None
             else None
         )
 
         if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
+            cached_ids = _ChatCacheIds(
+                ids_tuple if ids_tuple is not None else prompt_ids
+            )
+            if enote is not None:
+                enote.ids = cached_ids._ids
+            cached_ids.words, cached_ids.tokens = enote, note
+            self._chat_template_cache[cache_key] = (cached_ids, decoded_prompt)
             if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
                 self._chat_template_cache.popitem(last=False)
 

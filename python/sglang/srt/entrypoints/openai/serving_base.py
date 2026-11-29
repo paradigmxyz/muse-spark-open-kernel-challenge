@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_MAX_CONCURRENT_CONVERSIONS = 8
+
 
 # Base class for specific endpoint handlers
 class OpenAIServingBase(ABC):
@@ -99,9 +101,14 @@ class OpenAIServingBase(ABC):
             # Convert off-loop: jinja render + full-prompt tokenization blocks
             # the loop on long prompts, and the rust tokenizer releases the GIL.
             loop = asyncio.get_running_loop()
-            adapted_request, processed_request = await loop.run_in_executor(
-                None, self._convert_to_internal_request, request, raw_request
-            )
+            # A semaphore with waiters belongs to one event loop.
+            if getattr(self, "_convert_sem_loop", None) is not loop:
+                self._convert_sem = asyncio.Semaphore(_MAX_CONCURRENT_CONVERSIONS)
+                self._convert_sem_loop = loop
+            async with self._convert_sem:
+                adapted_request, processed_request = await loop.run_in_executor(
+                    None, self._convert_to_internal_request, request, raw_request
+                )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
                 # Only set timing fields if adapted_request supports them

@@ -304,9 +304,19 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
         ),
+        # On eight H200s, 2shot_push is fastest in captured chains from 128 KiB
+        # to 4 MiB and matches the other algorithms bit for bit. Field five selects
+        # it above the 64 KiB 1shot_push limit, avoiding multicast 2shot_pull's two
+        # staging copies up to 4 MiB.
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            graph=(
+                64.0 * KB,
+                64.0 * KB,
+                32.00 * MB,
+                Range(512 * KB, 128 * MB),
+                4.000 * MB,
+            ),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
         ),
     }

@@ -26,6 +26,8 @@ import setproctitle
 import torch
 import zmq
 
+from transformers import PreTrainedTokenizerFast
+
 from sglang.srt.beam_search.output import (
     decode_beam_search_output,
     is_beam_search_batch,
@@ -253,6 +255,24 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         n = len(ids_list)
         if n == 0:
             return []
+
+        tok = self.tokenizer
+        if (
+            type(tok) is PreTrainedTokenizerFast
+            and not tok.clean_up_tokenization_spaces
+            and all(space_list)
+            and all(
+                getattr(getattr(tok, name), "__func__", None)
+                is getattr(PreTrainedTokenizerFast, name)
+                for name in ("batch_decode", "decode", "_decode")
+            )
+        ):
+            # With integer ids and cleanup off, HF's decode returns the backend's text.
+            decode = tok._tokenizer.decode
+            return [
+                decode(ids, skip_special_tokens=skip) if ids else ""
+                for ids, skip in zip(ids_list, skip_list)
+            ]
 
         # Empty token spans decode to "" but tokenizer.batch_decode (and the
         # slow per-row decode_without_hf_kwargs path) still pays per-row

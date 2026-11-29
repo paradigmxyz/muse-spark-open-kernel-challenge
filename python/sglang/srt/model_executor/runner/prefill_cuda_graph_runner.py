@@ -1416,7 +1416,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
-        if padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR:
+        # A small first bucket bounds padding even for one token.
+        if (
+            padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
+            and not (
+                num_tokens > 0
+                and bool(self.capture_num_tokens)
+                and padded_num_tokens == self.capture_num_tokens[0]
+                and padded_num_tokens <= 64
+            )
+        ):
             return False
         return True
 

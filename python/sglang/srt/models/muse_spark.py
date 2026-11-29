@@ -38,6 +38,10 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_gate import FusedRMSNormGate
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
     FusedPostNormResidualPreNorm,
 )
+from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    boundary_call,
+    stream_input_norm,
+)
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
@@ -49,7 +53,10 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
-from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStatePacker,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
@@ -90,6 +97,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     get_embedding_tp_kwargs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -238,17 +246,18 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        self._build_split2()
-        x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        from sglang.kernels.ops.gemm.hopper_split_k_pdl4 import router_split2
+
+        return router_split2(self, hidden_states)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
-        return F.linear(hidden_states, self.weight)
+        from sglang.kernels.ops.gemm.hopper_split_k_pdl4 import router_fp32_rows
+
+        logits = router_fp32_rows(self, hidden_states)
+        return F.linear(hidden_states, self.weight) if logits is None else logits
 
 
 class MuseSpark1xAttention(nn.Module):
@@ -410,6 +419,30 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and get_is_capture_mode()
+            and not torch.compiler.is_compiling()
+        ):
+            fused = _compact_window_verify(self, qkv, positions, forward_batch)
+            if fused is not None:
+                return self.o_proj(fused)[0]
+        import sys
+
+        fp8 = None
+        # Only FlashAttentionBackend runs fa3_pack: import it only where that
+        # module is loaded.
+        if "sglang.srt.layers.attention.flashattention_backend" in sys.modules:
+            from sglang.srt.layers.attention.fa3_pack import pack_fp8_qkv
+
+            fp8 = pack_fp8_qkv(self, qkv, positions, forward_batch)
+        if fp8 is not None:
+            o_gate = (
+                qkv[:, self.q_size + 2 * self.kv_size :] if self.use_o_gate else None
+            )
+            return self.o_proj(
+                self._fused_o_norm_gate(self.attn(*fp8, forward_batch), o_gate)
+            )[0]
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -547,7 +580,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -722,7 +755,24 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(get_forward(), "sp_active", False)
             and not already_reduced
         ):
+            from sglang.srt.layers.muse_spark.sharded_unpool import (
+                try_sharded_unpool,
+            )
+
+            sharded = try_sharded_unpool(self.post_expert_proj, output)
+            if sharded is not None:
+                return sharded
             output = tensor_model_parallel_all_reduce(output)
+            # All-reduce replicates the rows, so ranks can unpool shards of a
+            # large batch and all-gather them.
+            from sglang.srt.layers.muse_spark import token_shard_unpool
+
+            if token_shard_unpool.unpools_on_token_shards(
+                self.post_expert_proj, output
+            ):
+                return token_shard_unpool.unpool_token_shards(
+                    self.post_expert_proj, output
+                )
         if self.post_expert_proj is not None:
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
@@ -811,14 +861,27 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
-                )
+                # Start the 9- to 256-row split router before the pooler occupies the SMs.
+                if (
+                    use_side_stream
+                    and use_split2
+                    and hidden_states.is_cuda
+                    and not sp_active
+                    and not prepare_early
+                    and hidden_states.shape[0] <= 256
+                    and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+                ):
+                    expert_input = None
+                else:
+                    from sglang.srt.layers.muse_spark import token_shard_unpool
+
+                    expert_input = token_shard_unpool.pool(
+                        self.pre_expert_proj, hidden_states, sp_active
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -835,6 +898,20 @@ class MuseSpark1xMoE(nn.Module):
             )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
+            )
+            # Mapping IDs on the router stream can overlap the pooler GEMM.
+            from sglang.srt.layers.muse_spark import muse_spark_ep_placement
+
+            slot_ids = muse_spark_ep_placement.physical_ids(self, topk_ids, main_stream)
+        if expert_input is None:
+            expert_input = bf16_gemm_dispatch(
+                hidden_states, self.pre_expert_proj.weight, None
+            )
+        if self.nvfp4_checkpoint and not sp_active and prepared_input is None:
+            from sglang.srt.layers.moe import nvfp4_prepare
+
+            prepared_input = nvfp4_prepare.prepare(
+                self.experts, expert_input, self.pre_expert_norm
             )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
@@ -857,6 +934,8 @@ class MuseSpark1xMoE(nn.Module):
                     topk_ids, num_tokens=layernorm_sp.sp_num_tokens()
                 )
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
+        # Capture records logical expert IDs. Dispatch uses physical slots.
+        topk_ids = slot_ids
         if getattr(get_forward(), "sp_active", False):
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
@@ -905,6 +984,10 @@ class MuseSpark1xMoE(nn.Module):
                 topk_ids,
                 self.experts.post_expert_norm,
             )
+        if self.sp_dispatcher is None:
+            from sglang.srt.layers.layernorm_sp_plain import forward_sp_experts
+
+            return forward_sp_experts(self, expert_input, topk_scores, topk_ids)
         if self.sp_dispatcher is None:
             raise RuntimeError(
                 "Muse Spark SP prefill requires an initialized FlashInfer A2A dispatcher."
@@ -1012,6 +1095,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
         stream: torch.Tensor,
         attn_input: torch.Tensor,
         forward_batch: ForwardBatch,
+        tap_slot: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
         attn_output = self.self_attn(positions, attn_input, forward_batch)
@@ -1036,13 +1120,17 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 stream,
                 **self._fused_ffn_boundary.jit_kernel_kwargs(),
             )
+            if tap_slot is not None:
+                tap_slot.copy_(stream)
             return stream, next_attn_input
         if self._fused_ffn_boundary is None:
-            return self.post_feedforward_residual_gate(
-                stream, self.post_feedforward_layernorm(ffn_output)
-            ), None
-        next_attn_input, stream, _ = self._fused_ffn_boundary(
-            stream, ffn_output, branch_dtype=self.operator_dtype
+            return stream, ffn_output
+        next_attn_input, stream, _ = boundary_call(
+            self._fused_ffn_boundary,
+            stream,
+            ffn_output,
+            self.operator_dtype,
+            tap_out=tap_slot,
         )
         return stream, next_attn_input
 
@@ -1158,7 +1246,13 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
+        from sglang.srt.layers.layernorm_sp_plain import sp_needs_fused_setup
+
+        from sglang.srt.layers.communication import sp_push_rows
+
         if layernorm_sp.layernorm_sp_enabled():
+            sp_push_rows.reserve(get_parallel().tp_group)
+        if sp_needs_fused_setup(config, self.layers):
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
             for layer in self.layers:
@@ -1195,6 +1289,14 @@ class MuseSpark1xModel(nn.Module):
             output_norm_gain_center_type="zero",
             residual_id=-1,
         )
+        # The final norm reads the stream rounded to operator dtype, for the final
+        # layer's numerical parity (pre_norm_dtype). The last FFN boundary stays
+        # unset: binding it can defer the unpool gather, which omits this cast.
+        self._final_boundary = _fused_norm_boundary(
+            self.layers[-1].post_feedforward_layernorm,
+            self.layers[-1].post_feedforward_residual_gate,
+            self.norm,
+        )
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
 
@@ -1210,23 +1312,107 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
-        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        from sglang.srt.layers.layernorm_sp_plain import runs_sp_for
+
+        sp_active = runs_sp_for(forward_batch.forward_mode, hidden_states.shape[0])
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
-        stream = hidden_states.to(self.residual_dtype)
-        attn_input = self.layers[0].self_attn_input_norm(stream)
-        aux_hidden_states = []
+        stream, attn_input = self._stream_and_first_attn_input(hidden_states)
+        captures = [i for i in range(len(self.layers)) if i in self.layers_to_capture]
+        direct_taps = bool(
+            captures
+            and self._final_boundary is not None
+            and self._final_boundary.jit_selected()
+        )
+        aux_hidden_states = AuxHiddenStatePacker(len(captures)) if direct_taps else None
+        aux_list = []
+        hidden_states = None
         for layer_idx, layer in enumerate(self.layers):
-            stream, attn_input = layer(positions, stream, attn_input, forward_batch)
-            if layer_idx in self.layers_to_capture:
-                # Draft context projection reads operator dtype, not residual_dtype.
-                aux_hidden_states.append(stream.to(self.operator_dtype))
-        norm_input = stream.to(self.operator_dtype)
-        hidden_states = self.norm(norm_input).to(self.operator_dtype)
-        if aux_hidden_states:
-            return hidden_states, aux_hidden_states
+            cap = layer_idx in captures
+            slot = aux_hidden_states.slot(attn_input) if (cap and direct_taps) else None
+            in_tap = (
+                slot is not None
+                and layer._fused_ffn_boundary is not None
+                and not (layer._forward_hooks or layer._forward_pre_hooks)
+            )
+            stream, attn_input = layer(
+                positions,
+                stream,
+                attn_input,
+                forward_batch,
+                *((slot,) if in_tap else ()),
+            )
+            if in_tap:
+                slot = None
+            elif layer._fused_ffn_boundary is None and attn_input is not None:
+                # Without an FFN boundary, attn_input holds raw FFN output.
+                if (
+                    layer_idx == len(self.layers) - 1
+                    and self._final_boundary is not None
+                ):
+                    hidden_states, stream, _ = boundary_call(
+                        self._final_boundary,
+                        stream,
+                        attn_input,
+                        self.operator_dtype,
+                        pre_norm_dtype=self.operator_dtype,
+                        write_stream=cap and not direct_taps,
+                        tap_out=slot,
+                    )
+                    slot = None
+                else:
+                    stream = layer.post_feedforward_residual_gate(
+                        stream, layer.post_feedforward_layernorm(attn_input)
+                    )
+                    nxt = (
+                        self.layers[layer_idx + 1]
+                        if layer_idx + 1 < len(self.layers)
+                        else None
+                    )
+                    attn_input = (
+                        nxt.self_attn_input_norm(stream) if nxt is not None else None
+                    )
+            if slot is not None:
+                slot.copy_(stream)
+            elif cap and not direct_taps:
+                aux_list.append(stream.to(self.operator_dtype))
+        if hidden_states is None:
+            norm_input = stream.to(self.operator_dtype)
+            hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if captures:
+            return hidden_states, (
+                aux_hidden_states.finalize()
+                if direct_taps
+                else pack_aux_hidden_states(aux_list)
+            )
         return hidden_states
+
+    def _stream_and_first_attn_input(
+        self, hidden_states: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return the residual stream and layer 0's normalized attention input.
+
+        Layer 0 has no preceding FFN boundary to fuse its input norm. On the FP32
+        stream with a BF16 weight, PyTorch's RMS norm takes about eight launches;
+        one kernel does the same arithmetic. Overrides and unsupported inputs use
+        the layer's own norm.
+        """
+        layer = self.layers[0]
+        if (
+            type(layer).self_attn_input_norm
+            is MuseSpark1xDecoderLayer.self_attn_input_norm
+        ):
+            fused = stream_input_norm(
+                hidden_states,
+                layer.input_layernorm,
+                self.residual_dtype,
+                layer.operator_dtype,
+            )
+            if fused is not None:
+                return fused
+        stream = hidden_states.to(self.residual_dtype)
+        return stream, layer.self_attn_input_norm(stream)
 
 
 class MuseSparkModel(nn.Module):
@@ -1300,21 +1486,21 @@ class MuseSparkTextForCausalLM(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
-        if aux_hidden_states is not None and layernorm_sp.runs_sp(
-            forward_batch.forward_mode
+        from sglang.srt.layers.layernorm_sp_plain import (
+            gather_aux_hidden_states,
+            runs_sp_for,
+        )
+
+        if aux_hidden_states is not None and runs_sp_for(
+            forward_batch.forward_mode,
+            input_ids.shape[0] if input_ids is not None else input_embeds.shape[0],
         ):
-            # DFLASH consumes every prompt token in replicated token order.
-            # Gather the taps before logits pruning applies full-token indices;
-            # FULL capture also needs the entry-scatter padding removed.
             num_tokens = (
                 input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
             )
-            # Pack while sequence-sharded so the logits processor does not
-            # duplicate the full replicated draft context with torch.cat.
-            # Release the tap list before allocating the gathered output.
             aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
-            aux_hidden_states = layernorm_sp.sp_exit_gather(
-                aux_hidden_states, num_tokens=num_tokens
+            aux_hidden_states = gather_aux_hidden_states(
+                self, aux_hidden_states, num_tokens
             )
         # Omni prefill calls the language model with materialized embeddings and
         # ``input_ids=None``. The generic logits processor cannot infer the full
@@ -1323,7 +1509,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         if (
             input_ids is None
             and input_embeds is not None
-            and layernorm_sp.runs_sp(forward_batch.forward_mode)
+            and runs_sp_for(forward_batch.forward_mode, input_embeds.shape[0])
         ):
             hidden_states = layernorm_sp.sp_exit_gather(
                 hidden_states, num_tokens=input_embeds.shape[0]
@@ -1607,10 +1793,21 @@ class MuseSparkTextForCausalLM(nn.Module):
                     f"Checkpoint weight '{raw_name}' is outside the Muse Spark text model"
                 )
             if ".experts." in name and ".post_expert_norm." not in name:
-                self._copy_expert_stack(param, loaded_weight, name)
+                # Static EP placement: router weights fix which experts this rank loads.
+                from sglang.srt.layers.muse_spark import muse_spark_ep_placement
+
+                muse_spark_ep_placement.copy_expert_stack(
+                    self, param, loaded_weight, name
+                )
             else:
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, loaded_weight)
+                from sglang.srt.layers.muse_spark import muse_spark_ep_placement
+
+                muse_spark_ep_placement.router_loaded(self, name)
+        from sglang.srt.layers.muse_spark import muse_spark_ep_placement
+
+        muse_spark_ep_placement.finish(self)
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
@@ -1635,6 +1832,135 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+
+
+def _compact_window_verify(layer, qkv, positions, fb):
+    """Fuse sliding-window verification for the default FA3 path, or return None."""
+    from sglang.kernels.ops.kvcache.kvcache import store_cache
+    from sglang.kernels.spec import KernelBackend as KB
+    from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+    from sglang.srt.layers.radix_attention import AttentionType
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang.srt.utils.custom_op import _call_directly_in_eager
+
+    from sglang.srt.layers.attention import verify_fp8_unified as op
+
+    a, qn, gate = layer.attn, layer._fused_qk_norm, layer._fused_o_norm_gate
+    cs = getattr(layer.rotary_emb, "cos_sin_cache", None)
+    dev, n, fp8 = qkv.device, fb.batch_size * 8, torch.float8_e4m3fn
+    # Hopper's fused kernel takes eight query tokens per request, fixed Q/K/V
+    # and gate offsets, and the default Q/K norm, RoPE and output gate.
+    if not (
+        1 <= fb.batch_size <= 64
+        and qkv.shape == (n, 2304)
+        and qkv.dtype == torch.bfloat16
+        and qkv.stride(1) == 1
+        and dev.type == "cuda"
+        and torch.cuda.get_device_capability(dev) == (9, 0)
+        and not is_cp_active(fb)
+        and fb.dcp_kv_mask is None
+        and getattr(fb.spec_info, "ragged_verify_layout", None) is None
+        and type(qn) is FusedQKNorm
+        and (qn._head_dim, qn._num_q_heads, qn._num_kv_heads) == (64, 16, 2)
+        and cs is not None
+        and cs.is_contiguous()
+        and cs.device == dev
+        and (positions.shape, positions.dtype, positions.device)
+        == ((n,), torch.int64, dev)
+        and positions.is_contiguous()
+        and op._picks(qn, KB.TRITON, qkv, positions, cs)
+        and type(a) is RadixAttention
+        and op._plain(a)
+        and 0 < a.sliding_window_size < 65536
+        and not (a.logit_cap or a.is_cross_attention)
+        and a.attn_type == AttentionType.DECODER
+        and a.k_scale is a.v_scale is None
+        and type(gate) is FusedRMSNormGate
+        and gate._head_dim == 64
+        and gate._use_o_norm
+        and gate._use_o_gate
+        and op._picks(gate, KB.JIT, qkv[:, :1024], qkv[:, 1280:])
+        and gate._effective_weight is None
+        and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+    ):
+        return None
+    b = get_attn_backend()
+    m = getattr(b, "forward_metadata", None)
+    # FA3 supplies one-token pages. The fused kernel owns the window mask,
+    # cache writes and output allocation.
+    if not (
+        type(b) is FlashAttentionBackend
+        and m is not None
+        and (b.fa_impl_ver, b.num_splits, b.page_size, m.max_seq_len_q) == (3, 0, 1, 8)
+        and b.topk <= 1
+        and not (b.use_mla or b.kv_cache_is_mxfp8)
+        and b.kv_cache_dtype == fp8
+        and b.kv_cache_dtype_str != "auto"
+        and b.local_attn_builder is None
+        and not b.fa_skip_kv_cache
+        and m.image_token_ranges is None
+        and m.swa_spec_metadata is None
+        and fb._attn_output is None
+    ):
+        return None
+    outer = b.token_to_kv_pool
+    if type(outer) is SWAKVPool:
+        # Read and write indices must address the layer's sliding-window pool.
+        if not (
+            b.use_sliding_window_kv_pool
+            and outer.layers_mapping.get(a.layer_id, (0, False))[1]
+        ):
+            return None
+        pool, loc, pt = outer.swa_kv_pool, m.swa_out_cache_loc, m.swa_page_table
+    else:
+        if b.use_sliding_window_kv_pool:
+            return None
+        pool, loc, pt = outer, fb.out_cache_loc, m.page_table
+    if not (
+        type(pool) is MHATokenToKVPool
+        and not pool.requires_physical_write_loc
+        and not pool.is_quantized_kv_cache
+        and loc is not None
+        and pt is not None
+    ):
+        return None
+    # The pool accessors wait for HiCache to finish loading this layer.
+    kc, vc, seq = (
+        outer.get_key_buffer(a.layer_id),
+        outer.get_value_buffer(a.layer_id),
+        m.cache_seqlens_int32,
+    )
+    direct = _call_directly_in_eager(lambda *args: True, lambda *args: False)
+    # window_verify_attention checks the slot, length and page-table dtypes;
+    # the kernel needs contiguous slots and lengths and dense page-table rows.
+    if not (
+        seq is not None
+        and kc.dtype == vc.dtype == fp8
+        and kc.shape[1:] == (2, 64)
+        and kc.shape == vc.shape
+        and all(t.device == dev for t in (kc, vc, loc, seq, pt))
+        and all(t.is_contiguous() for t in (kc, vc, loc, seq))
+        and loc.shape == (n,)
+        and pt.stride(-1) == 1
+        and getattr(store_cache, "__code__", None) is direct.__code__
+        and direct(qkv, kc, vc, loc)
+    ):
+        return None
+    return op.window_verify_attention(
+        qkv,
+        positions,
+        cs,
+        seq,
+        pt,
+        loc,
+        kc,
+        vc,
+        qn._eps,
+        gate._eps,
+        a.sliding_window_size + 1,
+        a.scaling,
+    )
 
 
 __all__ = [

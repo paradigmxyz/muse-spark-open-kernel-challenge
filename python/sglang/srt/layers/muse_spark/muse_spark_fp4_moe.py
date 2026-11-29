@@ -407,9 +407,22 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        # Each token selects distinct experts from the global set, even when
+        # remote routes appear here as -1. Under balanced routing an expert's
+        # load is binomial with p = topk / global_num_experts. Size the M block
+        # for the mean plus one standard deviation because each overflow block
+        # streams and dequantizes the weights again. The smallest block suffices
+        # if it holds every token. Above that, use at least one 16-row MMA tile,
+        # which even the 8-row specialization issues.
+        smallest = _MARLIN_BLOCK_SIZE_M_CANDIDATES[0]
+        if num_tokens <= smallest:
+            block_size_m = smallest
+        else:
+            p = min(topk / self.global_num_experts, 1.0)
+            load = num_tokens * p + (num_tokens * p * (1.0 - p)) ** 0.5
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES[1:]:
+                if load / block_size_m < 0.9:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -422,6 +435,13 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
+            if self.num_local_experts <= 8191:
+                # Local IDs mark remote routes as -1. For up to 8191 experts the
+                # aligner reports the length of the leading -1 bucket in blocks.
+                # Marlin skips that prefix by count, avoiding a table scan in
+                # each thread block. Omitting the map here limits alignment to
+                # the local experts and the -1 bucket. The layer retains its map.
+                expert_map = None
             align_num_experts = (
                 self.global_num_experts
                 if expert_map is not None
@@ -538,6 +558,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.__dict__.get("_persistent_nvfp4") is not None:
+            # The load-time repack lets the persistent Hopper kernel fuse the local
+            # experts, the post-expert norm and the top-k weighted sum.
+            from sglang.srt.layers.moe import nvfp4_persistent
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return nvfp4_persistent.run(self, hidden_states, topk_ids, topk_scores)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -645,6 +673,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        from sglang.srt.layers.moe import nvfp4_prepare
+
+        if (
+            self.use_marlin
+            and post_expert_norm is not None
+            and isinstance(prepared_input, nvfp4_prepare.PreparedInput)
+            and prepared_input.source is hidden_states
+        ):
+            return nvfp4_prepare.run(
+                self, prepared_input, topk_ids, topk_scores, post_expert_norm
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

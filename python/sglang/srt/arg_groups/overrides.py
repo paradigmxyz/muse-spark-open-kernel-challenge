@@ -325,6 +325,13 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if (
+        cfg.swa_full_tokens_ratio is None
+        and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+    ):
+        # Freeing out-of-window slots allows the cookbook's agentic-recipe ratio.
+        # https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen
+        overrides["swa_full_tokens_ratio"] = 0.15
     return overrides
 
 

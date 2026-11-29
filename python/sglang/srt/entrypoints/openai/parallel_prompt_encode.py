@@ -33,7 +33,6 @@ like the system prompt, the tool list and earlier turns, is encoded once.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
-
 import json
 import logging
 import os
@@ -256,6 +255,42 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
+# For both regexes every _INTRA_CUT match is a pre-token boundary: the module
+# docstring's argument, extended to o200k. Neither uses anchors or lookbehind.
+# A letter run may take a contraction but stops at "letter|space letter".
+# A newline match stops at "\n|letter", with \s*[\r\n]+ before \s+(?!\S).
+# Case splits and "/" after punctuation in o200k (GPT-4o, Llama 4) also
+# preserve both boundaries.
+_PIECEWISE_SPLIT_REGEXES = (
+    _INTRA_SPLIT_REGEX,
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
+
+
+def _piecewise_pre_tokenizer(pre):
+    """_intra_cut_safe's pre-tokenizer: an isolated Split by a regex of
+    _PIECEWISE_SPLIT_REGEXES, then ByteLevel without a prefix space or regex."""
+    subs = pre.get("pretokenizers") if pre and pre.get("type") == "Sequence" else None
+    if not subs or len(subs) != 2:
+        return False
+    split, bl = subs
+    pattern = split.get("pattern")
+    return (
+        split.get("type") == "Split"
+        and isinstance(pattern, dict)
+        and set(pattern) == {"Regex"}
+        and pattern["Regex"] in _PIECEWISE_SPLIT_REGEXES
+        and split.get("behavior") == "Isolated"
+        and not split.get("invert")
+        and bl.get("type") == "ByteLevel"
+        and not bl.get("add_prefix_space")
+        and not bl.get("use_regex")
+    )
+
+
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     global _parallel_ok, _parallel_pid
@@ -304,8 +339,6 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "tokenizers used its pool); using the original encode."
             )
     return list(chain.from_iterable(e.ids for e in encodings))
-
-
 def _cuts_at(token, added_tokens):
     """Whether encoding the whole prompt matches ``token`` wherever a renderer
     put it, whatever text surrounds it: no added token contains it, and none

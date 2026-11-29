@@ -614,6 +614,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        from sglang.srt.layers.layernorm_sp_plain import lend_context_projection
+
+        # Before the scheduler captures the target's CUDA graphs.
+        self._sp_context_width = lend_context_projection(
+            self._target_worker.model_runner.model, self.draft_model
+        )
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1926,7 +1932,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            from sglang.srt.layers.layernorm_sp_plain import context_rows
+
+            ctx_hidden = context_rows(
+                self.draft_model, target_hidden, self._sp_context_width
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2344,6 +2354,14 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            from sglang.srt.speculative import dflash_prompt_lookup
+
+            # Each request's own ids, for prompt-lookup drafts in its decode steps.
+            dflash_prompt_lookup.record_prefill(self, batch)
+            from sglang.srt.speculative import dflash_lookup_first_step
+
+            # And where its prefill ended, to know its first decode step.
+            dflash_lookup_first_step.record_prefill_end(self, batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -2810,6 +2828,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        from sglang.srt.speculative import dflash_prompt_lookup
+
+        # A request whose last block of ids recurs in its own text verifies
+        # the ids that followed it there (dflash_prompt_lookup.py), except on
+        # its first decode step after its prefill.
+        from sglang.srt.speculative import dflash_lookup_first_step
+
+        dflash_prompt_lookup.propose(
+            self, batch, draft_tokens,
+            dflash_lookup_first_step.after_first_step(self, batch, prefix_lens),
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2933,6 +2962,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+        )
+
+        from sglang.srt.speculative import dflash_prompt_lookup
+
+        dflash_prompt_lookup.record_verify(
+            self, batch, candidates, out_tokens, commit_lens, prefix_lens
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(

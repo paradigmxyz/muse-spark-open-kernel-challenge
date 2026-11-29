@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
@@ -1395,6 +1394,8 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        if not self.can_run_list and holds_for_company(self, req, has_chunked_req):
+            return AddReqResult.OTHER
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
 
@@ -1776,3 +1777,51 @@ class PrefillAdder:
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self.preempt_list.extend(preemptible_reqs)
         return True
+
+
+def holds_for_company(adder: "PrefillAdder", req: Req, has_chunked_req: bool) -> bool:
+    """Hold the first fresh prefill after prefix matching if it leaves chunk space.
+
+    It waits while fewer than MinFreeSlotsDelayer's threshold of requests wait and
+    more than that many are live, at any load: with no more live and one running,
+    the queue could not reach the threshold. PrefillDelayer's max_delay_passes caps
+    holds in a row and per request. TP ranks agree on pass counts without a
+    collective.
+    """
+    # These callers may lack runtime configuration.
+    batch = adder.running_batch
+    if batch is None or adder.dllm_config or adder.max_running_requests is None:
+        return False
+    from sglang.srt.managers.min_free_slots_delayer import resolve_min_free_slots
+    from sglang.srt.utils.common import require_mlp_sync
+
+    sched = get_schedule()
+    running_bs, waiting = len(batch.reqs), adder.waiting_queue_len
+    count = getattr(batch, "shared_pass_holds", 0)
+    own = getattr(req, "shared_pass_holds", 0)
+    # An idle batch may have no spec_algorithm.
+    dflash = running_bs and batch.spec_algorithm.is_dflash_family()
+    thr = resolve_min_free_slots(
+        sched.min_free_slots_delay, adder.max_running_requests, dflash
+    )
+    extend = len(req.full_untruncated_fill_ids) - req.prefix_len - req.host_hit_length
+    cap = sched.prefill_delayer_max_delay_passes - 1
+    held = not (
+        thr is None
+        or has_chunked_req
+        or running_bs == 0
+        or waiting >= thr
+        or running_bs + waiting <= thr
+        or req.is_retracted
+        or get_memory().hicache_storage_backend is not None
+        or get_parallel().pp_size != 1
+        or require_mlp_sync()
+        or (sched.enable_priority_scheduling and not sched.disable_priority_preemption)
+        or get_disagg().disaggregation_mode != "null"
+        or not adder.rem_chunk_tokens
+        or extend >= adder.rem_chunk_tokens
+        or max(count, own) >= cap
+    )
+    batch.shared_pass_holds = count + 1 if held else 0
+    req.shared_pass_holds = own + 1 if held else (cap if count >= cap else own)
+    return held

@@ -62,8 +62,10 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
+    from sglang.srt.layers.layernorm_sp_plain import plain_sp_by_default
+
     get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
+        (get_parallel().enable_layernorm_sp or plain_sp_by_default(architectures))
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
@@ -136,6 +138,11 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     if tp_size == 1:
         return hidden_states[:num_tokens]
     hidden_states = hidden_states.contiguous()
+    from sglang.srt.layers.communication import sp_push_rows
+
+    gathered = sp_push_rows.all_gather(tp_group, hidden_states)
+    if gathered is not None:
+        return gathered[:num_tokens]
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
@@ -156,7 +163,9 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    from sglang.srt.layers.layernorm_sp_plain import runs_sp_for
+
+    if input_ids is None or not runs_sp_for(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -191,6 +200,13 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    from sglang.srt.layers.layernorm_sp_plain import takes_fused_collectives
+
+    # Plain SP fuses only when the workspace fits and the row count pays off in this mode.
+    if getattr(linear, "_sp_plain_collectives", False) and not (
+        takes_fused_collectives(linear)
+    ):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -256,6 +272,12 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    from sglang.srt.layers.layernorm_sp_plain import pulled_oproj_matmul
+
+    # Weights gathered by the preceding MoE let each rank pull inputs for its own output rows.
+    pulled = pulled_oproj_matmul(linear, x) if bias is None else None
+    if pulled is not None:
+        return pulled
     if sp_fused_matmul_eligible(linear):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
@@ -281,5 +303,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
         )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    from sglang.srt.layers.layernorm_sp_plain import reduce_scatter_as_all_reduce
+
+    reduce_scatter_as_all_reduce(get_parallel().tp_group, output, full)
     return output

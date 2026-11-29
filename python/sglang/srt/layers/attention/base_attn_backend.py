@@ -352,6 +352,16 @@ class AttentionBackend(ABC):
                 **kwargs,
             )
         else:
+            if getattr(self, "fa_impl_ver", None) == 3:
+                # Only FA3 backends import fa3_pack. It returns None for any
+                # backend but the plain FA3 FlashAttentionBackend.
+                from sglang.srt.layers.attention.fa3_pack import extend_fa3_waves
+
+                out = extend_fa3_waves(
+                    self, q, k, v, layer, forward_batch, save_kv_cache, kwargs
+                )
+                if out is not None:
+                    return out
             return self.forward_extend(
                 q,
                 k,

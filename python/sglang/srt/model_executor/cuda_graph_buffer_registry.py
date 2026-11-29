@@ -67,7 +67,13 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
             return
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 
-        if try_small_copy(dsts, srcs):
+        # Tensor and alias checks can outweigh eager grouped copies.
+        # Graph replay amortizes those checks and uses one fused launch.
+        if (
+            not _has_foreach_copy
+            or torch.cuda.is_current_stream_capturing()
+            or any(type(t) is not torch.Tensor for t in (*dsts, *srcs))
+        ) and try_small_copy(dsts, srcs):
             return
 
     groups: Dict[Tuple[torch.dtype, torch.dtype], Tuple[List, List]] = {}
@@ -449,6 +455,24 @@ class CudaGraphBufferRegistry:
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
         )
+
+        # One launch fills live integer CUDA slots and resets padding before
+        # post-fill hooks. Any unsupported slot sends the batch through the phases below.
+        if (raw_bs < padded_bs or raw_num_tokens < padded_num_tokens) and torch.device(
+            self.device
+        ).type == "cuda":
+            from sglang.kernels.ops.memory.graph_input_pad import try_fill_padded
+
+            if try_fill_padded(self._slots, forward_batch, ctx, skip_slots):
+                for slot in self._slots.values():
+                    if (
+                        slot.enabled
+                        and slot.buffer is not None
+                        and slot.post_fill is not None
+                        and slot.name not in skip_slots
+                    ):
+                        slot.post_fill(slot.buffer, forward_batch, ctx)
+                return
 
         # Phase 1: reset padded regions where it matters (none when neither
         # axis is padded: reset_padding is then a no-op for every slot).

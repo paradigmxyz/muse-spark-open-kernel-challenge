@@ -603,6 +603,27 @@ def build_hybrid_swa_stack(
         kv_host_size, swa_host_size = _split_hicache_size(
             memory.hicache_size, (full_kv_pool, swa_kv_pool)
         )
+        # Full-attention draft sidecars need one host slot per target slot
+        # from the full KV pool's share of --hicache-size.
+        if params.sidecar_draft_device_pools and full_kv_pool.size:
+            from sglang.srt.mem_cache.hicache_auto_size import (
+                BaseSWAKVPool,
+                _draft_bytes,
+                _pool_bytes,
+            )
+
+            b = _pool_bytes(full_kv_pool)
+            d = sum(
+                _draft_bytes(full_kv_pool, p)
+                for p in params.sidecar_draft_device_pools
+                if not isinstance(p, BaseSWAKVPool)
+            )
+            kv_host_size *= b / (b + d)
+        for draft_pool in params.sidecar_draft_device_pools:
+            if not hasattr(draft_pool, "swa_kv_pool"):
+                kv_host_size, _ = _split_hicache_size(
+                    kv_host_size, (full_kv_pool, draft_pool)
+                )
 
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
