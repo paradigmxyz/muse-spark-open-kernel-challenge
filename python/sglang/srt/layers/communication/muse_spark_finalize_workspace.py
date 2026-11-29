@@ -56,9 +56,15 @@ class FinalizePushWorkspace:
             raise ValueError(
                 "Finalize push requires H divisible by 256 and sufficient buffer capacity"
             )
-        self.max_tokens = min(384, self.slot_bytes // (hidden_dim * 2))
+        sm_cap = (
+            32
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9)
+            else 384
+        )
+        self.max_tokens = min(sm_cap, self.slot_bytes // (hidden_dim * 2))
         self.fallback_logged = False
         self.fusion_logged = False
+        self._cached_args = None
 
     def uses_one_shot_push(self, num_tokens: int) -> bool:
         return self.communicator.uses_one_shot_push(num_tokens * self.hidden_dim * 2)
@@ -79,9 +85,13 @@ class FinalizePushWorkspace:
             or not 0 < num_tokens <= self.max_tokens
         ):
             return False
-        if self.world_size > 4 and not self.uses_one_shot_push(num_tokens):
+        if (
+            self.world_size > 4
+            and not self.multicast
+            and not self.uses_one_shot_push(num_tokens)
+        ):
             return False
-        if self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
+        if num_tokens > 32 and self.communicator.uses_two_shot_push(num_tokens * self.hidden_dim * 2):
             return False
         output = (
             self.peers[self.rank]
@@ -124,16 +134,19 @@ class FinalizePushWorkspace:
             )
 
     def arguments(self) -> tuple:
-        import cutlass
-        from cutlass.cute.runtime import make_ptr
+        if self._cached_args is None:
+            import cutlass
+            from cutlass.cute.runtime import make_ptr
 
-        return (
-            tuple(make_ptr(cutlass.Uint32, p.data_ptr()) for p in self.peers),
-            make_ptr(cutlass.Uint32, self.counter.data_ptr()),
-            cutlass.Int32(self.rank),
-            cutlass.Int32(self.slot_bytes // 4),
-            make_ptr(cutlass.Uint32, self.peers[self.rank].data_ptr()),
-            make_ptr(
-                cutlass.Uint32, self.multicast_ptr or self.peers[self.rank].data_ptr()
-            ),
-        )
+            self._cached_args = (
+                tuple(make_ptr(cutlass.Uint32, p.data_ptr()) for p in self.peers),
+                make_ptr(cutlass.Uint32, self.counter.data_ptr()),
+                cutlass.Int32(self.rank),
+                cutlass.Int32(self.slot_bytes // 4),
+                make_ptr(cutlass.Uint32, self.peers[self.rank].data_ptr()),
+                make_ptr(
+                    cutlass.Uint32,
+                    self.multicast_ptr or self.peers[self.rank].data_ptr(),
+                ),
+            )
+        return self._cached_args

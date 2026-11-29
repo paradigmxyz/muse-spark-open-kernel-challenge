@@ -602,6 +602,9 @@ def fused_muse_spark_routing(
     assert gating_output.dim() == 2, "gating_output must be 2D"
     assert bias.is_contiguous(), "bias must be contiguous"
 
+    if gating_output.shape[1] == 2 * bias.shape[0]:
+        e_half = bias.shape[0]
+        gating_output = (gating_output[:, :e_half] + gating_output[:, e_half:]).contiguous()
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts, "bias size must match num_experts"
 
@@ -815,6 +818,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_output.shape[-1] == 2 * self.expert_bias.shape[0]:
+            e_half = self.expert_bias.shape[0]
+            gating_output = gating_output[..., :e_half] + gating_output[..., e_half:]
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -890,6 +896,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_output.shape[-1] == 2 * self.expert_bias.shape[0]:
+            e_half = self.expert_bias.shape[0]
+            gating_output = gating_output[..., :e_half] + gating_output[..., e_half:]
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 

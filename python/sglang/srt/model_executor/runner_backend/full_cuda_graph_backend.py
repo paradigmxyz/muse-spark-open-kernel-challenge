@@ -159,12 +159,14 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
-        for warmup_step in range(2):
+        _nw = 1 if getattr(self, '_warmed_once', False) else 2
+        self._warmed_once = True
+        for warmup_step in range(_nw):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == _nw - 1:
                 warmup_output = output
             del output
             if profiler is not None:

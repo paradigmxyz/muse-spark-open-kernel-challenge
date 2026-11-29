@@ -48,10 +48,11 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
-from sglang.srt.utils import is_npu, set_weight_attrs
+from sglang.srt.utils import is_cpu, is_npu, set_weight_attrs
 from sglang.srt.utils.common import get_compiler_backend
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
+_is_cpu = is_cpu()
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
@@ -88,18 +89,97 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+def _linear_bf16_fast(x: torch.Tensor, linear: nn.Linear) -> torch.Tensor:
+    w = linear.weight
+    b = linear.bias
+    if (
+        not _is_cpu
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and b is None
+    ):
+        from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+        if not x.is_contiguous():
+            x = x.contiguous()
+        return bf16_gemm_dispatch(x, w, None)
+    return F.linear(x, w, b)
+
+
+def _maybe_shard_linear_for_gemm_ag(
+    linear: nn.Linear, full_out: int, min_push_tokens: int
+) -> bool:
+    if getattr(linear, "bias", None) is not None:
+        return False
+    w = linear.weight
+    if (
+        _is_cpu
+        or torch.version.cuda is None
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or full_out not in (2048, 4096, 8192)
+        or w.shape[0] != full_out
+        or torch.cuda.get_device_capability(w.device)[0] < 9
+    ):
+        return False
+    tp_group = get_parallel().tp_group
+    tp_ca = getattr(tp_group, "ca_comm", None) if tp_group is not None else None
+    if (
+        tp_ca is None
+        or getattr(tp_ca, "disabled", True)
+        or not getattr(tp_ca, "has_multicast", False)
+        or tp_ca.world_size not in (4, 8)
+        or full_out % tp_ca.world_size != 0
+        or tp_ca.max_push_size < min_push_tokens * (full_out // tp_ca.world_size) * 2
+        or tp_ca.config.num_push_blocks < 2
+    ):
+        return False
+    from sglang.kernels.ops.communication.muse_spark_all_gather import _jit_module
+
+    _jit_module(full_out, tp_ca.world_size)
+    n_local = full_out // tp_ca.world_size
+    w_shard = w.data[tp_ca.rank * n_local : (tp_ca.rank + 1) * n_local].contiguous()
+    linear.weight = nn.Parameter(w_shard, requires_grad=False)
+    return True
+
+
 def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    num_org: int,
+    use_quant_head: bool,
+    mask_tail: bool = True,
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
         weight = lm_head.weight
-        return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
+        x = hidden if hidden.dtype == weight.dtype else hidden.to(weight.dtype)
+        if (
+            not _is_cpu
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and weight.shape[0] >= num_org
+        ):
+            from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+            # Project against full 16/64-aligned shard when num_org%16 != 0 (e.g. 25256 on Muse TP8),
+            # then mask the padded tail identically to the quantized branch below.
+            use_full = (num_org % 16 != 0) and (weight.shape[0] % 16 == 0)
+            w_proj = weight if use_full else weight[:num_org]
+            logits = bf16_gemm_dispatch(x, w_proj, None)
+            if mask_tail and logits.shape[-1] > num_org:
+                logits[:, num_org:] = float("-inf")
+            return logits
+        return torch.matmul(x, weight[:num_org].T)
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
     # mask the padded tail out of the top-k instead.
     logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
-    if logits.shape[-1] > num_org:
+    if mask_tail and logits.shape[-1] > num_org:
         logits[:, num_org:] = float("-inf")
     return logits
 
@@ -110,15 +190,10 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    logit_scale: Optional[float] = None,
+    softcap: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
-
-    Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
-    the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
-    O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
-    """
-    # The worker screens the head before capture, but the eager fallbacks attach
-    # whatever the target has.
+    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K]."""
     weight = getattr(lm_head, "weight", None)
     quant_method = getattr(lm_head, "quant_method", None)
     use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
@@ -133,17 +208,148 @@ def candidate_topk(
         if tp
         else int(lm_head.shard_indices.num_org_elements)
     )
-    logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+    can_1pass_tp = (
+        not tp
+        and not _is_cpu
+        and torch.version.cuda is not None
+        and hidden.is_cuda
+        and 1 <= k <= 16
+        and get_parallel().tp_size * k <= 128
+        and num_org >= k
     )
+    logits = _project_candidate_logits(
+        hidden,
+        lm_head,
+        num_org=num_org,
+        use_quant_head=use_quant_head,
+        mask_tail=not can_1pass_tp,
+    )
+    if can_1pass_tp and logits.dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        from sglang.kernels.ops.sampling.muse_spark_draft_argmax_jit import (
+            candidate_topk_select_global,
+            logits_topk16_pack_ar,
+        )
+
+        tp_group = get_parallel().tp_group
+        tp_size = tp_group.world_size
+        start_idx = int(lm_head.shard_indices.org_vocab_start_index)
+        n_rows = logits.shape[0]
+        row_w = 2 * k + (1 if with_partition else 0)
+        ca_comm = getattr(tp_group, "ca_comm", None)
+        id_plus_one_ok = (start_idx + num_org) < (1 << 24) - 1
+        row_w_pad = (row_w + 3) & ~3
+        use_ag_push = (
+            id_plus_one_ok
+            and ca_comm is not None
+            and not getattr(ca_comm, "disabled", True)
+            and getattr(ca_comm, "has_multicast", False)
+            and getattr(ca_comm, "obj", None) is not None
+            and n_rows * row_w_pad * 4 <= int(getattr(ca_comm, "max_push_size", 0))
+        )
+        use_ar = (
+            not use_ag_push
+            and id_plus_one_ok
+            and ca_comm is not None
+            and not getattr(ca_comm, "disabled", True)
+            and getattr(ca_comm, "has_multicast", False)
+            and hasattr(tp_group, "all_reduce")
+        )
+        if use_ag_push:
+            from sglang.kernels.ops.communication import nvlink_comm
+
+            packed = torch.empty((n_rows, row_w_pad), dtype=torch.float32, device=logits.device)
+            gathered_2d = torch.empty((tp_size * n_rows, row_w_pad), dtype=torch.float32, device=logits.device)
+            logits_topk16_pack_ar(logits, packed, num_org, k, start_idx, -1, tp_group.rank_in_group, with_partition, False)
+            nvlink_comm.all_gather_push(ca_comm.obj, packed, gathered_2d)
+            recv, use_ar = gathered_2d.view(tp_size, n_rows, row_w_pad), True
+        elif use_ar:
+            ar_buf = torch.empty((tp_size, n_rows, row_w), dtype=torch.float32, device=logits.device)
+            logits_topk16_pack_ar(logits, ar_buf, num_org, k, start_idx, tp_size, tp_group.rank_in_group, with_partition, True)
+            recv = tp_group.all_reduce(ar_buf)
+        elif hasattr(tp_group, "all_gather_into_tensor"):
+            packed = torch.empty((n_rows, row_w), dtype=torch.float32, device=logits.device)
+            recv = torch.empty((tp_size, n_rows, row_w), dtype=torch.float32, device=logits.device)
+            logits_topk16_pack_ar(logits, packed, num_org, k, start_idx, tp_size, tp_group.rank_in_group, with_partition, False)
+            tp_group.all_gather_into_tensor(recv, packed)
+        else:
+            recv = None
+        if recv is not None:
+            out_vals = torch.empty(
+                (n_rows, k), dtype=torch.float32, device=logits.device
+            )
+            out_ids = torch.empty(
+                (n_rows, k), dtype=torch.int64, device=logits.device
+            )
+            out_lse = (
+                torch.empty((n_rows,), dtype=torch.float32, device=logits.device)
+                if with_partition
+                else None
+            )
+            candidate_topk_select_global(
+                recv,
+                out_vals,
+                out_ids,
+                out_lse,
+                k,
+                id_plus_one=use_ar,
+                logit_scale=logit_scale,
+                softcap=softcap,
+            )
+            return out_ids, out_vals, out_lse
+        if logits.shape[-1] > num_org:
+            logits[:, num_org:] = float("-inf")
+
+    def _apply_unary(v: torch.Tensor) -> torch.Tensor:
+        if logit_scale is None and softcap is None:
+            return v
+        vf = v.float()
+        if logit_scale is not None and logit_scale != 1.0:
+            vf.mul_(logit_scale)
+        if softcap is not None:
+            vf.div_(softcap).tanh_().mul_(softcap)
+        return vf
+
     lse = None
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
         vals, ids = _radix_topk(logits, k)
     if tp:
-        return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+        return ids.long(), _apply_unary(vals), lse
+    tp_group = getattr(get_parallel(), "tp_group", None)
+    start_idx = int(lm_head.shard_indices.org_vocab_start_index)
+    if not _is_cpu and vals.is_cuda and tp_group is not None and hasattr(tp_group, "all_gather_into_tensor"):
+        tp_size = tp_group.world_size
+        n_rows = vals.shape[0]
+        extra = 1 if lse is not None else 0
+        packed = torch.empty(
+            (n_rows, 2 * k + extra), dtype=torch.float32, device=vals.device
+        )
+        recv = torch.empty(
+            (tp_size, n_rows, 2 * k + extra), dtype=torch.float32, device=vals.device
+        )
+        packed[:, :k].copy_(vals.float())
+        ids_i32 = ids.to(torch.int32) + start_idx
+        packed[:, k : 2 * k].copy_(ids_i32.view(torch.float32))
+        if lse is not None:
+            packed[:, 2 * k].copy_(lse.float())
+        tp_group.all_gather_into_tensor(recv, packed)
+        gathered_vals = recv[:, :, :k].permute(1, 0, 2).reshape(n_rows, tp_size * k)
+        gathered_ids = (
+            recv[:, :, k : 2 * k]
+            .view(torch.int32)
+            .permute(1, 0, 2)
+            .reshape(n_rows, tp_size * k)
+        )
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        if lse is not None:
+            lse = torch.logsumexp(recv[:, :, 2 * k], dim=0)
+        return torch.gather(gathered_ids, -1, sel).long(), _apply_unary(top_vals), lse
+    global_ids = ids.long() + start_idx
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
@@ -151,7 +357,7 @@ def candidate_topk(
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    return torch.gather(gathered_ids, -1, sel).long(), _apply_unary(top_vals), lse
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -442,7 +648,17 @@ class DFlashAttention(nn.Module):
             bias = (
                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
             )
-            kv = F.linear(hidden_states, weight, bias)
+            if (
+                not _is_cpu
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and weight.dtype == torch.bfloat16
+            ):
+                from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+                kv = bf16_gemm_dispatch(hidden_states.contiguous(), weight, bias)
+            else:
+                kv = F.linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
         else:
             # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
@@ -558,9 +774,21 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
+        self._full_proj_features = 2 * self.taps * self.num_groups
+        self._ag_sharded = False
         self.kernel_projection = nn.Linear(
-            hidden_size, 2 * self.taps * self.num_groups, bias=False
+            hidden_size, self._full_proj_features, bias=False
         )
+
+    def maybe_shard_for_gemm_ag(self) -> bool:
+        if self._ag_sharded:
+            return False
+        if _maybe_shard_linear_for_gemm_ag(
+            self.kernel_projection, self._full_proj_features, 1
+        ):
+            self._ag_sharded = True
+            return True
+        return False
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
         # Marked here, not inside: by the time the compiled function traces, the dim
@@ -579,7 +807,27 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        if self._ag_sharded:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                gemm_ag_pre_sharded,
+            )
+
+            tp_ca = get_parallel().tp_group.ca_comm
+            orig_dtype = hidden_states.dtype
+            x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            if orig_dtype != torch.bfloat16:
+                x_2d = x_2d.to(torch.bfloat16)
+            proj_out = gemm_ag_pre_sharded(
+                tp_ca,
+                x_2d,
+                self.kernel_projection.weight,
+                self._full_proj_features,
+            )
+            if orig_dtype != torch.bfloat16:
+                proj_out = proj_out.to(orig_dtype)
+        else:
+            proj_out = _linear_bf16_fast(hidden_states, self.kernel_projection)
+        coefficients = proj_out.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -827,7 +1075,116 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def maybe_shard_fc_for_tp(self) -> bool:
+        if getattr(self, "_fc_sharded", False) or self.quantizable:
+            return False
+        if getattr(self.fc, "bias", None) is not None:
+            return False
+        w = self.fc.weight
+        full_out = int(w.shape[0])
+        tp_group = get_parallel().tp_group
+        tp_ca = getattr(tp_group, "ca_comm", None) if tp_group is not None else None
+        if (
+            _is_cpu
+            or torch.version.cuda is None
+            or not w.is_cuda
+            or w.dtype != torch.bfloat16
+            or full_out not in (2048, 4096, 8192)
+            or torch.cuda.get_device_capability(w.device)[0] < 9
+            or tp_ca is None
+            or getattr(tp_ca, "disabled", True)
+            or not getattr(tp_ca, "has_multicast", False)
+            or tp_ca.world_size not in (4, 8)
+            or full_out % tp_ca.world_size != 0
+            or tp_ca.max_push_size < 512 * (full_out // tp_ca.world_size) * 2
+            or tp_ca.config.num_push_blocks < 2
+        ):
+            return False
+        from sglang.kernels.ops.communication.muse_spark_all_gather import _jit_module
+
+        _jit_module(full_out, tp_ca.world_size)
+        n_local = full_out // tp_ca.world_size
+        # Keep full fc.weight for SP-local prefill projection; zero-copy contiguous view for decode.
+        self._fc_weight_shard = w.data[tp_ca.rank * n_local : (tp_ca.rank + 1) * n_local]
+        self._fc_full_out = full_out
+        self._fc_sharded = True
+        return True
+
+    def post_load_tp_optimizations(self) -> None:
+        any_sharded = self.maybe_shard_fc_for_tp()
+        for mod in self.modules():
+            if isinstance(mod, DFlashGroupedConv) and mod.maybe_shard_for_gemm_ag():
+                any_sharded = True
+        if any_sharded and torch.version.cuda is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _apply_fc_projection(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self.quantizable
+            or _is_cpu
+            or torch.version.cuda is None
+            or not x.is_cuda
+            or getattr(self.fc, "bias", None) is not None
+        ):
+            out = self.fc(x)
+            return out[0] if self.quantizable else out
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            gemm_ag_supported,
+        )
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+            gemm_ag,
+            gemm_ag_pre_sharded,
+            gemm_local,
+        )
+        from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+        tp_group = get_parallel().tp_group
+        tp_size = tp_group.world_size if tp_group is not None else 1
+        comm = tp_group.ca_comm if tp_size > 1 else None
+        if getattr(self, "_fc_sharded", False):
+            orig_dtype = x.dtype
+            x_bf16 = x.contiguous() if orig_dtype == torch.bfloat16 else x.to(torch.bfloat16).contiguous()
+            w_shard = getattr(self, "_fc_weight_shard", self.fc.weight)
+            if x_bf16.shape[0] <= 512 and comm is not None:
+                res = gemm_ag_pre_sharded(comm, x_bf16, w_shard, self._fc_full_out)
+            else:
+                local_slice = bf16_gemm_dispatch(x_bf16, w_shard, None)
+                gathered = local_slice.new_empty(
+                    (tp_size, x_bf16.shape[0], local_slice.shape[1])
+                )
+                tp_group.all_gather_into_tensor(gathered, local_slice)
+                res = gathered.permute(1, 0, 2).contiguous().view(x_bf16.shape[0], -1)
+            return res if orig_dtype == torch.bfloat16 else res.to(orig_dtype)
+        if x.dtype != torch.bfloat16 or self.fc.weight.dtype != torch.bfloat16:
+            return self.fc(x)
+        if (
+            tp_size in (4, 8)
+            and comm is not None
+            and gemm_ag_supported(comm, x, self.fc.weight)
+        ):
+            return gemm_ag(comm, x, self.fc.weight)
+        if (
+            tp_size in (4, 8)
+            and comm is not None
+            and not comm.disabled
+            and x.shape[0] > 0
+            and self.fc.weight.shape[0] % tp_size == 0
+        ):
+            local_slice = gemm_local(comm, x, self.fc.weight)
+            gathered = local_slice.new_empty(
+                (tp_size, x.shape[0], local_slice.shape[1])
+            )
+            tp_group.all_gather_into_tensor(gathered, local_slice)
+            return gathered.permute(1, 0, 2).contiguous().view(x.shape[0], -1)
+        return bf16_gemm_dispatch(x, self.fc.weight, None)
+
+    def project_target_hidden(
+        self,
+        target_hidden: torch.Tensor,
+        *,
+        skip_hidden_norm: bool = False,
+        sp_local: bool = False,
+    ) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
@@ -839,10 +1196,32 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        if sp_local:
+            if (
+                not self.quantizable
+                and not _is_cpu
+                and torch.version.cuda is not None
+                and target_hidden.is_cuda
+                and getattr(self.fc, "bias", None) is None
+                and self.fc.weight.dtype == torch.bfloat16
+            ):
+                from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+                orig_dtype = target_hidden.dtype
+                x_bf16 = (
+                    target_hidden.contiguous()
+                    if orig_dtype == torch.bfloat16
+                    else target_hidden.to(torch.bfloat16).contiguous()
+                )
+                projected = bf16_gemm_dispatch(x_bf16, self.fc.weight, None)
+                if orig_dtype != torch.bfloat16:
+                    projected = projected.to(orig_dtype)
+            else:
+                out = self.fc(target_hidden)
+                projected = out[0] if self.quantizable else out
+        else:
+            projected = self._apply_fc_projection(target_hidden)
+        return projected if skip_hidden_norm else self.hidden_norm(projected)
 
     @torch.no_grad()
     def forward(
@@ -859,6 +1238,8 @@ class DFlashDraftModel(nn.Module):
                 input_embeds = self.embed_tokens(input_ids)
             elif hasattr(self, "forward_embed"):
                 input_embeds = self.forward_embed(input_ids)
+            elif getattr(self, "_dflash_input_preparation_eager", None) is not None:
+                input_embeds = self._dflash_input_preparation_eager(input_ids)
             else:
                 raise ValueError(
                     "DFlashDraftModel requires `input_embeds` (use the target "
@@ -997,6 +1378,11 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        # Reset post-load TP sharding flags so runtime weight reloads stay consistent.
+        self._fc_sharded = False
+        for _m in self.modules():
+            if isinstance(_m, DFlashGroupedConv):
+                _m._ag_sharded = False
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1185,7 +1571,7 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        hidden = _linear_bf16_fast(hidden_states, self.hidden_projection)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -1296,10 +1682,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        dcfg = getattr(self, "draft_config", None)
+        if dcfg is None:
+            ids, vals, _ = candidate_topk(hidden, self.lm_head, self.candidate_selector.top_k)
+            return ids, self._transform_unary_logits(vals)
+        mult = dcfg.output_multiplier
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            logit_scale=(mult if mult != 1.0 else None),
+            softcap=dcfg.final_logit_softcapping,
         )
-        return ids, self._transform_unary_logits(vals)
+        return ids, vals.float()
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):

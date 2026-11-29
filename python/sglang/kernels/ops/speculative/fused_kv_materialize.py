@@ -111,6 +111,8 @@ def _fused_norm_rope_kernel_stacked(
     ).to(tl.float32)
     k_second = k_second_raw * inv_rms * norm_w_second
 
+    k_first = k_first.to(v_raw.dtype).to(tl.float32)
+    k_second = k_second.to(v_raw.dtype).to(tl.float32)
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
 
@@ -288,6 +290,9 @@ class FusedKVMaterializeHelper:
         self._proj_workspace: Optional[torch.Tensor] = None
         self._k_workspace: Optional[torch.Tensor] = None
         self._v_workspace: Optional[torch.Tensor] = None
+        self._cached_pool_key: Optional[tuple] = None
+        self._k_pool_ptrs_gpu: Optional[torch.Tensor] = None
+        self._v_pool_ptrs_gpu: Optional[torch.Tensor] = None
 
         kv_weights = []
         k_norm_weights = []
@@ -325,10 +330,17 @@ class FusedKVMaterializeHelper:
             k_norm_weights.append(attn.k_norm.weight)
             eps_values.append(float(attn.k_norm.variance_epsilon))
 
-        flat_kv_weight = torch.stack(kv_weights).reshape(
-            self.n_layers * self.layer_out_dim, -1
+        flat_kv_weight = (
+            torch.stack(kv_weights)
+            .reshape(self.n_layers * self.layer_out_dim, -1)
+            .contiguous()
         )
-        self.flat_kv_weight_t = flat_kv_weight.transpose(0, 1).contiguous()
+        self.flat_kv_weight = flat_kv_weight
+        self.flat_kv_weight_t = flat_kv_weight.transpose(0, 1)
+        if flat_kv_weight.is_cuda and flat_kv_weight.dtype == torch.bfloat16:
+            from sglang.srt.layers.quantization.unquant import _maybe_warm_sm90_warp_nk
+
+            _maybe_warm_sm90_warp_nk(flat_kv_weight, None)
         self.k_norm_weights = torch.stack(k_norm_weights).contiguous()
         self.eps_values = torch.tensor(
             eps_values, dtype=torch.float32, device=self.device
@@ -358,33 +370,77 @@ class FusedKVMaterializeHelper:
             cos_sin_cache = cos_sin_cache.to(self.device)
         return cos_sin_cache
 
-    def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
-        if (
-            self._workspace_capacity >= total_ctx
-            and self._workspace_dtype == dtype
-            and self._proj_workspace is not None
-            and self._k_workspace is not None
+    def _ensure_workspace(
+        self, total_ctx: int, dtype: torch.dtype, need_kv_buffers: bool = True
+    ) -> None:
+        proj_ok = self._proj_workspace is not None
+        kv_ok = not need_kv_buffers or (
+            self._k_workspace is not None
             and self._v_workspace is not None
-        ):
+            and self._k_workspace.shape[1] >= total_ctx
+        )
+        if self._workspace_capacity >= total_ctx and self._workspace_dtype == dtype and proj_ok and kv_ok:
             return
+        new_cap = max(1, total_ctx, self._workspace_capacity)
+        if 0 < self._workspace_capacity < 1024 and total_ctx <= 1024:
+            new_cap = min(1024, max(new_cap, self._workspace_capacity * 2))
+        if not proj_ok or self._workspace_capacity < new_cap or self._workspace_dtype != dtype:
+            self._proj_workspace = torch.empty(
+                (new_cap, self.n_layers * self.layer_out_dim),
+                dtype=dtype,
+                device=self.device,
+            )
+            self._workspace_capacity = new_cap
+            self._workspace_dtype = dtype
+        if need_kv_buffers and not kv_ok:
+            self._k_workspace = torch.empty(
+                (self.n_layers, new_cap, self.num_kv_heads, self.head_dim),
+                dtype=dtype,
+                device=self.device,
+            )
+            self._v_workspace = torch.empty_like(self._k_workspace)
 
-        new_capacity = max(1, total_ctx)
-        if self._workspace_capacity > 0:
-            new_capacity = max(new_capacity, self._workspace_capacity * 2)
+    def _prepare_ctx_and_rope(
+        self, ctx_hidden: torch.Tensor, positions: torch.Tensor, need_kv_buffers: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        total_ctx = ctx_hidden.shape[0]
+        if positions.ndim != 1:
+            positions = positions.reshape(-1)
+        if positions.numel() != total_ctx:
+            raise ValueError(f"Context length mismatch: {total_ctx} vs {positions.numel()}")
+        if ctx_hidden.device != self.device:
+            ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
+        if ctx_hidden.dtype != self.flat_kv_weight.dtype:
+            ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
+        if positions.device != self.device or positions.dtype != torch.int64:
+            positions = positions.to(device=self.device, dtype=torch.int64, non_blocking=True)
+        max_pos = self.max_position_hint if self.max_position_hint is not None else int(positions.max().item())
+        cos_sin_cache = self._ensure_rope_cache(max_pos)
+        self._ensure_workspace(total_ctx, ctx_hidden.dtype, need_kv_buffers=need_kv_buffers)
+        return ctx_hidden, positions, cos_sin_cache
 
-        self._proj_workspace = torch.empty(
-            (new_capacity, self.n_layers * self.layer_out_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._k_workspace = torch.empty(
-            (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._v_workspace = torch.empty_like(self._k_workspace)
-        self._workspace_capacity = new_capacity
-        self._workspace_dtype = dtype
+    def _project_kv(self, ctx_hidden: torch.Tensor) -> torch.Tensor:
+        total_ctx = ctx_hidden.shape[0]
+        if (
+            ctx_hidden.is_cuda
+            and ctx_hidden.dtype == torch.bfloat16
+            and self.flat_kv_weight.dtype == torch.bfloat16
+            and total_ctx <= 256
+        ):
+            from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+            p2d = bf16_gemm_dispatch(ctx_hidden.contiguous(), self.flat_kv_weight, None)
+            return p2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+        p2d = self._proj_workspace[:total_ctx]
+        if self._mm_out_supported:
+            try:
+                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=p2d)
+            except Exception:
+                self._mm_out_supported = False
+                p2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+        else:
+            p2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+        return p2d.view(total_ctx, self.n_layers, self.layer_out_dim)
 
     def materialize(
         self,
@@ -392,55 +448,12 @@ class FusedKVMaterializeHelper:
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
     ) -> None:
-        """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
         if total_ctx == 0:
             return
-
-        if positions.ndim != 1:
-            positions = positions.reshape(-1)
-        if positions.numel() != total_ctx:
-            raise ValueError(
-                "positions must match ctx_hidden token count for fused KV materialization: "
-                f"positions={positions.numel()}, total_ctx={total_ctx}."
-            )
-
-        if ctx_hidden.device != self.device:
-            ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
-        if ctx_hidden.dtype != self.flat_kv_weight_t.dtype:
-            ctx_hidden = ctx_hidden.to(self.flat_kv_weight_t.dtype)
-        if positions.device != self.device:
-            positions = positions.to(
-                device=self.device, dtype=torch.int64, non_blocking=True
-            )
-        elif positions.dtype != torch.int64:
-            positions = positions.to(torch.int64)
-
-        max_position = (
-            self.max_position_hint
-            if self.max_position_hint is not None
-            else int(positions.max().item())
-        )
-        cos_sin_cache = self._ensure_rope_cache(max_position)
-
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-        assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
-
-        proj_out_2d = self._proj_workspace[:total_ctx]
-        if self._mm_out_supported:
-            try:
-                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
-            except Exception:
-                self._mm_out_supported = False
-                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
-        else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
-
-        proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
-        tmp_k = self._k_workspace[:, :total_ctx]
-        tmp_v = self._v_workspace[:, :total_ctx]
+        ctx_hidden, positions, cos_sin_cache = self._prepare_ctx_and_rope(ctx_hidden, positions, True)
+        assert self._k_workspace is not None and self._v_workspace is not None
+        proj_out = self._project_kv(ctx_hidden)
         cache_k, cache_v = _fused_norm_rope_stacked(
             proj_out,
             self.k_norm_weights,
@@ -450,8 +463,119 @@ class FusedKVMaterializeHelper:
             self.num_kv_heads,
             self.head_dim,
             self.rotary_dim,
-            k_out=tmp_k,
-            v_out=tmp_v,
+            k_out=self._k_workspace[:, :total_ctx],
+            v_out=self._v_workspace[:, :total_ctx],
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def materialize_direct_to_pool(
+        self,
+        *,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        k_buffers: List[torch.Tensor],
+        v_buffers: List[torch.Tensor],
+        cache_loc: Optional[torch.Tensor] = None,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+    ) -> bool:
+        total_ctx = ctx_hidden.shape[0]
+        if total_ctx == 0:
+            return True
+        p_dt = k_buffers[0].dtype
+        is_fp8 = p_dt in (
+            getattr(torch, "float8_e4m3fn", None),
+            getattr(torch, "float8_e4m3fnuz", None),
+        )
+        if (
+            not ctx_hidden.is_cuda
+            or not self.is_neox_style
+            or self.rotary_dim != self.head_dim
+            or is_fp8
+            or (self.head_dim & (self.head_dim - 1)) != 0
+        ):
+            return False
+        ctx_hidden, positions, cos_sin = self._prepare_ctx_and_rope(ctx_hidden, positions, False)
+        proj_out = self._project_kv(ctx_hidden)
+        has_commit = cache_loc_2d is not None and commit_lens is not None
+
+        pkey = tuple((kb.data_ptr(), vb.data_ptr(), kb.stride(0)) for kb, vb in zip(k_buffers, v_buffers))
+        if self._cached_pool_key != pkey:
+            self._k_pool_ptrs_gpu = torch.tensor([kb.data_ptr() for kb in k_buffers], dtype=torch.int64, device=self.device)
+            self._v_pool_ptrs_gpu = torch.tensor([vb.data_ptr() for vb in v_buffers], dtype=torch.int64, device=self.device)
+            self._cached_pool_key = pkey
+
+        loc_t = cache_loc_2d if has_commit else cache_loc
+        assert loc_t is not None
+        lr_st = loc_t.stride(0) if has_commit else 0
+        lc_st = loc_t.stride(1) if has_commit else loc_t.stride(0)
+        bsz = int(loc_t.shape[1]) if has_commit else 1
+        cm_t = commit_lens if has_commit and commit_lens is not None else positions
+
+        _fused_norm_rope_scatter_kv_packed_kernel[(total_ctx,)](
+            proj_out, self.k_norm_weights, self.eps_values, cos_sin, positions,
+            self._k_pool_ptrs_gpu, self._v_pool_ptrs_gpu, k_buffers[0], loc_t, cm_t,
+            proj_out.stride(0), proj_out.stride(1), self.k_norm_weights.stride(0),
+            cos_sin.stride(0), k_buffers[0].stride(0), lr_st, lc_st, cm_t.stride(0),
+            total_ctx, bsz, self.n_layers, self.num_kv_heads, self.head_dim,
+            self.kv_size, self.head_dim // 2, has_commit, num_warps=2,
+        )
+        return True
+
+
+@triton.jit
+def _fused_norm_rope_scatter_kv_packed_kernel(
+    kv_ptr, k_norm_weight_ptr, eps_ptr, cos_sin_cache_ptr, positions_ptr,
+    k_pool_ptrs_ptr, v_pool_ptrs_ptr, pool_type_ref_ptr, loc_ptr, commit_lens_ptr,
+    kv_stride_ctx, kv_stride_layer, k_norm_weight_stride_layer, cos_sin_stride_pos,
+    pool_stride_tok, loc_row_stride, loc_col_stride, commit_stride, total_ctx, block_size,
+    N_LAYERS: tl.constexpr, NUM_KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr,
+    KV_SIZE: tl.constexpr, HALF_ROT: tl.constexpr, HAS_COMMIT: tl.constexpr,
+):
+    ctx_id = tl.program_id(0).to(tl.int64)
+    if ctx_id >= total_ctx:
+        return
+    if HAS_COMMIT:
+        b = ctx_id // block_size
+        col = ctx_id - b * block_size
+        if col >= tl.load(commit_lens_ptr + b * commit_stride).to(tl.int64):
+            return
+        slot = tl.load(loc_ptr + b * loc_row_stride + col * loc_col_stride).to(tl.int64)
+    else:
+        slot = tl.load(loc_ptr + ctx_id * loc_col_stride).to(tl.int64)
+    if slot < 0:
+        return
+
+    pos = tl.load(positions_ptr + ctx_id).to(tl.int64)
+    half_offs = tl.arange(0, HALF_ROT)
+    cs_base = cos_sin_cache_ptr + pos * cos_sin_stride_pos
+    cos_v = tl.load(cs_base + half_offs).to(tl.float32)
+    sin_v = tl.load(cs_base + HALF_ROT + half_offs).to(tl.float32)
+    out_ty = pool_type_ref_ptr.dtype.element_ty
+    slot_off = slot * pool_stride_tok
+
+    for l_id in tl.static_range(0, N_LAYERS):
+        eps = tl.load(eps_ptr + l_id).to(tl.float32)
+        w_base = k_norm_weight_ptr + l_id * k_norm_weight_stride_layer
+        w0 = tl.load(w_base + half_offs).to(tl.float32)
+        w1 = tl.load(w_base + HALF_ROT + half_offs).to(tl.float32)
+        kp_base = tl.load(k_pool_ptrs_ptr + l_id).to(tl.uint64).to(pool_type_ref_ptr.dtype) + slot_off
+        vp_base = tl.load(v_pool_ptrs_ptr + l_id).to(tl.uint64).to(pool_type_ref_ptr.dtype) + slot_off
+        kv_base = kv_ptr + ctx_id * kv_stride_ctx + l_id * kv_stride_layer
+        for h_id in tl.static_range(0, NUM_KV_HEADS):
+            h_off = h_id * HEAD_DIM
+            k0_raw = tl.load(kv_base + h_off + half_offs)
+            k1_raw = tl.load(kv_base + h_off + HALF_ROT + half_offs)
+            k0_f = k0_raw.to(tl.float32)
+            k1_f = k1_raw.to(tl.float32)
+            sq = tl.sum(k0_f * k0_f, axis=0) + tl.sum(k1_f * k1_f, axis=0)
+            inv_rms = tl.rsqrt(sq / HEAD_DIM + eps)
+            k0_n = (k0_f * inv_rms * w0).to(k0_raw.dtype).to(tl.float32)
+            k1_n = (k1_f * inv_rms * w1).to(k0_raw.dtype).to(tl.float32)
+            tl.store(kp_base + h_off + half_offs, (k0_n * cos_v - k1_n * sin_v).to(out_ty))
+            tl.store(kp_base + h_off + HALF_ROT + half_offs, (k1_n * cos_v + k0_n * sin_v).to(out_ty))
+            v0 = tl.load(kv_base + KV_SIZE + h_off + half_offs)
+            v1 = tl.load(kv_base + KV_SIZE + h_off + HALF_ROT + half_offs)
+            tl.store(vp_base + h_off + half_offs, v0.to(out_ty))
+            tl.store(vp_base + h_off + HALF_ROT + half_offs, v1.to(out_ty))

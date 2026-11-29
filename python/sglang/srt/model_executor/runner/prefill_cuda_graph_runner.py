@@ -2294,9 +2294,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else None
             ),
             hidden_states=(
-                output.hidden_states[: self.raw_num_tokens]
+                output.hidden_states
                 if output.hidden_states is not None
-                else None
+                and getattr(output.hidden_states, "_sglang_aux_sp_num_tokens", None) is not None
+                else (
+                    output.hidden_states[: self.raw_num_tokens]
+                    if output.hidden_states is not None
+                    else None
+                )
             ),
             last_hidden_states=(
                 output.last_hidden_states[: self.raw_num_tokens]

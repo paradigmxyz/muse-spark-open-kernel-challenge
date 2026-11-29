@@ -73,8 +73,9 @@ def fused_muse_spark_routing_jit(
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
-    num_tokens, num_experts = gating_output.shape
-    assert bias.shape[0] == num_experts and bias.is_contiguous()
+    num_tokens, g_cols = gating_output.shape
+    num_experts = bias.shape[0]
+    assert g_cols in (num_experts, 2 * num_experts) and bias.is_contiguous()
 
     norm_mode = _NORMALIZATION_MODES[router_score_normalization]
     bias_f32 = bias if bias.dtype == torch.float32 else bias.float()
@@ -99,6 +100,8 @@ def fused_muse_spark_routing_jit(
         norm_mode,
         _warps_per_block(num_tokens),
     )
+    if num_valid_tokens is not None and num_valid_tokens.ndim == 0:
+        num_valid_tokens = num_valid_tokens.reshape(1)
     module.fused_muse_spark_routing(
         gating_output,
         bias_f32,

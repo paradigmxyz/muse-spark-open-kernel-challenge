@@ -58,14 +58,19 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
+SP_MIN_EAGER_TOKENS = 512
+
+
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
+    arch = architectures[0] if architectures else None
     get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+        get_parallel().enable_layernorm_sp and arch in SP_SUPPORTED_ARCHITECTURES
+    )
+    _sp_state.min_eager_tokens = (
+        0 if (arch is not None and not is_muse_spark_architecture(arch)) else SP_MIN_EAGER_TOKENS
     )
 
 
@@ -73,7 +78,7 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,7 +87,17 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None or _sp_state.min_eager_tokens <= 0:
+        return True
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_full_prefill_graph,
+    )
+
+    if is_in_full_prefill_graph():
+        return True
+    return num_tokens > _sp_state.min_eager_tokens
 
 
 class _SPForwardState:
@@ -94,6 +109,7 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    min_eager_tokens: int = SP_MIN_EAGER_TOKENS
 
 
 _sp_state = _SPForwardState()
@@ -143,6 +159,26 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_exit_gather_indexed(
+    hidden_states: torch.Tensor, indices: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Gather only ``indices`` from sequence-sharded ``hidden_states`` via a tiny AllReduce."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return hidden_states[:num_tokens][indices]
+    shard_len = hidden_states.shape[0]
+    rank = tp_group.rank_in_group
+    start = rank * shard_len
+    end = start + shard_len
+    idx_long = indices.to(dtype=torch.long, device=hidden_states.device)
+    owned = (idx_long >= start) & (idx_long < end)
+    local_idx = (idx_long - start).clamp_(0, max(shard_len - 1, 0))
+    selected = hidden_states.index_select(0, local_idx)
+    selected.mul_(owned.view(-1, *([1] * (selected.ndim - 1))))
+    return tp_group.all_reduce(selected)
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +192,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, int(input_ids.shape[0])):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,18 +220,28 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, num_tokens: Optional[int] = None) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on SM100; on SM90 (8xH200 NVSwitch), RowParallel
+    sets ``_sp_disable_symm_mem=True`` (GEMM+NVLS is 5.1x-11.5x faster) while
+    ColumnParallel sets ``_sp_symm_mem_min_tokens=4096`` so ``M >= 4096`` uses
+    ``fused_all_gather_matmul`` (1.59x faster at M=8192) and smaller ``M`` uses
+    AG+cuBLASLt. All ranks observe the same ``num_tokens`` and static flags.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_disable_symm_mem", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
+    if (
+        not getattr(linear, "_sp_use_cutlass", False)
+        and num_tokens is not None
+    ):
+        min_symm = getattr(linear, "_sp_symm_mem_min_tokens", 0)
+        if min_symm > 0 and num_tokens < min_symm:
+            return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
@@ -214,7 +260,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens=num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -235,6 +281,7 @@ def column_parallel_g_matmul(
             [linear.weight.t()],
             gather_dim=0,
             group_name=group_name,
+            return_A=False,
         )
         return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
@@ -256,7 +303,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens=num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

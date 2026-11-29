@@ -12,6 +12,7 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
     _prepare_dflash_draft_block_unchecked,
+    build_dflash_noise_embed_triton,
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
@@ -269,6 +270,7 @@ class _SelectorDraftSampler:
         # baked into the captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
+        self._last_staged_all_greedy_bs = max_bs
         self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
         self.candidate_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
@@ -280,10 +282,13 @@ class _SelectorDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Host-side refresh of the static sampling params; must run before the draft
         graph replay that consumes them."""
-        if sampling_info is None or not self.sampling_enabled:
-            self.temperatures[:bs].fill_(1.0)
-            self.greedy_mask[:bs].fill_(True)
+        if sampling_info is None or not self.sampling_enabled or _is_all_greedy(sampling_info):
+            if getattr(self, "_last_staged_all_greedy_bs", 0) < bs:
+                self.temperatures[:bs].fill_(1.0)
+                self.greedy_mask[:bs].fill_(True)
+                self._last_staged_all_greedy_bs = bs
             return
+        self._last_staged_all_greedy_bs = 0
         torch.clamp(
             sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
             min=1e-5,
@@ -308,7 +313,10 @@ class _SelectorDraftSampler:
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
         )
-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+        if hasattr(self, "block_tokens_buf"):
+            self.block_tokens_buf[:bs, 1:].copy_(tokens)
+        else:
+            self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
 
@@ -521,6 +529,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     model_block_size,
                 )
         self.draft_model.set_block_size(self.block_size)
+        _post_tp_opt = getattr(self.draft_model, "post_load_tp_optimizations", None)
+        if callable(_post_tp_opt):
+            _post_tp_opt()
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -581,6 +592,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
+        self._draft_ntok_cache: dict[int, torch.Tensor] = {}
+        self._in_graph_noise_embed: bool = False
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
         )
@@ -681,6 +694,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        _dkv_dt = getattr(getattr(self.draft_model_runner, "token_to_kv_pool", None), "dtype", None)
+        if _dkv_dt is not None:
+            _exp_dt = getattr(self.draft_model_runner, "dtype", torch.bfloat16)
+            assert _dkv_dt == _exp_dt, (
+                f"DFlash draft KV cache dtype {_dkv_dt} != model dtype {_exp_dt} (refusing precision downgrade)!"
+            )
 
     def init_attention_backends(self):
         with (
@@ -745,11 +764,77 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+            if is_cuda():
+                _post_tp_opt = getattr(self.draft_model, "post_load_tp_optimizations", None)
+                if callable(_post_tp_opt):
+                    _post_tp_opt()
+                from sglang.srt.layers.quantization.unquant import (
+                    warm_module_sm90_bf16_weights,
+                )
+
+                warm_module_sm90_bf16_weights(self.draft_model)
+                from sglang.kernels.ops.sampling.muse_spark_draft_argmax_jit import (
+                    precompile_draft_argmax,
+                )
+
+                precompile_draft_argmax()
+                _kv_mat = getattr(self, "_fused_kv_helper", None)
+                if _kv_mat is not None:
+                    _kv_mat._ensure_workspace(1024, torch.bfloat16, need_kv_buffers=False)
+                if capture_decode_cuda_graph:
+                    prep_fn, eager_fn = self._build_in_graph_noise_embed_fns()
+                    if prep_fn is not None:
+                        self.draft_model_runner._dflash_input_preparation = prep_fn
+                        self.draft_model._dflash_input_preparation_eager = eager_fn
+                        self._in_graph_noise_embed = True
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+    def _build_in_graph_noise_embed_fns(self):
+        if (
+            self._full_embed_gpu is not None
+            or self.block_size <= 1
+            or get_parallel().attn_dp_enabled
+        ):
+            return None, None
+        target_model = self._target_worker.model_runner.model
+        embed_module = unwrap_lora_layer(
+            _resolve_dflash_embedding_module(self.draft_model, target_model)
+        )
+        m_id = torch.tensor(
+            [[int(self._mask_token_id)]], dtype=torch.int64, device=self.device
+        )
+        with torch.inference_mode():
+            raw_m = embed_module(m_id).squeeze(0).detach().clone()
+        scale = float(self._noise_embed_scale)
+        scaled_mask = (raw_m * scale) if scale != 1.0 else raw_m
+        block_size = int(self.block_size)
+
+        def _prepare_in_graph(
+            input_ids_1d: torch.Tensor, embeds_buf: torch.Tensor
+        ) -> torch.Tensor:
+            bs = input_ids_1d.shape[0] // block_size
+            anchor_ids = input_ids_1d.view(bs, block_size)[:, :1]
+            bonus_emb = embed_module(anchor_ids)
+            out_3d = embeds_buf.view(bs, block_size, -1)
+            build_dflash_noise_embed_triton(
+                bonus_emb, scaled_mask, block_size, scale, out=out_3d
+            )
+            return embeds_buf
+
+        def _prepare_eager(input_ids_1d: torch.Tensor) -> torch.Tensor:
+            bs = input_ids_1d.shape[0] // block_size
+            anchor_ids = input_ids_1d.view(bs, block_size)[:, :1]
+            bonus_emb = embed_module(anchor_ids)
+            out_3d = build_dflash_noise_embed_triton(
+                bonus_emb, scaled_mask, block_size, scale
+            )
+            return out_3d.view(-1, out_3d.shape[-1])
+
+        return _prepare_in_graph, _prepare_eager
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -915,13 +1000,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "(sampling_enabled=%s).",
                     self._selector_sampling_enabled,
                 )
-            return _SelectorDraftSampler(
+            _max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+            _sampler = _SelectorDraftSampler(
                 draft_model=self.draft_model,
                 block_size=self.block_size,
-                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+                max_bs=_max_bs,
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
             )
+            _sampler.block_tokens_buf = torch.empty(
+                (_max_bs, int(self.block_size)), dtype=torch.int64, device=self.device
+            )
+            return _sampler
         if self.lilicorr is not None:
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
@@ -1853,7 +1943,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 f"DFLASH positions must be 1D, got shape={tuple(positions.shape)}."
             )
-        num_tokens = int(target_hidden.shape[0])
+        sp_num_tokens = getattr(target_hidden, "_sglang_aux_sp_num_tokens", None)
+        num_tokens = int(sp_num_tokens) if sp_num_tokens is not None else int(target_hidden.shape[0])
         # Drop trailing alignment-padding rows (from TP/EP-size rounding)
         # before materializing into the draft KV; they would corrupt other
         # requests' cache slots.
@@ -1868,7 +1959,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     num_tokens,
                 )
                 self._logged_padding_trim = True
-            target_hidden = target_hidden[:expected_tokens]
+            if sp_num_tokens is not None:
+                sp_num_tokens = expected_tokens
+            else:
+                target_hidden = target_hidden[:expected_tokens]
             num_tokens = expected_tokens
         if int(cache_loc.numel()) != num_tokens:
             raise ValueError(
@@ -1922,11 +2016,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         # `cache_loc` arrives in the draft pool's id space (`_draft_write_ids`);
         # the callers' window buffers stay virtual for the compact
         # req_to_token rebuild.
+        ctx_hidden = None
+        if sp_num_tokens is not None:
+            from sglang.srt.layers import layernorm_sp
+
+            with torch.inference_mode():
+                ctx_local = self.draft_model.project_target_hidden(
+                    target_hidden, sp_local=True
+                )
+                ctx_hidden = layernorm_sp.sp_exit_gather(
+                    ctx_local, num_tokens=int(sp_num_tokens)
+                )
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if ctx_hidden is None:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -1961,7 +2067,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                         )
                         self._use_fused_kv_materialize = False
                         self._fused_kv_helper = None
-
                 for layer in self.draft_model.layers:
                     attn = layer.self_attn
                     layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
@@ -1999,7 +2104,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                     self._use_fused_kv_materialize = False
                     self._fused_kv_helper = None
-
             self._append_target_hidden_sequential(
                 ctx_hidden=ctx_hidden,
                 ctx_positions=positions,
@@ -2037,6 +2141,42 @@ class DFlashWorkerV2(BaseSpecWorker):
                 attn.attn.v_scale,
             )
 
+    def _resolve_direct_kv_pool_buffers(self, pool):
+        _ck = id(pool)
+        _c = getattr(self, "_direct_kv_pool_bufs_cache", None)
+        if _c is not None and _c[0] == _ck:
+            return _c[1]
+        helper = self._fused_kv_helper
+        if (
+            helper is None
+            or getattr(pool, "is_quantized_kv_cache", False)
+            or getattr(pool, "k_scale_buffer", None) is not None
+            or getattr(pool, "layer_transfer_counter", None) is not None
+            or getattr(pool, "requires_physical_write_loc", False)
+        ):
+            return None
+        ok_dt = {
+            torch.bfloat16, torch.float16, torch.float32,
+            getattr(torch, "float8_e4m3fn", torch.bfloat16),
+            getattr(torch, "float8_e4m3fnuz", torch.bfloat16),
+        }
+        k_bufs, v_bufs = [], []
+        tail = (helper.num_kv_heads, helper.head_dim)
+        for layer in self.draft_model.layers:
+            kb, vb = pool.get_kv_buffer(layer.self_attn.attn.layer_id)
+            if (
+                kb.ndim != 3 or vb.ndim != 3 or kb.shape[1:] != tail or vb.shape[1:] != tail
+                or kb.stride(1) != helper.head_dim or kb.stride(2) != 1
+                or vb.stride(1) != helper.head_dim or vb.stride(2) != 1
+                or kb.stride(0) != vb.stride(0) or kb.dtype != vb.dtype or kb.dtype not in ok_dt
+                or (k_bufs and (kb.stride(0) != k_bufs[0].stride(0) or kb.dtype != k_bufs[0].dtype))
+            ):
+                return None
+            k_bufs.append(kb)
+            v_bufs.append(vb)
+        self._direct_kv_pool_bufs_cache = (_ck, (k_bufs, v_bufs))
+        return k_bufs, v_bufs
+
     def _append_target_hidden_fused(
         self,
         ctx_hidden: torch.Tensor,
@@ -2045,10 +2185,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         ctx_cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
     ) -> None:
-        """Fused KV materialization using batched projection + Triton kernel."""
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
+        direct_bufs = self._resolve_direct_kv_pool_buffers(token_to_kv_pool)
+        if direct_bufs is not None:
+            if self._fused_kv_helper.materialize_direct_to_pool(
+                ctx_hidden=ctx_hidden,
+                positions=ctx_positions,
+                k_buffers=direct_bufs[0],
+                v_buffers=direct_bufs[1],
+                cache_loc=ctx_cache_loc,
+                cache_loc_2d=ctx_cache_loc_2d,
+                commit_lens=commit_lens,
+            ):
+                return
 
         def _write_layer_kv(
             layer_idx: int,
@@ -2223,10 +2374,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         else:
+            _synced = target_predict is not None
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if not _synced:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2513,6 +2666,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        _sampler_tok_buf = (
+            getattr(self._draft_sampler, "block_tokens_buf", None)
+            if self._draft_sampler is not None
+            else None
+        )
+        _direct_draft_buf = (
+            _sampler_tok_buf[:bs]
+            if _sampler_tok_buf is not None and bs <= int(_sampler_tok_buf.shape[0])
+            else self._draft_block_tokens_buf[:bs]
+        )
+        _draft_col0_seeded = False
         if self._use_triton_prepare_block:
             try:
                 _prepare_dflash_draft_block_unchecked(
@@ -2524,7 +2688,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions_out=positions_2d,
                     cache_loc_out=verify_out_cache_loc_2d,
                     mask_token_id=int(self._mask_token_id),
+                    draft_tokens_out=_direct_draft_buf,
                 )
+                _draft_col0_seeded = True
             except Exception as e:
                 self._use_triton_prepare_block = False
                 logger.warning(
@@ -2569,17 +2735,52 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
+        _cg = getattr(self.draft_model_runner, "decode_cuda_graph_runner", None)
+        use_in_graph_embed = (
+            self._in_graph_noise_embed
+            and batch.can_run_decode_cuda_graph
+            and _cg is not None
+            and bs <= _cg.max_bs
+        )
+        if use_in_graph_embed:
+            input_embeds = None
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            _noise_scaled = False
+            if self._full_embed_gpu is not None:
+                noise_embedding = torch.nn.functional.embedding(
+                    block_ids, self._full_embed_gpu
+                )
+            elif block_ids.ndim == 2 and block_ids.shape[1] > 1:
+                _w_ptr = embed_module.weight.data_ptr() if hasattr(embed_module, "weight") else None
+                if (
+                    getattr(self, "_cached_mask_embed", None) is None
+                    or getattr(self, "_cached_mask_embed_wptr", None) != (_w_ptr, self._noise_embed_scale)
+                ):
+                    _m_id = torch.tensor([[int(self._mask_token_id)]], dtype=block_ids.dtype, device=block_ids.device)
+                    raw_m = embed_module(_m_id).squeeze(0).detach().clone()
+                    self._cached_mask_embed = raw_m * self._noise_embed_scale if self._noise_embed_scale != 1.0 else raw_m
+                    self._cached_mask_embed_wptr = (_w_ptr, self._noise_embed_scale)
+                _ge = getattr(getattr(_cg, "buffers", None), "input_embeds", None)
+                _nout = (
+                    _ge[: bs * block_size].view(bs, block_size, -1)
+                    if (
+                        _ge is not None
+                        and _ge.shape[0] >= bs * block_size
+                        and _ge.shape[-1] == self._cached_mask_embed.shape[-1]
+                        and _ge.dtype == self._cached_mask_embed.dtype
+                        and _ge.device == block_ids.device
+                    )
+                    else None
+                )
+                noise_embedding = build_dflash_noise_embed_triton(
+                    embed_module(block_ids[:, :1]), self._cached_mask_embed, block_size, self._noise_embed_scale, out=_nout
+                )
+                _noise_scaled = True
+            else:
+                noise_embedding = embed_module(block_ids)
+            if not _noise_scaled and self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -2625,7 +2826,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # Host bound = committed prefix + one verify block.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
                 seq_lens_cpu.add_(block_size)
-                draft_seq_lens_sum = int(seq_lens_cpu.sum())
+                draft_seq_lens_sum = (
+                    int(batch.seq_lens_sum) + bs * block_size
+                    if batch.seq_lens_sum is not None
+                    else int(seq_lens_cpu.sum())
+                )
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
                 seq_lens_cpu.copy_(draft_input.nxt_kv_lens_cpu)
@@ -2651,7 +2856,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                self._draft_ntok_cache.setdefault(
+                    bs * block_size,
+                    torch.tensor(bs * block_size, dtype=torch.int32, device=device),
+                )
                 if enable_num_token_non_padded()
                 else None
             ),
@@ -2730,9 +2938,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 in_cuda_graph=False,
             )
         elif self._draft_sampler is not None and draft_out.can_run_graph:
-            draft_next = self._draft_sampler.out[
-                : bs * (int(self.block_size) - 1)
-            ].view(bs, int(self.block_size) - 1)
+            if _sampler_tok_buf is not None and bs <= int(_sampler_tok_buf.shape[0]):
+                draft_next = None
+            else:
+                draft_next = self._draft_sampler.out[
+                    : bs * (int(self.block_size) - 1)
+                ].view(bs, int(self.block_size) - 1)
             if (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
@@ -2807,9 +3018,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        draft_tokens = _direct_draft_buf
+        if not _draft_col0_seeded:
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
+        if draft_next is not None:
+            draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2838,8 +3051,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
-            # Verify host bound = committed prefix + one verify block (matches draft).
+        if seq_lens_cpu_backup is not None and not self.use_compact_draft_cache:
+            batch.seq_lens_cpu = seq_lens_cpu
+            batch.seq_lens_sum = draft_seq_lens_sum
+        elif seq_lens_cpu_backup is not None:
             verify_host_seq_lens = seq_lens_cpu_backup + block_size
             batch.seq_lens_cpu = verify_host_seq_lens
             batch.seq_lens_sum = int(verify_host_seq_lens.sum())

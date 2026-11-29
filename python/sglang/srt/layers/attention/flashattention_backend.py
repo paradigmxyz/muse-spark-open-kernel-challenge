@@ -108,6 +108,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    swa_scheduler_metadata: torch.Tensor = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -208,6 +209,12 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        _spec_alg = get_spec().speculative_algorithm
+        self._fa3_sched_causal = not (
+            self.is_draft_runner
+            and _spec_alg is not None
+            and SpeculativeAlgorithm.from_string(_spec_alg).is_dflash()
+        )
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
@@ -406,10 +413,102 @@ class FlashAttentionBackend(AttentionBackend):
             ),
         )
 
+    def _swa_window_tuple(self) -> tuple[int, int]:
+        w = getattr(self, "sliding_window_size", None)
+        return (int(w), 0) if w is not None and int(w) > 0 else (-1, -1)
+
+    def glue_draft_metadata(self) -> str:
+        if (
+            self.topk > 1
+            or self.use_sliding_window_kv_pool
+            or self.is_prefill_aware_swa
+            or self.local_attn_builder is not None
+            or self.kv_index_translator.is_translating
+        ):
+            return "backend draft prep not host-free"
+        return ""
+
+    def _refresh_fa3_sched_meta(
+        self,
+        meta,
+        bs: int,
+        max_k: int,
+        max_q: int = 1,
+        *,
+        assign: bool = False,
+        num_splits_override: Optional[int] = None,
+    ) -> None:
+        swa_win = self._swa_window_tuple()
+        base_k = max(int(max_k), 1)
+        for attr, buf, win, is_swa in (
+            ("scheduler_metadata", self._sched_meta_buf, (-1, -1), False),
+            ("swa_scheduler_metadata", getattr(self, "_swa_sched_meta_buf", None), swa_win, True),
+        ):
+            if buf is None or (not assign and getattr(meta, attr, None) is None) or (is_swa and win == (-1, -1)):
+                continue
+            eff_max_k = min(base_k, win[0] + max_q + 1) if is_swa else base_k
+            s = self._compute_scheduler_metadata(
+                bs,
+                max(eff_max_k, 1),
+                meta.cache_seqlens_int32,
+                meta.cu_seqlens_q,
+                max_seqlen_q=max_q,
+                window_size=win,
+                num_splits_override=num_splits_override,
+            )
+            if s is not None and s.shape[0] <= buf.shape[0]:
+                n = s.shape[0]
+                buf[:n].copy_(s)
+                if assign:
+                    if n < buf.shape[0]:
+                        buf[n:].zero_()
+                    setattr(meta, attr, buf[:n])
+
+    def _init_eager_fa3_sched_meta(
+        self, metadata: FlashAttentionMetadata, batch_size: int
+    ) -> None:
+        if (
+            self._get_scheduler_metadata is None
+            or self.use_mla
+            or self._disable_scheduler_metadata_precompute
+            or self.topk > 1
+            or self.is_prefill_aware_swa
+            or self.local_attn_builder is not None
+            or metadata.cache_seqlens_int32 is None
+            or metadata.cu_seqlens_q is None
+            or int(metadata.max_seq_len_q or 0) <= 0
+            or int(metadata.max_seq_len_k or 0) <= 0
+        ):
+            return
+        max_q = int(metadata.max_seq_len_q)
+        max_k = int(metadata.max_seq_len_k)
+        metadata.scheduler_metadata = self._compute_scheduler_metadata(
+            batch_size,
+            max_k,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            max_seqlen_q=max_q,
+            window_size=(-1, -1),
+            num_splits_override=self.num_splits,
+        )
+        swa_win = self._swa_window_tuple()
+        if swa_win != (-1, -1):
+            metadata.swa_scheduler_metadata = self._compute_scheduler_metadata(
+                batch_size,
+                max(min(max_k, swa_win[0] + max_q + 1), 1),
+                metadata.cache_seqlens_int32,
+                metadata.cu_seqlens_q,
+                max_seqlen_q=max_q,
+                window_size=swa_win,
+                num_splits_override=self.num_splits,
+            )
+
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q,
+        *, max_seqlen_q: int = 1, window_size: tuple[int, int] = (-1, -1),
+        num_splits_override: Optional[int] = None,
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +516,14 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
+        ns = (
+            num_splits_override
+            if num_splits_override is not None
+            else (self.num_splits if window_size != (-1, -1) else self.decode_num_splits)
+        )
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -430,9 +532,10 @@ class FlashAttentionBackend(AttentionBackend):
             qkv_dtype=self.kv_cache_dtype,
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
-            causal=True,
+            causal=self._fa3_sched_causal,
+            window_size=window_size,
             has_softcap=self.has_softcap,
-            num_splits=self.num_splits,
+            num_splits=ns,
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -615,15 +718,17 @@ class FlashAttentionBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
             n = swa_out_cache_loc.shape[0]
+            pad_n = forward_batch.positions.numel()
             assert_buffer_fits(
-                n,
+                max(n, pad_n),
                 self.cuda_graph_swa_out_cache_loc.shape[0],
                 "full decode SWA write locations",
             )
-            self.cuda_graph_swa_out_cache_loc[n:].zero_()
             if in_capture:
-                self.cuda_graph_swa_out_cache_loc[:n].zero_()
+                self.cuda_graph_swa_out_cache_loc[: max(n, pad_n)].zero_()
             else:
+                if n < pad_n:
+                    self.cuda_graph_swa_out_cache_loc[n:pad_n].zero_()
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
 
         if self._capture_unified_verify_metadata(forward_batch):
@@ -707,18 +812,7 @@ class FlashAttentionBackend(AttentionBackend):
                             buffers=self.decode_cuda_graph_local_attn_metadata,
                         )
                     )
-                if self._sched_meta_buf is not None:
-                    sched = self._compute_scheduler_metadata(
-                        bs,
-                        max(metadata.max_seq_len_k, 1),
-                        metadata.cache_seqlens_int32,
-                        metadata.cu_seqlens_q,
-                    )
-                    if sched is not None:
-                        n = sched.shape[0]
-                        self._sched_meta_buf[:n] = sched
-                        self._sched_meta_buf[n:] = 0
-                        metadata.scheduler_metadata = self._sched_meta_buf[:n]
+                self._refresh_fa3_sched_meta(metadata, bs, metadata.max_seq_len_k, metadata.max_seq_len_q, assign=True)
 
             if forward_mode.is_draft_extend_v2():
                 # CUDA graph bakes max_seq_len_q as a constant. replay() sets it to
@@ -1026,11 +1120,14 @@ class FlashAttentionBackend(AttentionBackend):
                 # Precompute FA3 scheduler metadata to avoid per-layer
                 # prepare_varlen_num_blocks kernel calls
                 metadata.scheduler_metadata = self._compute_scheduler_metadata(
-                    batch_size,
-                    metadata.max_seq_len_k,
-                    metadata.cache_seqlens_int32,
-                    metadata.cu_seqlens_q,
+                    batch_size, metadata.max_seq_len_k, metadata.cache_seqlens_int32, metadata.cu_seqlens_q,
+                    max_seqlen_q=metadata.max_seq_len_q,
                 )
+                if self.has_swa and self._swa_window_tuple() != (-1, -1):
+                    metadata.swa_scheduler_metadata = self._compute_scheduler_metadata(
+                        batch_size, metadata.max_seq_len_k, metadata.cache_seqlens_int32, metadata.cu_seqlens_q,
+                        max_seqlen_q=metadata.max_seq_len_q, window_size=self._swa_window_tuple(),
+                    )
             # TODO: we need to test this part for llama 4 eagle case
             self._maybe_init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
@@ -1081,6 +1178,7 @@ class FlashAttentionBackend(AttentionBackend):
                 ]
 
                 self._maybe_init_local_attn_metadata(metadata, device)
+                self._init_eager_fa3_sched_meta(metadata, batch_size)
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
@@ -1220,6 +1318,11 @@ class FlashAttentionBackend(AttentionBackend):
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
                 self._maybe_init_local_attn_metadata(metadata, device)
+                if (
+                    forward_batch.extend_num_tokens is not None
+                    and forward_batch.extend_num_tokens < 4096
+                ):
+                    self._init_eager_fa3_sched_meta(metadata, batch_size)
 
             if self.is_prefill_aware_swa:
                 self._pa_swa_prefill_lens[
@@ -1438,12 +1541,24 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8: bool = False):
+        fp8_unscaled_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self.fa_impl_ver == 3
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_unscaled_ok)
             or self.use_mla
             or layer.is_cross_attention
-            or self.kv_index_translator.is_translating
+            or (
+                self.kv_index_translator.is_translating
+                and not getattr(forward_batch, "out_cache_loc_is_physical", False)
+            )
+            or getattr(self.token_to_kv_pool, "layer_transfer_counter", None) is not None
             or self._kv_shard_pool is not None
             or self.fa_skip_kv_cache
             or layer.tp_k_head_num != layer.tp_v_head_num
@@ -1469,7 +1584,7 @@ class FlashAttentionBackend(AttentionBackend):
             (layer.tp_v_head_num, layer.v_head_dim),
         )
         for buffer, shape in zip(buffers, shapes):
-            if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
+            if buffer.shape[1:] != shape or not buffer.is_contiguous() or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
 
@@ -1786,6 +1901,30 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                sched_meta = None
+                if (
+                    self.fa_impl_ver == 3
+                    and (
+                        forward_batch.forward_mode.is_target_verify()
+                        or (
+                            forward_batch.extend_num_tokens is not None
+                            and forward_batch.extend_num_tokens < 4096
+                        )
+                    )
+                    and not use_cascade_attn
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+                    and (causal == self._fa3_sched_causal)
+                    and (layer.logit_cap > 0) == self.has_softcap
+                    and q.dtype == self.kv_cache_dtype
+                    and (not is_swa_layer or window_size == self._swa_window_tuple())
+                ):
+                    sched_meta = (
+                        metadata.swa_scheduler_metadata
+                        if is_swa_layer
+                        else metadata.scheduler_metadata
+                    )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1803,6 +1942,7 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
 
@@ -2273,13 +2413,8 @@ class FlashAttentionBackend(AttentionBackend):
                 # Use precomputed scheduler_metadata when available and applicable.
                 # scheduler_metadata is only valid for non-SWA, non-cascade decode.
                 sched_meta = None
-                if (
-                    metadata.scheduler_metadata is not None
-                    and not is_swa_layer
-                    and not use_cascade_attn
-                    and not pa_swa_active
-                ):
-                    sched_meta = metadata.scheduler_metadata
+                if not use_cascade_attn and not pa_swa_active and (causal == self._fa3_sched_causal):
+                    sched_meta = metadata.swa_scheduler_metadata if is_swa_layer else metadata.scheduler_metadata
                 if self._decode_uses_static_max_seqlen_k:
                     kwargs["max_seqlen_k"] = metadata.max_seq_len_k
                 result = flash_attn_with_kvcache(
@@ -2453,12 +2588,12 @@ class FlashAttentionBackend(AttentionBackend):
         # Pre-allocate scheduler_metadata buffer for CUDA graph
         # Size: 1 (semaphore) + round_up(max_bs, 4) * 4 (causal decode vectors)
         if self._get_scheduler_metadata is not None and not self.use_mla:
-            b_rounded = ((max_bs + 3) // 4) * 4
-            self._sched_meta_buf = torch.zeros(
-                1 + b_rounded * 4, dtype=torch.int32, device=self.device
-            )
+            sched_elems = max(1 + ((max_bs + 3) // 4) * 16, 64)
+            self._sched_meta_buf = torch.zeros(sched_elems, dtype=torch.int32, device=self.device)
+            self._swa_sched_meta_buf = torch.zeros(sched_elems, dtype=torch.int32, device=self.device) if self.has_swa else None
         else:
             self._sched_meta_buf = None
+            self._swa_sched_meta_buf = None
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
@@ -2840,6 +2975,7 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                         :num_tokens
                     ]
+                self._refresh_fa3_sched_meta(metadata, bs, self.max_context_len, metadata.max_seq_len_q, assign=True, num_splits_override=self.num_splits)
                 self.target_verify_metadata[bs] = metadata
             else:
                 # Target Verify topk>1: two (or three with SWA) metadata objects
@@ -3151,21 +3287,7 @@ class FlashAttentionBackend(AttentionBackend):
                         buffers=self.decode_cuda_graph_local_attn_metadata,
                     )
 
-                # Recompute scheduler_metadata into pre-allocated buffer
-                if (
-                    self._sched_meta_buf is not None
-                    and metadata.scheduler_metadata is not None
-                ):
-                    sched = self._compute_scheduler_metadata(
-                        bs,
-                        metadata.max_seq_len_k,
-                        metadata.cache_seqlens_int32,
-                        metadata.cu_seqlens_q,
-                    )
-                    if sched is not None:
-                        n = sched.shape[0]
-                        self._sched_meta_buf[:n] = sched
-                        self._sched_meta_buf[n:] = 0
+                self._refresh_fa3_sched_meta(metadata, bs, metadata.max_seq_len_k, metadata.max_seq_len_q, assign=False)
 
         elif forward_mode.is_target_verify():
             if self.topk <= 1:
@@ -3191,6 +3313,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                self._refresh_fa3_sched_meta(metadata, bs, self.max_context_len, metadata.max_seq_len_q, assign=False, num_splits_override=self.num_splits)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

@@ -28,7 +28,7 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -120,6 +120,10 @@ def all_gather_norm_residual(
         post_weight is not None,
         alpha is not None,
     )
+    if alpha is not None and alpha.ndim == 0:
+        alpha = alpha.reshape(1)
+    if beta is not None and beta.ndim == 0:
+        beta = beta.reshape(1)
     module.run(
         comm.obj,
         local.contiguous(),

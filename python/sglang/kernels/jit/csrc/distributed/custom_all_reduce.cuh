@@ -74,6 +74,7 @@ struct AllReducePullParams {
 template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct LoadStoreImpl {
  public:
+  static constexpr bool kIsMulticast = false;
   static constexpr uint32_t size() {
     return kWorldSize;
   }
@@ -115,6 +116,7 @@ template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct MultiCastImpl {
  public:
   static_assert(kUseGraph == false);
+  static constexpr bool kIsMulticast = true;
   static constexpr uint32_t size() {
     return kWorldSize;
   }
@@ -158,7 +160,19 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   PDLWaitPrimary<kUsePDL>();
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
-  // push to peer
+  // push to peer (NVLS multicast single-store on SM90+ when available)
+  bool mc_pushed = false;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (params.ws.mc_workspace != nullptr) {
+    void* mc_dst = params.ws.mc_workspace + epoch.slot_offset(/*src=*/r);
+    for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+      vec_t vec; vec.load(params.input, vid); Lamport::clear_pos_zero(vec.data());
+      ptx::st_multimem_16B(vec, mc_dst, vid);
+    }
+    mc_pushed = true;
+  }
+#endif
+  if (!mc_pushed) {
   void* push_ptrs[kWorldSize];
 #pragma unroll
   for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -173,6 +187,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
     }
+  }
   }
 
   // poll from local
@@ -291,9 +306,19 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     auto out_vec = reduce_vec(vec);
     // remap before the local store too, so every rank holds identical bits
     Lamport::clear_pos_zero(out_vec.data());
+    bool mc_fanned = false;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (params.ws.mc_workspace != nullptr) {
+      void* mc_dst = params.ws.mc_workspace + epoch.slot_offset(/*src=*/r);
+      ptx::st_multimem_16B(out_vec, mc_dst, chunk_vecs + j);
+      mc_fanned = true;
+    }
+#endif
+    if (!mc_fanned) {
 #pragma unroll
-    for (uint32_t i = 0; i < kWorldSize; ++i) {
-      if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+      }
     }
     out_vec.store(params.output, vid);
 #pragma unroll
@@ -314,6 +339,19 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (params.ws.mc_workspace != nullptr) {
+    // Phase-2 multicast also writes local (dst=r, src=r); wait for loopback
+    // before restoring pos-zero so subsequent push-plane kernels see a clean slot.
+    for (auto j = global_tid; j < my_len; j += num_threads) {
+      vec_t self_vec;
+      do {
+        ptx::ld_relaxed_16B(self_vec, poll_ptrs[r], chunk_vecs + j);
+      } while (Lamport::has_pos_zero(self_vec.data()));
+      ptx::st_global_16B(pos_zero_vec, poll_ptrs[r], chunk_vecs + j);
+    }
+  }
+#endif
 
   PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
@@ -360,26 +398,27 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto num_vecs = avg_vecs + (params.rank < rem_vecs ? 1 : 0);
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
-  PDLWaitPrimary<kUsePDL>();
-  const auto barrier = distributed::Barrier<kWorldSize>{
-      params.ws.semaphores.data(),
-      params.rank,
-      /*num_arrives=*/2,
+  auto run_body = [&](const auto& barrier) {
+    PDLWaitPrimary<kUsePDL>();
+    barrier.arrive_relaxed(/*n=*/0);
+    __syncthreads();
+    const auto num_threads = blockDim.x * gridDim.x;
+    const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+      vec_t vec;
+      impl.load_reduce(vec, vid);
+      impl.store_multi(vec, vid);
+    }
+    PDLTriggerSecondary<kUsePDL>();
+    __syncthreads();
+    barrier.arrive_rel_acq(/*n=*/1);
   };
-  barrier.arrive_relaxed(/*n=*/0);
-  __syncthreads();
-
-  const auto num_threads = blockDim.x * gridDim.x;
-  const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
-  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
-    vec_t vec;
-    impl.load_reduce(vec, vid);
-    impl.store_multi(vec, vid);
+  if constexpr (Impl::kIsMulticast) {
+    run_body(distributed::McBarrier{
+        params.ws.semaphores[params.rank], params.ws.mc_semaphore, kWorldSize, 2});
+  } else {
+    run_body(distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank, 2});
   }
-
-  PDLTriggerSecondary<kUsePDL>();
-  __syncthreads();
-  barrier.arrive_rel_acq(/*n=*/1);
 }
 
 template <uint32_t N>
@@ -524,7 +563,7 @@ struct AllReduceKernel {
         const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
         // NOTE: too much traffic will degrade performance in multicast impl
         constexpr uint32_t kMulticastNumThreads = 512u;
-        const auto num_blocks = comm.get_pull_multicast_blocks();
+        const auto num_blocks = std::max(1u, std::min(comm.get_pull_multicast_blocks(), div_ceil(avg_vecs, kMulticastNumThreads)));
         LaunchKernel(num_blocks, kMulticastNumThreads, stream)  //
             .enable_pdl(kUsePDL)(kernel, params);
       } else {

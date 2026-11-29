@@ -557,7 +557,59 @@ class LogitsProcessor(nn.Module):
         # means no autotune pass, which must not skip. Placed before the MIS /
         # DLLM / common dispatch so all three LM-head paths are skipped.
         if _autotune_run_lm_head is False:
+            from sglang.srt.runtime_context import get_forward
+
+            get_forward().set("sp_active", False)
             return LogitsProcessorOutput(next_token_logits=None)
+
+        # Fast SP exit: prune to last_index BEFORE gathering (256 MiB -> ~16 KB)
+        # when full hidden_states is not needed downstream (also works with DFlash
+        # CaptureHiddenMode.FULL because aux_hidden_states is already gathered).
+        if (
+            input_ids is not None
+            and layernorm_sp.runs_sp(logits_metadata.forward_mode, int(input_ids.shape[0]))
+            and hidden_states_before_norm is None
+            and token_indices_to_pool is None
+            and multi_item_delimiter_indices is None
+            and not logits_metadata.forward_mode.is_dllm_extend()
+            and not (
+                logits_metadata.forward_mode.is_decode_or_idle()
+                or logits_metadata.forward_mode.is_target_verify()
+                or logits_metadata.forward_mode.is_draft_extend_v2()
+            )
+            and logits_metadata.forward_mode.is_extend()
+            and not logits_metadata.extend_return_logprob
+            and logits_metadata.extend_seq_lens is not None
+            and not logits_metadata.capture_hidden_mode.is_last()
+            and (
+                not logits_metadata.capture_hidden_mode.is_full()
+                or (aux_hidden_states is not None and not self.keep_last_hidden_states)
+            )
+        ):
+            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            pruned_states = layernorm_sp.sp_exit_gather_indexed(
+                hidden_states, last_index, num_tokens=int(input_ids.shape[0])
+            )
+            from sglang.srt.runtime_context import get_forward
+
+            get_forward().set("sp_active", False)
+            if self.expected_aux_hidden_states is not None:
+                self._check_aux_hidden_states(
+                    aux_hidden_states, pruned_states, logits_metadata
+                )
+            hidden_states_to_store = (
+                pack_aux_hidden_states(aux_hidden_states)
+                if logits_metadata.capture_hidden_mode.is_full()
+                and aux_hidden_states is not None
+                else None
+            )
+            logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+            return LogitsProcessorOutput(
+                next_token_logits=logits,
+                hidden_states=hidden_states_to_store,
+                last_hidden_states=None,
+                mm_input_embeds=logits_metadata.mm_input_embeds,
+            )
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
@@ -1005,9 +1057,6 @@ class LogitsProcessor(nn.Module):
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
-        if self.logit_scale is not None:
-            logits.mul_(self.logit_scale)
-
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1016,9 +1065,14 @@ class LogitsProcessor(nn.Module):
                 and logits_metadata.forward_mode.is_target_verify()
             ):
                 return logits
+            if self.logit_scale is not None:
+                logits.mul_(self.logit_scale)
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
             )
+
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale)
 
         used_tp_lm_head_all_to_all = False
         if self.do_tensor_parallel_all_gather:
@@ -1098,6 +1152,8 @@ class LogitsProcessor(nn.Module):
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         """Full softcapped logits from a target-verify vocab shard."""
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale)
         return self._gather_softcap_fused(logits, None, use_buffer=False)
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
@@ -1108,6 +1164,42 @@ class LogitsProcessor(nn.Module):
         num_tokens, shard_width = logits.shape
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        if (
+            torch.version.cuda is not None
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+        ):
+            ca_comm = getattr(group, "ca_comm", None)
+            if (
+                ca_comm is not None
+                and not ca_comm.disabled
+                and hasattr(group, "all_reduce")
+                and (col_offset + max(valid_width, 0)) < (1 << 24) - 1
+            ):
+                from sglang.kernels.ops.sampling.muse_spark_draft_argmax_jit import (
+                    draft_argmax_select_global_ar,
+                    target_softcap_argmax_pack_local_ar,
+                )
+
+                cap = max(256, num_tokens)
+                bufs = getattr(self, "_deferred_argmax_bufs", None)
+                if bufs is None or bufs[1].shape[0] < num_tokens or bufs[1].device != logits.device:
+                    bufs = (
+                        torch.empty((group.world_size * cap * 2,), dtype=torch.float32, device=logits.device),
+                        torch.empty((cap,), dtype=torch.int64, device=logits.device),
+                    )
+                    self._deferred_argmax_bufs = bufs
+                out_ids = bufs[1][:num_tokens]
+                ar_slice = bufs[0][: group.world_size * num_tokens * 2].view(group.world_size, num_tokens, 2)
+                target_softcap_argmax_pack_local_ar(
+                    logits, ar_slice, valid_width, col_offset, group.world_size, group.rank_in_group,
+                    self.logit_scale, self.final_logit_softcapping,
+                )
+                draft_argmax_select_global_ar(group.all_reduce(ar_slice), out_ids, group.world_size, num_tokens)
+                return out_ids
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale)
         local = softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )

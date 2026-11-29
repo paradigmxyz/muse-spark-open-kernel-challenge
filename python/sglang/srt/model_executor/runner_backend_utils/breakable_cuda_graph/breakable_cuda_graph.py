@@ -249,6 +249,7 @@ def eager_on_graph(
     capture_stub: Optional[Callable] = None,
     *,
     enable: Optional[bool] = None,
+    needs_barrier: bool = True,
 ):
     """Record an eager call between captured segments.
 
@@ -281,7 +282,7 @@ def eager_on_graph(
             # step) before break fns with rank-coupled collectives and hard
             # timeouts (DeepEP NORMAL: 100s). Capture-only; replay bypasses
             # this wrapper.
-            if capture._barrier_fn is not None:
+            if needs_barrier and capture._barrier_fn is not None:
                 capture._barrier_fn()
 
             # Run the break once so its outputs are allocated and their

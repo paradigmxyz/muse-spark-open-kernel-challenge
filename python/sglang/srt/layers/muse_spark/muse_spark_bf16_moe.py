@@ -190,7 +190,20 @@ class MuseSpark1xBf16Experts(nn.Module):
             return
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
+                if (
+                    not getattr(self, "_triton_swiglu_interleaved", False)
+                    and self.gate_up_proj.dtype == torch.bfloat16
+                ):
+                    w13 = self.gate_up_proj.data
+                    inter = w13.shape[1] // 2
+                    idx = torch.empty(w13.shape[1], dtype=torch.long, device=w13.device)
+                    idx[0::2] = torch.arange(0, inter, device=w13.device)
+                    idx[1::2] = torch.arange(inter, 2 * inter, device=w13.device)
+                    for e in range(w13.shape[0]):
+                        w13[e] = w13[e][idx]
+                    self._triton_swiglu_interleaved = True
                 self._triton_runner_config = self._build_triton_runner_config()
+                self._build_finalize_op(post_expert_norm)
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -385,6 +398,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -397,7 +411,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             )
         if self.use_triton:
             return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                ar_workspace=ar_workspace,
+                **({"ids_are_local": True} if ids_are_local else {}),
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
@@ -509,17 +528,20 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        *,
+        ar_workspace: FinalizePushWorkspace | None = None,
+        ids_are_local: bool = False,
     ) -> torch.Tensor:
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+        num_tokens = hidden_states.shape[0]
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
-        )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        local_topk_ids = (
+            topk_ids
+            if ids_are_local
+            else torch.where((topk_ids >= offset) & (topk_ids < offset + self.num_local_experts), topk_ids - offset, -1)
+        ).to(torch.int32).contiguous()
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -531,17 +553,52 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=getattr(self, "_triton_swiglu_interleaved", False),
         )
 
+        if (
+            ar_workspace is not None
+            and self._finalize_op is not None
+            and post_expert_norm is not None
+            and num_tokens > 0
+        ):
+            output = torch.empty(
+                (num_tokens, self.expert_hidden_size),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+            self._finalize_op(
+                gemm2_output=expert_output.contiguous().view(
+                    num_tokens * self.top_k, self.expert_hidden_size
+                ),
+                expert_weights=topk_scores.to(torch.float32).contiguous(),
+                expanded_idx_to_permuted_idx=local_topk_ids,
+                rms_norm_weight=self._post_expert_norm_weight,
+                output=output,
+                ar_workspace=ar_workspace,
+                identity_permuted=True,
+            )
+            return output.to(hidden_states.dtype)
+
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
-        return fused_post_expert_norm_weighted_sum(
+        if hidden_states.is_cuda and post_expert_norm is not None and weight is not None and hidden_states.dtype == torch.bfloat16 and self.expert_hidden_size % 2048 == 0:
+            from sglang.kernels.ops.moe.muse_spark_moe_finalize_sm90 import run_sm90_moe_finalize
+            out = run_sm90_moe_finalize(expert_output.view(num_tokens * self.top_k, self.expert_hidden_size), topk_scores, local_topk_ids, weight, eps=eps, weight_first=weight_first).to(hidden_states.dtype)
+            if ar_workspace is not None:
+                torch.distributed.all_reduce(out, group=ar_workspace.group)
+            return out
+        out = fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
             norm_weight=weight,
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
+        if ar_workspace is not None:
+            torch.distributed.all_reduce(out, group=ar_workspace.group)
+        return out
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

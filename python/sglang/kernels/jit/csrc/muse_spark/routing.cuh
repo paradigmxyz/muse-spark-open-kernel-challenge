@@ -88,6 +88,7 @@ struct RoutingParams {
   float router_output_multiplier;
   float route_scale;
   float division_eps;
+  bool has_split2;
 };
 
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
@@ -116,7 +117,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
       if (params.packed_topk_ids != nullptr) {
-        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
+        params.packed_topk_ids[token * params.stride_pm + lane] = static_cast<int32_t>(0xFFFF0000u);
       }
     }
     return;
@@ -132,7 +133,17 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (params.has_split2) {
+        const float4 glo =
+            *reinterpret_cast<const float4*>(row + params.num_experts + base);
+        g.x += glo.x;
+        g.y += glo.y;
+        g.z += glo.z;
+        g.w += glo.w;
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -233,7 +244,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
       const unsigned m = __ballot_sync(warp::kFullMask, is_head && expert[0] / kGroupExperts == g);
       owners = (m != 0u) ? m : owners;
     }
-    const int owner = __ffs(owners) - 1;
+    const int owner = owners ? (__ffs(owners) - 1) : 0;
     const int winner = __shfl_sync(warp::kFullMask, expert[0], owner);
     const float selected = __shfl_sync(warp::kFullMask, score[0], owner);
 
@@ -290,18 +301,28 @@ void fused_muse_spark_routing(
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
   SymbolicSize T{"num_tokens"};
+  SymbolicSize GCols{"gating_cols"};
   SymbolicSize E{"num_experts"};
   SymbolicSize K{"topk"};
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, GCols}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
 
   const int num_tokens = static_cast<int>(T.unwrap());
+  const int g_cols = static_cast<int>(GCols.unwrap());
   const int num_experts = static_cast<int>(E.unwrap());
+  const bool has_split2 = (g_cols == 2 * num_experts);
+  RuntimeCheck(
+      g_cols == num_experts || has_split2,
+      "gating_output cols ",
+      g_cols,
+      " must equal num_experts or 2 * num_experts (",
+      num_experts,
+      ")");
   const DLDevice device = device_.unwrap();
 
   RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
@@ -329,6 +350,7 @@ void fused_muse_spark_routing(
       .router_output_multiplier = static_cast<float>(router_output_multiplier),
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
+      .has_split2 = has_split2,
   };
 
   if (packed_topk_ids.has_value()) {
@@ -343,10 +365,15 @@ void fused_muse_spark_routing(
     params.local_expert_mapping = static_cast<const int32_t*>(local_expert_mapping.value().data_ptr());
   }
   if (num_valid_tokens.has_value()) {
-    SymbolicSize One{"num_valid_numel"};
-    TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
-    RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
-    params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+    const auto& nvt = num_valid_tokens.value();
+    if (nvt.ndim() == 0) {
+      TensorMatcher({}).with_dtype<int32_t>().with_device(device_).verify(nvt);
+    } else {
+      SymbolicSize One{"num_valid_numel"};
+      TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(nvt);
+      RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
+    }
+    params.num_valid_tokens = static_cast<const int32_t*>(nvt.data_ptr());
   }
 
   if (num_tokens == 0) return;

@@ -127,6 +127,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self.eps = float(eps)
         self.weight_first = bool(weight_first)
         self.cluster_size = cluster_size
+        self._cached_rmsw = (0, None, None)
 
     def backend_eligible(self, backend, *args, **kwargs) -> bool:
         if not super().backend_eligible(backend, *args, **kwargs):
@@ -156,6 +157,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_permuted: bool = False,
     ) -> None:
         """Pure PyTorch fallback for fused finalize + RMSNorm.
 
@@ -174,13 +176,21 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         weights_2d = expert_weights.view(num_tokens, topk).to(torch.float32)
 
         output.zero_()
+        row_base = (
+            torch.arange(num_tokens, device=gemm2_output.device) * topk
+            if identity_permuted
+            else None
+        )
         for k in range(topk):
             perm_idx = idx_2d[:, k]  # [num_tokens]
             # No .any() early-out: a host sync here breaks CUDA graph capture;
             # the `valid` mask below already zeroes skipped experts.
             valid = perm_idx >= 0
             # Gather expert output rows
-            gathered = gemm2_output[perm_idx.clamp(min=0)][:, :hidden_dim]
+            if identity_permuted:
+                gathered = gemm2_output[row_base + k][:, :hidden_dim]
+            else:
+                gathered = gemm2_output[perm_idx.clamp(min=0)][:, :hidden_dim]
             w = rms_norm_weight.float()
             if self.weight_first:
                 # Weight-first: rms_norm(weight * x)
@@ -218,6 +228,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_permuted: bool = False,
     ) -> None:
         """CuTeDSL kernel: vectorized unpermute + RMSNorm + weighted accumulate.
 
@@ -244,6 +255,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
                 expanded_idx_to_permuted_idx,
                 rms_norm_weight,
                 output,
+                identity_permuted=identity_permuted,
             )
             torch.distributed.all_reduce(output, group=ar_workspace.group)
             return
@@ -328,12 +340,18 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            identity_permuted=identity_permuted,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())
         expw_ptr = make_ptr(expert_weights_dtype, expert_weights_flat.data_ptr())
         idx_ptr = make_ptr(Int32, idx_flat.data_ptr())
-        rmsw_ptr = make_ptr(cutlass_dtype, rms_norm_weight.data_ptr())
+        w_addr = rms_norm_weight.data_ptr()
+        if self._cached_rmsw[0] == w_addr and self._cached_rmsw[1] is cutlass_dtype:
+            rmsw_ptr = self._cached_rmsw[2]
+        else:
+            rmsw_ptr = make_ptr(cutlass_dtype, w_addr)
+            self._cached_rmsw = (w_addr, cutlass_dtype, rmsw_ptr)
         out_ptr = make_ptr(cutlass_dtype, output.data_ptr())
 
         compiled_kernel(
@@ -356,7 +374,10 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_permuted: bool = False,
     ) -> bool:
+        if identity_permuted:
+            return False
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
@@ -385,6 +406,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        identity_permuted: bool = False,
     ) -> None:
         """Run Helion finalize, then a separate AR when delegated by the model."""
 
