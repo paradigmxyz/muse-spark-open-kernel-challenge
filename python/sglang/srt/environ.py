@@ -1567,6 +1567,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Prompt lookup from the request's own tokens, merged into greedy DFLASH draft blocks.
+    SGLANG_ENABLE_DFLASH_NGRAM = EnvBool(True)
+    # Arbitrary; shortest suffix match (anchor included) that replaces the drafter's block.
+    SGLANG_DFLASH_NGRAM_MIN_MATCH = EnvInt(8)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2030,8 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Sequence-parallel prefill for TP == EP Marlin MoE; see layers/muse_spark/muse_spark_gathered_sp.py.
+    SGLANG_ENABLE_MUSE_SPARK_GATHERED_SP = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

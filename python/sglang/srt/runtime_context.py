@@ -616,6 +616,10 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Muse Marlin prefill SP; see layers/muse_spark/muse_spark_gathered_sp.py.
+    gathered: bool = False
+    # Smallest EXTEND that runs SP; 0 means every EXTEND.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "coalesced_copy.cuh"
 #include "hicache.cuh"
 #include "relayout.cuh"
 #include <dlfcn.h>
@@ -81,13 +82,15 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
-    }
+    // Equal page spans at one page size give equal row strides, so one row size serves both sides.
+    RuntimeDeviceCheck(copy_staged_pages_to_host_coalesced(
+        static_cast<char*>(dst_ptrs[tensor_id].data_ptr()),
+        static_cast<const char*>(src_ptrs[tensor_id].data_ptr()),
+        dst_indices_ptr,
+        num_pages,
+        page_size,
+        static_cast<size_t>(dst_stride0 * elem_size),
+        stream));
   }
 }
 

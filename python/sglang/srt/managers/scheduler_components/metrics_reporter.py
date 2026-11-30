@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import tempfile
 import time
 from collections import defaultdict, deque
@@ -939,6 +940,8 @@ class SchedulerMetricsReporter:
         ):
             return
 
+        if self.is_stats_logging_rank:
+            self._log_nvls()
         gap_latency = time.perf_counter() - self.last_decode_stats_tic
         self.last_decode_stats_tic = time.perf_counter()
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
@@ -1223,6 +1226,32 @@ class SchedulerMetricsReporter:
         if self.scheduler.enable_fpm:
             self.forward_pass_device_timer._report()
             self.scheduler._fpm_publisher.shutdown()
+
+    def _log_nvls(self):
+        now = time.monotonic()
+        if now - getattr(self, "_nvls_t", -99.0) < 20.0:
+            return
+        self._nvls_t = now
+        if not hasattr(self, "_nvls_mc"):
+            import ctypes
+
+            v = ctypes.c_int(-1)  # attribute 132: MULTICAST_SUPPORTED, device 0
+            try:
+                rc = ctypes.CDLL("libcuda.so.1").cuDeviceGetAttribute(
+                    ctypes.byref(v), 132, 0
+                )
+            except OSError:
+                rc = -1
+            self._nvls_mc = v.value if rc == 0 else "unknown"
+        e = os.environ
+        # auto=1: the Muse Spark default set 2 and nothing overrode it.
+        auto = e.get("SGLANG_NVLS_AUTO") == "1" and e.get("NCCL_NVLS_ENABLE") == "2"
+        logger.info(
+            "[nvls] NCCL_NVLS_ENABLE=%s auto=%s multicast=%s",
+            e.get("NCCL_NVLS_ENABLE"),
+            int(auto),
+            self._nvls_mc,
+        )
 
     def _log_hicache_stats(self):
         """Populate HiCache host-tier stats on self.stats.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +128,20 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # OKC W4A16 kernel (SGLANG_OKC_MOE, default on): repack the loaded NVFP4 experts into
+        # its layout in place of Marlin's, so the layer holds one copy. KEEP_MARLIN keeps both.
+        from sglang.srt.layers.okc_moe_w4a16 import runtime as okc_moe
+
+        reason = okc_moe.ineligible_reason(layer)
+        if reason is None:
+            okc_moe.prepare_layer(layer)
+            layer.okc_moe = True
+            if not okc_moe.keep_marlin():
+                okc_moe.drop_native(layer)
+                return None
+            layer.okc_marlin_too = True
+        else:
+            logger.info("okc-moe: stock Marlin path (%s)", reason)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

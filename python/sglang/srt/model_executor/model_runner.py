@@ -84,7 +84,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
-from sglang.srt.layers import deep_gemm_wrapper, model_parallel
+from sglang.srt.layers import deep_gemm_wrapper, layernorm_sp, model_parallel
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
@@ -93,6 +93,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.okc_pooler_stats import note_pooler_forward
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
@@ -2002,6 +2003,17 @@ class ModelRunner:
                 self.hisparse_coordinator.wait_for_pending_backup()
                 self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
 
+            # Graph replays skip the pooler's Python; tick before the replay.
+            if not self.is_draft_worker:
+                note_pooler_forward(
+                    (
+                        None
+                        if forward_batch.input_ids is None
+                        else forward_batch.input_ids.shape[0]
+                    ),
+                    log=get_parallel().tp_rank == 0,
+                )
+
             # Replay cuda graph if applicable
             if can_run_graph:
                 ret = self.decode_cuda_graph_runner.execute(
@@ -2060,6 +2072,13 @@ class ModelRunner:
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
+                if not self.is_draft_worker:
+                    layernorm_sp.record_gathered_sp_prefill(
+                        forward_batch.forward_mode,
+                        None
+                        if forward_batch.input_ids is None
+                        else forward_batch.input_ids.shape[0],
+                    )
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
                 )
