@@ -171,6 +171,7 @@ from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     init_lplb_solvers,
     prebuild_deepep_v2_buffer,
     prepare_moe_topk,
+    tune_moe_launch,
 )
 from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (
     NgramEmbeddingManager,
@@ -714,6 +715,7 @@ class ModelRunner:
         self.sampler = create_sampler()
         self.load_model()
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        tune_moe_launch(model=self.model)
 
         self.maybe_init_dwdp()
 

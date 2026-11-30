@@ -6,6 +6,10 @@ from typing import cast
 
 import torch
 
+from sglang.srt.layers.moe import get_moe_runner_backend
+from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+    prepare_humming_nvfp4_experts,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -84,6 +88,18 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    def __init__(self, quant_config):
+        if not get_moe_runner_backend().is_humming():
+            super().__init__(quant_config)
+            return
+        # The base constructor admits NVFP4 only for Blackwell kernels or Marlin;
+        # Humming runs W4A16 on the serialized layout instead.
+        self.quant_config = quant_config
+        self._lora_marlin = False
+        self.enable_flashinfer_trtllm_moe = False
+        self.use_flashinfer_trtllm_weight_layout = False
+        self._cache_permute_indices = {}
+
     def create_weights(
         self,
         layer,
@@ -143,6 +159,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
+        if backend is not None and backend.is_humming():
+            return prepare_humming_nvfp4_experts(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

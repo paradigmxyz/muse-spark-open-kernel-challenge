@@ -191,8 +191,11 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    use_cutlass = getattr(linear, "_sp_use_cutlass", None)
+    # False means the model opted out of fused collectives on this device.
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        use_cutlass is False
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or use_cutlass)
         or linear.bias is not None
     ):
         return False
