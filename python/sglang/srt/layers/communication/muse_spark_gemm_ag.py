@@ -6,6 +6,11 @@ runs the bf16 GEMM dispatcher on its contiguous ``N / world`` row block of the
 weight (reading ``1 / world`` of the bytes), then one kernel multicast-stores the
 slice into every peer's CustomAllReduceV2 push workspace and Lamport-spins the
 full rows together. Any TP world size; needs the plane's multicast mapping.
+
+The push workspace bounds that path to decode sizes. At prefill sizes
+``gemm_row_shards`` splits the same projection by rows instead and gathers
+them through the TP group's all-gather; ``reduce_gemm_row_shards`` does so for
+an input that still has to be summed over the ranks.
 """
 
 from __future__ import annotations
@@ -23,6 +28,11 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+# Below this a replicated projection costs less than gathering its rows.
+# Estimated from GEMM and NCCL throughput over NVLink, not measured.
+ROW_SHARD_MIN_TOKENS = 4096
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -69,3 +79,46 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_row_shards_supported(
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    # The multicast plane means NVLink joins every rank;
+    # over slower links the gather costs more than the GEMMs it replaces.
+    if (
+        not isinstance(comm, CustomAllReduceV2)
+        or comm.disabled
+        or not comm.has_multicast
+    ):
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
+        return False
+    num_tokens = x.shape[0]
+    return num_tokens >= ROW_SHARD_MIN_TOKENS and num_tokens % comm.world_size == 0
+
+
+def gemm_row_shards(
+    tp_group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``x @ weight.T`` for an ``x`` replicated on every rank of ``tp_group``."""
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    rows = x.shape[0] // tp_group.world_size
+    local_rows = x.narrow(0, tp_group.rank_in_group * rows, rows)
+    return tp_group.all_gather(bf16_gemm_dispatch(local_rows, weight, None), dim=0)
+
+
+def reduce_gemm_row_shards(
+    tp_group: GroupCoordinator, partial: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """``sum(partial over ranks) @ weight.T`` on every rank of ``tp_group``."""
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    # Half an all-reduce: a rank needs only its own rows of the sum.
+    local_rows = tp_group.reduce_scatter_along_dim(partial, dim=0)
+    return tp_group.all_gather(bf16_gemm_dispatch(local_rows, weight, None), dim=0)
