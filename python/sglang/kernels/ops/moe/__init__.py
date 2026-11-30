@@ -350,3 +350,13 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.moe_nvfp4_large_m_gemm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_wna16_marlin:moe_nvfp4_large_m_gemm",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

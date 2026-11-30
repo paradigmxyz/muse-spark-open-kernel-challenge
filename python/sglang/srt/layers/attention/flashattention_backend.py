@@ -35,7 +35,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
@@ -1439,9 +1439,41 @@ class FlashAttentionBackend(AttentionBackend):
         return q, q_rope, k_rope, k_descale, v_descale
 
     def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if self.kv_cache_dtype != torch.bfloat16:
+            return None
+        return self._fused_kv_write_target(layer, forward_batch)
+
+    def get_fused_fp8_kv_write_buffers(self, layer, forward_batch):
+        pool = self.token_to_kv_pool
+        sub_pools = (
+            (pool.full_kv_pool, pool.swa_kv_pool)
+            if type(pool) is SWAKVPool
+            else (pool,)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
-            or self.use_mla
+            # Subclasses replace the store and the query cast the writer stands in for.
+            type(self) is not FlashAttentionBackend
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_cache_is_mxfp8
+            # FA4 extend and wide heads keep the query in the model dtype.
+            or self.fa_impl_ver == 4
+            or layer.head_dim > 256
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            # Only the plain pool's store is a torch cast and a row copy.
+            or any(
+                type(sub_pool) is not MHATokenToKVPool
+                or sub_pool.is_quantized_kv_cache
+                or sub_pool.kv_cache_layout != "nhd"
+                for sub_pool in sub_pools
+            )
+        ):
+            return None
+        return self._fused_kv_write_target(layer, forward_batch)
+
+    def _fused_kv_write_target(self, layer, forward_batch):
+        if (
+            self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
             or self._kv_shard_pool is not None
