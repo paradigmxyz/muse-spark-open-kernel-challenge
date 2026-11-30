@@ -28,7 +28,7 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -61,6 +61,15 @@ def _jit_module(
     )
 
 
+def _ag_norm_config(comm: CustomAllReduceV2, hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import _cluster_launch_config
+    c, th, pf = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    while c > 1 and num_tokens * c > comm.config.num_push_blocks:
+        c //= 2
+    if c != norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)[0]:
+        th, pf = _cluster_launch_config(hidden_size, num_tokens, c)
+    return c, th, pf
+
 def all_gather_norm_residual_supported(
     comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
 ) -> bool:
@@ -71,9 +80,8 @@ def all_gather_norm_residual_supported(
     if (
         not isinstance(comm, CustomAllReduceV2)
         or comm.disabled
-        or not comm.has_multicast
         or comm.world_size < 2
-        or num_tokens <= 0
+        or num_tokens < 8
         or hidden_size % (comm.world_size * _VEC)
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
@@ -81,9 +89,7 @@ def all_gather_norm_residual_supported(
     if not _supports_clusters():
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _ag_norm_config(comm, hidden_size, num_tokens)
     except RuntimeError:
         return False
     return comm.config.num_push_blocks >= 2 and (
@@ -106,7 +112,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _ag_norm_config(comm, hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

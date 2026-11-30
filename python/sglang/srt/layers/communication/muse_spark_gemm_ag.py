@@ -10,9 +10,12 @@ full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
+logger = logging.getLogger(__name__)
+_prefill_shard_logged = False
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
@@ -38,7 +41,6 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
     if (
         isinstance(comm, CustomAllReduceV2)
         and not comm.disabled
-        and comm.has_multicast
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
@@ -69,3 +71,49 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+_PREFILL_GEMM_AG_MIN_M = 2048
+def prefill_gemm_ag_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    from sglang.srt.distributed import get_parallel
+    tp = get_parallel().tp_size
+    m, k = x.shape
+    return (
+        tp in (4, 8)
+        and m >= _PREFILL_GEMM_AG_MIN_M
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[1] == k
+        and weight.is_contiguous()
+    )
+def prefill_gemm_ag(
+    x: torch.Tensor, weight: torch.Tensor, site: int
+) -> torch.Tensor:
+    from sglang.srt.distributed import get_parallel
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+    global _prefill_shard_logged
+    parallel = get_parallel()
+    world = parallel.tp_size
+    rank = parallel.tp_rank
+    n = weight.shape[0]
+    m, k = x.shape
+    m_chunk = -(-m // world)
+    m_pad = m_chunk * world
+    if m_pad != m:
+        x_pad = x.new_zeros((m_pad, k))
+        x_pad[:m] = x
+        x_rows = x_pad[rank * m_chunk : (rank + 1) * m_chunk]
+    else:
+        x_rows = x[rank * m_chunk : (rank + 1) * m_chunk]
+    local = bf16_gemm_dispatch(x_rows.contiguous(), weight, None)
+    from sglang.kernels.ops.communication.muse_spark_prefill_push import (
+        prefill_push_gather,
+    )
+    out = prefill_push_gather(local, n, site=site)
+    if out is None:
+        out = torch.empty((m_pad, n), dtype=x.dtype, device=x.device)
+        parallel.tp_group.all_gather_into_tensor(out, local)
+    if not _prefill_shard_logged:
+        _prefill_shard_logged = True
+        logger.info(
+            "prefill out-shard engaged: M=%d N=%d K=%d world=%d", m, n, k, world
+        )
+    return out[:m]

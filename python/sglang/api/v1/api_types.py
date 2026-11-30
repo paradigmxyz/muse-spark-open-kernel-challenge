@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
+from array import array
 
 class JsonContractError(ValueError):
     """The JSON value violates the schema contract (an HTTP 400 in the server)."""
@@ -936,7 +937,14 @@ KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
 
 
 def decode_TokenIds(value: Any) -> TokenIds:
-    return [_expect_int(e, expected="i64") for e in _expect_seq(value, expected="a sequence")]
+    seq = _expect_seq(value, expected="a sequence")
+    try:
+        array("q", seq)
+        if not ({bool, float} & set(map(type, seq))):
+            return seq if type(seq) is list else list(seq)
+    except (TypeError, OverflowError):
+        pass
+    return [_expect_int(e, expected="i64") for e in seq]
 
 
 def encode_TokenIds(v: TokenIds) -> List[Any]:

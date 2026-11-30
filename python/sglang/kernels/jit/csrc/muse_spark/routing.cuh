@@ -73,6 +73,7 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  const float* __restrict__ gating_output_lo;
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
@@ -125,6 +126,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   PDLWaitPrimary<kUsePDL>();
 
   const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+  const float* __restrict__ row_lo =
+      params.gating_output_lo != nullptr
+          ? params.gating_output_lo + static_cast<int64_t>(token) * params.stride_gm
+          : nullptr;
   float score[kEPL];
   int expert[kEPL];
 
@@ -132,7 +137,16 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (row_lo != nullptr) {
+        const float4 l = *reinterpret_cast<const float4*>(row_lo + base);
+        g.x += l.x;
+        g.y += l.y;
+        g.z += l.z;
+        g.w += l.w;
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -277,6 +291,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
 void fused_muse_spark_routing(
     tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_output_lo,  // split2 fused join
     tvm::ffi::TensorView bias,                                 // [E] fp32
     tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
     tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
@@ -295,7 +310,13 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  if (gating_output_lo.has_value()) {
+    SymbolicSize RS{"gating_row_stride"};
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).with_strides({RS, 1}).verify(gating_output);
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).with_strides({RS, 1}).verify(gating_output_lo.value());
+  } else {
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  }
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -314,6 +335,7 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_output_lo = nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -331,6 +353,10 @@ void fused_muse_spark_routing(
       .division_eps = static_cast<float>(division_eps),
   };
 
+  if (gating_output_lo.has_value()) {
+    params.gating_output_lo =
+        static_cast<const float*>(gating_output_lo.value().data_ptr());
+  }
   if (packed_topk_ids.has_value()) {
     const auto& packed = packed_topk_ids.value();
     TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(packed);

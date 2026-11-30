@@ -938,6 +938,73 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
     return await serve_generate_request(obj, request)
+class _FastGenerateRoute:
+    def __init__(self):
+        self._canonical = None
+    @property
+    def canonical(self):
+        if self._canonical is None:
+            self._canonical = next(
+                route
+                for route in reversed(app.router.routes)
+                if getattr(route, "endpoint", None) is generate_request
+            )
+        return self._canonical
+    def matches(self, scope):
+        from starlette.routing import Match
+        state = scope.get("state") or {}
+        if state.get("bind_fast_skip"):
+            return Match.NONE
+        if (
+            scope["type"] == "http"
+            and scope.get("method") in ("POST", "PUT")
+            and scope.get("path") == "/generate"
+        ):
+            return Match.FULL, {"endpoint": self.__class__.__name__, "path_params": {}}
+        return Match.NONE, {}
+    async def handle(self, scope, receive, send):
+        from starlette.requests import Request
+        request = Request(scope, receive)
+        try:
+            parsed = orjson.loads(await request.body())
+            if not isinstance(parsed, dict):
+                raise TypeError
+            obj = GenerateReqInput(**parsed)
+        except Exception:
+            await self._redispatch(scope, request, send)
+            return
+        contract_error = generate_contract_error(parsed)
+        if contract_error is not None:
+            await self._redispatch(scope, request, send)
+            return
+        response = await serve_generate_request(obj, request)
+        await response(scope, receive, send)
+    async def _redispatch(self, scope, request, send):
+        body = getattr(request, "_body", None)
+        if body is None:
+            body = b""
+        played = {"done": False}
+        sent = {"done": False}
+        async def _replay():
+            if not played["done"]:
+                played["done"] = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+        async def _send(message):
+            sent["done"] = True
+            await send(message)
+        scope["state"] = {**(scope.get("state") or {}), "bind_fast_skip": True}
+        try:
+            await self.canonical.handle(scope, _replay, _send)
+        except TypeError:
+            if not sent["done"]:
+                raise
+_generate_canonical_route = next(
+    route
+    for route in reversed(app.router.routes)
+    if getattr(route, "endpoint", None) is generate_request
+)
+app.router.routes.insert(0, _FastGenerateRoute())
 
 
 async def serve_generate_request(obj: GenerateReqInput, request: Request):

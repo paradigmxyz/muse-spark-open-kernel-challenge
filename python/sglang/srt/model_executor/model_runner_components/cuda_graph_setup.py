@@ -402,6 +402,10 @@ def capture_cuda_graphs(
 
     """
 
+    if not model_runner.is_draft_worker:
+        from sglang.srt.layers import layernorm_sp
+
+        layernorm_sp.wmov_warmup()
     model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
         model_runner
     )

@@ -84,24 +84,14 @@ def _qk_rms_norm_fwd_kernel(
     x = x * rstd[:, None]
 
     if HAS_ROPE:
-        # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
-        xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
-        ).to(tl.float32)
-        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+        xe, xo = tl.split(tl.reshape(x, [BLOCK_M, BD // 2, 2]))
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
-        cos = tl.load(
-            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-        )
-        sin = tl.load(
-            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
-        )
-        is_even = (cols % 2 == 0)[None, :]
-        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+        hcols = tl.arange(0, BD // 2)
+        cs_mask = row_mask[:, None] & (hcols < D // 2)[None, :]
+        cos = tl.load(COS_SIN + pos[:, None] * D + hcols[None, :], mask=cs_mask, other=1.0)
+        sin = tl.load(COS_SIN + pos[:, None] * D + D // 2 + hcols[None, :], mask=cs_mask, other=0.0)
+        x = tl.reshape(tl.join(xe * cos - xo * sin, xe * sin + xo * cos), [BLOCK_M, BD])
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
@@ -137,7 +127,7 @@ def _triton_config(n_rows: int) -> tuple[int, int]:
         return 8, 4
     if n_rows < 65536:
         return 16, 4
-    return 32, 4
+    return 32, 8
 
 
 class FusedQKNorm(BaseFusedOp):
@@ -205,6 +195,10 @@ class FusedQKNorm(BaseFusedOp):
         Rewrites ``normed[0]`` to FP8 for an FP8 pool, as the kernel does.
         """
         k_cache, v_cache, cache_loc = kv_store
+        if cache_loc.shape[0] < qkv.shape[0]:
+            padded = cache_loc.new_zeros(qkv.shape[0])
+            padded[: cache_loc.shape[0]].copy_(cache_loc)
+            cache_loc = padded
         slots = cache_loc[: qkv.shape[0]].long()
         if torch.any((slots < 0) | (slots >= k_cache.shape[0])):
             raise ValueError("KV cache slot out of bounds")

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention import fp8_verify_attention_sm90 as fp8_verify
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -50,6 +52,7 @@ from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.common import get_device_capability
 
@@ -65,6 +68,7 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
 )
+logger = logging.getLogger(__name__)
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -158,6 +162,8 @@ class FlashAttentionBackend(AttentionBackend):
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
 
+    _fp8_verify_workspace: Optional[fp8_verify.Fp8VerifyWorkspace] = None
+    _fp8_verify_logged: bool = False
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -202,6 +208,7 @@ class FlashAttentionBackend(AttentionBackend):
         self.needs_cpu_seq_lens = False
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         self.kv_index_translator = model_runner.kv_index_translator
+        self._extend_swa_out_cache_loc: Optional[torch.Tensor] = None
         self.skip_prefill = skip_prefill
         self.attn_cp_size = get_parallel().attn_cp_size
         self._verify_mask = None
@@ -379,6 +386,109 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._fp8_verify_workspace = self._maybe_init_fp8_verify()
+    def _maybe_init_fp8_verify(self) -> Optional[fp8_verify.Fp8VerifyWorkspace]:
+        if not (
+            envs.SGLANG_FA3_FP8_VERIFY_KERNEL.get()
+            and self.fa_impl_ver == 3
+            and not self.use_mla
+            and not self.kv_cache_is_mxfp8
+            and not self.is_draft_runner
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == fp8_verify.Q_LEN
+            and self.attn_cp_size == 1
+            and self._kv_shard_pool is None
+            and not self.kv_index_translator.is_translating
+            and not self.fa_skip_kv_cache
+            and not get_exec().deterministic.enable_deterministic_inference
+            and fp8_verify.is_supported(
+                device=self.device,
+                num_q_heads=self.num_attention_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                v_head_dim=self.head_dim,
+                q_len=self.speculative_num_draft_tokens,
+                page_size=self.page_size,
+                kv_dtype=self.kv_cache_dtype,
+            )
+        ):
+            return None
+        return fp8_verify.Fp8VerifyWorkspace(torch.device(self.device))
+    def _forward_fp8_verify(
+        self, q: torch.Tensor, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        metadata = self.forward_metadata
+        if (
+            layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.logit_cap
+            or layer.is_cross_attention
+            or layer.attn_type != AttentionType.DECODER
+            or layer.head_dim != fp8_verify.HEAD_DIM
+            or layer.v_head_dim != fp8_verify.HEAD_DIM
+            or layer.tp_q_head_num != fp8_verify.GROUP * layer.tp_k_head_num
+            or layer.tp_k_head_num % 2
+            or metadata.swa_spec_metadata is not None
+            or metadata.image_token_ranges is not None
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or is_cp_active(forward_batch)
+            or (
+                self.local_attn_builder is not None
+                and self.local_attn_builder.applies(layer, metadata)
+            )
+        ):
+            return None
+        is_swa_layer = layer.sliding_window_size > -1
+        page_table = metadata.page_table
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+        cache_seqlens = metadata.cache_seqlens_int32
+        if is_swa_layer and cache_seqlens.shape[0] >= fp8_verify.SWA_FALLBACK_BATCH:
+            return None
+        if (
+            page_table is None
+            or page_table.stride(1) != 1
+            or q.shape[0] != cache_seqlens.shape[0] * fp8_verify.Q_LEN
+            or cache_seqlens.shape[0] * (layer.tp_k_head_num // 2)
+            > fp8_verify.MAX_SEGMENTS
+        ):
+            return None
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        slot_stride = key_cache.stride(1)
+        if (
+            key_cache.stride()[-2:] != (layer.head_dim, 1)
+            or key_cache.stride(0) != self.page_size * slot_stride
+            or value_cache.stride() != key_cache.stride()
+        ):
+            return None
+        if not FlashAttentionBackend._fp8_verify_logged:
+            FlashAttentionBackend._fp8_verify_logged = True
+            logger.info(
+                "FA3 backend: TARGET_VERIFY attention runs the SM90 FP8 verify kernel "
+                "(%d CTAs, page size %d, %d q / %d kv heads per rank); "
+                "SGLANG_FA3_FP8_VERIFY_KERNEL=0 restores flash_attn_with_kvcache.",
+                self._fp8_verify_workspace.num_ctas,
+                self.page_size,
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+            )
+        out = getattr(forward_batch, "_attn_output", None)
+        if out is not None:
+            out = out.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        o = fp8_verify.fp8_verify_attention(
+            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            key_cache,
+            value_cache,
+            page_table,
+            cache_seqlens,
+            page_size=self.page_size,
+            softmax_scale=layer.scaling,
+            window_left=layer.sliding_window_size if is_swa_layer else -1,
+            workspace=self._fp8_verify_workspace,
+            out=out,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -596,6 +706,22 @@ class FlashAttentionBackend(AttentionBackend):
                 self.speculative_num_steps,
             )[self.speculative_step_id]
         return locations
+    def _stage_swa_write_locations(self, locs: torch.Tensor) -> torch.Tensor:
+        buf = self._extend_swa_out_cache_loc
+        n = locs.shape[0]
+        if buf is None:
+            cap = max(int(self.max_context_len), n)
+            buf = torch.empty(cap, dtype=locs.dtype, device=locs.device)
+            self._extend_swa_out_cache_loc = buf
+        if n > buf.shape[0]:
+            raise RuntimeError(
+                f"SWA write-location staging buffer holds {buf.shape[0]} "
+                f"ids but this forward writes {n}; the buffer's address is "
+                "baked into captured prefill graphs and cannot grow"
+            )
+        buf[:n].copy_(locs)
+        buf[n:].zero_()
+        return buf
 
     def _init_full_cg_decode_metadata(
         self, forward_batch: ForwardBatch, in_capture: bool
@@ -1270,7 +1396,8 @@ class FlashAttentionBackend(AttentionBackend):
             self.kv_index_translator.is_translating and metadata.page_table is not None
         )
         swa_out_cache_loc = (
-            self._get_swa_write_locations(forward_batch)
+            self._stage_swa_write_locations(self._get_swa_write_locations(
+                forward_batch))
             if self.use_sliding_window_kv_pool
             else None
         )
@@ -1547,6 +1674,19 @@ class FlashAttentionBackend(AttentionBackend):
                         k_scale,
                         v_scale,
                     )
+        if (
+            self._fp8_verify_workspace is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and q_rope is None
+            and sinks is None
+            and score_mod is None
+            and rel_bias is None
+            and not return_lse
+            and q_descale is None
+        ):
+            o = self._forward_fp8_verify(q, layer, forward_batch)
+            if o is not None:
+                return o
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata

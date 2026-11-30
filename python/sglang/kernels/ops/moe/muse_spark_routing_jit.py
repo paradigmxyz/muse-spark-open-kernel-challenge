@@ -32,7 +32,7 @@ _LARGE_BATCH_TOKENS = 2048
 
 
 def _warps_per_block(num_tokens: int) -> int:
-    return 1 if num_tokens <= _LARGE_BATCH_TOKENS else 4
+    return 4
 
 
 @cache_once
@@ -70,8 +70,18 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    gating_output_lo: Optional[torch.Tensor] = None,  # split2 fused join
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
+    if gating_output_lo is None:
+        assert gating_output.dim() == 2 and gating_output.is_contiguous()
+    else:
+        assert gating_output.dim() == 2 and gating_output_lo.dim() == 2
+        assert gating_output.dtype == torch.float32
+        assert gating_output_lo.dtype == torch.float32
+        assert gating_output_lo.shape == gating_output.shape
+        assert gating_output.stride(1) == 1 and gating_output_lo.stride(1) == 1
+        assert gating_output_lo.stride(0) == gating_output.stride(0)
+        assert gating_output.stride(0) % 4 == 0
     assert gating_output.dtype == torch.float32
     num_tokens, num_experts = gating_output.shape
     assert bias.shape[0] == num_experts and bias.is_contiguous()
@@ -101,6 +111,7 @@ def fused_muse_spark_routing_jit(
     )
     module.fused_muse_spark_routing(
         gating_output,
+        gating_output_lo,
         bias_f32,
         topk_weights_view,
         topk_ids_view,

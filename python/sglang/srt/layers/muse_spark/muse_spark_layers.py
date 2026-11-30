@@ -20,6 +20,20 @@ from sglang.srt.layers.linear import (
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
+_FAST_RMSNORM_MAX_ROWS = 65536
+def _fast_rmsnorm_eligible(
+    x: torch.Tensor, weight: Optional[torch.Tensor], hidden_size: int
+) -> bool:
+    return (
+        not _is_cpu
+        and x.dim() == 2
+        and x.shape[0] <= _FAST_RMSNORM_MAX_ROWS
+        and x.dtype == torch.bfloat16
+        and (weight is None or weight.dtype == torch.bfloat16)
+        and x.is_contiguous()
+        and hidden_size % 1024 == 0
+        and x.shape[-1] == hidden_size
+    )
 
 
 class GainCenterType(enum.Enum):
@@ -114,6 +128,11 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if _fast_rmsnorm_eligible(x, weight, self.hidden_size):
+            from sglang.kernels.ops.layernorm.muse_spark_rmsnorm import (
+                muse_spark_rmsnorm,
+            )
+            return muse_spark_rmsnorm(x, weight, self.eps)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 
