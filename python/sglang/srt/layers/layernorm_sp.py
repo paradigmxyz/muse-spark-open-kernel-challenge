@@ -143,6 +143,25 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_all_gather_padded(shard: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    if tp_group.world_size == 1:
+        return shard
+    shard = shard.contiguous()
+    output = shard.new_empty((shard.shape[0] * tp_group.world_size, *shard.shape[1:]))
+    tp_group.all_gather_into_tensor(output, shard)
+    return output
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    tp_group = get_parallel().tp_group
+    if tp_group.world_size == 1:
+        return full
+    output = full.new_empty((full.shape[0] // tp_group.world_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full.contiguous())
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -193,6 +212,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_unfused", False)
         or linear.bias is not None
     ):
         return False
