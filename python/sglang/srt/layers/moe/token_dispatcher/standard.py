@@ -91,10 +91,72 @@ class StandardCombineInput(NamedTuple):
 assert isinstance(StandardCombineInput, CombineInput)
 
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+
+if triton is not None:
+
+    # ``n`` is not specialized, so a new token count never compiles a variant.
+    @triton.jit(do_not_specialize=["n"])
+    def _map_topk_ids_kernel(Ids, Mapping, Out, n, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        ids = tl.load(Ids + offsets, mask=offsets < n, other=-1)
+        mapped = tl.load(
+            Mapping + tl.maximum(ids, 0),
+            mask=(offsets < n) & (ids >= 0),
+            other=-1,
+        )
+        tl.store(Out + offsets, mapped, mask=offsets < n)
+
+
+def _map_topk_ids_triton(
+    topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
+) -> torch.Tensor:
+    topk_ids = topk_ids.contiguous()
+    out = torch.empty(
+        topk_ids.shape, dtype=local_expert_mapping.dtype, device=topk_ids.device
+    )
+    n = topk_ids.numel()
+    if n > 0:
+        _map_topk_ids_kernel[(triton.cdiv(n, 1024),)](
+            topk_ids, local_expert_mapping, out, n, BLOCK=1024
+        )
+    return out
+
+
+def _fused_expert_id_map_enabled() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return bool(get_exec().moe.enable_muse_spark_fused_expert_id_map)
+    except Exception:
+        return False
+
+
 def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
-    """Map global expert ids while preserving the ``-1`` drop sentinel."""
+    """Map global expert ids while preserving the ``-1`` drop sentinel.
+
+    Opt-in (--enable-muse-spark-fused-expert-id-map): fuse the mapping into one
+    kernel to reduce per-layer CUDA launch overhead.
+    """
+    if (
+        _fused_expert_id_map_enabled()
+        and triton is not None
+        and topk_ids.is_cuda
+        and topk_ids.device == local_expert_mapping.device
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and local_expert_mapping.dtype in (torch.int32, torch.int64)
+        and local_expert_mapping.ndim == 1
+        and local_expert_mapping.is_contiguous()
+        and topk_ids.numel() > 0
+    ):
+        return _map_topk_ids_triton(topk_ids, local_expert_mapping)
     return torch.where(
         topk_ids < 0,
         -1,

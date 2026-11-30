@@ -55,6 +55,7 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_muse_spark_moe_probe,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -136,6 +137,29 @@ class SchedulerInternalStateController:
         if self.scheduler.rust_server is not None:
             state["rust_mm_transport"] = self.scheduler.rust_server.mm_transport_stats()
             state["rust_server_startup_time"] = self.scheduler.rust_server.startup_time
+
+    def _add_muse_spark_moe_probe(self, state: Dict[str, Any]) -> None:
+        # Opt-in load-time probe results and prefill-path status (Muse Spark).
+        try:
+            moe = get_exec().moe
+            flags = (
+                "muse_spark_moe_probe",
+                "muse_spark_graph_profile",
+                "enable_muse_spark_router_splitk",
+                "enable_muse_spark_fused_fp8_kv_cast",
+                "enable_muse_spark_moe_humming_prefill",
+                "enable_muse_spark_moe_prefill_kernel",
+                "muse_spark_moe_prefill_kernel_bench",
+                "enable_muse_spark_moe_decode_kernel",
+            )
+            if not any(getattr(moe, flag, False) for flag in flags):
+                return
+            from sglang.srt.layers.muse_spark.moe_probe import internal_state
+
+            model = self.scheduler.tp_worker.model_runner.model
+            state["muse_moe_probe"] = internal_state(model)
+        except Exception as exc:  # A readback must never fail on this.
+            state["muse_moe_probe"] = {"status_error": type(exc).__name__}
 
     def _add_env_vars(self, state: Dict[str, Any]) -> None:
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():

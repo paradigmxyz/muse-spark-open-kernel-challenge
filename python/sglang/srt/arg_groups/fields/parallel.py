@@ -250,6 +250,14 @@ class Parallel(msgspec.Struct):
         "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
         "NVLink/NVSwitch.",
     ] = False
+    enable_muse_spark_sharded_projections: A[
+        bool,
+        "Muse Spark only. For prefill batches of at least 1024 tokens under pure "
+        "tensor parallelism, run the replicated pre-/post-expert projections on "
+        "1/tp of the tokens on each rank and all-gather the results; the expert "
+        "all-reduce becomes a reduce-scatter. Same arithmetic per row; fewer "
+        "replicated FLOPs, more NVLink traffic.",
+    ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

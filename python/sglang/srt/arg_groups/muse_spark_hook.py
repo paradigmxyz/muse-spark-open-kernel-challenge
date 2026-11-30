@@ -52,6 +52,13 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
 
     applied = []
     for field, value in MUSE_SPARK_ENV_DEFAULTS:
+        # Opt-in: keep the stock default (free out-of-window SWA slots when a
+        # chunked-prefill request is cached) instead of the reference override.
+        if (
+            field.name == "SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS"
+            and cfg.muse_spark_free_out_of_window_swa
+        ):
+            continue
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")

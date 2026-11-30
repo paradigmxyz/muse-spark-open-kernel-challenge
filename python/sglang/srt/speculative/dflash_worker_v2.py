@@ -520,6 +520,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.block_size,
                     model_block_size,
                 )
+        self._ngram = None
+        if get_spec().speculative_dflash_ngram_lookup:
+            from sglang.srt.speculative.dflash_ngram import DFlashNgramDrafter
+
+            self._ngram = DFlashNgramDrafter.from_worker(self)
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
@@ -2359,6 +2364,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
             new_seq_lens = batch.seq_lens
+            if self._ngram is not None:
+                self._ngram.on_extend(batch, next_token_ids, new_seq_lens)
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -2811,6 +2818,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        ngram_used = None
+        if (
+            self._ngram is not None
+            and _is_all_greedy(batch.sampling_info)
+            and self._selector_sample is None
+        ):
+            ngram_used = self._ngram.propose(
+                draft_tokens, prefix_lens, batch.req_pool_indices,
+                self._ngram.host_len_bound(batch, draft_input),
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2935,6 +2953,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
         )
 
+        if self._ngram is not None:
+            self._ngram.on_commit(
+                prefix_lens,
+                batch.req_pool_indices,
+                draft_tokens,
+                out_tokens,
+                commit_lens,
+                ngram_used,
+            )
+
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=logits_output.next_token_logits,
@@ -2972,6 +3000,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(new_seq_lens)
 
+        # Replaced proposals need no draft KV bookkeeping changes: target hidden
+        # states overwrite the committed verify slots with correct-token KV.
+        # Slots beyond commit_lens lie past new_seq_lens and are never read.
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states
         if hidden is None:
