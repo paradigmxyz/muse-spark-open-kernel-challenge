@@ -488,7 +488,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_gru=prefix_gru,
                 embed_proj=embed_proj,
             )
-        self._block_verification = get_spec().speculative_use_block_verification
+        # DFLASH drafts are sampled and always carry their full proposal
+        # distributions, so block verification is this worker's intended
+        # verification path. Enable it here regardless of the global flag
+        # default, which stays False for the other speculative algorithms.
+        self._block_verification = True
         if (
             self._block_verification
             and (
