@@ -515,10 +515,14 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
             + list(range(512, max_bs + 1, 32))
         )
     else:
-        # Spec decoding case: less padding for smaller batch sizes
+        # Spec decoding case: less padding for smaller batch sizes. Every size up
+        # to the dense bound gets its own graph, then every other size to 32.
+        from sglang.srt.environ import envs
+
+        dense_max = min(max(envs.SGLANG_SPEC_CUDA_GRAPH_DENSE_MAX_BS.get(), 1), 32)
         capture_bs = (
-            list(range(1, 9, 1))
-            + list(range(10, 33, 2))
+            list(range(1, dense_max + 1))
+            + list(range(dense_max + 2 - dense_max % 2, 33, 2))
             + list(range(40, 65, 4))
             + list(range(72, 257, 8))
             + list(range(272, max_bs + 1, 16))

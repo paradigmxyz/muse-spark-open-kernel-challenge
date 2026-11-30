@@ -1640,6 +1640,10 @@ class Envs:
     # CUDA graphs and execution buffers
     # ===================================================================
     SGLANG_USE_BREAKABLE_CUDA_GRAPH = EnvBool(False)
+    # Speculative decoding captures a decode graph at every batch size up to this
+    # one, then at every other size (8 = the long-standing list; a padded verify
+    # row still runs attention and routes to experts). Models may raise it.
+    SGLANG_SPEC_CUDA_GRAPH_DENSE_MAX_BS = EnvInt(8)
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
@@ -2026,9 +2030,46 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # FA3 on Hopper, decode and target verify: the QK-norm kernel also stores K
+    # and V in the KV cache. The TRT-LLM (Blackwell) fused store ignores this.
+    SGLANG_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
+    # SM90 Marlin NVFP4 experts: batches of at least this many tokens run the grouped
+    # prompt kernel (muse_spark/prefill_experts.cuh, 864 MiB of weight blocks per GPU);
+    # 0 keeps Marlin. The crossover measured on H200 is about 2048 tokens; 3072 keeps a
+    # margin.
+    SGLANG_MUSE_SPARK_PREFILL_MOE_MIN_TOKENS = EnvInt(3072)
+    # The prompt kernel's bank rewrites run one layer ahead on a side stream; False
+    # runs each in line, before its layer's experts kernel.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_MOE_REWRITE_AHEAD = EnvBool(True)
+    # Largest batch (tokens) that runs on the SM90 decode expert kernel instead of
+    # Marlin, from 8 tokens; at most 256, what the kernel's route table holds (2048
+    # routes at top-8). 0 keeps Marlin, and the Marlin bank in Marlin's own word order.
+    SGLANG_MUSE_SPARK_EXPERT_STREAM_MAX_TOKENS = EnvInt(256)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # LayerNorm SP prefill on Hopper with Marlin experts at TP8/EP8 when
+    # --enable-layernorm-sp is not given; 0 keeps the replicated prefill.
+    SGLANG_MUSE_SPARK_HOPPER_LAYERNORM_SP = EnvBool(True)
+    # Prefill batches below this many tokens run without LayerNorm SP, on the
+    # all-reduce path; 0 shards every prefill batch. Unset, a model default may
+    # resolve it with the arguments (Muse Spark on Hopper with Marlin experts at
+    # TP8/EP8: 1024, whether SP is on by default or by flag); never written here.
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(0)
+    # Muse Spark LayerNorm SP prefill on Hopper: batches of at least this many
+    # (padded) tokens run the attention qkv all-gather + GEMM and o_proj GEMM +
+    # reduce-scatter as torch's symmetric-memory fused ops, which overlap the
+    # transfers with the GEMM; 0 keeps the NCCL collectives around the GEMMs.
+    SGLANG_MUSE_SPARK_HOPPER_SP_FUSED_MIN_TOKENS = EnvInt(8192)
+    # Hopper: byte budget (KiB) of the pooler/unpooler output that runs as a
+    # column-split GEMM + multicast all-gather instead of a replicated GEMM, above
+    # the stock 8-token split; 0 keeps the stock bound. 2048 KiB is the crossover
+    # measured on H200 for the 8192-wide unpooler: its split still won at 128 rows
+    # (128 x 8192 x 2 B), by less than at 96 or 112 rows. A byte budget, not a
+    # batch size: every projection width gets the same gather, so the 4096-wide
+    # pooler splits up to 256 rows. It also sizes the push workspace the model
+    # reserves (16 slots x 2 MiB = 32 MiB per rank).
+    SGLANG_MUSE_SPARK_SM90_PROJECTION_SPLIT_MAX_KB = EnvInt(2048)
 
     # ===================================================================
     # MiniMax M3

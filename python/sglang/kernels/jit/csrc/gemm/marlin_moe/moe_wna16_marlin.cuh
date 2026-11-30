@@ -466,12 +466,15 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#ifndef SGL_MARLIN_SCATTERED_WORDS  // the scattered-word build serves NVFP4 banks only
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
+#endif
 
   NVFP4_GET_IF(host::kFE2M1f)
 
+#ifndef SGL_MARLIN_SCATTERED_WORDS
   BIGGROUP_GET_IF(host::kFE4M3fn)
 
   ACT_GET_IF(host::kU4B8)
@@ -481,6 +484,7 @@ MarlinFuncPtr get_marlin_kernel(
     }
     MXFP4_GET_IF(host::kFE2M1f)
   }
+#endif
 
   return kernel;
 }

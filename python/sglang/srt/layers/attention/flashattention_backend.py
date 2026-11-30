@@ -1423,12 +1423,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_kv_dtype(layer, is_prefill=is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1433,31 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_query_to_kv_dtype(self, layer, *, is_prefill: bool) -> bool:
+        # Whether prepare_paged_mha_query casts the query to the KV cache dtype.
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # An FP8 cache only for a writer that casts to E4M3 with unit scales, and
+        # only when this forward would cast the query to FP8 as well: such a
+        # writer also returns the query in the cache dtype. forward() runs
+        # forward_decode for decode and forward_extend (is_prefill) otherwise.
+        fp8_ok = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_query_to_kv_dtype(
+                layer, is_prefill=not forward_batch.forward_mode.is_decode()
+            )
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating

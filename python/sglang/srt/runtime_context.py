@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Prefill batches with fewer tokens run without SP.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

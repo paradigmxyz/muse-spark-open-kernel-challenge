@@ -7,6 +7,7 @@ from typing import Sequence
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    STAGED_WRITE_BACK_BATCH_MIN_PAGE_BYTES,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
@@ -110,6 +111,28 @@ def prepare_mha_write_back_staging(
         )
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
+        return None
+    # The staged copy batches on the first tensor's page span, K's here.
+    k_page_bytes = (
+        page_size
+        * layer_num
+        * head_num
+        * buffer_info.head_dim
+        * buffer_info.dtype.itemsize
+    )
+    if (
+        _is_cuda
+        and page_size == 1
+        and k_page_bytes < STAGED_WRITE_BACK_BATCH_MIN_PAGE_BYTES
+        and buffer_info.scales is None
+    ):
+        # One-token pages below the batched-copy size turn the staged host copy into
+        # one cudaMemcpyAsync per token per K/V, issued from the scheduler thread:
+        # 443,778 copies for one 74K-token prompt over three pools on H200, about
+        # 225 ms of CPU per 16K-token chunk, where the direct all-layer kernel took
+        # 18 launches and 84 ms for the whole prompt. So return no staging: callers
+        # take the direct path and no device staging is reserved before KV sizing.
+        # Scaled pools (MXFP8) are exempt: only the staged kernel moves their scales.
         return None
     token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
     shapes = tuple(
