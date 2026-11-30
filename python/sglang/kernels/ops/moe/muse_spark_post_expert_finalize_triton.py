@@ -124,4 +124,80 @@ def fused_post_expert_norm_weighted_sum(
     return out
 
 
-__all__ = ["fused_post_expert_norm_weighted_sum"]
+@triton.jit
+def _post_expert_norm_weighted_sum_rows_kernel(
+    x_ptr,
+    rows_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    TOPK: tl.constexpr,
+    H: tl.constexpr,
+    eps,
+    WEIGHT_FIRST: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    # The kernel above with HAS_WEIGHT, HAS_IDS and APPLY_NORM set; slot (t, k)
+    # reads row rows[t, k] of x (-1: inactive) instead of row t * TOPK + k.
+    # Kept apart from the kernel above, which the Marlin path still calls with its own flags.
+    tok = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        row = tl.load(rows_ptr + tok * TOPK + k)
+        if row >= 0:
+            x = tl.load(x_ptr + row.to(tl.int64) * H + offs, mask=mask, other=0.0)
+            x = x.to(tl.float32)
+            if WEIGHT_FIRST:
+                y = x * w
+                var = tl.sum(y * y, axis=0) / H
+                y = y * tl.rsqrt(var + eps)
+            else:
+                var = tl.sum(x * x, axis=0) / H
+                y = x * tl.rsqrt(var + eps) * w
+            s = tl.load(s_ptr + tok * TOPK + k).to(tl.float32)
+            acc += y * s
+    tl.store(out_ptr + tok * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def fused_post_expert_norm_weighted_sum_rows(
+    expert_rows: torch.Tensor,
+    row_ids: torch.Tensor,
+    topk_scores: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    weight_first: bool,
+) -> torch.Tensor:
+    """fused_post_expert_norm_weighted_sum over a [rows, hidden] expert-output buffer.
+
+    Slot (t, k) reads row row_ids[t, k]; -1 marks a slot without a local route.
+    """
+    tokens, topk = row_ids.shape
+    hidden = expert_rows.shape[1]
+    out = expert_rows.new_empty((tokens, hidden))
+    if tokens == 0:
+        return out
+    block_h = triton.next_power_of_2(hidden)
+    _post_expert_norm_weighted_sum_rows_kernel[(tokens,)](
+        expert_rows,
+        row_ids,
+        norm_weight,
+        topk_scores.contiguous(),
+        out,
+        TOPK=topk,
+        H=hidden,
+        eps=eps,
+        WEIGHT_FIRST=weight_first,
+        BLOCK_H=block_h,
+        num_warps=8 if block_h >= 4096 else 4,
+        num_stages=2,
+    )
+    return out
+
+
+__all__ = [
+    "fused_post_expert_norm_weighted_sum",
+    "fused_post_expert_norm_weighted_sum_rows",
+]

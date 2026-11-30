@@ -1,3 +1,4 @@
+import collections
 import logging
 import math
 import os
@@ -45,6 +46,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
 )
+from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -375,12 +377,43 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+def _log_w4a16_expert_kernels(*, model: torch.nn.Module, tp_rank: int) -> None:
+    # Muse kernel imports stay off the generic DFLASH worker import path.
+    from sglang.srt.layers.muse_spark import muse_spark_fp4_grouped as fp4_grouped
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+
+    experts = [m for m in model.modules() if isinstance(m, MuseSpark1xFp4Experts)]
+    # First line only: a failed kernel build carries the compiler output.
+    failures = [
+        (reason.partition("\n")[0][:200], layers)
+        for reason, layers in fp4_grouped.preparation_failures().items()
+    ]
+    # (reason, declines, MoE layers a weight scan declined); construction has no layer.
+    declines = [
+        (reason[:200], len(layers), [i for i in layers if i is not None])
+        for reason, layers in fp4_grouped.preparation_declines().items()
+    ]
+    logger.info(
+        "W4A16 expert kernels TP%d: %s; grouped candidates %d of %d MoE layers; "
+        "unexpected failures: %s%s",
+        tp_rank,
+        dict(collections.Counter(m.w4a16_kernel for m in experts)),
+        sum(m.w4a16_grouped_candidate for m in experts),
+        len(experts),
+        failures,
+        f"; declines: {declines}" if declines else "",
+    )
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
     Drives both overlap and non-overlap scheduling, same as EAGLE: the
     scheduler runs it synchronously when overlap is disabled.
     """
+
+    # Set in __init__; the class default covers workers built without __init__.
+    _muse_spark_target: bool = False
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)]
@@ -399,6 +432,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        # Muse Spark ranks log their W4A16 expert kernels after the sampling pre-warm.
+        self._muse_spark_target = "MuseSparkForConditionalGeneration" in (
+            target_worker.model_runner.model_config.hf_config.architectures or ()
+        )
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
@@ -614,6 +651,67 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._fc_shard_rows = self._resolve_fc_shard_rows()
+
+    def _resolve_fc_shard_rows(self) -> Optional[int]:
+        """Shard only the plain, replicated BF16 context projection."""
+        # TP-sharded draft-fc idea: wookjeHan, SGLang PR #45895.
+        # This implementation uses different collective plumbing; it is not a cherry-pick.
+        parallel = get_parallel()
+        world = parallel.tp_group.world_size
+        # Model-independent: each rank computes whole output features (the reduction is not
+        # split), all_gather concatenates them and the norm runs on the gathered rows, so
+        # the result matches the replicated projection up to the GEMM's tiling.
+        # It lives here, not in DFlashDraftModel.project_target_hidden: the decision needs the target's
+        # parallel layout and its TP group. The draft's own method stays the replicated projection that
+        # every declined case calls, and a draft that overrides it is never sharded.
+        if (
+            not is_cuda()
+            or world == 1
+            or self.draft_parallel_layout.tp_group is not None
+            or parallel.attn_dp_enabled
+            or parallel.attn_tp_size != world
+            or parallel.attn_cp_size != 1
+            or parallel.enable_layernorm_sp
+            or type(self.draft_model).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+        ):
+            return None
+        fc = self.draft_model.fc
+        if (
+            type(fc) is not torch.nn.Linear
+            or fc.bias is not None
+            or not fc.weight.is_cuda
+            or fc.weight.dtype != torch.bfloat16
+            or not fc.weight.is_contiguous()
+            or fc.out_features % world != 0
+        ):
+            return None
+        return fc.out_features // world
+
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        model = self.draft_model
+        rows = self._fc_shard_rows
+        # Unsharded drafts need not have an fc module; never read it for them.
+        if rows is None:
+            return model.project_target_hidden(target_hidden)
+        fc = model.fc
+        if (
+            target_hidden.ndim != 2
+            or target_hidden.shape[-1] != fc.in_features
+            or not target_hidden.is_cuda
+            or target_hidden.dtype != torch.bfloat16
+            or target_hidden.device != fc.weight.device
+        ):
+            # Other inputs take the draft's own projection, which also raises its shape errors.
+            return model.project_target_hidden(target_hidden)
+        group = get_parallel().tp_group
+        start = group.rank_in_group * rows
+        # Normalize only after gathering the complete feature vector across TP.
+        local = torch.nn.functional.linear(
+            target_hidden, fc.weight[start : start + rows]
+        )
+        return model.hidden_norm(group.all_gather(local, dim=-1))
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -879,6 +977,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             peak_bytes,
             result.sampling_headroom_bytes,
         )
+        if self._muse_spark_target:
+            _log_w4a16_expert_kernels(
+                model=self.model_runner.model, tp_rank=self._target_tp_rank
+            )
         return result
 
     def _maybe_build_draft_sampler(self):
@@ -1926,7 +2028,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,

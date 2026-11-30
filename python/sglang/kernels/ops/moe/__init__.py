@@ -350,3 +350,21 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_post_expert_finalize_rows",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum_rows",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_grouped_expert_rows",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.nvfp4_grouped_sm90:grouped_expert_rows",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
