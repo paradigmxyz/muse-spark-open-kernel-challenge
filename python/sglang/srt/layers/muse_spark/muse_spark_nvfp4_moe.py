@@ -124,7 +124,47 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _pack_fused_w4a16_experts(self, layer) -> bool:
+        """Pack for the fused sm_90a expert kernel when it can run these experts.
+
+        The kernel reads one layout of its own, so the Marlin layout is not built
+        and the serialized tensors are dropped, as on the Marlin path.
+        """
+        from sglang.kernels.ops.moe.muse_spark_w4a16_experts import (
+            is_supported,
+            pack_experts,
+        )
+
+        if not layer.moe_runner_config.is_gated:
+            return False
+        if layer.params_dtype != torch.bfloat16:
+            return False
+        w13, w13_scale = layer.gate_up_proj.data, layer.gate_up_proj_weight_scale.data
+        w2, w2_scale = layer.down_proj.data, layer.down_proj_weight_scale.data
+        if not is_supported(w13, w13_scale, w2, w2_scale):
+            return False
+        # The same global scales Marlin uses: one per expert in the activation
+        # dtype, with the gate half's scale standing for both halves of w13. The
+        # constant gain that leaves on the up half is cancelled by the
+        # post-expert RMSNorm.
+        w13_global_scale = layer.gate_up_proj_weight_scale_2.data
+        if w13_global_scale.dim() == 2:
+            w13_global_scale = w13_global_scale[:, 0]
+        layer.fused_w4a16_experts = pack_experts(
+            w13,
+            w13_scale,
+            w13_global_scale.to(layer.params_dtype),
+            w2,
+            w2_scale,
+            layer.down_proj_weight_scale_2.data.to(layer.params_dtype),
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if self._pack_fused_w4a16_experts(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

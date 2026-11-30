@@ -137,7 +137,21 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if is_muse_spark_architecture(architecture):
+    # Without the FlashInfer A2A dispatcher the experts run on the gathered
+    # sequence and reduce-scatter their output, which works with any expert
+    # runner and weight format; the checks below are the dispatcher's.
+    gathered_experts = (
+        moe_a2a_backend == "none"
+        and moe_runner_backend != "flashinfer_trtllm"
+        and not enable_megamoe_for_layernorm_sp
+    )
+    if is_muse_spark_architecture(architecture) and gathered_experts:
+        if ep_size != tp_size:
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp requires --ep-size equal to "
+                f"--tp-size; got TP{tp_size}/EP{ep_size}."
+            )
+    elif is_muse_spark_architecture(architecture):
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
