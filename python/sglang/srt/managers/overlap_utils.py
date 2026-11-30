@@ -12,6 +12,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
 )
+from sglang.srt.speculative.dflash_mixed_verify import tail_window_cols
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 if TYPE_CHECKING:
@@ -135,6 +136,10 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
+            if batch.mix_tail_len > 1:
+                # Every row of a verify-block tail holds its bonus; the DFLASH
+                # worker writes the drafts over rows 1.. before the forward.
+                decode_gpu = decode_gpu.repeat_interleave(batch.mix_tail_len)
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
@@ -548,6 +553,7 @@ class FutureMap:
         n = int(idx.shape[0])
         if n == 0:
             return
+        tail_len = batch.mix_tail_len
         if self.publish_ready is not None:
             if _is_hip:
                 self.publish_ready.synchronize()
@@ -555,11 +561,16 @@ class FutureMap:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + tail_len
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        out_cache_loc[-n * tail_len :] = (
+            self.req_to_token[
+                idx.long().unsqueeze(1),
+                tail_window_cols(base_lens=fresh.long(), tail_len=tail_len),
+            ]
+            .reshape(-1)
+            .to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
 
@@ -577,7 +588,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + tail_len
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

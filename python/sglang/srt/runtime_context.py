@@ -616,6 +616,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Smallest extend, in tokens, that runs sequence-parallel.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

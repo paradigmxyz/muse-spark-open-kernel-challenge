@@ -797,6 +797,9 @@ class Envs:
     # get_embedding_tp_kwargs); they must stay in lock-step. Currently only
     # applies to the Deepseek-V2 family (Deepseek V3.1, Kimi K2.5) + drafts.
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
+    # --enable-layernorm-sp shards only extends of at least this many tokens;
+    # smaller ones keep the all-reduce layout. 0 shards every extend.
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(0)
 
     # ===================================================================
     # Tool calling and native web search
@@ -1567,6 +1570,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # With --enable-mixed-chunk, each greedy DFLASH request rides a prefill
+    # forward as its full verify block (bonus + drafts) instead of one token.
+    SGLANG_ENABLE_DFLASH_MIXED_VERIFY = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2024,6 +2030,17 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    # With --moe-runner-backend marlin, run the NVFP4 routed-expert GEMMs on
+    # Humming W4A16 instead (same BF16 activations and FP32 accumulation).
+    SGLANG_USE_MUSE_SPARK_HUMMING_MOE = EnvBool(False)
+    # Muse Spark target verify: one fused kernel for QK-norm, RoPE, KV store, attention and the output gate (FA3 backend,
+    # FP8 KV, page size 1, sm90); off falls back to the stock per-layer chain. Muse Spark turns it on through
+    # MUSE_SPARK_ENV_DEFAULTS (arg_groups/muse_spark_hook.py); an explicit value in the environment wins.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_VERIFY_ATTN = EnvBool(False)
+    # On SM90, batches up to this many tokens run the Humming experts through
+    # one fused decode kernel on the same weights; 0 keeps Humming's GEMMs.
+    # 128: measured faster than Humming up to 128 tokens, level at 256.
+    SGLANG_MUSE_SPARK_DECODE_MOE_MAX_TOKENS = EnvInt(128)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

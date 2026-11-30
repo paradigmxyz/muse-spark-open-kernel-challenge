@@ -629,6 +629,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        mixed_verify_logits_rows: Optional[torch.Tensor] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -650,11 +651,14 @@ class TpModelWorker(BaseTpWorker):
                     # Replay reads restored main/indexer KV before the normal extend.
                     run_encoder_swa_replay(self, batch)
 
+            # The verify rows index the scheduled batch; a fold adds replay rows.
+            assert folded is None or mixed_verify_logits_rows is None
             forward_batch = ForwardBatch.init_new(
                 batch if folded is None else folded.batch,
                 self.model_runner,
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
+                mixed_verify_logits_rows=mixed_verify_logits_rows,
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
@@ -663,6 +667,9 @@ class TpModelWorker(BaseTpWorker):
             assert forward_batch is not None
             assert capture_hidden_mode is None, (
                 "capture_hidden_mode override requires a ScheduleBatch input"
+            )
+            assert mixed_verify_logits_rows is None, (
+                "mixed_verify_logits_rows requires a ScheduleBatch input"
             )
 
         # Deprecated kwarg: pre-planners mark the batch themselves now.

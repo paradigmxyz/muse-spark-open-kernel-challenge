@@ -11,6 +11,11 @@ from sglang.srt.runtime_context import attn_dp_enabled_of
 
 logger = logging.getLogger(__name__)
 
+# Marlin SP runs NCCL collectives sized to the batch. At 8192 tokens even the
+# 4096-wide pooled all-reduce (64 MiB) is past the SM90 TP8 custom all-reduce's
+# size limit (at most 32 MiB), so stock also reduces every SP-sized batch with NCCL.
+MUSE_MARLIN_SP_MIN_TOKENS = 8192
+
 
 def handle_layernorm_sp(server_args: ServerArgs) -> None:
     """Validate --enable-layernorm-sp against the resolved parallelism config.
@@ -98,6 +103,24 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            # Full prefill graphs pad a short tail up to the next bucket, so the
+            # captured body can shard while the eager tail, sized by the raw
+            # token count, skips the exit gather.
+            if cfg.cuda_graph_backend_prefill == "full":
+                raise ValueError(
+                    "Muse LayerNorm SP on Marlin needs breakable or disabled "
+                    "prefill CUDA graphs, not --cuda-graph-backend-prefill full."
+                )
+            if not envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.is_set():
+                envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.set(MUSE_MARLIN_SP_MIN_TOKENS)
+            logger.info(
+                "Muse LayerNorm SP gathers the pooled tokens for the Marlin experts "
+                "in prefill of at least %d tokens; decode keeps the all-reduce.",
+                envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.get(),
+            )
+            return
+
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -143,31 +166,18 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
                 f"got TP{tp_size}/EP{ep_size}."
             )
-        # MegaMoE shares TRT-LLM expert weights for both BF16 and NVFP4.
-        # The standalone FlashInfer A2A path remains restricted to NVFP4.
-        if quantization != "modelopt_fp4" and not (
-            quantization is None and enable_megamoe_for_layernorm_sp
-        ):
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires serialized NVFP4 "
-                "weights with --quantization modelopt_fp4, or BF16 weights with "
-                "--enable-megamoe-for-layernorm-sp."
+        if moe_runner_backend == "marlin":
+            _validate_muse_marlin_layernorm_sp(
+                quantization=quantization,
+                moe_a2a_backend=moe_a2a_backend,
+                enable_megamoe_for_layernorm_sp=enable_megamoe_for_layernorm_sp,
             )
-        if enable_megamoe_for_layernorm_sp:
-            if moe_a2a_backend not in ("none", "flashinfer"):
-                raise ValueError(
-                    "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
-                    "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
-                )
-        elif moe_a2a_backend != "flashinfer":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
-            )
-        if moe_runner_backend != "flashinfer_trtllm":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+        else:
+            _validate_muse_trtllm_layernorm_sp(
+                quantization=quantization,
+                moe_a2a_backend=moe_a2a_backend,
+                moe_runner_backend=moe_runner_backend,
+                enable_megamoe_for_layernorm_sp=enable_megamoe_for_layernorm_sp,
             )
     if attn_dp_enabled:
         raise ValueError(
@@ -188,6 +198,66 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp is not compatible with pipeline parallelism: "
             "only the first rank's stack starts the sequence-sharded region, so "
             "the next rank would receive a stream it does not expect."
+        )
+
+
+def _validate_muse_trtllm_layernorm_sp(
+    *,
+    quantization: Optional[str],
+    moe_a2a_backend: str,
+    moe_runner_backend: str,
+    enable_megamoe_for_layernorm_sp: bool,
+) -> None:
+    # MegaMoE shares TRT-LLM expert weights for both BF16 and NVFP4.
+    # The standalone FlashInfer A2A path remains restricted to NVFP4.
+    if quantization != "modelopt_fp4" and not (
+        quantization is None and enable_megamoe_for_layernorm_sp
+    ):
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires serialized NVFP4 "
+            "weights with --quantization modelopt_fp4, or BF16 weights with "
+            "--enable-megamoe-for-layernorm-sp."
+        )
+    if enable_megamoe_for_layernorm_sp:
+        if moe_a2a_backend not in ("none", "flashinfer"):
+            raise ValueError(
+                "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
+                "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
+            )
+    elif moe_a2a_backend != "flashinfer":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-a2a-backend flashinfer."
+        )
+    if moe_runner_backend != "flashinfer_trtllm":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp requires "
+            "--moe-runner-backend flashinfer_trtllm or marlin."
+        )
+
+
+def _validate_muse_marlin_layernorm_sp(
+    *,
+    quantization: Optional[str],
+    moe_a2a_backend: str,
+    enable_megamoe_for_layernorm_sp: bool,
+) -> None:
+    # Marlin experts take every token on every EP rank: SP all-gathers their
+    # pooled input and reduce-scatters their output instead of an A2A.
+    if quantization != "modelopt_fp4":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+            "requires serialized NVFP4 weights with --quantization modelopt_fp4."
+        )
+    if enable_megamoe_for_layernorm_sp:
+        raise ValueError(
+            "--enable-megamoe-for-layernorm-sp replaces the MoE runner; it is "
+            "incompatible with --moe-runner-backend marlin."
+        )
+    if moe_a2a_backend != "none":
+        raise ValueError(
+            "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+            "requires --moe-a2a-backend none: the experts run on gathered tokens."
         )
 
 

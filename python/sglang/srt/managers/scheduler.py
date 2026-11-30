@@ -331,6 +331,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_mixed_verify import mixed_tail_len
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
@@ -690,6 +691,7 @@ class Scheduler(
 
         # Init overlap schedule
         self.init_overlap()
+        self.init_mixed_verify()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -1376,6 +1378,23 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+
+    def init_mixed_verify(self) -> None:
+        """Size a mixed chunk's decode tails: a DFLASH verify block, or 1 token."""
+        self.mixed_verify_block_size = 1
+        if not (
+            self.is_mixed_chunk
+            and self.enable_overlap
+            and envs.SGLANG_ENABLE_DFLASH_MIXED_VERIFY.get()
+        ):
+            return
+        # Local import: the DFLASH worker module imports this one.
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        if isinstance(self.draft_worker, DFlashWorkerV2):
+            self.mixed_verify_block_size = (
+                self.draft_worker.mixed_verify_block_size()
+            )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4138,6 +4157,14 @@ class Scheduler(
             # in the waiting queue.
             return None, running_batch
 
+        mix_tail_len = (
+            mixed_tail_len(
+                block_size=self.mixed_verify_block_size, running_batch=running_batch
+            )
+            if self.is_mixed_chunk
+            else 1
+        )
+
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
@@ -4162,7 +4189,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs * mix_tail_len if self.is_mixed_chunk else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4392,7 +4419,7 @@ class Scheduler(
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
+                new_batch.mix_with_running(running_batch, tail_len=mix_tail_len)
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the

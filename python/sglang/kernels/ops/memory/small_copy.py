@@ -2,6 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
+# Triton specializes int tuple members on == 1 and % 16 even when the tuple is
+# listed in do_not_specialize, so the metadata goes as floats, exact below 2**24.
+_MAX_EXACT_FP32_INT = 2**24
+
 
 @triton.jit(
     do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
@@ -21,14 +25,14 @@ def _small_copy_kernel(
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
         if field == i:
-            src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
-            )
-            dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
-            )
+            num_cols = cols[i].to(tl.int64)
+            num_elems = sizes[i].to(tl.int64)
+            src_offset = offsets // num_cols * source_strides[i][0].to(
+                tl.int64
+            ) + offsets % num_cols * source_strides[i][1].to(tl.int64)
+            dst_offset = offsets // num_cols * dest_strides[i][0].to(
+                tl.int64
+            ) + offsets % num_cols * dest_strides[i][1].to(tl.int64)
             src = sources[i]
             dst = destinations[i]
             if BIT_WIDTHS[i] == 8:
@@ -43,8 +47,8 @@ def _small_copy_kernel(
             elif BIT_WIDTHS[i] == 64:
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            values = tl.load(src + src_offset, offsets < num_elems, other=0)
+            tl.store(dst + dst_offset, values, offsets < num_elems)
 
 
 def try_small_copy(dsts, srcs):
@@ -94,6 +98,8 @@ def try_small_copy(dsts, srcs):
         ss = src.stride() if src.ndim == 2 else (0, src.stride(0))
         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
             return False
+        if max(*ss, *ds) >= _MAX_EXACT_FP32_INT:
+            return False
         sizes.append(n)
         cols.append(c)
         src_strides.append(ss)
@@ -126,10 +132,10 @@ def try_small_copy(dsts, srcs):
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
             tuple(srcs),
             tuple(dsts),
-            tuple(sizes),
-            tuple(cols),
-            tuple(src_strides),
-            tuple(dst_strides),
+            tuple(map(float, sizes)),
+            tuple(map(float, cols)),
+            tuple((float(row), float(col)) for row, col in src_strides),
+            tuple((float(row), float(col)) for row, col in dst_strides),
             tuple(bit_widths),
             BLOCK=256,
         )

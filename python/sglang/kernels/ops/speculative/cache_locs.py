@@ -14,7 +14,6 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
     is_xpu,
-    next_power_of_2,
 )
 
 _is_cpu = is_cpu()
@@ -496,7 +495,17 @@ def rebuild_compact_draft_req_to_token_func(
     )
 
 
-@triton.jit
+# Same alignment and blocked prefix sum as assign_req_to_token_pool: one compile
+# per signature rather than one per pointer alignment and batch-size bucket.
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "req_pool_indices",
+        "req_to_token",
+        "start_offset",
+        "end_offset",
+        "out_cache_loc",
+    ]
+)
 def assign_extend_cache_locs(
     req_pool_indices,
     req_to_token,
@@ -504,7 +513,6 @@ def assign_extend_cache_locs(
     end_offset,
     out_cache_loc,
     pool_len: tl.constexpr,
-    bs_upper: tl.constexpr,
 ):
     BLOCK_SIZE: tl.constexpr = 32
     pid = tl.program_id(axis=0)
@@ -512,10 +520,17 @@ def assign_extend_cache_locs(
     kv_end = tl.load(end_offset + pid)
     token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
 
-    length_offset = tl.arange(0, bs_upper)
+    length_offset = tl.arange(0, BLOCK_SIZE)
     start = tl.load(start_offset + length_offset, mask=length_offset < pid, other=0)
     end = tl.load(end_offset + length_offset, mask=length_offset < pid, other=0)
-    out_offset = tl.sum(end - start, axis=0)
+    lengths = end - start
+    for block_start in range(BLOCK_SIZE, pid, BLOCK_SIZE):
+        length_offset = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = length_offset < pid
+        start = tl.load(start_offset + length_offset, mask=mask, other=0)
+        end = tl.load(end_offset + length_offset, mask=mask, other=0)
+        lengths += end - start
+    out_offset = tl.sum(lengths, axis=0)
 
     out_cache_ptr = out_cache_loc + out_offset
 
@@ -710,7 +725,6 @@ def assign_extend_cache_locs_func(
             end_offset,
             out_cache_loc,
             req_to_token.shape[1],
-            next_power_of_2(batch_size),
         )
 
         return out_cache_loc
@@ -776,5 +790,4 @@ def fill_front_out_cache_loc_func(
         num_front,
         front_out_cache_loc,
         window.shape[1],
-        next_power_of_2(bs),
     )

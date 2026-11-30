@@ -261,12 +261,17 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     }
 
 
-# SM90 (Hopper, H100/H200). Tuned on H200.
+# SM90 (Hopper, H100/H200). Tuned on H200; the world 8 graph 2shot_push range from
+# CUDA-graph replay on 8x H200 and 8x H100 (1shot_push still wins up to 112 KB).
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+    def config(
+        world_size: int, *, graph: tuple, eager: tuple, graph_two_shot_push: int = 0
+    ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
+            graph=_pack_heuristic(*graph)._replace(
+                two_shot_push_threshold=graph_two_shot_push
+            ),
             eager=_pack_heuristic(*eager),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
@@ -306,8 +311,9 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            graph=(112.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph_two_shot_push=2 * MB,
         ),
     }
 
