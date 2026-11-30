@@ -125,6 +125,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        """Choose one repacked backend per layer without retaining native weights."""
+        from .w4a16_moe.runtime import prepare_layer
+
+        if prepare_layer(layer):
+            return
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

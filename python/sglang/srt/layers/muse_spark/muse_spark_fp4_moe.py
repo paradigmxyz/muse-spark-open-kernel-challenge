@@ -407,8 +407,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP, only the local/global fraction of routes lands on this rank.
+        # Use global experts for rows per expert to avoid oversized padded tiles.
+        experts_for_rows = (
+            self.global_num_experts if expert_map is not None else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / experts_for_rows / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -535,6 +540,13 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if hasattr(self, "_w4a16_state"):
+            from .w4a16_moe.runtime import forward
+
+            return forward(
+                self, hidden_states, topk_scores, topk_ids,
+                pre_expert_norm, post_expert_norm,
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
