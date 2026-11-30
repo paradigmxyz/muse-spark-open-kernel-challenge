@@ -31,6 +31,13 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+A later turn of a conversation re-sends the earlier turns, so the ids of each
+long prompt up to its last added token that is matched wherever it appears
+(``_cuts_at``) are kept (``_PrefixCache``). A prompt that starts with such a
+prefix only encodes the rest: the backend splits the text at that match anyway,
+so the ids are the kept ids followed by those of the rest. Gated by
+SGLANG_PROMPT_PREFIX_REUSE and SGLANG_PROMPT_PREFIX_REUSE_MAX_MB.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -41,6 +48,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -234,13 +242,15 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
-def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
+def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS, spans=None):
     """Split text into at most ~max_chunks pieces at added-token ends and, if
     intra is given, at its matches strictly inside the gaps between them."""
     n = len(text)
     target = max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
     chunks, start, pos = [], 0, 0
-    for s, e in _added_spans(text, pattern, npattern) + [(n, n)]:
+    if spans is None:
+        spans = _added_spans(text, pattern, npattern)
+    for s, e in spans + [(n, n)]:
         # Gap [pos, s): both characters around an intra cut must lie in it.
         while intra is not None:
             m = intra.search(text, max(start + target, pos + 1), s)
@@ -265,8 +275,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -283,6 +292,11 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.padding is not None
         or backend.encode_special_tokens
     ):
+        return tokenizer.encode(text, **encode_kwargs)
+    prefix_cache = _prefix_cache_for(tokenizer, plan)
+    if prefix_cache is not None:
+        return prefix_cache.encode(text)
+    if _parallel_ok is False:
         return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
@@ -306,6 +320,101 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     return list(chain.from_iterable(e.ids for e in encodings))
 
 
+_PREFIX_CACHE_MAX_ENTRIES = 256
+_prefix_caches = weakref.WeakKeyDictionary()
+class _PrefixCache:
+    def __init__(self, plan, max_bytes):
+        self.backend, _, self.pattern, self.npattern, self.intra = plan
+        added = self.backend.get_added_tokens_decoder().values()
+        self.added_tokens = [t.content for t in added if t.content]
+        self.cuts = {}
+        self.max_bytes = max_bytes
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+        self.nbytes = 0
+    @staticmethod
+    def _size(text, ids):
+        return len(text.encode("utf-8", "surrogatepass")) + ids.itemsize * len(ids)
+    def encode(self, text):
+        prefix, prefix_ids = "", None
+        with self.lock:
+            for p in self.entries:
+                if len(prefix) < len(p) <= len(text) and text.startswith(p):
+                    prefix = p
+            if prefix:
+                prefix_ids = self.entries[prefix]
+                self.entries.move_to_end(prefix)
+        rest = text[len(prefix) :]
+        spans = _added_spans(rest, self.pattern, self.npattern)
+        cut = 0
+        for s, e in reversed(spans):
+            token = rest[s:e]
+            ok = self.cuts.get(token)
+            if ok is None:
+                ok = self.cuts[token] = _cuts_at(token, self.added_tokens)
+            if ok:
+                cut = e
+                break
+        head = tail = []
+        if cut:
+            head = split_prompt(
+                rest[:cut], self.pattern, self.npattern, self.intra,
+                spans=[sp for sp in spans if sp[1] <= cut],
+            )
+        if cut < len(rest):
+            tail = split_prompt(
+                rest[cut:], self.pattern, self.npattern, self.intra,
+                spans=[(s - cut, e - cut) for s, e in spans if s >= cut],
+            )
+        encodings = self.backend.encode_batch(head + tail, add_special_tokens=False)
+        head_ids = list(chain.from_iterable(e.ids for e in encodings[: len(head)]))
+        ids = prefix_ids.tolist() if prefix_ids is not None else []
+        ids += head_ids
+        ids.extend(chain.from_iterable(e.ids for e in encodings[len(head) :]))
+        if cut:
+            kept = array("I", prefix_ids if prefix_ids is not None else ())
+            kept.extend(head_ids)
+            self._insert(text[: len(prefix) + cut], kept, prefix)
+        return ids
+    def _insert(self, key, ids, superseded):
+        size = self._size(key, ids)
+        if size > self.max_bytes // 4:
+            return
+        with self.lock:
+            old = self.entries.pop(superseded, None) if superseded else None
+            if old is not None:
+                self.nbytes -= self._size(superseded, old)
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                return
+            self.entries[key] = ids
+            self.nbytes += size
+            while self.entries and (
+                self.nbytes > self.max_bytes
+                or len(self.entries) > _PREFIX_CACHE_MAX_ENTRIES
+            ):
+                k, v = self.entries.popitem(last=False)
+                self.nbytes -= self._size(k, v)
+def _prefix_cache_for(tokenizer, plan):
+    if not envs.SGLANG_PROMPT_PREFIX_REUSE.get():
+        return None
+    try:
+        return _prefix_caches[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return None
+    cache = None
+    backend = plan[0]
+    added = backend.get_added_tokens_decoder().values()
+    if (
+        plan[2] is not None
+        and backend.normalizer is None
+        and not any(t.normalized for t in added)
+    ):
+        cache = _PrefixCache(plan, envs.SGLANG_PROMPT_PREFIX_REUSE_MAX_MB.get() << 20)
+    _prefix_caches[tokenizer] = cache
+    return cache
 def _cuts_at(token, added_tokens):
     """Whether encoding the whole prompt matches ``token`` wherever a renderer
     put it, whatever text surrounds it: no added token contains it, and none
