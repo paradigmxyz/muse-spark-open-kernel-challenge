@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 """Muse-specific gated alignment for FlashInfer's TRT-LLM FP4 MoE kernel."""
 
 from __future__ import annotations
@@ -125,6 +126,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # Release cached blocks from the previous layer before repacking.
+        torch.cuda.empty_cache()
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +139,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # Qualifying layers (SM90, 32 local experts, H = I = 4096) move to the
+        # stage-block layout of the okc expert kernels in place; the Marlin
+        # copies are freed. Others keep stock Marlin.
+        from sglang.kernels.ops.moe.okc_moe_rp import okc_rp_prepare
+
+        okc_rp_prepare(layer)
         return result
 
     def process_weights_after_loading(self, layer):

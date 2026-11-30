@@ -1,3 +1,4 @@
+// Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 #pragma once
 
 #include "hicache.cuh"
@@ -81,12 +82,22 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+    // Staging pages are consecutive, so pages whose host rows are consecutive too form one
+    // contiguous span on both sides: one copy per run instead of one per page.
+    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
+    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
+    int64_t page = 0;
+    while (page < num_pages) {
+      const int64_t first_row = dst_indices_ptr[page * page_size];
+      int64_t run = 1;
+      while (page + run < num_pages && dst_indices_ptr[(page + run) * page_size] == first_row + run * page_size) {
+        ++run;
+      }
+      const char* src_ptr = src_base + static_cast<size_t>(page) * src_page_bytes;
+      char* dst_ptr = dst_base + static_cast<size_t>(first_row * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, static_cast<size_t>(run) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      page += run;
     }
   }
 }
@@ -104,6 +115,12 @@ inline bool try_copy_page_first_pages_batch(
 #else
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
+  // Pages under the threshold never take the batch path: return before building vectors or asking the driver.
+  if (src_ptrs.empty() ||
+      static_cast<size_t>(page_size * src_ptrs[0].stride(0) * host::dtype_bytes(src_ptrs[0].dtype())) <
+          kLargeCopyThresholdBytes) {
+    return false;
+  }
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;

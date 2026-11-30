@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 import logging
 import math
 import os
@@ -17,6 +18,7 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.ngram_lookup import NgramDrafter
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -108,7 +110,14 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    async_h2d,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_pin_memory_available,
+    is_xpu,
+)
 
 _is_npu = is_npu()
 
@@ -119,6 +128,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FusedKVMaterializeHelper = None
+
+
+def _env_get(name: str, default):
+    # Knobs that may not be declared in environ.py on every branch yet.
+    env = getattr(envs, name, None)
+    return default if env is None else env.get()
 
 
 def _get_fused_kv_materialize_helper():
@@ -600,6 +615,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._init_fused_kv_helper()
 
         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
+        # Per-request prompt-lookup chain spliced into the verify block
+        # (kernels/ops/speculative/ngram_lookup.py). Built lazily: the request
+        # pool that sizes it does not exist yet.
+        self._ngram: Optional[NgramDrafter] = None
+        self._ngram_enabled = bool(
+            supports_gpu_triton and _env_get("SGLANG_DFLASH_NGRAM_DRAFT", True)
+        )
+        self._ngram_log_every = int(_env_get("SGLANG_DFLASH_NGRAM_LOG_EVERY", 0))
+        self._ngram_prefix_sum = None
+        # Draft KV commit computed inside the target verify graph (section 3 of
+        # notes/spec-design.md); only the pool stores stay eager.
+        self._graph_kv_commit = False
+        self._graph_kv_bufs = None
+        if bool(_env_get("SGLANG_DFLASH_GRAPH_KV_COMMIT", False)):
+            self._install_graph_kv_commit()
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
         # The legacy compact-rebuild path host-syncs twice per step (masked
@@ -2333,6 +2363,153 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    # --- Prompt-lookup drafting -------------------------------------------
+
+    def _ensure_ngram(self) -> Optional[NgramDrafter]:
+        if self._ngram is None and self._ngram_enabled:
+            try:
+                self._ngram = NgramDrafter(
+                    num_rows=int(
+                        self.model_runner.req_to_token_pool.req_to_token.shape[0]
+                    ),
+                    context_len=int(self.model_runner.model_config.context_len),
+                    block_size=int(self.block_size),
+                    device=self.device,
+                    min_match=int(_env_get("SGLANG_DFLASH_NGRAM_MIN_MATCH", 8)),
+                    history_budget_bytes=int(
+                        _env_get("SGLANG_DFLASH_NGRAM_HISTORY_MB", 64)
+                    )
+                    << 20,
+                    pin_memory=is_pin_memory_available(self.device),
+                )
+                if self._target_tp_rank == 0:
+                    logger.info(
+                        "DFLASH prompt-lookup drafting enabled: window=%d, min_match=%d, rows=%d.",
+                        self._ngram.window,
+                        self._ngram.min_match,
+                        int(self._ngram.hist.shape[0]),
+                    )
+            except Exception as e:
+                self._ngram_enabled = False
+                logger.warning("DFLASH prompt-lookup drafting disabled: %s", e)
+        return self._ngram
+
+    def _ngram_write_prompts(self, batch: ScheduleBatch) -> None:
+        """Every extend chunk rewrites the request's ring from the tokens the
+        client sent (plus outputs so far): the radix cache may skip the KV
+        prefill, the token ids still have to be here."""
+        ngram = self._ensure_ngram()
+        if ngram is None:
+            return
+        rows = batch.req_pool_indices_cpu
+        if rows is None:
+            rows = batch.req_pool_indices.cpu()  # prefill only; a stale row is worse
+        for req, row in zip(batch.reqs, rows.tolist()):
+            ngram.write_prompt(int(row), req.get_fill_ids())
+
+    def _ngram_can_propose(self, batch: ScheduleBatch) -> bool:
+        # Greedy accept is the only branch whose outcome is chain-independent
+        # (notes/spec-design.md section 1); the sampled selector also hands
+        # its q to accept, which a replaced chain would not match.
+        return (
+            self._ngram_enabled
+            and _is_all_greedy(batch.sampling_info)
+            and self._selector_sample is None
+            and not batch.has_grammar
+        )
+
+    def _ngram_maybe_log(self, commit_lens: torch.Tensor, match_len: torch.Tensor):
+        ngram = self._ngram
+        if (
+            ngram is None
+            or self._ngram_log_every <= 0
+            or self._target_tp_rank != 0
+        ):
+            return
+        hit = match_len > 0
+        if self._ngram_prefix_sum is None:
+            self._ngram_prefix_sum = torch.zeros((4,), dtype=torch.int64, device=self.device)
+        acc = self._ngram_prefix_sum
+        acc[0] += hit.sum()
+        acc[1] += (commit_lens * hit).sum()
+        acc[2] += (~hit).sum()
+        acc[3] += (commit_lens * (~hit)).sum()
+        if ngram.steps % self._ngram_log_every == 0:
+            n_hit, c_hit, n_miss, c_miss = acc.tolist()  # one sync per log line
+            logger.info(
+                "DFLASH ngram stats: rows %d, ngram rows %d (%.1f%%), commit/row ngram %.2f dflash %.2f",
+                n_hit + n_miss,
+                n_hit,
+                100.0 * n_hit / max(n_hit + n_miss, 1),
+                c_hit / max(n_hit, 1),
+                c_miss / max(n_miss, 1),
+            )
+
+    # --- Draft KV commit inside the verify graph -----------------------------
+
+    def _install_graph_kv_commit(self) -> None:
+        helper = self._fused_kv_helper
+        if (
+            helper is None
+            or _is_npu
+            or self.lilicorr is not None
+            or self.use_compact_draft_cache
+            or get_parallel().attn_dp_enabled
+        ):
+            return
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        rows = int(max_bs) * int(self.block_size)
+        self._graph_kv_bufs = helper.alloc_buffers(rows, self.draft_model_runner.dtype)
+        # Runs inside every target verify capture; the target captures before
+        # this worker's init_cuda_graphs (scheduler.init_all_cuda_graphs).
+        self.target_worker.model_runner.capture_tail_hooks.append(
+            self._graph_kv_commit_hook
+        )
+        self._graph_kv_commit = True
+
+    def _graph_kv_commit_hook(self, runner, out, forward_batch, num_tokens) -> None:
+        del runner, num_tokens
+        if not self._graph_kv_commit or not forward_batch.forward_mode.is_target_verify():
+            return
+        hidden = getattr(out, "hidden_states", None)
+        proj, k, v = self._graph_kv_bufs
+        try:
+            if hidden is None or int(hidden.shape[0]) > int(k.shape[1]):
+                raise RuntimeError(
+                    f"hidden={None if hidden is None else tuple(hidden.shape)}, "
+                    f"rows={int(k.shape[1])}"
+                )
+            with draft_tp_context(self.draft_parallel_layout):
+                ctx_hidden = self.draft_model.project_target_hidden(hidden)
+                self._fused_kv_helper.compute_kv(
+                    ctx_hidden, forward_batch.positions, proj_out=proj, k_out=k, v_out=v
+                )
+        except Exception as e:
+            # Eager commit for the whole run; graphs captured so far never
+            # read the buffers. A failed capture must not take the server down.
+            self._graph_kv_commit = False
+            logger.warning("DFLASH graph KV commit disabled at capture: %s", e)
+
+    def _store_graph_kv_commit(
+        self, *, cache_loc_2d: torch.Tensor, commit_lens: torch.Tensor
+    ) -> None:
+        """The pool stores for a verify that replayed with the hook captured."""
+        rows = int(cache_loc_2d.numel())
+        _, k, v = self._graph_kv_bufs
+        pool = self.draft_model_runner.token_to_kv_pool
+        with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+            for layer_idx, layer in enumerate(self.draft_model.layers):
+                attn = layer.self_attn.attn
+                pool.set_kv_buffer_prefix_valid(
+                    attn,
+                    cache_loc_2d,
+                    commit_lens,
+                    k[layer_idx, :rows],
+                    v[layer_idx, :rows],
+                    attn.k_scale,
+                    attn.v_scale,
+                )
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2371,6 +2548,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     device=self.device
                 )
                 return batch_output
+
+            if self._ngram_enabled:
+                self._ngram_write_prompts(batch)
 
             if logits_output.hidden_states is None:
                 raise RuntimeError(
@@ -2811,6 +2991,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # Prompt lookup: on a long enough match in the request's own history,
+        # the tokens that followed it replace the drafter's slots in place.
+        ngram_match = None
+        if self._ngram_can_propose(batch):
+            ngram = self._ensure_ngram()
+            if ngram is not None:
+                ngram_match = ngram.propose(
+                    draft_tokens=draft_tokens,
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2935,6 +3127,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
         )
 
+        if self._ngram is not None:
+            # Record what committed (bonus at L, then out_tokens) for later lookups.
+            self._ngram.append(
+                candidates=candidates,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+            )
+            if ngram_match is not None:
+                self._ngram_maybe_log(commit_lens, ngram_match)
+
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=logits_output.next_token_logits,
@@ -2983,13 +3187,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
-        self._append_target_hidden_to_draft_kv_by_loc(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
-            cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
-            positions=positions,
-            commit_lens=commit_lens,
-        )
+        if self._graph_kv_commit and can_run_cuda_graph:
+            # The replay already projected and rotated every row; store the
+            # committed prefix of each request.
+            self._store_graph_kv_commit(
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape).to(
+                    torch.int64
+                ),
+                commit_lens=commit_lens,
+            )
+        else:
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+                positions=positions,
+                commit_lens=commit_lens,
+            )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

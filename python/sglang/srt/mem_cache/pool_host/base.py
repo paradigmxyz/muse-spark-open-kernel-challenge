@@ -1,3 +1,4 @@
+# Modified 2026 by Tyler Corbett (Open Kernel Challenge changes; Apache-2.0).
 from __future__ import annotations
 
 import abc
@@ -27,7 +28,8 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# 1,024 tokens per staging launch (stock 64): 16 launches per pool per 16K-token chunk.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(
