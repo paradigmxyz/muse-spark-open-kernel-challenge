@@ -51,6 +51,7 @@ def _qk_rms_norm_fwd_kernel(
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    TORCH_FP8_STORE: tl.constexpr = False,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
@@ -106,11 +107,15 @@ def _qk_rms_norm_fwd_kernel(
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
+        if FP8_KV_STORE and not TORCH_FP8_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+        if TORCH_FP8_STORE:
+            tl.device_assert((~row_mask) | ((loc >= 0) & (loc < kv_capacity)), "KV slot out of bounds")
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
+        if TORCH_FP8_STORE:
+            kv_mask = kv_mask & (loc >= 0)[:, None] & (loc < kv_capacity)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
@@ -315,6 +320,8 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        *,
+        torch_fp8_store: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -334,6 +341,12 @@ class FusedQKNorm(BaseFusedOp):
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
         block_m, num_warps = _triton_config(n_rows)
+        if torch_fp8_store:
+            assert fp8_kv, "Torch-compatible store requires an FP8 E4M3 pool"
+            # Preserve the stock no-store per-head reduction launch geometry.
+            block_m, num_warps = _triton_config(tokens * (self._num_q_heads + self._num_kv_heads))
+            if block_m > 16:
+                raise ValueError("Torch-compatible FP8 store requires the small-row launch configuration")
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -363,7 +376,9 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            TORCH_FP8_STORE=torch_fp8_store,
             num_warps=num_warps,
+            **({"debug": True} if torch_fp8_store else {}),
             **pdl,
         )
         return q_out, k_out

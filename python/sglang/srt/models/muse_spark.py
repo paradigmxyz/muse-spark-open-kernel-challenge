@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import math
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -48,6 +49,9 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import muse_official_router, muse_official_moe
+from sglang.srt.layers import muse_official_projection, muse_official_fa3_cache
+from sglang.srt.layers import muse_official_final_norm
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -150,6 +154,45 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         return logits
 
 
+    def _compute_lm_head_with_scale(
+        self, hidden_states, lm_head, embedding_bias=None, *, out=None
+    ):
+        weight = getattr(lm_head, "weight", None)
+        if (
+            not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and self.use_fp32_output
+            and embedding_bias is None
+            and out is None
+            and isinstance(self.logit_scale, (int, float))
+            and math.isfinite(self.logit_scale)
+            and self.logit_scale != 0
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 64 <= hidden_states.shape[0] <= 512
+            and hidden_states.is_contiguous()
+            and isinstance(weight, torch.Tensor)
+            and weight.dtype == torch.bfloat16
+            and weight.device == hidden_states.device
+            and weight.ndim == 2
+            and weight.is_contiguous()
+            and weight.shape[1] == hidden_states.shape[1]
+            and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+            and "H200" in torch.cuda.get_device_name(hidden_states.device)
+        ):
+            # Keep BF16 operands and FP32 accumulation/output. beta=0 makes
+            # the scalar placeholder unread; alpha replaces the later scale.
+            placeholder = hidden_states.new_empty(())
+            return torch.addmm(
+                placeholder, hidden_states, weight.T,
+                out_dtype=torch.float32, beta=0, alpha=self.logit_scale,
+            )
+        return super()._compute_lm_head_with_scale(
+            hidden_states, lm_head, embedding_bias, out=out
+        )
+
+
 def _quantization_name(quant_config: Optional[QuantizationConfig]) -> Optional[str]:
     if quant_config is None:
         return None
@@ -224,11 +267,15 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._official_router_key = None
+        self._official_router_state = None
+        self._official_fp32_input_key = None
+        self._official_fp32_input_state = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
         w = self.weight.data
-        key = (w.data_ptr(), w.shape, w._version)
+        key = (w.data_ptr(), w.shape, muse_official_router.weight_version(w))
         if self._split2_key == key:
             return
         hi = w.to(torch.bfloat16)
@@ -249,6 +296,63 @@ class MuseSpark1xRouter(nn.Module):
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
         return F.linear(hidden_states, self.weight)
+
+
+    def try_forward_bf16(self, hidden_states: torch.Tensor):
+        if (
+            hidden_states.ndim != 2
+            or hidden_states.shape[1] != 8192
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_cuda
+            or not hidden_states.is_contiguous()
+            or hidden_states.data_ptr() % 16
+            or self.weight.shape != (256, 8192)
+            or self.weight.dtype != torch.float32
+            or self.weight.device != hidden_states.device
+        ):
+            return None
+        m = hidden_states.shape[0]
+        if not (1 <= m <= 32 or 96 <= m <= 384):
+            return None
+        w = self.weight
+        key = (w.data_ptr(), w.shape, muse_official_router.weight_version(w))
+        if key != self._official_router_key:
+            # Warmup builds only weight state. Captures never compile or repack.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            self._official_router_state = muse_official_router.prepare_router(w)
+            self._official_router_key = key
+        return muse_official_router.run_router(
+            hidden_states, self._official_router_state
+        )
+
+
+    def try_forward_fp32(self, router_input: torch.Tensor):
+        if (
+            router_input.ndim != 2
+            or router_input.shape[1] != 8192
+            or not 1 <= router_input.shape[0] <= 8
+            or router_input.dtype != torch.float32
+            or not router_input.is_cuda
+            or not router_input.is_contiguous()
+            or router_input.data_ptr() % 16
+            or self.weight.shape != (256, 8192)
+            or self.weight.dtype != torch.float32
+            or self.weight.device != router_input.device
+        ):
+            return None
+        w = self.weight
+        key = (w.data_ptr(), w.shape, muse_official_router.weight_version(w))
+        if key != self._official_fp32_input_key:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            self._official_fp32_input_state = (
+                muse_official_router.prepare_router_fp32_input(w)
+            )
+            self._official_fp32_input_key = key
+        return muse_official_router.run_router_fp32_input(
+            router_input, self._official_fp32_input_state
+        )
 
 
 class MuseSpark1xAttention(nn.Module):
@@ -410,6 +514,18 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output = self.gated_attention(positions, qkv, forward_batch)
+        output, _ = self.o_proj(output)
+        return output
+
+
+    def gated_attention(self, positions, qkv, forward_batch):
+        fused = muse_official_fa3_cache.try_run(self, positions, qkv, forward_batch)
+        if fused is not None:
+            return fused
+        return self._gated_attention_unshared(positions, qkv, forward_batch)
+
+    def _gated_attention_unshared(self, positions, qkv, forward_batch):
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -433,7 +549,6 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
         return output
 
 
@@ -547,7 +662,14 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and (
+                torch.cuda.get_device_capability() == (10, 3)
+                or (
+                    self.tp_size == 8
+                    and torch.cuda.get_device_capability() == (9, 0)
+                    and "H200" in torch.cuda.get_device_name()
+                )
+            )
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -777,6 +899,7 @@ class MuseSpark1xMoE(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
+        use_official_router = self.router_in_fp32 and router_input is None
         use_split2 = (
             self.router_in_fp32
             and _use_split_bf16_router(hidden_states.shape[0])
@@ -801,41 +924,83 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
-        # nn.Linear bypasses the bf16 GEMM dispatcher.
-        if self.pre_expert_proj is None:
-            expert_input = hidden_states
-        elif _is_cpu:
-            expert_input, _ = self.pre_expert_proj(hidden_states)
-        else:
-            comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
-                self.tp_size in (4, 8)
-                and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
-            ):
-                expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+        # With the small FP32 router, launching the router first leaves room
+        # for the tensor-core pooler to overlap its FP32 reductions on Hopper.
+        router_first = (
+            use_side_stream
+            and self.nvfp4_checkpoint
+            and self.router_in_fp32
+            and router_input is not None
+            and 2 <= hidden_states.shape[0] <= 8
+            and getattr(self.experts, "use_marlin", False)
+            and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+        )
+
+        def project_experts():
+            prepared_input = None
+            # nn.Linear bypasses the bf16 GEMM dispatcher.
+            if self.pre_expert_proj is None:
+                expert_input = hidden_states
+            elif _is_cpu:
+                expert_input, _ = self.pre_expert_proj(hidden_states)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
+                if (
+                    self.tp_size in (4, 8)
+                    and not sp_active
+                    and (
+                        torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                        or (self.tp_size == 8 and hidden_states.shape[0] > 512
+                            and torch.cuda.get_device_capability(hidden_states.device) == (9, 0)
+                            and "H200" in torch.cuda.get_device_name(hidden_states.device))
+                    )
+                    and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                ):
+                    expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+                else:
+                    expert_input = muse_official_projection.try_pooler(
+                        hidden_states, self.pre_expert_proj
+                    )
+                    if expert_input is None:
+                        expert_input = bf16_gemm_dispatch(
+                            hidden_states, self.pre_expert_proj.weight, None
+                        )
+            if prepare_early:
+                prepared_input = self.experts.prepare_input(
+                    expert_input, self.pre_expert_norm
                 )
-        if prepare_early:
-            prepared_input = self.experts.prepare_input(
-                expert_input, self.pre_expert_norm
-            )
+            return expert_input, prepared_input
+
+        if not router_first:
+            expert_input, prepared_input = project_experts()
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
             else contextlib.nullcontext()
         ):
             router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
+                self.gate.try_forward_bf16(hidden_states)
+                if use_official_router
+                else None
             )
+            if (
+                router_logits is None
+                and self.router_in_fp32
+                and not use_split2
+                and router_input is not None
+            ):
+                router_logits = self.gate.try_forward_fp32(router_input)
+            if router_logits is None:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+        if router_first:
+            expert_input, prepared_input = project_experts()
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -1199,6 +1364,17 @@ class MuseSpark1xModel(nn.Module):
         self.layers_to_capture: List[int] = []
 
     def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor,
+        forward_batch: ForwardBatch, input_embeds: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if torch.compiler.is_compiling() or torch.is_grad_enabled():
+            return self._forward_unshared(input_ids, positions, forward_batch, input_embeds)
+        from sglang.srt.layers.muse_official_fa3_schedule import share_schedule
+        with share_schedule(forward_batch):
+            return self._forward_unshared(input_ids, positions, forward_batch, input_embeds)
+
+
+    def _forward_unshared(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
@@ -1222,8 +1398,10 @@ class MuseSpark1xModel(nn.Module):
             if layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
                 aux_hidden_states.append(stream.to(self.operator_dtype))
-        norm_input = stream.to(self.operator_dtype)
-        hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        hidden_states = muse_official_final_norm.try_run(stream, self.norm, self.operator_dtype)
+        if hidden_states is None:
+            norm_input = stream.to(self.operator_dtype)
+            hidden_states = self.norm(norm_input).to(self.operator_dtype)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1635,6 +1813,21 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+
+
+    def precompile_kernels_after_loading(self) -> None:
+        # Use the runner's post-processing hook, before KV/activation buffers.
+        # Interleaving permanent weight packs with large prefill temporaries
+        # can split those temporary blocks and pin their unused tails.
+        language_model = self.model.language_model
+        muse_official_final_norm.prepare(language_model.norm, language_model.operator_dtype)
+        prepared = 0
+        for layer in self.get_layers():
+            mlp = layer.mlp
+            if isinstance(mlp, MuseSpark1xMoE) and mlp.nvfp4_checkpoint:
+                prepared += muse_official_moe.prepare_weights(mlp.experts)
+        if prepared:
+            logger.info("Prepared static Hopper expert weights for %d layers", prepared)
 
 
 __all__ = [

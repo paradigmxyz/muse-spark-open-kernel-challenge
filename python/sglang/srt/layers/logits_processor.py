@@ -996,7 +996,7 @@ class LogitsProcessor(nn.Module):
             else None
         )
         with get_forward().scoped(lora_batch_layout=lora_batch_layout):
-            logits = self._compute_lm_head(
+            logits = self._compute_lm_head_with_scale(
                 hidden_states, lm_head, embedding_bias, out=logits_buffer
             )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
@@ -1004,9 +1004,6 @@ class LogitsProcessor(nn.Module):
             _trace_e2e_logits("post_lm_head_sync_enter")
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
-
-        if self.logit_scale is not None:
-            logits.mul_(self.logit_scale)
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
@@ -1569,6 +1566,15 @@ class LogitsProcessor(nn.Module):
             input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
+
+
+    def _compute_lm_head_with_scale(
+        self, hidden_states, lm_head, embedding_bias=None, *, out=None
+    ):
+        logits = self._compute_lm_head(hidden_states, lm_head, embedding_bias, out=out)
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale)
+        return logits
 
 
 def _reassemble_tp_lm_head_all_to_all_output(
