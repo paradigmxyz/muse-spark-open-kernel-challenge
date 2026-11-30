@@ -83,6 +83,8 @@ def use_hopper_bf16_gemv(m: int, n: int, k: int) -> bool:
     # cuBLAS already runs at ~3.9 TB/s for mid-large N around 16K; the wins
     # concentrate where its tiling underutilizes DRAM (small/odd N) and very
     # wide N. Measured on H200 against cuBLAS 12.x.
+    if n < 1024:
+        return False
     return n < 12288 or n >= 32768
 
 

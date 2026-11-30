@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 _NORMALIZATION_MODES = {"sigmoid": 0, "softmax": 1}
 # Measured on B300 over warps/CTA in {1, 2, 4, 8, 16}: a single warp per CTA
 # wins up to ~2k tokens (finer-grained scheduling), 4 wins above it.
-_LARGE_BATCH_TOKENS = 2048
+_LARGE_BATCH_TOKENS = 64
 
 
 def _warps_per_block(num_tokens: int) -> int:

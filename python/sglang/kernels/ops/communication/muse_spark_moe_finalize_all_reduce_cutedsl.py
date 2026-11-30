@@ -198,6 +198,13 @@ if HAS_CUTEDSL:
             memory_order=cute.nvgpu.MemoryOrder.WEAK,
             memory_scope=cute.nvgpu.MemoryScope.CTA,
         )
+        clear_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.RELAXED,
+            memory_scope=cute.nvgpu.MemoryScope.SYS,
+        )
         assert cutlass.const_expr(threads % cute.arch.WARP_SIZE == 0)
         assert cutlass.const_expr(hidden % (threads * cluster * AR_VEC_SIZE) == 0)
         num_iters = hidden // (threads * cluster * AR_VEC_SIZE)
@@ -260,7 +267,7 @@ if HAS_CUTEDSL:
                 output_tensor[None, vector_iter],
             )
             for src in cutlass.range_constexpr(world):
-                cute.copy(store_atom, zero, poll_ptrs[None, src, vector_iter])
+                cute.copy(clear_atom, zero, poll_ptrs[None, src, vector_iter])
 
     _torch_to_cutlass_dtype = {
         torch.float16: cutlass.Float16,
@@ -496,6 +503,7 @@ if HAS_CUTEDSL:
             ar_world_size: int = 0,
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
+            identity_perm: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
@@ -511,6 +519,7 @@ if HAS_CUTEDSL:
             self.weight_first = bool(weight_first)
             self.ar_world_size = ar_world_size
             self.ar_multicast = ar_multicast
+            self.identity_perm = bool(identity_perm)
             self.num_tokens = num_tokens
             self.is_persistent = (
                 ar_world_size > 0 and num_tokens * cluster_size > ar_controller_count
@@ -701,8 +710,13 @@ if HAS_CUTEDSL:
                 # Extract metadata parallelly for the current token.
                 if cutlass.const_expr(topk <= min(32, threads_per_row)):
                     if lane < topk:
-                        lane_row = mIdx[token_idx * topk + lane]
-                        lane_weight = Float32(mExpW[token_idx * topk + lane])
+                        flat_slot = token_idx * topk + lane
+                        raw_idx = mIdx[flat_slot]
+                        if cutlass.const_expr(self.identity_perm):
+                            lane_row = flat_slot if raw_idx >= 0 else Int32(-1)
+                        else:
+                            lane_row = raw_idx
+                        lane_weight = Float32(mExpW[flat_slot])
                     remaining = cute.arch.vote_ballot_sync(lane_row >= 0)
                 next_expert = Int32(0)
                 # Iterate over all group of topK
@@ -726,12 +740,15 @@ if HAS_CUTEDSL:
                         else:
                             searching = True
                             while next_expert < topk and searching:
-                                candidate = mIdx[token_idx * topk + next_expert]
+                                flat_slot = token_idx * topk + next_expert
+                                candidate = mIdx[flat_slot]
                                 if candidate >= 0:
-                                    row = candidate
-                                    route = Float32(
-                                        mExpW[token_idx * topk + next_expert]
+                                    row = (
+                                        flat_slot
+                                        if cutlass.const_expr(self.identity_perm)
+                                        else candidate
                                     )
+                                    route = Float32(mExpW[flat_slot])
                                     searching = False
                                 next_expert += 1
                         permuted_idxs[e] = row
@@ -855,10 +872,8 @@ if HAS_CUTEDSL:
                         cute.make_tensor(mOut.iterator + output_offset, layout),
                     )
 
-            # ---- PDL: Trigger next kernel here to increase overlap
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-            # Reduce received values for each token.
+            # Reduce received values before launching PDL dependents, since
+            # griddepcontrol.wait only covers stores issued prior to launch_dependents.
             if cutlass.const_expr(self.ar_world_size > 0):
                 for token_iteration in cutlass.range(token_iterations):
                     token_idx = token_start + token_iteration * token_stride
@@ -873,6 +888,7 @@ if HAS_CUTEDSL:
                         self.cluster_size,
                         epoch,
                     )
+                cute.arch.barrier()
             # Keep shared memory alive until peer DSMEM accesses finish.
             if cutlass.const_expr(self.cluster_size > 1):
                 cute.arch.cluster_arrive_relaxed()
@@ -890,6 +906,9 @@ if HAS_CUTEDSL:
                     cute.arch.grid_dim()[0] * threads_per_row,
                 ):
                     controllers[controller] = next_epoch
+                cute.arch.barrier()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
     # =================================================================
     # Compilation cache
@@ -913,6 +932,7 @@ if HAS_CUTEDSL:
         ar_world_size: int = 0,
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
+        identity_perm: bool = False,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
@@ -934,6 +954,7 @@ if HAS_CUTEDSL:
             ar_controller_count,
             num_tokens,
             ar_multicast,
+            identity_perm,
         )
         if key not in _compile_cache:
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
@@ -954,6 +975,7 @@ if HAS_CUTEDSL:
                 ar_world_size=ar_world_size,
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
+                identity_perm=identity_perm,
             )
             compiled = cute.compile(
                 kernel_obj,

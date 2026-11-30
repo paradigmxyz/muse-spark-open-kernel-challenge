@@ -45,10 +45,47 @@ def _jit_moe_wna16_marlin_module(
     )
 
 
+_EMPTY_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+_SMS_CACHE: dict[int, int] = {}
+
+
+def _get_empty(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device.index or 0, dtype)
+    buf = _EMPTY_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(0, device=device, dtype=dtype)
+        _EMPTY_CACHE[key] = buf
+    return buf
+
+
+def _get_sms(device: torch.device) -> int:
+    idx = device.index or 0
+    sms = _SMS_CACHE.get(idx)
+    if sms is None:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _SMS_CACHE[idx] = sms
+    return sms
+
+
 def _or_empty(
     t: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
 ) -> torch.Tensor:
-    return t if t is not None else torch.empty(0, device=device, dtype=dtype)
+    return t if t is not None else _get_empty(device, dtype)
+
+
+_MAX_CACHE_C_TMP_SIZE = 8 * 1024 * 1024  # 32 MB
+_C_TMP_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _get_c_tmp(device: torch.device, size: int) -> torch.Tensor:
+    if size > _MAX_CACHE_C_TMP_SIZE:
+        return torch.empty(size, dtype=torch.float32, device=device)
+    idx = device.index or 0
+    buf = _C_TMP_CACHE.get(idx)
+    if buf is None or buf.numel() < size:
+        buf = torch.empty(max(size, _MAX_CACHE_C_TMP_SIZE), dtype=torch.float32, device=device)
+        _C_TMP_CACHE[idx] = buf
+    return buf[:size]
 
 
 @debug_kernel_api
@@ -141,11 +178,11 @@ def moe_wna16_marlin_gemm(
     if has_act_order:
         a_tmp = torch.empty((size_m * top_k, size_k), dtype=a.dtype, device=device)
     else:
-        a_tmp = torch.empty(0, dtype=a.dtype, device=device)
+        a_tmp = _get_empty(device, a.dtype)
 
     # Allocate c_tmp for fp32 reduce
     if use_fp32_reduce and not use_atomic_add:
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        sms = _get_sms(device)
         # max num of threadblocks is sms * 4
         max_c_tmp_size = min(
             size_n * sorted_token_ids.size(0),
@@ -153,9 +190,9 @@ def moe_wna16_marlin_gemm(
         )
         if moe_block_size == 8:
             max_c_tmp_size *= 2
-        c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
+        c_tmp = _get_c_tmp(device, max_c_tmp_size)
     else:
-        c_tmp = torch.empty(0, dtype=torch.float32, device=device)
+        c_tmp = _get_empty(device, torch.float32)
 
     # Convert Optional tensors to empty tensors
     g_idx_t = _or_empty(g_idx_or_none, device, torch.int32)

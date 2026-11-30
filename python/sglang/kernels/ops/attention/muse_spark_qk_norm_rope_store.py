@@ -49,6 +49,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    REG_TWIST: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
@@ -86,22 +87,40 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
-        xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
-        ).to(tl.float32)
-        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
-        cos = tl.load(
-            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-        )
-        sin = tl.load(
-            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
-        )
-        is_even = (cols % 2 == 0)[None, :]
-        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+        if REG_TWIST:
+            freq = tl.arange(0, BD // 2)
+            cs_mask = row_mask[:, None] & (freq[None, :] < D // 2)
+            cos = tl.load(
+                COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
+            )
+            sin = tl.load(
+                COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
+                mask=cs_mask,
+                other=0.0,
+            )
+            x_e, x_o = tl.split(tl.reshape(x, (BLOCK_M, BD // 2, 2)))
+            x = tl.reshape(
+                tl.join(x_e * cos - x_o * sin, x_e * sin + x_o * cos), (BLOCK_M, BD)
+            )
+        else:
+            partner_cols = cols ^ 1
+            xp = tl.load(
+                QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
+            ).to(tl.float32)
+            xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
+            freq = cols // 2
+            cs_mask = row_mask[:, None] & (cols < D)[None, :]
+            cos = tl.load(
+                COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
+            )
+            sin = tl.load(
+                COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
+                mask=cs_mask,
+                other=0.0,
+            )
+            is_even = (cols % 2 == 0)[None, :]
+            x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
@@ -127,17 +146,12 @@ def _qk_rms_norm_fwd_kernel(
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:
-    """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
-
-    num_warps was flat at 4 across the sweep.
-    """
+    """``(block_m, num_warps)``, swept on H200 SXM (bf16, head_dim 128, REG_TWIST)."""
     if n_rows < 1024:
-        return 4, 4
-    if n_rows < 8192:
-        return 8, 4
-    if n_rows < 65536:
-        return 16, 4
-    return 32, 4
+        return 8, 8
+    if n_rows < 4096:
+        return 4, 2
+    return 8, 2
 
 
 class FusedQKNorm(BaseFusedOp):
@@ -363,6 +377,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            REG_TWIST=has_rope and (d % 2 == 0),
             num_warps=num_warps,
             **pdl,
         )

@@ -40,7 +40,8 @@ _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     small = num_tokens < _SMALL_M
-    for threads in _SMALL_M_THREAD_CHOICES if small else _THREAD_CHOICES[1:]:
+    choices = _SMALL_M_THREAD_CHOICES if num_tokens < 512 else _THREAD_CHOICES[1:]
+    for threads in choices:
         if hidden_size % (threads * _VEC) == 0:
             return threads, small
     raise RuntimeError(
@@ -50,10 +51,16 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
 
 
 def cluster_size_for_num_tokens(num_tokens: int) -> int:
-    """Return the measured GB300 decode dispatch policy."""
+    """Return the measured SM90/SM100 decode cluster dispatch policy."""
     if num_tokens < 0:
         raise ValueError("num_tokens must be non-negative")
     if num_tokens == 0:
+        return 1
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        if num_tokens <= 16:
+            return 8
+        if num_tokens <= 32:
+            return 4
         return 1
     if num_tokens <= 8:
         return 16
@@ -184,7 +191,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 9
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16
