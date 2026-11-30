@@ -1913,6 +1913,8 @@ def _set_envs_and_config(server_args: ServerArgs):
         os.environ["NCCL_NVLS_ENABLE"] = str(
             int(cfg.enable_nccl_nvls or cfg.enable_symm_mem)
         )
+    if envs.SGLANG_MUSE_SPARK_HOPPER_PREFILL_O_STREAM.get():
+        os.environ.setdefault("NCCL_MAX_P2P_NCHANNELS", "8")
     if "NCCL_GRAPH_MIXING_SUPPORT" not in os.environ or cfg.enable_symm_mem:
         # Note(wh): NCCL_GRAPH_MIXING_SUPPORT=0 can help improve performance for symmetric kernels.
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985

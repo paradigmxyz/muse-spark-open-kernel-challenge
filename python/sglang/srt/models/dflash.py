@@ -12,12 +12,25 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.communication.muse_spark_all_gather import HOPPER_DFLASH_FC_MAX_TOKENS,gemm_ag_supported
+from sglang.kernels.ops.speculative.dflash import gather_lattice_operands,merge_topk_candidates,selector_walk_triton
+from sglang.kernels.fused_op import get_fused_op_backend
+from sglang.kernels.ops.speculative.dflash_conv_norm import conv_finish_add_rmsnorm,flashinfer_row_layout
+from sglang.kernels.ops.speculative.dflash_shard_topk import shard_topk,shard_topk_supported
+from sglang.kernels.ops.speculative.dflash_head_gemm import dflash_head_gemm,tune_linear,tuned_linear
+from sglang.kernels.ops.speculative.dflash_skinny_gemm import(
+    LT_MAX_TOKENS,MAX_TOKENS,dflash_conv_prepare,dflash_linear
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -63,6 +76,27 @@ except ImportError:
     _flashinfer_top_k = None
 
 
+def _timed_replicated_gemm()->bool:
+  return get_parallel().tp_group.world_size==1
+def _column_parallel_projection(layer:nn.Module,x:torch.Tensor,programmatic:bool=False)->torch.Tensor:
+  if(
+      isinstance(layer.quant_method,UnquantizedLinearMethod)
+      and layer.bias is None
+      and not layer.gather_output
+      and not get_forward().sp_active
+  ):
+    return dflash_linear(x,layer.weight,programmatic=programmatic)
+  return layer(x)[0 ]
+DFLASH_FC_ROW_SPLIT_MIN_TOKENS=512
+def fc_row_split(x:torch.Tensor,weight:torch.Tensor,group)->torch.Tensor:
+  world,rank=group.world_size,group.rank_in_group
+  m=-(-x.shape[0 ]//world)
+  rows=x[rank*m:(rank+1 )*m]
+  local=x.new_empty((m,weight.shape[0 ]))
+  torch.mm(rows,weight.t(),out=local[:rows.shape[0 ]])
+  out=x.new_empty((m*world,weight.shape[0 ]))
+  group.all_gather_into_tensor(out,local)
+  return out[:x.shape[0 ]]
 def _radix_topk(scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
     # The selector's largest single cost: it reads the whole logits tensor.
     if _flashinfer_top_k is not None:
@@ -89,12 +123,19 @@ def _logical_linear_weight_shape(
 
 
 def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+    hidden:torch.Tensor,
+    lm_head:nn.Module,
+    *,
+    num_org:int,
+    use_quant_head:bool,
+    gemm_hidden:Optional[torch.Tensor]=None,
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
         weight = lm_head.weight
-        return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
+        if gemm_hidden is not None and gemm_hidden.dtype==weight.dtype:
+          return dflash_head_gemm(gemm_hidden,weight[:num_org])[:hidden.shape[0 ]]
+        return dflash_head_gemm(hidden.to(weight.dtype),weight[:num_org])
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
     # mask the padded tail out of the top-k instead.
@@ -104,18 +145,42 @@ def _project_candidate_logits(
     return logits
 
 
+def _merge_shard_candidates(
+    shard_vals:torch.Tensor,
+    global_ids:torch.Tensor,
+    k:int,
+    output_multiplier:float,
+    softcap:Optional[float],
+    ids_out:Optional[torch.Tensor],
+)->Tuple[torch.Tensor,torch.Tensor]:
+  gathered_vals=tensor_model_parallel_all_gather(shard_vals,dim=-1 )
+  gathered_ids=tensor_model_parallel_all_gather(global_ids,dim=-1 )
+  return merge_topk_candidates(
+      gathered_vals,
+      gathered_ids,
+      k,
+      output_multiplier=output_multiplier,
+      softcap=softcap,
+      ids_out=ids_out,
+  )
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
     k: int,
     *,
     with_partition: bool = False,
+    output_multiplier:float=1.0 ,
+    softcap:Optional[float]=None,
+    ids_out:Optional[torch.Tensor]=None,
+    gemm_hidden:Optional[torch.Tensor]=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
     Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
     the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
     O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
+    vals: float32 after the unary transform (output_multiplier, softcap; the defaults:
+    raw logits). ids_out ([N, K] int64), when given, receives the ids.
     """
     # The worker screens the head before capture, but the eager fallbacks attach
     # whatever the target has.
@@ -134,24 +199,89 @@ def candidate_topk(
         else int(lm_head.shard_indices.num_org_elements)
     )
     logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+        hidden,
+        lm_head,
+        num_org=num_org,
+        use_quant_head=use_quant_head,
+        gemm_hidden=gemm_hidden,
     )
     lse = None
+    if not tp and not with_partition and shard_topk_supported(logits,k):
+      shard_vals,global_ids=shard_topk(
+          logits,k,int(lm_head.shard_indices.org_vocab_start_index)
+      )
+      top_ids,top_vals=_merge_shard_candidates(
+          shard_vals,global_ids,k,output_multiplier,softcap,ids_out
+      )
+      return top_ids,top_vals,lse
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
         vals, ids = _radix_topk(logits, k)
     if tp:
-        return ids.long(), vals, lse
+      if output_multiplier!=1.0 or softcap is not None:
+        vals=_transform_unary_logits(vals,output_multiplier,softcap)
+      ids=ids.long()
+      if ids_out is not None:
+        ids=ids_out.copy_(ids)
+      return ids,vals,lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    top_ids,top_vals=_merge_shard_candidates(
+        vals.float(),global_ids,k,output_multiplier,softcap,ids_out
+    )
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    return top_ids,top_vals,lse
+def _transform_unary_logits(logits:torch.Tensor,output_multiplier:float,softcap:Optional[float])->torch.Tensor:
+  logits=logits.float()
+  if output_multiplier!=1.0 :
+    logits.mul_(output_multiplier)
+  if softcap is not None:
+    logits.div_(softcap).tanh_().mul_(softcap)
+  return logits
+def _fusable_kv_cache_store(
+    attn:RadixAttention,forward_batch:ForwardBatch,qkv:torch.Tensor
+)->Optional[Tuple[torch.Tensor,torch.Tensor,torch.Tensor]]:
+  from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+  from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
+  from sglang.srt.layers.cp.utils import is_cp_active
+  from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+  from sglang.srt.model_executor.forward_context import get_attn_backend
+  backend=get_attn_backend()
+  pool=backend.token_to_kv_pool
+  loc=forward_batch.out_cache_loc
+  if not(
+      isinstance(backend,FlashAttentionBackend)
+      and not backend.use_mla
+      and not backend.fa_skip_kv_cache
+      and not is_cp_active(forward_batch)
+      and padded_extend_real_tokens(qkv,forward_batch)is None
+      and not attn.is_cross_attention
+      and type(pool).set_kv_buffer is MHATokenToKVPool.set_kv_buffer
+      and not pool.is_quantized_kv_cache
+      and not pool.use_hnd
+      and pool.dtype==pool.store_dtype==qkv.dtype
+      and(
+          not pool.requires_physical_write_loc
+          or forward_batch.out_cache_loc_is_physical
+      )
+      and loc is not None
+      and loc.shape[0 ]==qkv.shape[0 ]
+  ):
+    return None
+  layer_idx=attn.layer_id-pool.start_layer
+  k_cache,v_cache=pool.k_buffer[layer_idx],pool.v_buffer[layer_idx]
+  if not(
+      k_cache.dim()==v_cache.dim()==3
+      and k_cache.shape[1 ]==attn.tp_k_head_num
+      and k_cache.shape[2 ]==attn.qk_head_dim
+      and k_cache.stride(0 )==v_cache.stride(0 )
+      and k_cache.stride()[1 :]==v_cache.stride()[1 :]==(k_cache.shape[2 ],1 )
+  ):
+    return None
+  return k_cache,v_cache,loc
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -376,8 +506,10 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        after_skinny_gemm:bool=False,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv=_column_parallel_projection(self.qkv_proj,hidden_states,programmatic=after_skinny_gemm)
+        save_kv_cache=True
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         elif self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
@@ -385,6 +517,8 @@ class DFlashAttention(nn.Module):
                 table_qk_norm_rope_,
             )
 
+            q=qkv.new_empty((qkv.shape[0 ],self.q_size))
+            kv_cache=_fusable_kv_cache_store(self.attn,forward_batch,qkv)if self.v_scale is None else None
             table_qk_norm_rope_(
                 qkv,
                 positions,
@@ -395,8 +529,11 @@ class DFlashAttention(nn.Module):
                 self.num_kv_heads,
                 self.head_dim,
                 self.q_norm.variance_epsilon,
+                q_out=q,
+                kv_cache=kv_cache,
             )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            save_kv_cache=kv_cache is None
+            _,k,v=qkv.split([self.q_size,self.kv_size,self.kv_size],dim=-1 )
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             # In-place QK kernels use weight directly; Gemma requires 1 + weight.
@@ -412,10 +549,10 @@ class DFlashAttention(nn.Module):
         if self.v_scale is not None:
             v = v * self.v_scale
         if self.attention_sink_bias is None:
-            attn_output = self.attn(q, k, v, forward_batch)
+          attn_output=self.attn(q,k,v,forward_batch,save_kv_cache=save_kv_cache)
         else:
             attn_output = self.attn(
-                q, k, v, forward_batch, sinks=self.attention_sink_bias
+                q,k,v,forward_batch,save_kv_cache=save_kv_cache,sinks=self.attention_sink_bias
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
         output, _ = self.o_proj(attn_output)
@@ -509,8 +646,8 @@ class DFlashMLP(nn.Module):
                 "Supported activations are silu and swigluoai."
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
+    def forward(self,x:torch.Tensor,after_skinny_gemm:bool=False)->torch.Tensor:
+        gate_up=_column_parallel_projection(self.gate_up_proj,x,programmatic=after_skinny_gemm)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -578,13 +715,76 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
-    def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+    def prepare(self,hidden_states:torch.Tensor,after_conv_norm:bool=False):
+        fused=dflash_conv_prepare(
+            hidden_states,self.kernel_projection.weight,self.base_kernel[0 ],self.block_size,
+            programmatic=after_conv_norm,
+        )
+        if fused is not None:
+          conv,coefficients=fused
+          coefficients=coefficients.reshape(*hidden_states.shape[:-1 ],2 ,self.taps,self.num_groups)
+          return conv,coefficients[...,1 ,:,:],True
+        coefficients=dflash_linear(
+            hidden_states,self.kernel_projection.weight,tuned=_timed_replicated_gemm()
+        ).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
             self._convolve(hidden_states, coefficients[..., 0, :, :], side=0),
             coefficients[..., 1, :, :],
+            False,
+        )
+    def finish_add_norm(
+        self,hidden_states:torch.Tensor,coefficients,norm:nn.Module,residual
+    )->Tuple[torch.Tensor,torch.Tensor]:
+      layout=self._fused_norm_layout(hidden_states,coefficients,norm,residual)
+      if layout is None:
+        return norm(self.finish(hidden_states,coefficients),residual)
+      out=conv_finish_add_rmsnorm(
+          hidden_states,
+          coefficients,
+          self.base_kernel[1 ],
+          residual,
+          norm.weight,
+          norm.variance_epsilon,
+          self.block_size,
+          self.group_size,
+          layout,
+      )
+      return out,residual
+    def _fused_norm_layout(self,hidden_states,coefficients,norm,residual):
+        if(
+            _is_npu
+            or torch.version.hip is not None
+            or residual is None
+            or not hidden_states.is_cuda
+            or type(norm)is not RMSNorm
+            or get_fused_op_backend()is not None
+            or(norm._forward_method or norm._resolve_forward_method())
+            !=norm.forward_cuda
+            or norm.variance_size_override is not None
+            or norm.cast_x_before_out_mul
+            or norm.fp32_residual
+            or norm._quant_linear is not None
+            or is_batch_invariant_mode_enabled()
+            or hidden_states.dim()!=2
+            or not hidden_states.is_contiguous()
+            or residual.shape!=hidden_states.shape
+            or not residual.is_contiguous()
+            or hidden_states.dtype!=torch.bfloat16
+            or residual.dtype!=torch.bfloat16
+            or norm.weight.dtype!=torch.bfloat16
+            or coefficients.stride(-1 )!=1
+        ):
+          return None
+        try:
+          from flashinfer.norm import _use_cuda_norm
+        except ImportError:
+          return None
+        if _use_cuda_norm(hidden_states.device):
+          return None
+        return flashinfer_row_layout(
+            hidden_states.shape[1 ],hidden_states.device.index
         )
 
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
@@ -631,38 +831,55 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        pending_conv=None,
+        defer_mlp_conv:bool=False,
+    ):
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
             if residual is None:
                 residual = hidden_states
+            if defer_mlp_conv:
+              return hidden_states,residual,None
             return hidden_states, residual
 
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif pending_conv is not None:
+          conv,coefficients=pending_conv
+          hidden_states,residual=conv.finish_add_norm(hidden_states,coefficients,self.input_layernorm,residual)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        attention_kernel = None
+        attention_kernel,fused=None,False
         if self.attention_conv is not None:
-            hidden_states, attention_kernel = self.attention_conv.prepare(hidden_states)
+          hidden_states,attention_kernel,fused=self.attention_conv.prepare(
+              hidden_states,after_conv_norm=pending_conv is not None
+          )
 
         attn_out = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            after_skinny_gemm=fused,
         )
         if attention_kernel is not None:
-            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+          hidden_states,residual=self.attention_conv.finish_add_norm(
+              attn_out,attention_kernel,self.post_attention_layernorm,residual
+          )
+        else:
+          hidden_states,residual=self.post_attention_layernorm(attn_out,residual)
 
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
-
-        mlp_kernel = None
+        mlp_kernel,fused=None,False
         if self.mlp_conv is not None:
-            hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+          hidden_states,mlp_kernel,fused=self.mlp_conv.prepare(
+              hidden_states,after_conv_norm=attention_kernel is not None
+          )
+        hidden_states=self.mlp(hidden_states,after_skinny_gemm=fused)
+        if defer_mlp_conv:
+          pending=(self.mlp_conv,mlp_kernel)if mlp_kernel is not None else None
+          return hidden_states,residual,pending
         if mlp_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
@@ -772,6 +989,10 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            self.fc.weight.requires_grad_(False)
+        self.split_fc=False
+        self.row_split_fc=False
+        self.tap_fc_rows=0
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -829,6 +1050,14 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        rows,self.tap_fc_rows=self.tap_fc_rows,0
+        if rows:
+          if rows!=target_hidden.shape[0 ]:
+            raise RuntimeError(f"DFLASH tap fc: {rows} projected rows, target_hidden {tuple(target_hidden.shape)}")
+          return self.hidden_norm(target_hidden[:,:self.fc.weight.shape[0 ]].contiguous())
+        return self.hidden_norm(self.project_context(target_hidden))
+
+    def project_context(self,target_hidden:torch.Tensor)->torch.Tensor:
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +1068,61 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        group=get_parallel().tp_group
+        if(
+            self.row_split_fc
+            and group.world_size>1
+            and target_hidden.shape[0 ]>=DFLASH_FC_ROW_SPLIT_MIN_TOKENS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+          projected=fc_row_split(target_hidden,self.fc.weight,group)
+        elif self.split_fc:
+          projected=self._fc_split_gather(target_hidden)
+        else:
+          projected=self._replicated_fc(target_hidden)
+        return projected
+    def _replicated_fc(self,x:torch.Tensor)->torch.Tensor:
+      projected=None
+      if self._plain_fc()and _timed_replicated_gemm():
+        projected=tuned_linear(x,self.fc.weight,tune=False)
+      if projected is None:
+        projected=self.fc(x)
         if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+          projected=projected[0 ]
+      return projected
+  # Split draft fc: port of upstream sgl-project/sglang#45895 (wookjeHan, Apache-2.0),
+
+    def _fc_split_gather(self,x:torch.Tensor)->torch.Tensor:
+      comm=get_parallel().tp_group.ca_comm
+      if not gemm_ag_supported(
+          comm,x,self.fc.weight,hopper_max_tokens=HOPPER_DFLASH_FC_MAX_TOKENS
+      ):
+        return self._replicated_fc(x)
+      return gemm_ag(comm,x,self.fc.weight)
+    def enable_split_fc(self)->None:
+        self.split_fc=(
+            envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            and isinstance(self.fc,nn.Linear)
+            and get_parallel().attn_dp_size==1
+            and get_parallel().attn_cp_size==1
+        )
+        if self.split_fc:
+            logger.info("DFLASH draft fc: TP-split GEMM + multicast all-gather enabled.")
+        self.row_split_fc=(
+            envs.SGLANG_MUSE_SPARK_DFLASH_FC_ROW_SPLIT.get()
+            and isinstance(self.fc,nn.Linear)
+            and self.fc.bias is None
+            and get_parallel().attn_dp_size==1
+            and get_parallel().attn_cp_size==1
+        )
+    def _plain_fc(self)->bool:
+      return self.fc.bias is None and isinstance(
+          getattr(self.fc, "quant_method",None),(UnquantizedLinearMethod,type(None))
+      )
+    def tune_context_projection(self,token_counts:list[int])->None:
+      if not self._plain_fc()or not _timed_replicated_gemm():
+        return
+      tune_linear(self.fc.weight,[m for m in token_counts if MAX_TOKENS<m<=LT_MAX_TOKENS])
 
     @torch.no_grad()
     def forward(
@@ -867,14 +1147,18 @@ class DFlashDraftModel(nn.Module):
         hidden_states = input_embeds
         residual: Optional[torch.Tensor] = None
 
+        pending_conv=None
         for layer in self.layers:
-            hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
+            hidden_states,residual,pending_conv=layer(
+                positions,hidden_states,forward_batch,residual,pending_conv=pending_conv,defer_mlp_conv=True
             )
 
         if hidden_states.numel() != 0:
             if residual is None:
                 hidden_states = self.norm(hidden_states)
+            elif pending_conv is not None:
+              conv,coefficients=pending_conv
+              hidden_states,_=conv.finish_add_norm(hidden_states,coefficients,self.norm,residual)
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
 
@@ -1178,18 +1462,28 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        split_unary:bool=False,
+    )->torch.Tensor|Tuple[torch.Tensor,Optional[torch.Tensor]]:
         """score[b,e,p,c] = unary[b,e,c] + <A[pred[b,e,p]] * project(h[b,e]), B[c]>
 
         pred is cand[b,e-1], and the verified anchor for slot 0.
+
+        split_unary returns (edge, unary_logits) where the one-launch gather applies
+        (edge = the BF16 bmm term; the walk adds unary), else (score, None).
         """
+        hidden=dflash_linear(hidden_states,self.hidden_projection.weight,tuned=False)
+        if split_unary and self._can_gather_lattice_operands(candidate_ids,anchor_token_ids,hidden):
+          predecessors,keys=gather_lattice_operands(
+              self.predecessor_codebook,self.successor_codebook,candidate_ids,anchor_token_ids,hidden
+          )
+          edge=torch.bmm(predecessors,keys.transpose(1 ,2 ))
+          return edge.view(*candidate_ids.shape,-1 ),unary_logits
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
-        return _score_edges(
+        score=_score_edges(
             predecessor_table=self.predecessor_codebook,
             successor_table=self.successor_codebook,
             candidate_ids=candidate_ids,
@@ -1198,6 +1492,22 @@ class CandidateSelector(nn.Module):
             anchor_token_ids=anchor_token_ids,
             top_k=self.top_k,
         )
+        return(score,None)if split_unary else score
+    def _can_gather_lattice_operands(self,candidate_ids,anchor_token_ids,hidden)->bool:
+      rank=self.predecessor_codebook.shape[1 ]
+      return(
+          candidate_ids.is_cuda
+          and not _is_npu
+          and torch.version.hip is None
+          and self.predecessor_codebook.dtype==torch.bfloat16
+          and self.successor_codebook.dtype==torch.bfloat16
+          and self.predecessor_codebook.is_contiguous()
+          and self.successor_codebook.is_contiguous()
+          and hidden.dtype==torch.bfloat16
+          and candidate_ids.dtype==torch.int64
+          and anchor_token_ids.dtype==torch.int64
+          and rank&(rank-1 )==0
+      )
 
     def sample_path(
         self,
@@ -1207,10 +1517,14 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        tokens_out:Optional[torch.Tensor]=None,
+        q_out:Optional[torch.Tensor]=None,
+        unary_logits:Optional[torch.Tensor]=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
-        serves greedy and sampling batches alike."""
+        serves greedy and sampling batches alike. tokens_out / q_out, when given,
+        receive the results; with unary_logits, `scores` are build_lattice's edges."""
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -1218,6 +1532,9 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                tokens_out=tokens_out,
+                q_out=q_out,
+                unary_logits=unary_logits,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -1258,6 +1575,10 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
+        if tokens_out is not None:
+          tokens=tokens_out.copy_(tokens)
+        if q_out is not None:
+          q_rows=q_out.copy_(q_rows)
         return tokens, q_rows
 
 
@@ -1281,25 +1602,17 @@ class DFlash2DraftModel(DFlashDraftModel):
         # before capture.
         self.lm_head: Optional[nn.Module] = None
 
-    def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        logits = logits.float()
-        if self.draft_config.output_multiplier != 1.0:
-            logits.mul_(self.draft_config.output_multiplier)
-        softcap = self.draft_config.final_logit_softcapping
-        if softcap is not None:
-            logits.div_(softcap).tanh_().mul_(softcap)
-        return logits
-
     def compute_candidates(
-        self, hidden: torch.Tensor
+        self,hidden:torch.Tensor,ids_out:Optional[torch.Tensor]=None,gemm_hidden:Optional[torch.Tensor]=None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,self.lm_head,self.candidate_selector.top_k,output_multiplier=self.draft_config.output_multiplier,
+            softcap=self.draft_config.final_logit_softcapping,ids_out=ids_out,gemm_hidden=gemm_hidden,
         )
-        return ids, self._transform_unary_logits(vals)
+        return ids,vals.float()
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):

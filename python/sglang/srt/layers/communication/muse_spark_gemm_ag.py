@@ -15,6 +15,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    HOPPER_DFLASH_FC_MAX_TOKENS,
+    HOPPER_POOLER_MAX_TOKENS,
+    HOPPER_UNPOOLER_MAX_TOKENS,
     MAX_TOKENS,
     all_gather,
 )
@@ -45,6 +48,31 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
 
 
+def reserve_hopper_projection_workspace(
+    comm:Optional[CustomAllReduceV2],
+    pooler_n:int,
+    unpooler_n:int,
+    dflash_fc_n:int=0 ,
+)->None:
+  from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import(
+      CustomAllReduceV2,
+  )
+  if(
+      isinstance(comm,CustomAllReduceV2)
+      and not comm.disabled
+        and comm.has_multicast
+      and comm.world_size in(4 ,8 )
+      and pooler_n in (4096, 8192)
+      and unpooler_n in (4096, 8192)
+  ):
+    comm.reserve_push_capacity(
+        2
+        *max(
+            HOPPER_POOLER_MAX_TOKENS*pooler_n,
+            HOPPER_UNPOOLER_MAX_TOKENS*unpooler_n,
+            HOPPER_DFLASH_FC_MAX_TOKENS*dflash_fc_n,
+        )
+    )
 def gemm_local(
     comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:

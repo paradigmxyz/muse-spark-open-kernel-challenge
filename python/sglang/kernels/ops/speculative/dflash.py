@@ -1,8 +1,9 @@
-from typing import Tuple
+from typing import Optional,Tuple
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -251,6 +252,7 @@ def _prepare_dflash_draft_block_unchecked(
 @triton.jit
 def _selector_walk_kernel(
     scores_ptr,
+    unary_ptr,
     candidate_ptr,
     uniforms_ptr,
     temperatures_ptr,
@@ -259,6 +261,7 @@ def _selector_walk_kernel(
     q_ptr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
+    ADD_UNARY: tl.constexpr,
 ):
     """One program per request: a slot's K scores stay in registers and the walk is a
     loop, so the slot-to-slot dependency costs nothing instead of one kernel each."""
@@ -272,6 +275,8 @@ def _selector_walk_kernel(
         scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(
             tl.float32
         )
+        if ADD_UNARY:
+            scores = tl.load(unary_ptr + base + offsets) + scores
         if greedy:
             # Same pick as torch.argmax: the first NaN if any, else the first max.
             is_nan = scores != scores
@@ -301,14 +306,21 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    tokens_out:Optional[torch.Tensor]=None,
+    q_out:Optional[torch.Tensor]=None,
+    unary_logits:Optional[torch.Tensor]=None,
 ):
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    tokens=tokens_out
+    if tokens is None:
+      tokens=scores.new_empty((batch,slots),dtype=torch.int64)
+    q_rows=q_out
+    if q_rows is None:
+      q_rows=scores.new_empty((batch,slots,top_k),dtype=torch.float32)
+    add_unary=unary_logits is not None
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
+        unary_logits.contiguous()if add_unary else scores,
         candidate_ids.contiguous(),
         uniforms.contiguous(),
         temperatures.contiguous(),
@@ -317,9 +329,54 @@ def selector_walk_triton(
         q_rows,
         slots=slots,
         top_k=top_k,
+        ADD_UNARY=add_unary,
         num_warps=1,
     )
     return tokens, q_rows
+@triton.jit
+def _gather_lattice_operands_kernel(
+    predecessor_table_ptr,
+    successor_table_ptr,
+    candidate_ptr,
+    anchor_ptr,
+    hidden_ptr,
+    predecessors_out_ptr,
+    keys_out_ptr,
+    table_rows,
+    slots: tl.constexpr,
+    top_k: tl.constexpr,
+    RANK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    p = pid % top_k
+    slot = (pid // top_k) % slots
+    row = pid // (top_k * slots)
+    r = tl.arange(0, RANK)
+    if slot == 0:
+        predecessor = tl.load(anchor_ptr + row)
+    else:
+        predecessor = tl.load(candidate_ptr + pid - top_k)
+    successor = tl.load(candidate_ptr + pid)
+    predecessor = tl.where(predecessor < 0, predecessor + table_rows, predecessor)
+    successor = tl.where(successor < 0, successor + table_rows, successor)
+    hidden = tl.load(hidden_ptr + (row * slots + slot) * RANK + r).to(tl.float32)
+    pred = tl.load(predecessor_table_ptr + predecessor * RANK + r).to(tl.float32)
+    tl.store(predecessors_out_ptr + pid * RANK + r, (pred * hidden).to(tl.bfloat16))
+    tl.store(keys_out_ptr + pid * RANK + r, tl.load(successor_table_ptr + successor * RANK + r))
+def gather_lattice_operands(
+    predecessor_table:torch.Tensor,successor_table:torch.Tensor,candidate_ids:torch.Tensor,
+    anchor_token_ids:torch.Tensor,hidden:torch.Tensor,
+)->Tuple[torch.Tensor,torch.Tensor]:
+  batch,slots,top_k=candidate_ids.shape
+  rank=predecessor_table.shape[1 ]
+  predecessors=hidden.new_empty((batch*slots,top_k,rank))
+  keys=hidden.new_empty((batch*slots,top_k,rank))
+  if batch:
+    _gather_lattice_operands_kernel[(batch*slots*top_k,)](
+        predecessor_table,successor_table,candidate_ids.contiguous(),anchor_token_ids.contiguous(),
+        hidden.contiguous(),predecessors,keys,predecessor_table.shape[0 ],slots=slots,top_k=top_k,RANK=rank,
+    )
+  return predecessors,keys
 
 
 @triton.jit
@@ -399,3 +456,62 @@ def compute_dflash_correct_drafts_and_bonus(
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]
     return correct_len.to(torch.int32), bonus.to(torch.int64)
+
+
+@triton.jit
+def _merge_topk_candidates_kernel(
+    vals_ptr,
+    ids_ptr,
+    out_vals_ptr,
+    out_ids_ptr,
+    width,
+    vals_row_stride,
+    ids_row_stride,
+    output_multiplier,
+    softcap,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    APPLY_MULTIPLIER: tl.constexpr,
+    APPLY_SOFTCAP: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    in_row = offs < width
+    vals = tl.load(vals_ptr + row * vals_row_stride + offs, mask=in_row, other=float("-inf"))
+    bits = vals.to(tl.int32, bitcast=True)
+    ordered = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+    keys = (ordered.to(tl.int64) << 32) | (BLOCK - 1 - offs).to(tl.int64)
+    taken = -9223372036854775807 - 1
+    keys = tl.where(in_row, keys, taken)
+    k_ar = tl.arange(0, K)
+    picks = tl.zeros((K,), dtype=tl.int32)
+    for j in tl.static_range(K):
+        best = tl.max(keys, 0)
+        pick = (BLOCK - 1 - (best & 0xFFFFFFFF)).to(tl.int32)
+        picks = tl.where(k_ar == j, pick, picks)
+        keys = tl.where(offs == pick, taken, keys)
+    out = tl.load(vals_ptr + row * vals_row_stride + picks)
+    out_ids = tl.load(ids_ptr + row * ids_row_stride + picks)
+    if APPLY_MULTIPLIER:
+        out = out * output_multiplier
+    if APPLY_SOFTCAP:
+        out = libdevice.tanh(out / softcap) * softcap
+    tl.store(out_vals_ptr + row * K + k_ar, out)
+    tl.store(out_ids_ptr + row * K + k_ar, out_ids)
+def merge_topk_candidates(
+    vals:torch.Tensor,ids:torch.Tensor,k:int,*,output_multiplier:float=1.0 ,softcap:Optional[float]=None,
+    ids_out:Optional[torch.Tensor]=None,
+)->Tuple[torch.Tensor,torch.Tensor]:
+  n,width=vals.shape
+  out_vals=vals.new_empty((n,k),dtype=torch.float32)
+  out_ids=ids_out
+  if out_ids is None:
+    out_ids=vals.new_empty((n,k),dtype=torch.int64)
+  if n==0 :
+    return out_ids,out_vals
+  _merge_topk_candidates_kernel[(n,)](
+      vals,ids,out_vals,out_ids,width,vals.stride(0 ),ids.stride(0 ),float(output_multiplier),
+      float(softcap)if softcap is not None else 1.0 ,K=k,BLOCK=triton.next_power_of_2(width),
+      APPLY_MULTIPLIER=output_multiplier!=1.0 ,APPLY_SOFTCAP=softcap is not None,num_warps=1 ,
+  )
+  return out_ids,out_vals

@@ -43,6 +43,9 @@ def _fused_norm_rope_kernel_stacked(
     v_out_stride_ctx,
     v_out_stride_head,
     total_ctx,
+    commit_loc_ptr,
+    commit_lens_ptr,
+    block_size,
     n_layers: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
@@ -50,6 +53,8 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    COMMIT: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -63,23 +68,27 @@ def _fused_norm_rope_kernel_stacked(
     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
     v_base = kv_base + kv_size + head_id * head_dim
-    k_write = (
-        k_out_ptr
-        + layer_id * k_out_stride_layer
-        + ctx_id * k_out_stride_ctx
-        + head_id * k_out_stride_head
-    )
-    v_write = (
-        v_out_ptr
-        + layer_id * v_out_stride_layer
-        + ctx_id * v_out_stride_ctx
-        + head_id * v_out_stride_head
-    )
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
     mask_half = offs < half_rotary_dim
+    if COMMIT:
+        request = ctx_id // block_size
+        committed = ctx_id - request * block_size < tl.load(commit_lens_ptr + request)
+        slot = tl.load(commit_loc_ptr + ctx_id).to(tl.int64)
+        out_ty = tl.pointer_type(kv_ptr.dtype.element_ty)
+        k_write = tl.load(k_out_ptr + layer_id).to(out_ty) + slot * k_out_stride_ctx + head_id * k_out_stride_head
+        v_write = tl.load(v_out_ptr + layer_id).to(out_ty) + slot * v_out_stride_ctx + head_id * v_out_stride_head
+        store_hd = mask_hd & committed
+        store_half = mask_half & committed
+    else:
+        k_write = k_out_ptr + layer_id * k_out_stride_layer + ctx_id * k_out_stride_ctx + head_id * k_out_stride_head
+        v_write = v_out_ptr + layer_id * v_out_stride_layer + ctx_id * v_out_stride_ctx + head_id * v_out_stride_head
+        store_hd = mask_hd
+        store_half = mask_half
 
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
     v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
 
@@ -114,12 +123,12 @@ def _fused_norm_rope_kernel_stacked(
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
 
-    tl.store(v_write + offs, v_raw, mask=mask_hd)
-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+    tl.store(v_write + offs, v_raw, mask=store_hd)
+    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=store_half)
     tl.store(
-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
+        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=store_half
     )
-    mask_pass = (offs >= rotary_dim) & (offs < head_dim)
+    mask_pass = (offs >= rotary_dim) & store_hd
     tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
 
 
@@ -228,6 +237,9 @@ def _fused_norm_rope_stacked(
         v_out.stride(1),
         v_out.stride(2),
         total_ctx,
+        positions,
+        positions,
+        1 ,
         n_layers,
         num_kv_heads,
         head_dim,
@@ -235,6 +247,8 @@ def _fused_norm_rope_stacked(
         rotary_dim,
         half_rotary_dim,
         BLOCK_HD,
+        COMMIT=False,
+        USE_PDL=False,
     )
     return k_out, v_out
 
@@ -391,6 +405,7 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        commit_targets:Optional[tuple]=None,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -439,6 +454,20 @@ class FusedKVMaterializeHelper:
             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+        if commit_targets is not None:
+          k_ptrs,v_ptrs,row_stride,loc_2d,commit_lens=commit_targets
+          bs,block_size=loc_2d.shape
+          hd,nkv=self.head_dim,self.num_kv_heads
+          from sglang.kernels.jit.utils.arch import is_arch_support_pdl
+          pdl=is_arch_support_pdl()
+          _fused_norm_rope_kernel_stacked[(total_ctx,nkv,self.n_layers)](
+              proj_out,self.k_norm_weights,self.eps_values,cos_sin_cache,positions,k_ptrs,v_ptrs,
+              proj_out.stride(0 ),proj_out.stride(1 ),self.k_norm_weights.stride(0 ),cos_sin_cache.stride(0 ),0 ,
+              row_stride,hd,0 ,row_stride,hd,total_ctx,loc_2d,commit_lens,block_size,self.n_layers,nkv,hd,
+              nkv*hd,self.rotary_dim,self.rotary_dim//2 ,triton.next_power_of_2(hd),COMMIT=True,USE_PDL=pdl,
+              launch_pdl=pdl,
+          )
+          return
         tmp_k = self._k_workspace[:, :total_ctx]
         tmp_v = self._v_workspace[:, :total_ctx]
         cache_k, cache_v = _fused_norm_rope_stacked(

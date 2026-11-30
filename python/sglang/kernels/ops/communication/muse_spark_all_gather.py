@@ -35,6 +35,17 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+
+# slice reads 1/8 of it and the multicast gather (the kernel stock already runs
+
+
+
+# LDD19: idea from ZhimaoL/sglang okc/cand14, Apache-2.0.
+HOPPER_POOLER_MAX_TOKENS=256
+HOPPER_UNPOOLER_MAX_TOKENS=136
+HOPPER_DFLASH_FC_MAX_TOKENS=256
+
+
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -47,8 +58,18 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def _large_m_limit(device:torch.device,hopper_max_tokens:int)->int:
+  capability=torch.cuda.get_device_capability(device)
+  if capability==(10 ,3 ):
+    return MAX_TOKENS
+  if capability==(9 ,0 ):
+    return min(hopper_max_tokens,MAX_TOKENS)
+  return 0
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm:Optional[CustomAllReduceV2],
+    x:torch.Tensor,
+    weight:torch.Tensor,
+    hopper_max_tokens:int=0 ,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -72,7 +93,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m<=_large_m_limit(x.device,hopper_max_tokens)
             )
         )
         and weight.shape[1] == k

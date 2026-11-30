@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
@@ -195,6 +196,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        self.use_hopper_moe=(
+            self.use_marlin
+            and capability==(9 ,0 )
+            and envs.SGLANG_MUSE_SPARK_HOPPER_MOE.get()
+            and num_experts in(32 ,64 ,128 ,256 )
+            and num_local_experts==32
+            and hidden_size == 4096
+            and intermediate_size == 4096
+            and top_k==8
+            and self.quant_config.group_size==16
+        )
+        self.hopper=None
+        self._hopper_norm_cache=None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -631,6 +645,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return hs_fp4, hs_scale, per_token_scale
 
+    def _hopper_norm_weights(
+        self,pre_expert_norm:Optional[nn.Module],post_expert_norm:nn.Module
+    )->tuple[torch.Tensor,torch.Tensor]:
+      from sglang.kernels.ops.moe.muse_spark_hopper_moe import norm_weight_minus_one
+      key=(id(pre_expert_norm),id(post_expert_norm))
+      cache=self._hopper_norm_cache
+      if cache is None or cache[0 ]!=key:
+        device=self.hopper.w13.device
+        pre=None if pre_expert_norm is None else pre_expert_norm._get_effective_weight()
+        post=post_expert_norm._get_effective_weight()
+        cache=(
+            key,norm_weight_minus_one(pre,self.hidden_size,device),
+            norm_weight_minus_one(post,self.hidden_size,device),
+        )
+        self._hopper_norm_cache=cache
+      return cache[1 ],cache[2 ]
+    def _forward_hopper(
+        self,hidden_states:torch.Tensor,topk_scores:torch.Tensor,topk_ids:torch.Tensor,
+        post_expert_norm:Optional[nn.Module],pre_expert_norm:Optional[nn.Module]=None,
+        engine_flags:Optional[torch.Tensor]=None,
+    )->torch.Tensor:
+      from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNormWithInputScale
+      if not(
+          isinstance(post_expert_norm,MuseSpark1xRMSNormWithInputScale)
+          and post_expert_norm.eps==1e-8
+          and(pre_expert_norm is None or pre_expert_norm.eps==1e-5 )
+      ):
+        raise ValueError(
+            "The Hopper NVFP4 MoE kernel fuses a weight-first post-expert norm "
+            "(eps 1e-8) and a pre-expert RMSNorm (eps 1e-5); launch with "
+            "SGLANG_MUSE_SPARK_HOPPER_MOE=0 for this checkpoint."
+        )
+      pre_w,post_w=self._hopper_norm_weights(pre_expert_norm,post_expert_norm)
+      return self.hopper.experts_from_ids(
+          hidden_states,topk_scores,topk_ids,self._hopper_local_start,pre_w,post_w,engine_flags=engine_flags
+      )
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +695,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.hopper is not None:
+          return self._forward_hopper(
+              hidden_states,topk_scores,topk_ids,post_expert_norm,pre_expert_norm=pre_expert_norm
+          )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
