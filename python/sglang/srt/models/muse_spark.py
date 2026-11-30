@@ -47,7 +47,7 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import layernorm_sp, muse_spark_hopper
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -410,6 +410,16 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections."""
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -432,9 +442,7 @@ class MuseSpark1xAttention(nn.Module):
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -779,7 +787,9 @@ class MuseSpark1xMoE(nn.Module):
             return hidden_states.new_zeros((0, self.expert_hidden_size))
         use_split2 = (
             self.router_in_fp32
-            and _use_split_bf16_router(hidden_states.shape[0])
+            and _use_split_bf16_router(
+                muse_spark_hopper.hooks.router_rows(hidden_states.shape[0])
+            )
             and self.gate.weight.dtype == torch.float32
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
         )
@@ -895,6 +905,11 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
+        combined = muse_spark_hopper.hooks.sp_experts(
+            self, expert_input, topk_scores, topk_ids
+        )
+        if combined is not None:  # Hopper: experts on every rank's gathered rows
+            return combined
         if self.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
@@ -1014,9 +1029,18 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
+        muse_spark_hopper.eplace.layer_start(self, forward_batch)
+        # Muse Spark on Hopper: a verify step's layer; None: the stock path.
+        result = muse_spark_hopper.hooks.verify_layer(
+            self, positions, stream, attn_input, forward_batch
+        )
+        if result is not None:
+            return result
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
-        if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
+        if router_dtype is not None and _use_split_bf16_router(
+            muse_spark_hopper.hooks.router_rows(attn_output.shape[0])
+        ):
             router_dtype = None
         ffn_input, stream, router_input = self._fused_attn_boundary(
             stream,
@@ -1197,6 +1221,8 @@ class MuseSpark1xModel(nn.Module):
         )
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
+        # Muse Spark on Hopper: starts the kernel build (overlaps the load).
+        muse_spark_hopper.hooks.model_constructed(self)
 
     def forward(
         self,
@@ -1224,6 +1250,10 @@ class MuseSpark1xModel(nn.Module):
                 aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if muse_spark_hopper.hooks.sp_prefill_enabled():
+            # Leave the SP region here: prefill graph warm-ups and captures never
+            # reach the logits processor's reset, and the drafter reads the flag.
+            get_forward().set("sp_active", False)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1332,6 +1362,14 @@ class MuseSparkTextForCausalLM(nn.Module):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+
+    def on_forward_pass_end(self, forward_batch: ForwardBatch) -> None:
+        """ModelRunner.forward, after each pass: Hopper's expert placement."""
+        muse_spark_hopper.eplace.forward_pass_end(forward_batch)
+
+    def get_dflash_fc_override(self, draft_model):
+        """DFLASH: the drafter's fc split across the TP ranks on Hopper, or None."""
+        return muse_spark_hopper.hooks.draft_fc_override(draft_model)
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
         """Capture the residual stream after each listed decoder layer.
@@ -1635,6 +1673,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        muse_spark_hopper.hooks.model_loaded(self)
 
 
 __all__ = [

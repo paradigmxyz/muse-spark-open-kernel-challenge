@@ -108,6 +108,7 @@ from sglang.srt.function_call.utils import (
     normalize_json_schema_types,
     strip_structural_tag_excludes,
 )
+from sglang.srt.layers.muse_spark_hopper import front_end as muse_spark_front_end
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
@@ -1168,7 +1169,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
-                Draft202012Validator.check_schema(tool.function.parameters)
+                muse_spark_front_end.check_schema(
+                    self, Draft202012Validator, tool.function.parameters
+                )
             except SchemaError as e:
                 return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
             except RecursionError:
@@ -1327,7 +1330,9 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
-        processed_messages = self._process_messages(request, is_multimodal)
+        processed_messages = muse_spark_front_end.process_messages(
+            self, request, is_multimodal
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -1349,6 +1354,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 processed_messages, is_multimodal
             )
             prompt_kwargs = {prompt_key: prompt_value}
+            muse_spark_front_end.add_prompt_ids(
+                self, processed_messages, prompt_kwargs, sampling_params
+            )
 
         # Extract custom labels from raw request headers
         custom_labels = self.extract_custom_labels(raw_request)
@@ -2234,7 +2242,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if is_multimodal and muse_spark_front_end.wants_text():
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2328,12 +2336,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                prompt_ids = muse_spark_front_end.encode_prompt(
+                    self, rendered_prompt, encode_kwargs, parallel_prompt_encode
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and muse_spark_front_end.wants_text()
             else None
         )
 
