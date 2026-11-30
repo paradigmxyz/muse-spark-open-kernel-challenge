@@ -542,6 +542,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        self._sp_context_projection = self._register_sp_context_projection()
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -1818,6 +1819,27 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _register_sp_context_projection(self) -> bool:
+        """Let the target project SP prefill taps on each rank's shard.
+
+        Every TP rank registers identically, so all ranks gather the same width.
+        The target reads the draft's fc and hidden_norm at call time.
+        """
+        register = getattr(
+            self._target_worker.model_runner.model,
+            "set_dflash_context_projector",
+            None,
+        )
+        draft = self.draft_model
+        if (
+            register is None
+            or not envs.SGLANG_DFLASH_SP_CONTEXT_PROJECTION.get()
+            or not getattr(draft, "supports_shard_context_projection", lambda: False)()
+        ):
+            return False
+        register(draft)
+        return True
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1926,7 +1948,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            # SP prefill projects on each rank's shard before gathering.
+            ctx_hidden = (
+                target_hidden
+                if self._sp_context_projection
+                and self.draft_model.is_projected_context(target_hidden)
+                else self.draft_model.project_target_hidden(target_hidden)
+            )
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,

@@ -35,6 +35,8 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Optional
 
 import torch
@@ -45,6 +47,8 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils.common import ceil_align
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -73,8 +77,16 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
+
+    ``num_tokens`` is the row count the decoder stack receives (the padded
+    bucket under a prefill graph, which the eager logits tail sees as the
+    static batch's ``input_ids``). A model that sets ``flags.sp.min_tokens``
+    keeps shorter prefills replicated: reduce-scatter + all-gather latency
+    outweighs the replicated work saved. Every TP rank sees the same count, so
+    all ranks take the same branch. A model with a threshold must pass the
+    count at every call site, or the stack and the logits tail would disagree.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +94,9 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    return num_tokens is None or num_tokens >= get_flags().sp.min_tokens
 
 
 class _SPForwardState:
@@ -143,6 +157,22 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    """g-bar on a replicated partial sum: reduce-scatter ``[M_pad, h]`` along
+    dim 0 so each rank keeps its summed ``[M_pad / tp, h]`` shard. ``M_pad`` is
+    a multiple of tp_size (the entry scatter and ``sp_exit_gather`` guarantee it)."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return hidden_states
+    hidden_states = hidden_states.contiguous()
+    output = hidden_states.new_empty(
+        (hidden_states.shape[0] // tp_size, *hidden_states.shape[1:])
+    )
+    tp_group.reduce_scatter_tensor(output, hidden_states)
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +186,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,10 +217,14 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell and plain NCCL collectives on older
+    GPUs (``_sp_collective_nccl_only``); other models keep the Torch
+    symmetric-memory path. The fused paths require an unquantized, bias-free
+    bf16/fp16 linear. The decision depends only on static layer properties and
+    is identical across TP ranks.
     """
+    if getattr(linear, "_sp_collective_nccl_only", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -201,6 +235,150 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+# --- Muse sm90 async-TP: torch symmetric-memory fused AG/RS for qkv and o. NCCL is the fallback and all ranks must agree, so it is
+# decided once at startup (before any graph capture): ranks agree on a static plan over the CPU group, the workspace is sized for the
+# largest prefill and never resized (a call that does not fit uses NCCL, a function of shapes only), then a lock-step self-check runs.
+# A peer that never enters a collective fails startup (_AsyncTpHang) rather than falling back.
+class _AsyncTpHang(RuntimeError):
+    pass
+
+
+def _agree(group, value) -> list:
+    out = [None] * torch.distributed.get_world_size(group)
+    torch.distributed.all_gather_object(out, value, group=group)
+    return out
+
+
+def _lockstep(group, name, fn) -> bool:
+    try:
+        ok = bool(fn())
+    except _AsyncTpHang:
+        raise
+    except Exception as e:
+        logger.warning("SP async-TP %s failed, using NCCL: %r", name, e)
+        ok = False
+    return all(_agree(group, ok))
+
+
+def _finish(what, seconds=120.0) -> None:
+    done, t0 = torch.cuda.Event(), time.monotonic()
+    done.record()
+    while not done.query():
+        if time.monotonic() - t0 > seconds:
+            raise _AsyncTpHang(f"SP async-TP {what}: no progress for {seconds:.0f}s, a peer is not in the collective")
+        time.sleep(0.001)
+
+
+def _async_tp_member(linear) -> bool:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    return (
+        linear.bias is None
+        and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.dim() == 2
+    )
+
+
+class _AsyncTpSelfCheck:
+    """Fused AG+matmul and matmul+RS on random data vs FP32/NCCL references: eager, graph capture, graph replay on new inputs."""
+
+    def __init__(self, tp_group, col_nk, row_nk):
+        self.g, self.name, self.tp = tp_group, tp_group.device_group.group_name, tp_group.world_size
+        dev = torch.device("cuda", torch.cuda.current_device())
+        gen = torch.Generator(device=dev).manual_seed(1234 + tp_group.rank_in_group)
+        self.rnd = lambda *shape: (torch.randn(*shape, device=dev, generator=gen) * 0.1).to(torch.bfloat16)
+        self.m = self.tp * 64
+        self.wc, self.wr = self.rnd(*col_nk), self.rnd(*row_nk)
+        self.a, self.x = self.rnd(64, col_nk[1]), self.rnd(self.m, row_nk[1])
+
+    def _run(self):
+        mm = torch.ops.symm_mem.fused_all_gather_matmul(self.a, [self.wc.t()], gather_dim=0, group_name=self.name)[1][0]
+        rs = torch.ops.symm_mem.fused_matmul_reduce_scatter(self.x, self.wr.t(), "sum", scatter_dim=0, group_name=self.name)
+        return mm, rs
+
+    def _ok(self, mm, rs):
+        full = self.a.new_empty(self.m, self.a.shape[1])
+        self.g.all_gather_into_tensor(full, self.a)
+        ref_rs = self.x.new_empty(self.m // self.tp, self.wr.shape[0], dtype=torch.float32)
+        self.g.reduce_scatter_tensor(ref_rs, self.x.float() @ self.wr.float().t())
+        _finish("self-check")
+        errs = []
+        for out, ref in ((mm, full.float() @ self.wc.float().t()), (rs, ref_rs)):
+            d = out.float() - ref
+            errs += [(d.norm() / ref.norm()).item(), (d.norm(dim=1) / ref.norm(dim=1)).max().item() / 5]
+        return all(e <= 1e-2 for e in errs)  # rel-L2 and worst row (5x), False for NaN
+
+    def eager(self):
+        return self._ok(*self._run())
+
+    def capture(self):
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.out = self._run()
+        return True
+
+    def replay(self):
+        self.a.copy_(self.rnd(*self.a.shape))
+        self.x.copy_(self.rnd(*self.x.shape))
+        self.graph.replay()
+        return self._ok(*self.out)
+
+
+@torch.no_grad()
+def prepare_async_tp(column_linears, row_linears, tp_group) -> bool:
+    """Enable async-TP on the sm90 Muse qkv (column) / o (row) linears, or leave them on NCCL. Every rank calls this at the same point."""
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
+
+    group, tp, name = tp_group.cpu_group, tp_group.world_size, tp_group.device_group.group_name
+    col = [x for x in column_linears if _async_tp_member(x)]
+    row = [x for x in row_linears if _async_tp_member(x)]
+    plan = None
+    try:
+        rows = ceil_align(max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens or 0, tp)
+        if (
+            envs.SGLANG_MUSE_SP_ASYNC_TP.get()
+            and _HAS_TORCH_SYMM_MEM_FUSED
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 9
+            and 1 < tp <= torch.cuda.device_count()
+            and col
+            and row
+            and rows > 0
+        ):
+            # AG moves one shard; RS needs two chunk buffers (torch's _pipelined_*): both for the largest prefill.
+            nbytes = max(rows // tp * max(x.weight.shape[1] for x in col) * 2, rows // tp * max(x.weight.shape[0] for x in row) * 4)
+            if torch.cuda.mem_get_info()[0] > nbytes + (1 << 29):
+                shapes = tuple(sorted({tuple(x.weight.shape) for x in col + row}))
+                plan = (torch.__version__, name, tp, nbytes, shapes, envs.SGLANG_MUSE_SP_ASYNC_TP_MIN_ROWS.get())
+    except Exception as e:
+        logger.warning("SP async-TP plan failed: %r", e)
+    plans = _agree(group, plan)
+    if plan is None or any(p != plans[0] for p in plans):
+        return False
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    check = _AsyncTpSelfCheck(tp_group, tuple(col[0].weight.shape), tuple(row[0].weight.shape))
+    if not (
+        _lockstep(group, "workspace", lambda: symm_mem.get_symm_mem_workspace(name, plan[3]) is not None)
+        and _lockstep(group, "eager self-check", check.eager)
+        and _lockstep(group, "graph capture", check.capture)
+        and _lockstep(group, "graph replay", check.replay)
+    ):
+        return False
+    for x in col + row:
+        x._sp_collective_nccl_only, x._sp_symm_bytes, x._sp_symm_min_rows = False, plan[3], plan[5]
+    logger.info("SP async-TP on: %d qkv, %d o linears, workspace %d B", len(col), len(row), plan[3])
+    return True
+
+
+def _async_tp_fits(linear, rows: int, nbytes: int) -> bool:
+    """Prepared linears use symmetric memory only for row counts and sizes inside the workspace; others are unrestricted."""
+    cap = getattr(linear, "_sp_symm_bytes", None)
+    return cap is None or (rows >= linear._sp_symm_min_rows and nbytes <= cap)
 
 
 def column_parallel_g_matmul(
@@ -229,14 +407,19 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
-        group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        tp_group = get_parallel().tp_group
+        if _async_tp_fits(
+            linear,
+            input_parallel.shape[0] * tp_group.world_size,
+            input_parallel.numel() * input_parallel.element_size(),
+        ):
+            _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                input_parallel.contiguous(),
+                [linear.weight.t()],
+                gather_dim=0,
+                group_name=tp_group.device_group.group_name,
+            )
+            return mm_outputs[0][:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -271,14 +454,14 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
-        group_name = get_parallel().tp_group.device_group.group_name
-        return torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x,
-            linear.weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=group_name,
-        )
+        if _async_tp_fits(linear, padded, padded // tp_size * linear.weight.shape[0] * 2 * x.element_size()):
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x,
+                linear.weight.t(),
+                "sum",
+                scatter_dim=0,
+                group_name=get_parallel().tp_group.device_group.group_name,
+            )
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)

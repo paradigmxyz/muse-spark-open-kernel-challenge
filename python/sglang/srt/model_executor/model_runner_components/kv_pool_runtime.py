@@ -199,6 +199,19 @@ def compute_post_capture_kv_resize(
         pool.post_capture_backed_bytes / (1 << 30),
         get_available_gpu_memory(model_runner.device, model_runner.gpu_id),
     )
+    allocator = torch.cuda.memory_stats()
+    logger.info(
+        "Post-capture KV sizing: budget=%.2f GB (free %.2f GB - headroom %.2f GB - mm %.2f GB), "
+        "weight load used %.2f GB; allocator allocated=%.2f GB, reserved=%.2f GB, inactive_split=%.2f GB",
+        budget_bytes / (1 << 30),
+        free_gb,
+        headroom_gb,
+        mm_reservation_gb,
+        model_runner.weight_load_mem_usage,
+        allocator["allocated_bytes.all.current"] / (1 << 30),
+        allocator["reserved_bytes.all.current"] / (1 << 30),
+        allocator["inactive_split_bytes.all.current"] / (1 << 30),
+    )
     for draft_pool in draft_pools:
         logger.info(
             "Post-capture KV sizing: draft KV cache allocated. dtype: %s, "
