@@ -489,6 +489,34 @@ class NgramEmbeddingInfo:
         )
 
 
+def _final_output_last_rows_only(batch: ScheduleBatch) -> bool:
+    """Whether the final-layer output is read only at each request's last extend row: the logits
+    processor's pruning; input logprobs, hidden-state returns, pooled readouts and multi-item scoring
+    read other rows (draft and routed-expert capture are checked by the model)."""
+    return (
+        (batch.forward_mode == ForwardMode.EXTEND or batch.forward_mode == ForwardMode.MIXED)
+        and not batch.return_logprob
+        and not batch.return_hidden_states_mode.need_capture()
+        and all(r.token_indices_to_pool is None and not r.return_pooled_hidden_states and r.multi_item_delimiter_indices is None for r in batch.reqs)
+    )
+
+
+def _final_output_unread(batch: ScheduleBatch) -> bool:
+    """Whether no consumer reads this batch's final-layer output or logits: only middle prefill chunks (no committed token, ``inflight_middle_chunks``), no logprobs or hidden states."""
+    return (
+        batch.forward_mode == ForwardMode.EXTEND
+        and not batch.return_logprob
+        and not batch.return_hidden_states_mode.need_capture()
+        and not batch.decoding_reqs
+        and len(batch.reqs) > 0
+        and all(
+            req.extend_end is not None
+            and req.extend_end < len(req.full_untruncated_fill_ids)
+            for req in batch.reqs
+        )
+    )
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -630,6 +658,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    final_output_last_rows_only: bool = False
+    final_output_unread: bool = False
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1088,6 +1118,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
+            final_output_last_rows_only=_final_output_last_rows_only(batch),
+            final_output_unread=_final_output_unread(batch),
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,

@@ -49,11 +49,16 @@ def gemm_local(
     comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
-    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+    from sglang.srt.layers.quantization.unquant import (
+        bf16_gemm_dispatch,
+        small_m_pdl_gemm_or_none,
+    )
 
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    x = x.contiguous()
+    output = small_m_pdl_gemm_or_none(x, w_slice, None)
+    return bf16_gemm_dispatch(x, w_slice, None) if output is None else output
 
 
 def gemm_ag(

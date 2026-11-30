@@ -2002,6 +2002,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            final_output_last_rows_only=forward_batch.final_output_last_rows_only,
+            final_output_unread=forward_batch.final_output_unread,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,

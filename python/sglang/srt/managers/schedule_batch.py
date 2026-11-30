@@ -3293,8 +3293,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tail_base = torch.tensor(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
-                device=self.seq_lens.device,
-            )
+                pin_memory=is_pin_memory_available(self.seq_lens.device),
+            ).to(self.seq_lens.device, non_blocking=True)
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
                 running_batch.req_pool_indices.long(),
                 tail_base,

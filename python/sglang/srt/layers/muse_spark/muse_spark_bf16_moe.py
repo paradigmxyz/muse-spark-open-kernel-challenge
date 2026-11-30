@@ -541,6 +541,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            # Decode / verify rows: one Triton launch instead of the ~11-kernel torch chain
+            # (same FP32 math, different FP32 summation order).
+            min_fused_tokens=1,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

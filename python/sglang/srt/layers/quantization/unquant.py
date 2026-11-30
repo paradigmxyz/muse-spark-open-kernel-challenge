@@ -418,6 +418,29 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def small_m_pdl_gemm_or_none(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> Optional[torch.Tensor]:
+    """One-launch SM90 decode / verify GEMM (M <= 64); None when it does not apply."""
+    if (
+        bias is not None
+        or not x.is_cuda
+        or x.dim() != 2
+        or x.shape[0] > 64
+        or weight.requires_grad
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    from sglang.kernels.ops.gemm.small_m_pdl_gemm import (
+        small_m_pdl_gemm,
+        small_m_pdl_gemm_supported,
+    )
+
+    if not small_m_pdl_gemm_supported(x, weight):
+        return None
+    return small_m_pdl_gemm(x, weight)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -543,6 +566,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
+    small_m_pdl_gemm: bool = False
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -611,6 +636,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if self.small_m_pdl_gemm:
+            output = small_m_pdl_gemm_or_none(x, layer.weight, bias)
+            if output is not None:
+                return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

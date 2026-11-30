@@ -386,6 +386,12 @@ class FusedKVMaterializeHelper:
         self._workspace_capacity = new_capacity
         self._workspace_dtype = dtype
 
+    def prewarm(self, ctx_hidden: torch.Tensor) -> None:
+        """Run the batched projection once per row count up to ``ctx_hidden``'s, as ``materialize`` calls it."""
+        self._ensure_workspace(ctx_hidden.shape[0], ctx_hidden.dtype)
+        for rows in range(1, ctx_hidden.shape[0] + 1):
+            torch.mm(ctx_hidden[:rows], self.flat_kv_weight_t, out=self._proj_workspace[:rows])
+
     def materialize(
         self,
         ctx_hidden: torch.Tensor,

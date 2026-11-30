@@ -305,6 +305,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
         self.work_list: list[torch.distributed.Work] = []
+        self._hicache_transfer_attempt_ct = 0
+        self._hicache_quiet_attempt_ct = -1
+        self._hicache_quiet_steps = 0
+        self._hicache_quiet_sync_interval = 32
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -449,6 +453,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.reset()
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
+        self._hicache_transfer_attempt_ct += 1
 
         self.tree_core.kv_events.record_all_cleared()
 
@@ -1736,6 +1741,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
         """Execute Backup action."""
+        self._hicache_transfer_attempt_ct += 1
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
         if (
@@ -1864,6 +1870,7 @@ class UnifiedRadixCache(BasePrefixCache):
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
     ) -> bool:
+        self._hicache_transfer_attempt_ct += 1
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
         kv_tokens = len(kv_xfer.host_indices)
@@ -3442,6 +3449,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
+        quiet_skipping = self._hicache_quiet_skipping()
+        outstanding = [-self._hicache_outstanding_transfers()] if quiet_skipping else []
+        attempt_ct = self._hicache_transfer_attempt_ct if quiet_skipping else 0
         ready_counts = torch.tensor(
             [
                 write_acks,
@@ -3449,6 +3459,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 *storage_queue_sizes,
                 digest,
                 -digest,
+                *outstanding,
             ],
             dtype=torch.int64,
             device="cpu",
@@ -3459,6 +3470,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
 
         count_values = list(map(int, ready_counts.tolist()))
+        if quiet_skipping:
+            self._note_hicache_round(
+                all_quiet=count_values.pop() == 0, attempt_ct=attempt_ct
+            )
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims diverged across PP/TP ranks"
         )
@@ -3468,6 +3483,36 @@ class UnifiedRadixCache(BasePrefixCache):
             tuple(count_values[2:-2]),
             extra_pool_names,
         )
+
+    def _hicache_quiet_skipping(self) -> bool:
+        return (
+            self.pp_size <= 1
+            and self.cache_controller is not None
+            and not self.enable_storage
+            and self.host_memory_mode != "buffer_only"
+            and self._hicache_quiet_sync_interval > 1
+        )
+
+    def _hicache_outstanding_transfers(self) -> int:
+        cc = self.cache_controller
+        return (
+            len(cc.write_queue)
+            + len(cc.load_queue)
+            + len(cc.ack_write_queue)
+            + len(cc.ack_load_queue)
+        )
+
+    def _note_hicache_round(self, all_quiet: bool, attempt_ct: int) -> None:
+        self._hicache_quiet_steps = 0
+        self._hicache_quiet_attempt_ct = attempt_ct if all_quiet else -1
+
+    def _hicache_sync_due(self) -> bool:
+        if not self._hicache_quiet_skipping():
+            return True
+        if self._hicache_transfer_attempt_ct != self._hicache_quiet_attempt_ct:
+            return True
+        self._hicache_quiet_steps += 1
+        return self._hicache_quiet_steps >= self._hicache_quiet_sync_interval
 
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
@@ -3673,6 +3718,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
 
+        if not self._hicache_sync_due():
+            return
         (
             write_finish_count,
             load_finish_count,

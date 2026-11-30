@@ -20,6 +20,8 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention import fa3_verify_schedule, fa3_verify_tree
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -32,6 +34,10 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.muse_spark.muse_spark_prefill_attention import (
+    maybe_muse_prefill_attention,
+    split_decode_rows,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
@@ -108,6 +114,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_scheduler_metadata: Optional[dict] = None
+    verify_tree: Optional[object] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -153,6 +161,8 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    _verify_schedule_bufs: dict = {}
+    _verify_split_policy_enabled: bool = False
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -379,6 +389,36 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        self._verify_schedules_enabled = (
+            self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and self.topk <= 1
+            and self.local_attn_builder is None
+            and self._kv_shard_pool is None
+        )
+        self._verify_split_policy_enabled = (
+            self._verify_schedules_enabled and self.num_splits == 0
+        )
+        self._verify_schedule_bufs: dict = {}
+        self.tree_verify = bool(
+            envs.SGLANG_DFLASH_BRANCH.get()
+            and not self.is_draft_runner
+            and get_spec().speculative_algorithm == "DFLASH"
+            and self._verify_split_policy_enabled
+            and self.fa_impl_ver == 3
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and (self.num_attention_heads, self.num_kv_heads, self.head_dim) == (16, 2, 64)
+            and not self.has_softcap
+            and (
+                self.sliding_window_size in (None, -1)
+                or (self.use_sliding_window_kv_pool and self.sliding_window_size >= 8)
+            )
+            and self.speculative_num_draft_tokens == 8
+        )
+        self._tree_bufs = None
+        self._verify_split_plans: dict = {}
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -433,6 +473,149 @@ class FlashAttentionBackend(AttentionBackend):
             causal=True,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
+        )
+
+    def _alloc_verify_schedule_bufs(self, max_bs: int) -> dict:
+        if not self._verify_schedules_enabled or self.speculative_num_draft_tokens is None:
+            return {}
+        return fa3_verify_schedule.alloc_verify_schedule_bufs(
+            windows=fa3_verify_schedule.verify_windows(
+                sliding_window_size=self.sliding_window_size
+            ),
+            max_bs=max_bs,
+            device=self.device,
+        )
+
+    def _verify_split_plans_for(self, bs: int, max_seqlen_k: int) -> Optional[dict]:
+        if not self._verify_split_policy_enabled:
+            return None
+        plans = self._verify_split_plans.get(bs)
+        if plans is None:
+            num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+            plans = {
+                window: fa3_verify_schedule.plan_splits(
+                    bs=bs,
+                    num_kv_heads=self.num_kv_heads,
+                    num_sms=num_sms,
+                    sorted_batches=window == fa3_verify_schedule.FULL_WINDOW,
+                    max_tokens=fa3_verify_schedule.window_max_tokens(
+                        window=window,
+                        num_tokens_per_req=self.speculative_num_draft_tokens,
+                        max_seqlen_k=max_seqlen_k,
+                    ),
+                )
+                for window in self._verify_schedule_bufs
+            }
+            self._verify_split_plans[bs] = plans
+        return plans
+
+    def _fill_verify_schedules(self, *, bs: int, metadata) -> Optional[dict]:
+        if not self._verify_schedule_bufs:
+            return None
+        max_seqlen_k = metadata.page_table.shape[1] * self.page_size
+        return fa3_verify_schedule.fill_verify_schedules(
+            bufs=self._verify_schedule_bufs,
+            plans=self._verify_split_plans_for(bs, max_seqlen_k),
+            build_schedule=self._get_scheduler_metadata,
+            bs=bs,
+            num_tokens_per_req=self.speculative_num_draft_tokens,
+            max_seqlen_k=max_seqlen_k,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            num_splits=self.num_splits,
+            num_heads=self.num_attention_heads,
+            num_heads_k=self.num_kv_heads,
+            headdim=self.head_dim,
+            qkv_dtype=self.kv_cache_dtype,
+            page_size=self.page_size,
+            has_softcap=self.has_softcap,
+        )
+
+    def _fill_verify_tree(self, bs, metadata, seq_lens, spec_info, out_cache_loc):
+        max_seqlen_k = metadata.page_table.shape[1] * self.page_size
+        return fa3_verify_tree.fill_verify_tree(
+            bufs=self._tree_bufs,
+            bs=bs,
+            seq_lens=seq_lens,
+            branch_slot=spec_info.branch_slot if spec_info is not None else None,
+            out_cache_loc=out_cache_loc,
+            page_table=metadata.page_table,
+            swa_page_table=metadata.swa_page_table,
+            swa_out_cache_loc=(
+                self.cuda_graph_swa_out_cache_loc
+                if metadata.swa_page_table is not None
+                else None
+            ),
+            sliding_window=self.sliding_window_size,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            plans=self._verify_split_plans_for(bs, max_seqlen_k),
+            build_schedule=self._get_scheduler_metadata,
+            num_heads=self.num_attention_heads,
+            num_heads_k=self.num_kv_heads,
+            headdim=self.head_dim,
+            qkv_dtype=self.kv_cache_dtype,
+            page_size=self.page_size,
+            has_softcap=self.has_softcap,
+        )
+
+    def _tree_verify_attention(
+        self, *, metadata, layer, q, key_cache, value_cache, page_table, cu_seqlens_q, window_size, kwargs,
+        other_path, out,
+    ):
+        """The tree-masked verify call, or None for the stock one; a layer the tree cannot serve turns the branch off for good (only the tree hides chain rows from branch rows)."""
+        if metadata.verify_tree is None:
+            return None
+        result = None
+        if not (
+            set(kwargs) - {"k_descale", "v_descale"}
+            or (kwargs and layer.k_scale_float is None)
+            or other_path
+            or layer.is_cross_attention
+            or layer.logit_cap
+        ):
+            result = fa3_verify_tree.tree_verify_attention(
+                flash_attn_with_kvcache=flash_attn_with_kvcache,
+                descale=kwargs,
+                k_scale=layer.k_scale_float if kwargs else 1.0,
+                v_scale=layer.v_scale_float if kwargs else 1.0,
+                tree=metadata.verify_tree,
+                q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                key_cache=key_cache,
+                value_cache=value_cache,
+                page_table=page_table,
+                cu_seqlens_q=cu_seqlens_q,
+                window_size=window_size,
+                softmax_scale=layer.scaling,
+                out=out,
+                ver=self.fa_impl_ver,
+            )
+        if result is None:
+            self.tree_verify = False
+        return result
+
+    def _shared_verify_schedule(
+        self, *, metadata, layer, window_size, causal: bool, uses_metadata_tables: bool
+    ) -> Optional[fa3_verify_schedule.VerifySchedule]:
+        if not uses_metadata_tables or metadata.swa_spec_metadata is not None:
+            return None
+        return fa3_verify_schedule.select_verify_schedule(
+            schedules=metadata.verify_scheduler_metadata,
+            window_size=window_size,
+            causal=causal,
+            layer_shape=(
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+                layer.head_dim,
+                layer.v_head_dim,
+                layer.logit_cap > 0,
+            ),
+            schedule_shape=(
+                self.num_attention_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.head_dim,
+                self.has_softcap,
+            ),
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -1473,6 +1656,26 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    def can_write_extend_kv_only(self, forward_batch: ForwardBatch) -> bool:
+        # The dense, non-CP, non-mxfp8 branch of forward_extend's save is the only one mirrored.
+        return (
+            not self.use_mla
+            and not self.fa_skip_kv_cache
+            and not self.kv_cache_is_mxfp8
+            and not is_cp_active(forward_batch)
+        )
+
+    def write_extend_kv_only(self, k, v, layer, forward_batch) -> None:
+        swa_loc = self.forward_metadata.swa_out_cache_loc
+        self.token_to_kv_pool.set_kv_buffer(
+            layer,
+            KVWriteLoc.for_layer(forward_batch, layer, swa_loc=swa_loc),
+            k,
+            v,
+            layer.k_scale,
+            layer.v_scale,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1695,6 +1898,16 @@ class FlashAttentionBackend(AttentionBackend):
                 cache_seqlens = metadata.encoder_lens_int32
                 cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 window_size = (-1, -1)
+            plain = not (use_local_attn or use_cascade_attn or return_lse or kwargs)
+            split = split_decode_rows(layer=layer, forward_batch=forward_batch, q=q, key_cache=key_cache, value_cache=value_cache, num_reqs=cache_seqlens.shape[0], max_keys=metadata.max_seq_len_k) if plain and causal and not (cp_active or self.fa_skip_kv_cache) else None
+            if split is not None:
+                nh, rows = split
+                q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                out_all = q.new_empty(q.shape, dtype=torch.bfloat16) if _fa_out is None else _fa_out
+                tail = slice(rows, rows + cache_seqlens.shape[0] - nh)
+                flash_attn_with_kvcache(q=q[tail].unsqueeze(1), k_cache=key_cache, v_cache=value_cache, page_table=page_table[nh:], cache_seqlens=cache_seqlens[nh:], softmax_scale=layer.scaling, causal=causal, window_size=window_size, softcap=layer.logit_cap, num_splits=self.num_splits, out=out_all[tail].unsqueeze(1), ver=self.fa_impl_ver)
+                q, _fa_out, page_table, cache_seqlens = q[:rows], out_all[:rows], page_table[:nh], cache_seqlens[:nh]
+                cu_seqlens_q, cu_seqlens_k = cu_seqlens_q[: nh + 1], cu_seqlens_k[: nh + 1]
 
             if cp_active:
 
@@ -1785,7 +1998,49 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
-            else:
+            elif (
+                result := maybe_muse_prefill_attention(
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    page_table=page_table,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cache_seqlens=cache_seqlens,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=metadata.max_seq_len_k,
+                    window_size=window_size,
+                    causal=causal,
+                    softcap=layer.logit_cap,
+                    plain_call=plain,
+                    out=_fa_out,
+                    num_reqs=split and split[0],
+                )
+            ) is None and (
+                result := self._tree_verify_attention(
+                    metadata=metadata,
+                    layer=layer,
+                    q=q,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    page_table=page_table,
+                    cu_seqlens_q=cu_seqlens_q,
+                    window_size=window_size,
+                    kwargs=kwargs,
+                    other_path=use_local_attn or use_cascade_attn,
+                    out=_fa_out,
+                )
+            ) is None:
+                verify_schedule = self._shared_verify_schedule(
+                    metadata=metadata,
+                    layer=layer,
+                    window_size=window_size,
+                    causal=causal and not use_cascade_attn,
+                    uses_metadata_tables=not (
+                        use_local_attn or layer.is_cross_attention
+                    ),
+                )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,11 +2055,21 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=(
+                        verify_schedule.num_splits
+                        if verify_schedule is not None
+                        else self.num_splits
+                    ),
+                    scheduler_metadata=(
+                        verify_schedule.metadata
+                        if verify_schedule is not None
+                        else None
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
                 )
+            result = result if split is None else out_all
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -2430,6 +2695,11 @@ class FlashAttentionBackend(AttentionBackend):
         to avoid memory allocations.
         """
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
+        self._verify_schedule_bufs = self._alloc_verify_schedule_bufs(max_bs)
+        if self.tree_verify:
+            self._tree_bufs = fa3_verify_tree.VerifyTreeBuffers(
+                max_bs=max_bs, windows=list(self._verify_schedule_bufs), device=self.device
+            )
 
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {
@@ -3190,6 +3460,17 @@ class FlashAttentionBackend(AttentionBackend):
                 # normal-decode-only).
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
+                )
+                tree = self._tree_bufs is not None and ragged_layout is None
+                metadata.verify_scheduler_metadata = (
+                    self._fill_verify_schedules(bs=bs, metadata=metadata)
+                    if ragged_layout is None and not tree
+                    else None
+                )
+                metadata.verify_tree = (
+                    self._fill_verify_tree(bs, metadata, seq_lens, spec_info, out_cache_loc)
+                    if tree
+                    else None
                 )
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states

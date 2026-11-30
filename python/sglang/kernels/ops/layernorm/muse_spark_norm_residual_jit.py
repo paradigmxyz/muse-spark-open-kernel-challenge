@@ -83,11 +83,25 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     return cluster_size
 
 
+def clusters_supported(device: Optional[torch.device] = None) -> bool:
+    """Whether the automatic policy may pick the multi-CTA cluster kernel.
+
+    The cluster policy was measured on SM100+; elsewhere every row runs the
+    one-CTA kernel. The cluster kernel derives the pre-norm sum of squares
+    algebraically, so it is not bitwise equal to the one-CTA kernel: callers
+    that must reproduce ``fused_norm_residual`` (e.g. the fused all-gather)
+    have to follow this same policy.
+    """
+    return torch.cuda.get_device_capability(device)[0] >= 10
+
+
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, *, allow_clusters: bool = True
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = (
+        _cluster_size_for_shape(hidden_size, num_tokens) if allow_clusters else 1
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -184,10 +198,9 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            if clusters_supported(branch.device) and not pre_norm_bf16
             else 1
         )
 
@@ -222,5 +235,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        cluster_size == 1,
     )
     return output, new_stream_out, router_out

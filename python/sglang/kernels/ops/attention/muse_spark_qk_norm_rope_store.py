@@ -28,6 +28,20 @@ FP8_E4M3_MAX = 448.0
 
 
 @triton.jit
+def _fp8e4m3fn_bits(x):
+    # RNE to FP8 e4m3; overflow and inf saturate to +-448 (as stock's FP8 KV store clamps); NaN -> 0x7F.
+    bits = x.to(tl.int32, bitcast=True)
+    mag = bits & 0x7FFFFFFF
+    sign = tl.where(mag > 0x7F800000, 0, (bits >> 24) & 0x80)
+    denorm = (tl.abs(x) + 16384.0).to(tl.int32, bitcast=True) - (141 << 23)
+    normal = (mag - (120 << 23) + 0x7FFFF + ((mag >> 20) & 1)) >> 20
+    normal = tl.minimum(normal, 0x7E)  # a round-up to 480 saturates too
+    code = tl.where(mag < (121 << 23), denorm, normal)
+    code = tl.where(mag >= (1087 << 20), tl.where(mag > 0x7F800000, 0x7F, 0x7E), code)
+    return ((code & 0xFF) | sign).to(tl.uint8)
+
+
+@triton.jit
 def _qk_rms_norm_fwd_kernel(
     QKV,  # [T, qkv_width] source projection output
     Q_OUT,  # [T, NUM_Q_HEADS * D]
@@ -50,6 +64,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    FP8_TORCH_CAST: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
@@ -104,25 +119,36 @@ def _qk_rms_norm_fwd_kernel(
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    q_val = x
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+        if FP8_TORCH_CAST:
+            cached = _fp8e4m3fn_bits(x)
+            q_val = cached
+        else:
+            if FP8_KV_STORE:
+                x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            cached = x
+            q_val = x
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
+            K_CACHE + kv_dst[:, None] + cols[None, :],
+            cached,
+            mask=kv_mask & is_k[:, None],
         )
         tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
+            V_CACHE + kv_dst[:, None] + cols[None, :],
+            cached,
+            mask=kv_mask & is_v[:, None],
         )
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], q_val, mask=mask & is_q[:, None])
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
@@ -211,8 +237,12 @@ class FusedQKNorm(BaseFusedOp):
         # Slot zero is reserved for CUDA-graph padding.
         live = slots != 0
         fp8 = k_cache.dtype == torch.float8_e4m3fn
+        torch_fp8 = k_cache.dtype == torch.uint8
 
         def cast(value):
+            if torch_fp8:
+                out = value.to(torch.float8_e4m3fn).view(torch.uint8)
+                return torch.where(torch.isnan(value), 0x7F, out).to(torch.uint8)
             if fp8:
                 value = value.float().clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
             return value.to(k_cache.dtype)
@@ -221,6 +251,8 @@ class FusedQKNorm(BaseFusedOp):
         v_cache[slots[live]] = cast(self._v_slice(qkv)[live])
         if fp8:
             normed[0] = cast(normed[0])
+        elif torch_fp8:
+            normed[0] = cast(normed[0]).view(torch.float8_e4m3fn)
 
     def _v_slice(self, qkv: torch.Tensor) -> torch.Tensor:
         q_size = self._num_q_heads * self._head_dim
@@ -286,7 +318,7 @@ class FusedQKNorm(BaseFusedOp):
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
             return False
         if kv_store is not None and not (
-            kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn)
+            kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn, torch.uint8)
             and kv_store[0].dim() == 2
             and kv_store[0].shape[1] == self._num_kv_heads * self._head_dim
             and kv_store[1].shape == kv_store[0].shape
@@ -320,12 +352,14 @@ class FusedQKNorm(BaseFusedOp):
 
         tokens = qkv.shape[0]
         d = self._head_dim
-        fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        cache_dtype = None if kv_store is None else kv_store[0].dtype
+        torch_fp8 = cache_dtype == torch.uint8
+        fp8_kv = torch_fp8 or cache_dtype == torch.float8_e4m3fn
+        q_dtype = qkv.dtype
+        if fp8_kv:
+            q_dtype = torch.uint8 if torch_fp8 else torch.float8_e4m3fn
         q_out = torch.empty(
-            tokens,
-            self._num_q_heads * d,
-            dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
-            device=qkv.device,
+            tokens, self._num_q_heads * d, dtype=q_dtype, device=qkv.device
         )
         k_out = torch.empty(
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
@@ -333,7 +367,9 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        block_m, num_warps = _triton_config(
+            tokens * (self._num_q_heads + self._num_kv_heads) if torch_fp8 else n_rows
+        )
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -363,9 +399,12 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            FP8_TORCH_CAST=torch_fp8,
             num_warps=num_warps,
             **pdl,
         )
+        if torch_fp8:
+            q_out = q_out.view(torch.float8_e4m3fn)
         return q_out, k_out
 
     def _helion_eligible(

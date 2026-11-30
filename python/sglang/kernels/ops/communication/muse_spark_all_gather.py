@@ -48,8 +48,13 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    hopper_decode: bool = False,
 ) -> bool:
+    """``hopper_decode``: a decode-sized Muse call on SM90 (multicast gather wins)."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -72,7 +77,13 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    torch.cuda.get_device_capability(x.device) == (10, 3)
+                    or (
+                        hopper_decode
+                        and torch.cuda.get_device_capability(x.device)[0] == 9
+                    )
+                )
             )
         )
         and weight.shape[1] == k

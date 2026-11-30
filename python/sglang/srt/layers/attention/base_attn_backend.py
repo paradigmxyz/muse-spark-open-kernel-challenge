@@ -287,6 +287,20 @@ class AttentionBackend(ABC):
         """Get the fill value for padded seq lens. Typically, it is 0 or 1."""
         raise NotImplementedError()
 
+    def can_write_extend_kv_only(self, forward_batch: ForwardBatch) -> bool:
+        """Whether write_extend_kv_only stores exactly what forward_extend stores."""
+        return False
+
+    def write_extend_kv_only(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """The K/V-cache write of forward_extend, without the attention."""
+        raise NotImplementedError()
+
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         """Rows this rank runs from a late-layer row switch on (DeepSeek-V4.1
         decoder SWA bounded replay); None for backends without one."""

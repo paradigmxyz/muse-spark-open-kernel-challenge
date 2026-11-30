@@ -31,6 +31,9 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_fp4_grouped_moe import (
+    should_use_grouped_fp4,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -152,6 +155,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        self.use_grouped_fp4 = should_use_grouped_fp4(
+            use_marlin=self.use_marlin,
+            capability=capability,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            group_size=quant_config.group_size,
+        )
+        self.grouped_fp4_fast_scale = True
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -184,6 +197,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self.quant_method._use_grouped_fp4 = self.use_grouped_fp4
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -195,6 +209,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+
+    def post_norm_args(self) -> tuple[torch.Tensor, float, bool]:
+        """(weight, eps, weight first) of the post-expert norm, as the grouped combine applies it."""
+        return (
+            self._post_expert_norm_weight,
+            self._post_expert_norm_eps,
+            self._post_expert_norm_weight_first,
+        )
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -560,6 +582,44 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_grouped_fp4(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module],
+        scatter_target: Optional[tuple[torch.Tensor, int, int]] = None,
+    ) -> Optional[torch.Tensor]:
+        from sglang.kernels.ops.moe.muse_spark_fp4_grouped import (
+            muse_spark_fp4_grouped_experts,
+        )
+
+        if post_expert_norm is None or pre_expert_norm is None:
+            raise ValueError(
+                "The grouped NVFP4 MoE kernel normalizes activations itself and "
+                "needs both Muse expert norms."
+            )
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return muse_spark_fp4_grouped_experts(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_scores=topk_scores,
+            gate_up=self.grouped_gate_up,
+            down=self.grouped_down,
+            gate_up_scale=self.grouped_gate_up_scale,
+            down_scale=self.grouped_down_scale,
+            local_expert_offset=self.local_expert_offset,
+            fast_scale=self.grouped_fp4_fast_scale,
+            pre_norm_weight=self._pre_norm_weight(pre_expert_norm),
+            pre_norm_eps=pre_expert_norm.eps,
+            post_norm_weight=self._post_expert_norm_weight,
+            post_norm_eps=self._post_expert_norm_eps,
+            post_norm_weight_first=self._post_expert_norm_weight_first,
+            scatter_target=scatter_target,
+        )
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -644,7 +704,20 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
-    ) -> torch.Tensor:
+        scatter_target: Optional[tuple[torch.Tensor, int, int]] = None,
+    ) -> Optional[torch.Tensor]:
+        """With ``scatter_target`` (grouped NVFP4 only) the routed rows go to their owners."""
+        if self.use_grouped_fp4:
+            return self._forward_grouped_fp4(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm,
+                scatter_target=scatter_target,
+            )
+        if scatter_target is not None:
+            raise ValueError("routed expert-row stores need the grouped NVFP4 kernel")
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

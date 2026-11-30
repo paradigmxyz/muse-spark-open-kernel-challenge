@@ -195,6 +195,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
+    ShortPrefillDelayer,
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
@@ -1376,6 +1377,15 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.short_prefill_delayer: Optional[ShortPrefillDelayer] = None
+        if self.is_mixed_chunk and not self.spec_algorithm.is_none():
+            # Holds prompts of <= 4096 uncached tokens for <= 4 passes, only while >= 4 requests decode.
+            self.short_prefill_delayer = ShortPrefillDelayer(
+                max_tokens=4096,
+                max_delay_passes=4,
+                max_running=self.max_running_requests,
+            )
+            logger.info("Short prefill delayer on")
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4114,6 +4124,18 @@ class Scheduler(
         ):
             return None, running_batch
 
+        hold_short = (
+            self.short_prefill_delayer is not None
+            and self.chunked_req is None
+            and not running_batch.is_prefill_only
+            and self.short_prefill_delayer.should_hold(
+                num_waiting=len(self.waiting_queue),
+                num_decoding=running_bs
+                - len(self._reqs_finishing_inflight(running_batch)),
+                forward_ct=self.forward_ct,
+            )
+        )
+
         # A chunked request skips this check: it keeps its req_to_token row across
         # chunks, and under PP it (or a dllm request) may finish in another
         # microbatch, so holding it back here would leak its memory.
@@ -4200,6 +4222,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        held_short = False
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4258,6 +4281,13 @@ class Scheduler(
                     req.host_hit_is_storage = False
 
             req.init_next_round_input(self.tree_cache)
+            if hold_short and not adder.can_run_list:
+                if self.short_prefill_delayer.holds(req):
+                    held_short = True
+                    continue
+                if held_short:
+                    self.short_prefill_delayer.release_next_pass()
+                    break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
@@ -4381,6 +4411,11 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and any(
+                r.extend_end is None
+                or r.extend_end >= len(r.full_untruncated_fill_ids)
+                for r in can_run_list
+            )
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
