@@ -11,6 +11,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils import get_bool_env_var
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +126,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if self._use_fused_sm90(layer):
+            return self._process_weights_for_fused_sm90(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +140,65 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    @staticmethod
+    def _use_fused_sm90(layer) -> bool:
+        from sglang.kernels.ops.moe import nvfp4_w4a16_moe_sm90 as fused_moe
+
+        if get_bool_env_var("SGLANG_DISABLE_NVFP4_W4A16_FUSED_MOE"):
+            return False
+        if layer.params_dtype != torch.bfloat16 or not fused_moe.supports(
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+            num_local_experts=layer.num_local_experts,
+            num_experts=layer.global_num_experts,
+            device=layer.gate_up_proj.device,
+        ):
+            return False
+        return fused_moe.block_scales_supported(
+            layer.gate_up_proj_weight_scale.data
+        ) and fused_moe.block_scales_supported(layer.down_proj_weight_scale.data)
+
+    def _process_weights_for_fused_sm90(self, layer):
+        """Repack this layer's experts for the fused SM90 kernel in place of Marlin's.
+
+        Each native tensor is freed as soon as its repacked copy exists, so the peak above the
+        final footprint is one weight's temporaries rather than a second copy of the layer.
+        """
+        from sglang.kernels.ops.moe import nvfp4_w4a16_moe_sm90 as fused_moe
+
+        # Marlin keeps one global scale per expert, the gate column's, rounded to BF16 (times a
+        # power of two); the post-expert norm cancels the gate/up ratio. Taking the same values
+        # keeps both paths' products equal.
+        layer.fused_w13_global_scale = (
+            layer.gate_up_proj_weight_scale_2.data[:, 0]
+            .to(torch.bfloat16)
+            .float()
+            .contiguous()
+        )
+        layer.fused_w2_global_scale = (
+            layer.down_proj_weight_scale_2.data.to(torch.bfloat16).float().contiguous()
+        )
+        for name, kind in (("gate_up_proj", 1), ("down_proj", 2)):
+            repacked = fused_moe.repack_experts(
+                getattr(layer, name).data,
+                getattr(layer, name + "_weight_scale").data,
+                kind,
+            )
+            for native in (name, name + "_weight_scale", name + "_weight_scale_2"):
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            # The repacked tensor is one block of codes plus scales, so it never matches a
+            # freed native block's size. Left cached, a freed 512 MiB gate_up block takes
+            # the 288 MiB repacked down weight and the other 224 MiB is stranded in every
+            # layer.
+            torch.cuda.empty_cache()
+            setattr(layer, "fused_w13" if kind == 1 else "fused_w2", repacked)
+        layer.use_fused_sm90 = True
+        fused_moe.warm_up(layer.fused_w13.device)
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

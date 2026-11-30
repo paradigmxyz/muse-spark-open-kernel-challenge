@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -92,6 +93,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.prompt_lookup import PromptLookup
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -108,7 +110,14 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    async_h2d,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_pin_memory_available,
+    is_xpu,
+)
 
 _is_npu = is_npu()
 
@@ -580,6 +589,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._prompt_lookup: Optional[PromptLookup] = None
+        lookup_min_match = envs.SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH.get()
+        # A PD decode server admits requests without prefilling them here, so a
+        # slot's history could belong to an earlier request.
+        if (
+            lookup_min_match > 0
+            and self.block_size > 1
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            self._prompt_lookup = PromptLookup(
+                min_match=lookup_min_match,
+                num_draft=int(self.block_size) - 1,
+                pin_memory=is_pin_memory_available(self.device),
+            )
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
@@ -2415,6 +2438,26 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if (
+                self._prompt_lookup is not None
+                and batch.forward_mode == ForwardMode.EXTEND
+                and batch.req_pool_indices_cpu is not None
+                and next_token_ids.shape[0] == len(batch.reqs)
+            ):
+                req_to_token = self.model_runner.req_to_token_pool.req_to_token
+                self._prompt_lookup.ensure(
+                    num_slots=req_to_token.shape[0],
+                    width=req_to_token.shape[1] + int(self.block_size),
+                    device=device,
+                )
+                self._prompt_lookup.write_prefill(
+                    req_pool_indices=batch.req_pool_indices_cpu.tolist(),
+                    fill_ids=[req.get_fill_ids() for req in batch.reqs],
+                    req_pool_indices_dev=batch.req_pool_indices,
+                    seq_lens=batch.seq_lens,
+                    next_token_ids=next_token_ids,
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2853,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Greedy acceptance keeps exactly the target's tokens whatever is
+        # proposed; sampled verification needs the drafter's own q.
+        if (
+            self._prompt_lookup is not None
+            and _is_all_greedy(batch.sampling_info)
+            and self._selector_sample is None
+            and not batch.has_grammar
+        ):
+            self._prompt_lookup.apply(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2971,6 +3027,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.append(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                out_tokens=out_tokens,
+            )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
         hidden = logits_output.hidden_states

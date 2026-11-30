@@ -98,7 +98,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
-        if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
+        if cfg.moe_a2a_backend == "flashinfer" and envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
@@ -137,7 +137,24 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if is_muse_spark_architecture(architecture):
+    if is_muse_spark_architecture(architecture) and moe_runner_backend == "marlin":
+        # Marlin experts run on all tokens between an all-gather and a
+        # reduce-scatter, which needs every expert owned by one EP rank and
+        # plain TP collectives in place of the A2A.
+        if tp_size not in (2, 4, 8) or ep_size != tp_size:
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                f"requires TP2/EP2, TP4/EP4 or TP8/EP8; got TP{tp_size}/EP{ep_size}."
+            )
+        # The checkpoint's quantization may resolve after this hook off SM100,
+        # so the model checks at construction that the experts are NVFP4 Marlin.
+        if enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none":
+            raise ValueError(
+                "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                "requires --moe-a2a-backend none and no "
+                "--enable-megamoe-for-layernorm-sp."
+            )
+    elif is_muse_spark_architecture(architecture):
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "

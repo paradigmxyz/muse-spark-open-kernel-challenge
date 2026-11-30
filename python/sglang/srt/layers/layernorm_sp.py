@@ -168,6 +168,67 @@ def maybe_exit_gather(
     return hidden_states, hidden_states_before_norm
 
 
+# --- expert region on all tokens (Muse Marlin experts) -------------------------
+# Expert kernels without a dispatched form run on the full sequence on every
+# rank, as under plain TP. These two collectives bracket that region; each is one
+# function so a fused or symmetric-memory transport can replace it without
+# touching the model.
+def sp_gather_expert_input(*shards: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """g: all-gather sequence shards that share the token dim.
+
+    Callers pass the expert input and its routing tensors. The routing tensors
+    are small, so they travel as one byte-packed buffer to pay one launch. The
+    outputs are narrowed to the real token count, so the entry-scatter padding
+    never reaches the experts and they see the same rows as under plain TP.
+    """
+    num_tokens = sp_num_tokens()
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return tuple(shard[:num_tokens] for shard in shards)
+
+    def gather(shard: torch.Tensor) -> torch.Tensor:
+        shard = shard.contiguous()
+        output = shard.new_empty((shard.shape[0] * tp_size, *shard.shape[1:]))
+        tp_group.all_gather_into_tensor(output, shard)
+        return output
+
+    first, rest = shards[0], shards[1:]
+    gathered = [gather(first)[:num_tokens]]
+    if rest:
+        rows = first.shape[0]
+        byte_views = [t.contiguous().view(torch.uint8).reshape(rows, -1) for t in rest]
+        packed = gather(torch.cat(byte_views, dim=1))[:num_tokens]
+        offset = 0
+        for t, view in zip(rest, byte_views):
+            width = view.shape[1]
+            piece = packed[:, offset : offset + width].contiguous()
+            gathered.append(piece.view(t.dtype).reshape(num_tokens, *t.shape[1:]))
+            offset += width
+    return tuple(gathered)
+
+
+def sp_reduce_scatter_expert_output(output: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum the per-rank partial expert outputs and keep this rank's shard.
+
+    Replaces the all-reduce that follows the experts under plain TP; every rank
+    gets the same sums for its own rows. The token dim is padded back to a
+    multiple of tp_size with zero rows, which the exit gather drops.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return output
+    num_tokens = output.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        output = torch.nn.functional.pad(output, (0, 0, 0, padded - num_tokens))
+    output = output.contiguous()
+    shard = output.new_empty((padded // tp_size, *output.shape[1:]))
+    tp_group.reduce_scatter_tensor(shard, output)
+    return shard
+
+
 # --- fused matmul + collective fast-paths for the participant linears ---------
 # Fused matmul+reduce-scatter (g-bar) and all-gather+matmul (g) overlap the
 # collective with the GEMM. Availability is probed once at import; TP groups are
