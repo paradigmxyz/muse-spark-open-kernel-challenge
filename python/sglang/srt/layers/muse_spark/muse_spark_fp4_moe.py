@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+import math
+
 import torch
 from torch import nn
 
@@ -51,6 +53,50 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# Cap on cached Marlin scratch, in routed rows (num_tokens * top_k). The
+# scored serving shapes peak at 288 verify tokens * top_k 8 = 2,304 rows;
+# 16,384 rows covers them with headroom while bounding the held scratch to
+# about 400 MB for the Muse shapes (cache13 268 MB + cache2 134 MB at
+# bf16). Calls above the cap (long prefill chunks) keep the stock per-call
+# allocation, which the caching allocator recycles across layers anyway.
+_MARLIN_SCRATCH_MAX_ROWS = 16384
+
+# Process-wide Marlin scratch, one entry per
+# (device, dtype, size_n, gemm1_n, size_k):
+#     key -> (rows_capacity, cache13_flat, cache2_2d)
+# plus one reusable kernel workspace per device. Scratch contents are
+# dead on return from _marlin_expert_outputs: the GEMM2 output view is
+# consumed by the finalize inside _forward_marlin before any later call,
+# and the Marlin barrier protocol returns the workspace locks to zero at
+# the end of every completed kernel call (one workspace is already shared
+# by the two GEMM calls of a single forward), so reuse cannot change
+# results. Buffers only ever grow: a call needing more rows than the
+# cached capacity reallocates at the larger size, so a larger later call
+# can never write past a smaller cached buffer.
+_MARLIN_SCRATCH_CACHE: dict = {}
+_MARLIN_WORKSPACE_CACHE: dict = {}
+
+
+def _marlin_scratch(
+    device: torch.device,
+    dtype: torch.dtype,
+    size_n: int,
+    gemm1_n: int,
+    size_k: int,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (cache13, cache2) scratch holding at least ``rows`` rows."""
+    key = (device, dtype, size_n, gemm1_n, size_k)
+    entry = _MARLIN_SCRATCH_CACHE.get(key)
+    if entry is None or entry[0] < rows:
+        cache13 = torch.empty(
+            (rows * max(gemm1_n, size_k),), device=device, dtype=dtype
+        )
+        cache2 = torch.empty((rows, size_n), device=device, dtype=dtype)
+        _MARLIN_SCRATCH_CACHE[key] = (rows, cache13, cache2)
+        return cache13, cache2
+    return entry[1], entry[2]
 
 
 def _resolve_moe_runner_backend():
@@ -407,8 +453,25 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+        # Pick block_size_m by padded-work minimization instead of the
+        # generic 0.9 fill rule. With an average of avg_routes routed rows
+        # per local expert, a block size b needs ceil(avg_routes / b)
+        # blocks per expert; every block re-reads that expert's weight
+        # tile and pads its rows up to a multiple of b. The cheapest
+        # choice first minimizes the block count (weight traffic), then
+        # the padded rows: the smallest candidate that still reaches the
+        # block count of the largest candidate. For the scored verify
+        # shapes (top_k 8, 32 local experts; 9, 36, 144, 288 tokens) this
+        # maps to 8, 16, 48, 48. The stock loop maps 288 tokens to 64,
+        # which pads each expert to 128 rows where 48 pads to 96 at the
+        # same two blocks per expert, and maps 63 tokens to 32 where 16
+        # already reaches one block per expert.
+        avg_routes = num_tokens * topk / self.num_local_experts
+        min_blocks = max(1, math.ceil(avg_routes / _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]))
+        block_size_m = _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
+        for candidate in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if math.ceil(avg_routes / candidate) <= min_blocks:
+                block_size_m = candidate
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -436,19 +499,34 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
-        cache2 = torch.empty(
-            (num_tokens * topk, size_n),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-        cache13 = torch.empty(
-            (num_tokens * topk * max(gemm1_n, size_k),),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-        cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
-        cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+        # Workspace and GEMM scratch are reused across calls (see
+        # _MARLIN_SCRATCH_CACHE above). During CUDA graph capture, and for
+        # calls above the cache row cap, keep the stock per-call
+        # allocation: capture owns the addresses of what it allocates, and
+        # oversize buffers are recycled by the caching allocator anyway.
+        device = hidden_states.device
+        rows = num_tokens * topk
+        if torch.cuda.is_current_stream_capturing() or rows > _MARLIN_SCRATCH_MAX_ROWS:
+            workspace = marlin_make_workspace(device, max_blocks_per_sm=4)
+            cache2 = torch.empty(
+                (rows, size_n), device=device, dtype=hidden_states.dtype
+            )
+            cache13 = torch.empty(
+                (rows * max(gemm1_n, size_k),),
+                device=device,
+                dtype=hidden_states.dtype,
+            )
+        else:
+            workspace = _MARLIN_WORKSPACE_CACHE.get(device)
+            if workspace is None:
+                workspace = marlin_make_workspace(device, max_blocks_per_sm=4)
+                _MARLIN_WORKSPACE_CACHE[device] = workspace
+            cache13, cache2_full = _marlin_scratch(
+                device, hidden_states.dtype, size_n, gemm1_n, size_k, rows
+            )
+            cache2 = cache2_full[:rows]
+        cache1 = cache13[: rows * gemm1_n].view(-1, gemm1_n)
+        cache3 = cache13[: rows * size_k].view(-1, size_k)
 
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,

@@ -14,6 +14,24 @@ if TYPE_CHECKING:
 # Constants matching device::marlin_moe:: in marlin.cuh
 _MAX_THREAD_N = 256
 
+# Process-wide cache for the fp32 reduce scratch (c_tmp), one grow-only
+# buffer per device. c_tmp is pure kernel scratch: it is written and read
+# only inside a single moe_wna16_marlin_gemm call, stock allocates it with
+# torch.empty (so nothing assumes zeroed content), and the returned
+# tensor never aliases it, so reuse cannot change results. Callers always
+# receive a view of exactly the element count stock would have allocated.
+# During CUDA graph capture the stock per-call allocation is kept,
+# because capture owns the addresses of tensors allocated inside it.
+_C_TMP_CACHE: dict = {}
+
+
+def _c_tmp(device: torch.device, numel: int) -> torch.Tensor:
+    entry = _C_TMP_CACHE.get(device)
+    if entry is None or entry.numel() < numel:
+        entry = torch.empty(numel, dtype=torch.float32, device=device)
+        _C_TMP_CACHE[device] = entry
+    return entry[:numel]
+
 
 @cache_once
 def _jit_moe_wna16_marlin_module(
@@ -153,7 +171,10 @@ def moe_wna16_marlin_gemm(
         )
         if moe_block_size == 8:
             max_c_tmp_size *= 2
-        c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
+        if torch.cuda.is_current_stream_capturing():
+            c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
+        else:
+            c_tmp = _c_tmp(device, max_c_tmp_size)
     else:
         c_tmp = torch.empty(0, dtype=torch.float32, device=device)
 
