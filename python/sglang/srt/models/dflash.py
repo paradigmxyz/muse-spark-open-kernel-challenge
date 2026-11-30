@@ -579,7 +579,9 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor):
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        from sglang.srt.models.muse_spark import gemm_ag, gemm_ag_supported
+        x, w, c = hidden_states, self.kernel_projection.weight, get_parallel().tp_group.ca_comm
+        coefficients = (gemm_ag(c, x, w) if gemm_ag_supported(c, x[:8], w) and x.shape[0] * w.shape[0] * 2 <= c.max_push_size else self.kernel_projection(x)).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (

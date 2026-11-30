@@ -19,6 +19,7 @@ from typing import (
     Optional,
 )
 
+from sglang.srt import okc_flags
 from sglang.srt.runtime_context import get_model, get_serving
 
 
@@ -471,6 +472,31 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        self._s2_token_cache = None
+        self._incr_token_cache = None
+        if okc_flags.get("OKC_INCR_TOK") == "1":
+            from sglang.srt.entrypoints.openai.incremental_token_cache import (
+                IncrementalTokenCache,
+            )
+            tokenizer = self.tokenizer_manager.tokenizer
+            self._incr_token_cache = IncrementalTokenCache(
+                tokenizer,
+                fallback=lambda text, **kw: parallel_prompt_encode(tokenizer, text, kw),
+            )
+        if okc_flags.get("OKC_S2") == "1":
+            from sglang.srt.entrypoints.openai.s2_token_cache import (
+                SpecialBoundaryTokenCache,
+            )
+            tokenizer = self.tokenizer_manager.tokenizer
+            self._s2_token_cache = SpecialBoundaryTokenCache(
+                tokenizer,
+                fallback=lambda text, **kw: parallel_prompt_encode(tokenizer, text, kw),
+                lock=(
+                    self._incr_token_cache.lock
+                    if self._incr_token_cache is not None
+                    else None
+                ),
+            )
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1327,7 +1353,9 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
-        processed_messages = self._process_messages(request, is_multimodal)
+        processed_messages = self._process_messages(
+            request, is_multimodal, skip_unused_prompt=True
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -1796,6 +1824,7 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal: bool,
         *,
         output_constrained: bool = False,
+        skip_unused_prompt: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         if self.is_minimax_m3:
@@ -1955,7 +1984,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 stop=request.stop or [],
             )
         elif self.template_manager.chat_template_name is None:
-            result = self._apply_jinja_template(request, tools, is_multimodal)
+            result = self._apply_jinja_template(
+                request, tools, is_multimodal, skip_unused_prompt=skip_unused_prompt
+            )
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
@@ -2013,6 +2044,8 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         tools: list[dict] | None,
         is_multimodal: bool,
+        *,
+        skip_unused_prompt: bool = False,
     ) -> MessageProcessingResult:
         """Apply Jinja chat template"""
         prompt = ""
@@ -2194,13 +2227,44 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            use_incremental = (
+                self._incr_token_cache is not None
+                and not self.default_chat_template_kwargs
+                and not extra_template_kwargs
+                and not request.tools
+                and not tools
+                and not request.continue_final_message
+                and add_generation_prompt is not False
+                and not add_special_tokens
+                and not (image_data or video_data or audio_data or modalities)
+                and all(
+                    isinstance(m.get("content"), str)
+                    and m.get("role") in ("system", "developer", "user", "assistant")
+                    and not m.get("tool_calls")
+                    and not m.get("tools")
+                    for m in messages
+                )
+            )
+            skip_prompt_decode = (
+                skip_unused_prompt
+                and use_incremental
+                and self._incr_token_cache.enabled
+                and self._incr_token_cache.tokenizer is self.tokenizer_manager.tokenizer
+                and is_multimodal
+                and "MuseSparkForConditionalGeneration"
+                in self.tokenizer_manager.model_config.hf_config.architectures
+                and self.template_manager.chat_template_name is None
+                and not self._tokenizer_auto_adds_specials
+                and not self._prompt_text_round_trip_is_lossy
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=is_multimodal and not skip_prompt_decode,
+                    use_incremental=use_incremental,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2217,7 +2281,8 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=is_multimodal and not skip_prompt_decode,
+                        use_incremental=use_incremental,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2234,7 +2299,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if is_multimodal and not skip_prompt_decode:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2264,6 +2329,7 @@ class OpenAIServingChat(OpenAIServingBase):
         template_kwargs: Dict[str, Any],
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
+        use_incremental: bool = False,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
@@ -2328,9 +2394,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                token_cache = self._s2_token_cache
+                if use_incremental and token_cache is None:
+                    token_cache = self._incr_token_cache
+                if (
+                    token_cache is not None
+                    and token_cache.tokenizer is self.tokenizer_manager.tokenizer
+                ):
+                    prompt_ids = token_cache.encode(rendered_prompt, **encode_kwargs)
+                else:
+                    prompt_ids = parallel_prompt_encode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None

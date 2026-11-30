@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.srt import okc_flags
 from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_planned
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
@@ -118,6 +119,10 @@ def compute_post_capture_kv_resize(
             headroom_gb,
             model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
         )
+    # OKC: the KV pool may also take OKC_MEM_EXTRA_GB of the headroom (0 = stock sizing, < 0 gives memory back).
+    extra_gb = min(max(float(okc_flags.get("OKC_MEM_EXTRA_GB")), -8.0), 1.9)
+    logger.info("OKC_MEM_EXTRA_GB=%.2f: post-capture headroom %.2f -> %.2f GB", extra_gb, headroom_gb, headroom_gb - extra_gb)
+    headroom_gb -= extra_gb
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
@@ -150,7 +155,10 @@ def compute_post_capture_kv_resize(
     )
     pool.finalize_backing(config)
     for draft_pool in draft_pools:
-        draft_pool.finalize_backing(config)
+        if getattr(draft_pool, "okc_swa_host", None) is not None:
+            draft_pool._finalize_backing_tokens(config.swa_max_total_num_tokens)
+        else:
+            draft_pool.finalize_backing(config)
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     if canary_workspace_bytes:

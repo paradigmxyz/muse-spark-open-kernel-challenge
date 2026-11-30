@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt import okc_flags
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -102,6 +103,11 @@ class MuseSpark1xRMSNorm(nn.Module):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if okc_flags.get("OKC_K2_NORM") == "1":
+            from sglang.srt.layers.okc_k2_decode import try_norm
+            output = try_norm(x, weight, self.eps)
+            if output is not None:
+                return output
         if (
             _is_cpu
             and x.dtype in (torch.bfloat16, torch.float16)
@@ -123,6 +129,11 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return x
         dtype = x.dtype
         weight = self._get_effective_weight()
+        if okc_flags.get("OKC_K2_NORM") == "1":
+            from sglang.srt.layers.okc_k2_decode import try_norm
+            output = try_norm(x, weight, self.eps, input_scale=True)
+            if output is not None:
+                return output
         if weight is not None:
             x = weight * x
         if _is_cpu and x.dtype in (torch.bfloat16, torch.float16):

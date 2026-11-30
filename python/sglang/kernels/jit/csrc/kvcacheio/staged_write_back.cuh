@@ -2,6 +2,10 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#if !defined(USE_ROCM)
+#include <cuda.h>
+#endif
+#include <cstdlib>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -71,6 +75,23 @@ inline void copy_page_first_pages_fallback(
   using namespace host;
 
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+#if !defined(USE_ROCM)
+  const char* h1_env = std::getenv("OKC_H1");
+  const bool coalesce = h1_env && h1_env[0] == '1' && h1_env[1] == '\0';
+  using PointerRangeFn = CUresult (*)(void*, CUpointer_attribute, CUdeviceptr);
+  PointerRangeFn pointer_range = nullptr;
+  if (coalesce) {
+    static const auto lookup = [] {
+      void* symbol = dlsym(RTLD_DEFAULT, "cuPointerGetAttribute");
+      if (!symbol) {
+        void* driver = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (driver) symbol = dlsym(driver, "cuPointerGetAttribute");
+      }
+      return reinterpret_cast<PointerRangeFn>(symbol);
+    }();
+    pointer_range = lookup;
+  }
+#endif
   for (const auto tensor_id : irange(src_ptrs.size())) {
     RuntimeCheck(
         src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
@@ -81,12 +102,33 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      int64_t page_end = page_offset + 1;
+#if !defined(USE_ROCM)
+      int64_t max_pages = 1;
+      if (coalesce && pointer_range && page_end < num_pages &&
+          dst_indices_ptr[page_end * page_size] == dst_indices_ptr[page_offset * page_size] + page_size) {
+        CUdeviceptr base = 0;
+        size_t size = 0;
+        const auto address = reinterpret_cast<CUdeviceptr>(dst_ptr);
+        if (pointer_range(&base, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, address) == CUDA_SUCCESS &&
+            pointer_range(&size, CU_POINTER_ATTRIBUTE_RANGE_SIZE, address) == CUDA_SUCCESS && address >= base &&
+            address - base < size) {
+          max_pages = static_cast<int64_t>((size - (address - base)) / src_page_bytes);
+        }
+        while (page_end < num_pages && page_end - page_offset < max_pages &&
+               dst_indices_ptr[page_end * page_size] == dst_indices_ptr[(page_end - 1) * page_size] + page_size) {
+          ++page_end;
+        }
+      }
+#endif
+      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
+                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+      const size_t copy_bytes = static_cast<size_t>(page_end - page_offset) * src_page_bytes;
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, copy_bytes, cudaMemcpyDeviceToHost, stream));
+      page_offset = page_end;
     }
   }
 }

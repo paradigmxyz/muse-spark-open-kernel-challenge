@@ -69,6 +69,7 @@ _current_stream_var: ContextVar[torch.Stream | None] = ContextVar(
 )
 
 
+okc_step_hook: ContextVar[Callable | None] = ContextVar("okc_step_hook", default=None)
 _forked_streams_var: ContextVar[set[torch.Stream] | None] = ContextVar(
     "forked_streams", default=None
 )
@@ -328,15 +329,26 @@ class BreakableCUDAGraph:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
         self._deduped_cuda_graph = deduped_cuda_graph
+        self._okc_tail = self._okc_taps = range(0)
 
-    def replay(self) -> None:
+    def replay(self, tail_mode: int = 0, skip_taps: bool = False) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
+            skip = [*(self._okc_tail if tail_mode == 1 else ()), *(self._okc_taps if skip_taps else ())]
+            hook = okc_step_hook.get()
             for i, seg in enumerate(self._segments):
+                if i in skip:
+                    continue
+                if hook:
+                    hook(i, 0)
                 seg.replay()
                 if i < len(self._break_fns):
+                    if hook:
+                        hook(i, 1)
                     self._break_fns[i]()
+                    if hook:
+                        hook(i, 2)
         finally:
             _current_stream_var.reset(token)
 
@@ -460,3 +472,11 @@ class BreakableCUDAGraphCapture:
 def break_graph() -> None:
     """Insert a graph break. The @eager_on_graph decorator does the actual
     segment split; this function body intentionally does nothing."""
+
+
+def okc_end_skippable_tail(name: str = "_okc_tail") -> None:
+    capture = _current_capture_var.get()
+    if capture is not None and capture._current_graph is not None:
+        start = len(capture.cuda_graph._segments)
+        break_graph()
+        setattr(capture.cuda_graph, name, range(start, len(capture.cuda_graph._segments)))

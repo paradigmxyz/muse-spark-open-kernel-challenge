@@ -152,6 +152,20 @@ class SWAKVPool(BaseSWAKVPool):
         self.swa_kv_pool._finalize_backing_tokens(config.swa_max_total_num_tokens)
         self.size = int(config.full_max_total_num_tokens)
         self.size_swa = int(config.swa_max_total_num_tokens)
+        self.configure_host_capacity(config)
+    def configure_host_capacity(self, config) -> None:
+        capacities = getattr(config, "hicache_device_capacities", None)
+        if capacities is None:
+            return
+        full_tokens, swa_tokens = capacities
+        for pool, tokens in (
+            (self.full_kv_pool, full_tokens),
+            (self.swa_kv_pool, swa_tokens),
+        ):
+            pool.host_capacity_tokens = tokens
+            pool.host_capacity_bytes = (tokens + pool.page_size) * sum(
+                desc.row_bytes // desc.tokens_per_row for desc in pool._kv_buffer_descs
+            )
 
     def register_mapping(self, full_to_swa_index_mapping: torch.Tensor):
         self.full_to_swa_index_mapping = full_to_swa_index_mapping

@@ -19,8 +19,12 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.srt import okc_flags
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.okc_prefill_attn import (
+    try_forward as okc_prefill_try_forward,
+)
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -208,11 +212,15 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self._okc_prefill_attn = okc_flags.get("OKC_PREFILL_ATTN") == "1"
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
             and model_runner.token_to_kv_pool.swa_layer_nums > 0
         )
+
+        self._okc_swa_host = getattr(self.token_to_kv_pool, "okc_swa_host", None)
+        assert self._okc_swa_host is None or self.page_size == 1
 
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         # begin_shard_extend builds the owner-major gather plan from host-side
@@ -1297,6 +1305,10 @@ class FlashAttentionBackend(AttentionBackend):
                 ).to(torch.int32)
             )
             metadata.swa_out_cache_loc = swa_out_cache_loc
+        elif self._okc_swa_host is not None and metadata.page_table is not None:
+            metadata.page_table = self._okc_swa_host.translate_loc_from_full_to_swa(
+                metadata.page_table
+            ).to(torch.int32)
 
         # Logical-page KV sharding: capture the batch's gather plan and swap the
         # page table to scratch rows. During a sharded extend, attention reads
@@ -1690,6 +1702,9 @@ class FlashAttentionBackend(AttentionBackend):
             key_cache, value_cache = self.get_paged_mha_kv_cache(
                 layer,
             )
+            if getattr(forward_batch, "okc_kv_only", -1) == layer.layer_id:
+                rows = (q.shape[0], layer.tp_q_head_num, layer.v_head_dim)
+                return (v.new_empty(rows) if _fa_out is None else _fa_out).zero_()
             if layer.is_cross_attention:
                 page_table = metadata.encoder_page_table
                 cache_seqlens = metadata.encoder_lens_int32
@@ -1785,6 +1800,18 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                self._okc_prefill_attn
+                and not (use_cascade_attn or use_local_attn or return_lse or kwargs)
+                and (
+                    result := okc_prefill_try_forward(
+                        self, q, layer, forward_batch, key_cache, value_cache,
+                        page_table, causal, _fa_out,
+                    )
+                )
+                is not None
+            ):
+                pass
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -2981,6 +3008,11 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
             skip_page_table=translated,
+            full_v2p=(
+                None
+                if self._okc_swa_host is None
+                else self._okc_swa_host.full_to_swa_index_mapping
+            ),
         )
         if translated:
             # The plan's table reaches `cache_seqlens_int32`, which the kernels

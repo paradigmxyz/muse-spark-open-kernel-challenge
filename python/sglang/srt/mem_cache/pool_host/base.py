@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+_WRITE_BACK_STAGING_PAGE_CHUNK = max(64, int(os.environ.get("OKC_WBSTAGE", "2048")))  # OKC_WBSTAGE at start sizes staging
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

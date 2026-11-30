@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Sequence
 
@@ -621,8 +622,8 @@ class MHATokenToKVPoolHost(HostKVCache):
                         v_ptr_src=device_v_data_ptrs,
                         src_indices=device_indices,
                         dst_indices=host_indices,
-                        staging_k=self.staging_k_buffer,
-                        staging_v=self.staging_v_buffer,
+                        staging_k=self.staging_k_buffer[: int(os.environ.get("OKC_WBSTAGE", "2048")) * self.page_size],
+                        staging_v=self.staging_v_buffer[: int(os.environ.get("OKC_WBSTAGE", "2048")) * self.page_size],
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,

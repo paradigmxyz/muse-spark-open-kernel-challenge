@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt import okc_flags
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -78,6 +79,8 @@ class MemoryPoolConfig:
     full_max_total_num_tokens: Optional[int] = None
     swa_max_total_num_tokens: Optional[int] = None
     unified_memory_pool_bytes: Optional[int] = None
+    hicache_device_capacities: Optional[tuple[int, int]] = None
+    okc_dkv: bool = False
 
     # DSV4 compressed-attention pool sizes (target only; draft workers leave at 0).
     c4_max_total_num_tokens: int = 0
@@ -968,6 +971,137 @@ def compute_swa_request_cap(
         )
 
 
+def _okc_dkv_mode(kvc: KVCacheConfigurator) -> int:
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+    )
+    mode = int(okc_flags.get("OKC_DKV"))
+    draft = kvc.spec_aux_config.draft_model_config
+    spec = get_spec()
+    if (
+        mode not in (1, 2)
+        or draft is None
+        or kvc.page_size != 1
+        or get_parallel().attn_dcp_size != 1
+        or spec.speculative_draft_window_size is not None
+        or spec.speculative_draft_attention_backend not in ("fa3", "fa4")
+    ):
+        return 0
+    layer_types = get_dflash_layer_types(draft.hf_config)
+    if not layer_types or any(kind != "sliding_attention" for kind in layer_types):
+        return 0
+    window = get_dflash_attention_sliding_window_size(draft.hf_config)
+    return mode if window <= kvc.sliding_window_size else 0
+class MuseSparkSWAPoolConfigurator(HybridSWAPoolConfigurator):
+    def __init__(self, kvc: KVCacheConfigurator):
+        super().__init__(kvc)
+        schedule = get_schedule()
+        window = ceil_align(kvc.sliding_window_size, kvc.page_size)
+        # OKC_SWA_RESERVE_REQS: requests the prefix reserve covers (0 = max_running_requests)
+        reserve = int(okc_flags.get("OKC_SWA_RESERVE_REQS")) or schedule.max_running_requests
+        prefix = min(reserve, schedule.max_running_requests) * (
+            window
+            + ceil_align(max(window, schedule.chunked_prefill_size), kvc.page_size)
+        )
+        self._swa_cap = ceil_align(
+            compute_swa_request_cap(
+                page_size=kvc.page_size,
+                window=kvc.sliding_window_size,
+                attn_dp_size=kvc.attn_dp_size,
+            )
+            + prefix,
+            kvc.page_size,
+        )
+        self._full_token_bytes = (
+            self._full_cell_bytes()
+            + self._swa_per_token * self._draft_swa_full_layers_num
+            + self._draft_cell_size
+        )
+        draft_layers = (
+            int(kvc.spec_aux_config.dflash_draft_num_layers)
+            if self._draft_cell_size
+            else 0
+        )
+        self._host_full = None
+        self._dkv = _okc_dkv_mode(kvc) if self._draft_cell_size else 0
+        self._padding_bytes = 2 * (
+            self._full_layers_num + self._swa_layers_num + draft_layers
+        ) * 2 * 1024**2 + kvc.page_size * (
+            self._full_token_bytes + self._swa_cell_bytes()
+        )
+    @staticmethod
+    def is_applicable(kvc: KVCacheConfigurator) -> bool:
+        from sglang.srt.arg_groups.muse_spark_hook import MUSE_SPARK_ARCHITECTURES
+        schedule = get_schedule()
+        memory = get_memory()
+        return (
+            okc_flags.get("OKC_S0") == "1"
+            and any(
+                arch in MUSE_SPARK_ARCHITECTURES
+                for arch in kvc.model_config.hf_config.architectures or ()
+            )
+            and _operator_swa_full_tokens_ratio() is None
+            and schedule.max_running_requests is not None
+            and schedule.max_running_requests > 0
+            and schedule.chunked_prefill_size is not None
+            and schedule.chunked_prefill_size > 0
+            and kvc.sliding_window_size is not None
+            and kvc.sliding_window_size > 0
+            and len(kvc.layer_info.full_attention_layer_ids) > 0
+            and (kvc.spec_algorithm.is_none() or kvc.spec_algorithm.is_dflash_family())
+            and not kvc.is_draft_worker
+            and not memory.enable_unified_memory
+            and not memory.enable_session_radix_cache
+        )
+    def _fixed_config(self, full_tokens: int, page_size: int) -> MemoryPoolConfig:
+        full_tokens = full_tokens // page_size * page_size
+        self.validate_swa_pool_size(self._swa_cap, self._sliding_window_size, page_size)
+        logger.info("OKC_S0 full=%d, swa=%d", full_tokens, self._swa_cap)
+        config = self._make_pool_config(full_tokens, self._swa_cap)
+        if self._dkv:
+            spare = (full_tokens - self._swa_cap) * self._draft_cell_size
+            logger.info(
+                "OKC_DKV=%d draft KV tokens=%d, saved=%.2f GiB",
+                self._dkv, self._swa_cap, spare / 2**30,
+            )
+            config.okc_dkv = True
+        host_full = self._host_full
+        config.hicache_device_capacities = (
+            host_full,
+            int(host_full * self._swa_full_tokens_ratio) // page_size * page_size,
+        )
+        return config
+    def calculate_pool_sizes(
+        self, available_bytes: int, page_size: int
+    ) -> MemoryPoolConfig:
+        self._host_full = (
+            int(available_bytes // self._cell_size) // page_size * page_size
+        )
+        remaining = (
+            available_bytes
+            - self._padding_bytes
+            - self._swa_cap * self._swa_cell_bytes()
+        )
+        full_token_bytes = self._full_token_bytes
+        if self._dkv == 2:
+            remaining -= self._swa_cap * self._draft_cell_size
+            full_token_bytes -= self._draft_cell_size
+        return self._fixed_config(remaining // full_token_bytes, page_size)
+    def calculate_pool_sizes_from_max_tokens(
+        self, max_total_num_tokens: int, page_size: int
+    ) -> MemoryPoolConfig:
+        self._host_full = (
+            min(
+                self._host_full
+                if self._host_full is not None
+                else max_total_num_tokens,
+                max_total_num_tokens,
+            )
+            // page_size
+            * page_size
+        )
+        return self._fixed_config(max_total_num_tokens, page_size)
 class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     """Hybrid SWA with the SWA pool sized from the explicit max_running_requests
     worst case instead of swa_full_tokens_ratio; the rest goes to the full pool."""
@@ -1718,6 +1852,8 @@ def create_memory_pool_configurator(
     if is_deepseek_v4(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
+        if MuseSparkSWAPoolConfigurator.is_applicable(kvc):
+            return MuseSparkSWAPoolConfigurator(kvc)
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
             return SWARequestCapPoolConfigurator(kvc)
         return HybridSWAPoolConfigurator(kvc)

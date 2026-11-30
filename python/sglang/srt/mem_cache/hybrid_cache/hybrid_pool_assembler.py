@@ -1716,7 +1716,7 @@ def build_swa_draft_pools(
     tree_cache: Any,
 ) -> tuple[list[SidecarPoolSpec], list[PoolEntry]]:
     """Build a draft SWA sidecar whose indices follow target SWA."""
-    draft_swa_pool = draft_kv_pool.swa_kv_pool
+    draft_swa_pool = getattr(draft_kv_pool, "swa_kv_pool", draft_kv_pool)
     if draft_swa_pool is None:
         raise NotImplementedError(
             "HiCache draft SWA sidecar requires a non-unified draft SWA pool."
@@ -1750,6 +1750,7 @@ def build_swa_draft_pools(
             layout=target_swa_host_pool.layout,
             allocator_type=_get_allocator_type(),
             pool_label="draft_swa",
+            host_token_capacity=target_swa_host_pool.size,
         )
 
     layer_mapping = {i: i for i in range(draft_swa_pool.layer_num)}
@@ -1833,9 +1834,10 @@ def build_hicache_draft_sidecars(
 
     assert len(draft_device_pools) == 1
     draft_kv_pool = draft_device_pools[0]
+    follows_swa = getattr(draft_kv_pool, "okc_swa_host", None) is not None
     builder = (
         build_swa_draft_pools
-        if isinstance(draft_kv_pool, BaseSWAKVPool)
+        if follows_swa or isinstance(draft_kv_pool, BaseSWAKVPool)
         else build_full_draft_pools
     )
     return builder(

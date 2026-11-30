@@ -31,6 +31,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
+from sglang.srt import okc_flags
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
@@ -1926,7 +1927,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            from sglang.srt.models.muse_spark import okc_dflash_project
+            ctx_hidden = okc_dflash_project(self, target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2344,6 +2346,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._wait_for_fused_hicache_load(batch)
+            if not hasattr(self, "_okc_dwin"):  # OKC_DRAFT_SKIP: the draft reads ctx KV only within its window
+                ws = [getattr(l.self_attn, "sliding_window_size", None) for l in self.draft_model.layers]
+                ok = ws and None not in ws and min(ws) >= 0 and self.lilicorr is None and not self._is_domino
+                self._okc_dwin = okc_flags.DWIN[0] = max(ws) + 1 if ok else 0
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -2405,12 +2411,26 @@ class DFlashWorkerV2(BaseSpecWorker):
                 int(sum(batch.extend_lens)),
             )
             # The draft KV goes to the slots the target prefill just wrote.
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=self._draft_write_ids(kv_loc_plan),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            hs, loc, sk = logits_output.hidden_states, self._draft_write_ids(kv_loc_plan), okc_flags.dskip_rows(batch)
+            if sk and any(sk):  # OKC_DRAFT_SKIP: rows the draft never reads get zero KV instead
+                st = [0]
+                for e in batch.extend_lens:
+                    st.append(st[-1] + e)
+                r = lambda q: torch.cat([torch.arange(a, b) for a, b in q]).pin_memory().to(device, non_blocking=True)
+                keep, z = r((st[j] + a, st[j + 1]) for j, a in enumerate(sk)), loc[r((st[j], st[j] + a) for j, a in enumerate(sk))]
+                hs, loc, positions = hs[keep - getattr(logits_output, "okc_row0", 0)], loc[keep], positions[keep]
+                a = self.draft_model.layers[0].self_attn
+                kz = hs.new_zeros((z.numel(), a.num_kv_heads, a.head_dim))
+                for layer in self.draft_model.layers:
+                    a = layer.self_attn.attn
+                    self.draft_model_runner.token_to_kv_pool.set_kv_buffer(a, KVWriteLoc(z, physical=True), kz, kz, a.k_scale, a.v_scale)
+            if loc.numel():
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=hs,
+                    cache_loc=loc,
+                    positions=positions,
+                    extend_lens=ctx_lens,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
