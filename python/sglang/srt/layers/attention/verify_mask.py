@@ -26,6 +26,15 @@ def tree_mask_numel(
     return bs * per_req
 
 
+# fmt: off
+def pack_tree_attention_info(mask: torch.Tensor) -> torch.Tensor:
+    rows, n = mask.shape
+    cols = torch.arange(n, device=mask.device, dtype=torch.int32)
+    seen = (mask | (cols[None, :] == (torch.arange(rows, device=mask.device, dtype=torch.int32) % n)[:, None])).to(torch.int32)
+    return ((seen.sum(1, dtype=torch.int32) - 1) << 16) | (seen << cols).sum(1, dtype=torch.int32)
+# fmt: on
+
+
 class VerifyMask(msgspec.Struct, frozen=True):
     """The target-verify mask.
 

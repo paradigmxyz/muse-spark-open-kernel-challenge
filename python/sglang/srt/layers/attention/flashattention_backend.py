@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -93,6 +94,9 @@ class FlashAttentionMetadata:
     # CUDA graph (built once per forward, reused across layers). See forward_extend.
     fa_skip_cu_seqlens_q: torch.Tensor = None
     fa_skip_max_seqlen_q: int = None
+    num_dropped_kv_tokens: int = 0
+    num_splits: Optional[int] = None
+    tree_attention_info: Optional[torch.Tensor] = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
     # Window size (typically used by Gemma)
@@ -1050,8 +1054,10 @@ class FlashAttentionBackend(AttentionBackend):
                         if geometry.max_seq_len_q is not None
                         else self.speculative_num_draft_tokens
                     )
-                    metadata.max_seq_len_k = int(
-                        metadata.cache_seqlens_int32.max().item()
+                    metadata.max_seq_len_k = (
+                        eager_max_k + metadata.max_seq_len_q
+                        if seq_lens_cpu is not None
+                        else int(metadata.cache_seqlens_int32.max().item())
                     )
                     metadata.cu_seqlens_q = geometry.cu_seqlens_q
                     metadata.cu_seqlens_k = geometry.cu_seqlens_k
@@ -1369,6 +1375,26 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+
+    # fmt: off
+    def token_range_metadata(self, forward_batch: ForwardBatch, start: int, end: int) -> Optional[FlashAttentionMetadata]:
+        p, ext = self.forward_metadata, getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if (p is None or self.use_mla or ext is None or getattr(self, "fa_skip_kv_cache", False) or p is getattr(self, "full_cg_prefill_metadata", None)
+                or getattr(forward_batch, "mixed_segments", None) is not None
+                or (p.local_attn_metadata, p.swa_spec_metadata, p.encoder_lens_int32, p.image_token_ranges) != (None,) * 4):
+            return None
+        lo = 0
+        mx = max((max(0, min(lo := lo + x, end) - max(lo - x, start)) for x in map(int, ext)), default=0)
+        if not 0 <= start < end <= lo: return None
+        m, cuq = copy.copy(p), p.cu_seqlens_q
+        cl = cuq.clamp(min=end)
+        m.cu_seqlens_q = cuq.clamp(start, end) - start
+        m.cache_seqlens_int32 = (p.cache_seqlens_int32 - (cl[1:] - cl[:-1])).clamp(min=0)
+        m.cu_seqlens_k = torch.nn.functional.pad(torch.cumsum(m.cache_seqlens_int32, dim=0, dtype=torch.int32), (1, 0))
+        m.max_seq_len_q, m.num_dropped_kv_tokens, m.rel_bias_prep_cache, m.num_splits = mx, lo - end, None, (getattr(self, "num_splits", 0) or 1)
+        if p.swa_out_cache_loc is not None: m.swa_out_cache_loc = p.swa_out_cache_loc[start:end]
+        return m
+        # fmt: on
 
     def get_paged_mha_kv_cache(
         self,
@@ -1794,13 +1820,16 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
+                    # fmt: off
+                    # Force FA3 kBlockM=128 tile for split token slices.
+                    max_seqlen_q=max(max_seqlen_q, 256) if metadata.num_splits and cu_seqlens_q is not None else max_seqlen_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=self.num_splits,
+                    num_splits=self.num_splits if metadata.num_splits is None else metadata.num_splits,
+                    # fmt: on
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,

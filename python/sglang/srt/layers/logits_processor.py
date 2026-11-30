@@ -391,6 +391,8 @@ class LogitsMetadata:
 
         if forward_batch.forward_mode.is_draft_extend_v2():
             draft_extend_select_index = forward_batch.spec_info.select_index
+        elif forward_batch.mixed_segments is not None:
+            draft_extend_select_index = forward_batch.mixed_segments.logit_rows
         else:
             draft_extend_select_index = None
 
@@ -679,6 +681,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata.forward_mode.is_decode_or_idle()
             or logits_metadata.forward_mode.is_target_verify()
             or logits_metadata.forward_mode.is_draft_extend_v2()
+            or logits_metadata.draft_extend_select_index is not None
         ):
             draft_extend_select_index = logits_metadata.draft_extend_select_index
             if draft_extend_select_index is not None:

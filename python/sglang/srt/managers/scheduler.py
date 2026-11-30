@@ -117,6 +117,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers import mixed_extend_verify as _mev
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -204,6 +205,10 @@ from sglang.srt.managers.overlap_utils import (
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
     resolve_forward_inputs,
+)
+from sglang.srt.managers.prefill_coalescing_delayer import (
+    count_uncached_tokens,
+    create_prefill_coalescing_delayer,
 )
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
@@ -1234,6 +1239,19 @@ class Scheduler(
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
                 min_free_slots=min_free_slots
             )
+        # fmt: off
+        self.prefill_coalescing_delayer, self.hicache_skipped_ack_polls, self.mixed_extend_verify_policy = create_prefill_coalescing_delayer(self.spec_algorithm), 0, None
+        if (reb := model_runner.online_expert_rebalancer) is not None: reb.reset(envs.SGLANG_ENABLE_MUSE_SPARK_EPLB_STARTUP_CALIB.get())
+        if (self.spec_algorithm.is_dflash() and self.enable_overlap and not self.attn_dp_enabled
+                and get_parallel().pp_size == 1 and DisaggregationMode(get_disagg().disaggregation_mode) == DisaggregationMode.NULL
+                and getattr(model_runner.model, "supports_mixed_extend_verify", False)
+                and getattr(model_runner.attn_backend, "attn_backend_list", None) is None):
+            mr, pc = envs.SGLANG_DFLASH_MIXED_EXTEND_VERIFY_MAX_ROWS.get(), getattr(get_exec().graph.cuda_graph_config.prefill, "max_bs", None)
+            mr = min(mr, int(pc)) if pc and not envs.SGLANG_DFLASH_MIXED_EXTEND_VERIFY_MAX_ROWS.is_set() else mr
+            self.mixed_extend_verify_policy = _mev.MixedExtendVerifyPolicy(
+                max_rows=mr, num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                use_tree_verify=envs.SGLANG_ENABLE_DFLASH_TREE_VERIFY.get(), use_ragged_verify=envs.SGLANG_ENABLE_DFLASH_RAGGED_VERIFY.get())
+        # fmt: on
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
@@ -3493,6 +3511,9 @@ class Scheduler(
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            req.queue_entry_forward_ct = self.forward_ct
+            if self.prefill_coalescing_delayer is not None or getattr(self, "mixed_extend_verify_policy", None) is not None:  # fmt: skip
+                req.queue_entry_new_tokens = count_uncached_tokens(self.tree_cache, req)
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -3886,9 +3907,28 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
+            if self._skip_hicache_ack_poll():
+                self.tree_cache.check_hicache_events(poll_acks=False)
+                return
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+
+    # fmt: off
+    def _skip_hicache_ack_poll(self):
+        s, iv = self, envs.SGLANG_HICACHE_DECODE_ACK_POLL_INTERVAL.get()
+        ok = (iv > 1 and s.enable_hierarchical_cache and get_parallel().pp_size == 1 and s.chunked_req is None
+            and s.last_batch is not None and s.last_batch.forward_mode.is_decode() and not (s.enable_hicache_storage
+            or get_memory().enable_flexkv or s.enable_unified_cache_external_linker or s.enable_lmcache or s.attn_dp_enabled or s.waiting_queue))
+        s.hicache_skipped_ack_polls = c = s.hicache_skipped_ack_polls + 1 if ok and s.hicache_skipped_ack_polls + 1 < iv else 0
+        return c > 0
+    def _attach_riding_decode(self, nb, rb):
+        if _mev.can_ride(nb, rb) and not (rb := self.update_running_batch(rb)).is_empty(): nb.mixed_decode_batch = rb
+        return rb
+    def _plan_ride(self, rb):
+        p = self.mixed_extend_verify_policy
+        return None if p is None or rb.is_prefill_only else p.plan(waiting_queue=self.waiting_queue, running_bs=len(rb.reqs), forward_ct=self.forward_ct, chunked_req=self.chunked_req)
+    # fmt: on
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -3972,9 +4012,12 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
         else:
-            prefill_plan = self.get_new_batch_prefill(running_batch)
-            new_batch = prefill_plan.batch_to_run
-            running_batch = prefill_plan.running_batch
+            ride_plan = self._plan_ride(running_batch)
+            with _mev.ride_admission(self, ride_plan):
+                prefill_plan = self.get_new_batch_prefill(running_batch)
+            new_batch, running_batch = prefill_plan.batch_to_run, prefill_plan.running_batch  # fmt: skip
+            if new_batch is not None and ride_plan is not None:
+                running_batch = self._attach_riding_decode(new_batch, running_batch)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4112,6 +4155,8 @@ class Scheduler(
                 ),
             )
         ):
+            return None, running_batch
+        if (d := self.prefill_coalescing_delayer) is not None and self.chunked_req is None and d.should_delay(running_bs, self.waiting_queue, self.forward_ct):  # fmt: skip
             return None, running_batch
 
         # A chunked request skips this check: it keeps its req_to_token row across
@@ -4701,9 +4746,10 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        # fmt: off
+                        if batch.mixed_decode_batch is not None: batch_result = _mev.run_mixed_batch(self, batch, **fwd_kwargs)
+                        else: batch_result = self.model_worker.forward_batch_generation(batch, **fwd_kwargs)
+                        # fmt: on
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4747,6 +4793,7 @@ class Scheduler(
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
+                batch.mixed_decode_batch = None
 
                 if not batch.spec_algorithm.is_none():
                     batch.spec_info = batch_result.next_draft_input
@@ -5088,6 +5135,8 @@ class Scheduler(
             snapshot=snapshot,
         )
 
+        if isinstance(result, GenerationBatchResult) and result.mixed_decode is not None:  # fmt: skip
+            self.process_batch_result(*result.mixed_decode)
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():

@@ -46,3 +46,12 @@ def prefill_graph_scope(*, full_graph: bool, raw_num_tokens: int | None = None):
         yield
     finally:
         _current.reset(reset_token)
+
+
+@contextmanager
+def outside_prefill_graph():
+    reset_token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(reset_token)

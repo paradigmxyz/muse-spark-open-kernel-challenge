@@ -86,19 +86,20 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
+        qk_row = row_mask & ~is_v
+        qk_mask = qk_row[:, None] & col_mask[None, :]
         partner_cols = cols ^ 1
         xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
+            QKV + src[:, None] + partner_cols[None, :], mask=qk_mask, other=0.0
         ).to(tl.float32)
         xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
-        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
+        pos = tl.load(POS + token, mask=qk_row, other=0).to(tl.int64)
         freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
         cos = tl.load(
-            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
+            COS_SIN + pos[:, None] * D + freq[None, :], mask=qk_mask, other=1.0
         )
         sin = tl.load(
-            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
+            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=qk_mask, other=0.0
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
@@ -159,12 +160,14 @@ class FusedQKNorm(BaseFusedOp):
         num_q_heads: int,
         num_kv_heads: int,
         eps: float,
+        fp8_output: bool = False,
     ):
         super().__init__()
         self._head_dim = head_dim
         self._num_q_heads = num_q_heads
         self._num_kv_heads = num_kv_heads
         self._eps = eps
+        self._fp8_output = fp8_output
 
     def _slices(self, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         q_size = self._num_q_heads * self._head_dim
@@ -321,6 +324,8 @@ class FusedQKNorm(BaseFusedOp):
         tokens = qkv.shape[0]
         d = self._head_dim
         fp8_kv = kv_store is not None and kv_store[0].dtype == torch.float8_e4m3fn
+        k_dtype = torch.float8_e4m3fn if self._fp8_output else qkv.dtype
+        fp8_kv |= self._fp8_output
         q_out = torch.empty(
             tokens,
             self._num_q_heads * d,
@@ -328,7 +333,7 @@ class FusedQKNorm(BaseFusedOp):
             device=qkv.device,
         )
         k_out = torch.empty(
-            tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
+            tokens, self._num_kv_heads * d, dtype=k_dtype, device=qkv.device
         )
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)

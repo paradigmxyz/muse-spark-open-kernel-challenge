@@ -1159,7 +1159,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
+        had_swa_branch = req.swa_branching_seqlen is not None
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        if had_swa_branch and req.finished() and req.swa_branching_seqlen is None and req.kv.cache_protected_len + self.page_size <= up_to:  # fmt: skip
+            self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
@@ -1210,8 +1213,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if (
             not is_finished
-            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
-        ):
+            or (
+                self.draft_swa_window > 0
+                and not self.supports_mamba()
+                and len(req.output_ids) <= 1
+                and req.kv.cache_protected_len < len(req.origin_input_ids)
+            )
+        ) and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
             # be where the insert stops, or the leaf it creates keeps less than a
             # sliding window of live SWA and the match after the insert rejects it.
@@ -3648,7 +3656,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         return failed
 
-    def check_hicache_events(self) -> None:
+    def check_hicache_events(self, poll_acks: bool = True) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
             finish_counts = torch.tensor(
@@ -3672,6 +3680,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
+        if not poll_acks:
+            return
 
         (
             write_finish_count,
@@ -3768,13 +3778,18 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return swa.sliding_window_size
 
+    # fmt: off
     def swa_retain_floor(self, req) -> int | None:
-        if not self.is_mamba_enabled or self._sliding_window_size is None:
-            return None
-        checkpoint = req.kv.mamba_last_track_seqlen
-        if checkpoint is None:
-            return None
-        return checkpoint - self._sliding_window_size
+        if self._sliding_window_size is None: return None
+        ts = req.kv.mamba_last_track_seqlen
+        fl = ts - self._sliding_window_size if self.is_mamba_enabled and ts is not None else None
+        pl, p = len(req.origin_input_ids), self.page_size
+        # Keep one SWA retain window plus a 64-token alignment buffer below prompt end.
+        if self.draft_swa_window > 0 and self.supports_prefix_sharing() and pl > req.kv.cache_protected_len and len(req.output_ids) <= self.swa_retain_window:
+            pf = max(0, (pl // p) * p - ((max(self.swa_retain_window, p) + 63 + p) // p) * p)
+            fl = pf if fl is None else min(fl, pf)
+        return fl
+    # fmt: on
 
     def supports_swa(self) -> bool:
         return self.is_swa_enabled

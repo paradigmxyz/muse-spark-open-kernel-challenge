@@ -73,12 +73,14 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  const float* __restrict__ gating_addend;
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+  bool valid_is_mask = false;
   int num_tokens;
   int num_experts;
   int64_t stride_gm;
@@ -111,7 +113,8 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+  if (params.num_valid_tokens != nullptr &&
+      (params.valid_is_mask ? params.num_valid_tokens[token] == 0 : token >= *params.num_valid_tokens)) {
     if (lane < kTopK) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
@@ -132,7 +135,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (params.gating_addend != nullptr) {
+        const float4 a = *reinterpret_cast<const float4*>(params.gating_addend + (row - params.gating_output) + base);
+        g = make_float4(__fadd_rn(g.x, a.x), __fadd_rn(g.y, a.y), __fadd_rn(g.z, a.z), __fadd_rn(g.w, a.w));
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -275,8 +284,11 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 }  // namespace muse_spark
 
 template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+// clang-format off
 void fused_muse_spark_routing(
     tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_addend,
+    // clang-format on
     tvm::ffi::TensorView bias,                                 // [E] fp32
     tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
     tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
@@ -314,6 +326,7 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_addend = nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -331,6 +344,12 @@ void fused_muse_spark_routing(
       .division_eps = static_cast<float>(division_eps),
   };
 
+  if (gating_addend.has_value()) {
+    const auto& a = gating_addend.value();
+    TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(a);
+    RuntimeCheck(a.stride(0) == gating_output.stride(0) && a.stride(1) == 1);
+    params.gating_addend = (const float*)a.data_ptr();
+  }
   if (packed_topk_ids.has_value()) {
     const auto& packed = packed_topk_ids.value();
     TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(packed);
@@ -343,10 +362,12 @@ void fused_muse_spark_routing(
     params.local_expert_mapping = static_cast<const int32_t*>(local_expert_mapping.value().data_ptr());
   }
   if (num_valid_tokens.has_value()) {
-    SymbolicSize One{"num_valid_numel"};
-    TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
-    RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
+    SymbolicSize N{"num_valid_numel"};
+    TensorMatcher({N}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
+    const int64_t vn = N.unwrap();
+    RuntimeCheck(vn == 1 || vn >= num_tokens);
     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+    params.valid_is_mask = vn > 1;
   }
 
   if (num_tokens == 0) return;
@@ -355,5 +376,53 @@ void fused_muse_spark_routing(
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
       .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
 }
+
+// clang-format off
+template <int kMaxT, int kE, bool kPDL>
+__global__ __launch_bounds__(256, 4) void router_gemv_kernel(
+    const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out, int T, int E, int K, int64_t sx) {
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, n0 = blockIdx.x * kE;
+  device::PDLWaitPrimary<kPDL>();
+  device::PDLTriggerSecondary<kPDL>();
+  float acc[kMaxT][kE] = {};
+  for (int k0 = tid * 4; k0 < K; k0 += 2048)
+    for (int i : {0, 1024}) {
+      float4 wv[kE];
+      for (int e = 0; e < kE; ++e) wv[e] = __ldg((const float4*)(w + (int64_t)(n0 + e) * K + k0 + i));
+      for (int t = 0; t < kMaxT; ++t) if (t < T) {
+        const float4 xv = __ldg((const float4*)(x + (int64_t)t * sx + k0 + i));
+        for (int e = 0; e < kE; ++e)
+          acc[t][e] = __fmaf_rn(xv.w, wv[e].w, __fmaf_rn(xv.z, wv[e].z, __fmaf_rn(xv.y, wv[e].y, __fmaf_rn(xv.x, wv[e].x, acc[t][e]))));
+      }
+    }
+  __shared__ float red[8][kMaxT * kE];
+  for (int v = 0; v < kMaxT * kE; ++v) {
+    float s = acc[v / kE][v % kE];
+    for (int m = 16; m >= 1; m >>= 1) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, m));
+    if (!lane) red[warp][v] = s;
+  }
+  __syncthreads();
+  if (tid < T * kE) {
+    float s = red[0][tid];
+    for (int wi = 1; wi < 8; ++wi) s = __fadd_rn(s, red[wi][tid]);
+    out[(tid / kE) * E + n0 + tid % kE] = s;
+  }
+}
+
+template <int kMaxT, int kE, bool kPDL>
+void muse_spark_router_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out) {
+  using namespace host;
+  SymbolicSize T{"T"}, E{"E"}, K{"K"};
+  SymbolicDevice d;
+  d.set_options<kDLCUDA>();
+  TensorMatcher({T, K}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(d).ensure_alignment(16).verify(x);
+  TensorMatcher({E, K}).with_dtype<fp32_t>().with_device(d).ensure_alignment(16).verify(w);
+  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(d).verify(out);
+  const int nt = T.unwrap(), ne = E.unwrap(), nk = K.unwrap();
+  RuntimeCheck(1 <= nt && nt <= kMaxT && !(ne % kE || nk % 2048 || x.stride(0) % 4));
+  LaunchKernel(dim3(ne / kE), 256, d.unwrap(), 0).enable_pdl(kPDL)(
+      router_gemv_kernel<kMaxT, kE, kPDL>, (const float*)x.data_ptr(), (const float*)w.data_ptr(), (float*)out.data_ptr(), nt, ne, nk, x.stride(0));
+}
+// clang-format on
 
 }  // namespace sglang

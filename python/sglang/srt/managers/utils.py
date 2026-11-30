@@ -94,6 +94,7 @@ class GenerationBatchResult:
     # lazily in _resolve_spec_v2_tokens — and the latter consumes
     # grammar_retained_tokens instead of re-advancing the FSM.
     grammar_advanced: bool = False
+    mixed_decode: Optional[tuple] = None
     grammar_retained_tokens: Optional[list] = None
 
     # FIXME(lsyin): maybe move to a better place?

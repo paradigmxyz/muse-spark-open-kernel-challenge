@@ -747,13 +747,14 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ) -> bool:
         if not super().backend_eligible(
             backend, hidden_states, gating_output, topk, renormalize, want_packed
         ):
             return False
         if backend is not KernelBackend.JIT:
-            return True
+            return self.num_valid_tokens is None or self.num_valid_tokens.numel() <= 1
         # 128-bit row loads need num_experts % 4; the rest are static_asserts
         # in routing.cuh that would otherwise fail at compile time.
         return (
@@ -769,6 +770,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -800,6 +802,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            gating_addend=gating_addend,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -812,9 +815,12 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -861,12 +867,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Padded rows (>= real token count) get topk_id=-1 so the MoE backend
         # skips them.
         if self.num_valid_tokens is not None:
-            num_tokens = gating_output.shape[0]
-            row = torch.arange(num_tokens, device=topk_indices.device).unsqueeze(1)
-            pad_mask = row >= self.num_valid_tokens.to(row.device)
-            topk_indices = torch.where(
-                pad_mask, torch.full_like(topk_indices, -1), topk_indices
-            )
+            # fmt: off
+            nt, nv = gating_output.shape[0], self.num_valid_tokens.to(topk_indices.device).reshape(-1)
+            pm = (nv[:nt] == 0).unsqueeze(1) if nv.numel() > 1 else torch.arange(nt, device=nv.device).unsqueeze(1) >= nv
+            topk_indices = torch.where(pm, torch.full_like(topk_indices, -1), topk_indices)
+            # fmt: on
 
         if want_packed:
             return (
@@ -883,6 +888,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """sgl-kernel sigmoid + biased top-k; the tail stays shared.
 
@@ -890,6 +896,8 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -912,9 +920,12 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        gating_addend: Optional[torch.Tensor] = None,
     ):
         """Fused Triton kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        if gating_addend is not None:
+            gating_output = gating_output + gating_addend
         # Capture routing into the SoL buffer (the routing's own write is the capture
         # -- no copy). The decode-vs-prefill gate is upstream: MuseSparkMoE.forward only
         # sets sol_topk_out on decode-class forwards (None for prefill). This

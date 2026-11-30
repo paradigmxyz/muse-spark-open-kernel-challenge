@@ -90,6 +90,11 @@ from sglang.srt.model_executor.forward_batch_info import (
     prefill_graph_tolerates_sum_len,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.mixed_forward import (
+    MIXED_CAPTURE,
+    mixed_cuda_graph_enabled,
+    mixed_graph_num_tokens,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
@@ -624,6 +629,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 get_parallel().attn_cp_size,
             )
 
+        # fmt: off
+        ok_mix = isinstance(self.backend, BreakableCudaGraphBackend) and not (self.enable_cp_bcg_capture or get_parallel().attn_dp_enabled)
+        self.capture_mixed_num_tokens = mixed_graph_num_tokens(model_runner, self.capture_num_tokens) if ok_mix else []
+        # fmt: on
+
         if self.max_context_size is not None and not (
             model_runner.attn_backend.supports_prefill_cuda_graph_max_context_size
         ):
@@ -1080,6 +1090,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
+        if forward_batch.mixed_segments is not None:
+            return ShapeKey(size=num_tokens, attention_variant="mixed")
         variant = None
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
@@ -1740,13 +1752,24 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         num_tokens,
                         prefix_num_chunks=captured_n,
                     )
+            if num_tokens in self.capture_mixed_num_tokens:
+                self.capture_one_shape(num_tokens, mixed=True)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    # fmt: off
+    def can_run_mixed_graph(self, fb):
+        bs, n = self.capture_mixed_num_tokens, len(fb.input_ids)
+        return (mixed_cuda_graph_enabled() and bool(bs) and n <= bs[-1]
+            and self.capture_hidden_mode >= fb.capture_hidden_mode and self._pad_to_bucket(n, bs) <= n * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR)
+    # fmt: on
+
+    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0, mixed: bool = False) -> None:  # fmt: skip
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        if mixed:
+            forward_batch.mixed_segments = MIXED_CAPTURE
         # Recapture can follow decode replay, which may change model-owned storage.
         prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -1776,6 +1799,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 if prefix_num_chunks
                 else None
             ),
+            attention_variant="mixed" if mixed else None,
         )
         if prefix_num_chunks:
             self._prepare_chunked_prefix_capture(
@@ -1847,7 +1871,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     ) -> tuple[ForwardBatch, SharedReadEnds]:
         """Pad, fill static buffers, and prepare replay metadata and its read end."""
         num_tokens = len(forward_batch.input_ids)
-        static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        mixed_segments = forward_batch.mixed_segments
+        static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens if mixed_segments is None else self.capture_mixed_num_tokens)  # fmt: skip
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(
             forward_batch
         ):
@@ -2044,6 +2069,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             max_seq_len_override=self.max_context_size,
         )
+        if mixed_segments is not None:
+            static_forward_batch.mixed_segments, static_forward_batch.next_token_logits_buffer = mixed_segments, None  # fmt: skip
+            return self.model_runner.prepare_dummy_forward_batch(static_forward_batch), SharedReadEnds.UNKNOWN  # fmt: skip
         forward_batch.kv_loc_plan.bind_replay(
             static_forward_batch,
             self.model_runner.kv_index_translator,

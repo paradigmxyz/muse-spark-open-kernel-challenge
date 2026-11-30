@@ -40,6 +40,7 @@ struct Params {
   const bf16_t* c;      // [M, N] or null
   bf16_t* out;          // [M, N]
   uint32_t num_rows;
+  uint8_t* ws_peers[kWorld];
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
@@ -79,7 +80,11 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
       if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
     }
     const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
-    ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    if (params.ws_mc)
+      ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    else
+      for (uint32_t p = 0; p < kWorld; ++p)
+        ptx::st_relaxed_16B(raw, params.ws_peers[p] + byte_off, 0);
   }
   PDLTriggerSecondary<kUsePDL>();
 
@@ -144,7 +149,6 @@ struct MuseSparkAllGather {
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
     CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
         << "gathered rows exceed the push slot size " << push.slot_bytes;
-    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
         .ws_local = push.workspaces[push.rank],
@@ -159,6 +163,8 @@ struct MuseSparkAllGather {
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .num_rows = num_tokens,
     };
+    for (uint32_t i = 0; i < kWorld; ++i)
+      params.ws_peers[i] = push.workspaces[i];
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
     const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);

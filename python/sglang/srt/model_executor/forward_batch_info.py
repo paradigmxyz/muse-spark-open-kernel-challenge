@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import MultimodalInputs, ScheduleBatch
     from sglang.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
+    from sglang.srt.model_executor.mixed_forward import MixedSegments
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
@@ -727,6 +728,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # opt-out); NPU attention metadata prep sizes the graph block-table
     # gather from it without a device sync.
     max_seq_len_host: Optional[int] = None
+
+    mixed_segments: Optional[MixedSegments] = None
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None

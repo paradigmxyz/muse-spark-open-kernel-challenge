@@ -15,13 +15,18 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
-# Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# Muse Spark default graph-pool, KV-sizing, and SM90 execution switches.
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SP_EMBED_REDUCE_SCATTER, True),
+    (envs.SGLANG_HICACHE_DECODE_ACK_POLL_INTERVAL, 8),
+    (envs.SGLANG_ENABLE_FINE_PREFILL_CUDA_GRAPH_BUCKETS, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_BF16_SPLITK, True),
+    (envs.SGLANG_ENABLE_SM90_TP8_GRAPH_MC_128KB, False),
 )
 
 

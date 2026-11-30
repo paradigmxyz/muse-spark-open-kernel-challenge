@@ -57,6 +57,24 @@ def _experts_per_lane(num_experts: int) -> int:
     return -(-per_lane // 4) * 4
 
 
+# fmt: off
+@cache_once
+def _gemv_module(max_t: int, epc: int) -> Module:
+    a = make_cpp_args(max_t, epc, is_arch_support_pdl())
+    return load_jit("muse_spark_router_gemv_jit", *a, cuda_files=["muse_spark/routing.cuh"], cuda_wrappers=[("router_gemv", f"muse_spark_router_gemv<{a}>")])
+def router_gemv_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
+    return (x.is_cuda and w.is_cuda and x.device == w.device and not torch.compiler.is_compiling()
+            and (x.dtype, w.dtype, x.dim(), w.dim(), x.stride(1), w.is_contiguous()) == (torch.float32, torch.float32, 2, 2, 1, True)
+            and 1 <= x.shape[0] <= 8 and x.shape[1] == w.shape[1] >= 2048 and w.shape[0] >= 1 and (w.shape[0] < 128 or w.shape[0] % 2 == 0)
+            and not (w.shape[1] % 2048 or x.stride(0) % 4 or x.data_ptr() % 16 or w.data_ptr() % 16))
+def router_gemv_jit(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    t, e = x.shape[0], w.shape[0]
+    out = torch.empty((t, e), dtype=torch.float32, device=x.device)
+    _gemv_module(1 if t == 1 else 8, 1 if (t == 1 or e < 128) else 2).router_gemv(x, w, out)
+    return out
+# fmt: on
+
+
 def fused_muse_spark_routing_jit(
     gating_output: torch.Tensor,  # [num_tokens, num_experts] fp32
     bias: torch.Tensor,  # [num_experts] fp32
@@ -70,6 +88,7 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    gating_addend: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
@@ -101,6 +120,7 @@ def fused_muse_spark_routing_jit(
     )
     module.fused_muse_spark_routing(
         gating_output,
+        gating_addend,
         bias_f32,
         topk_weights_view,
         topk_ids_view,

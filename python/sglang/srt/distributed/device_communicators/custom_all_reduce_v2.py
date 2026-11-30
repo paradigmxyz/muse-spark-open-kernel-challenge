@@ -144,6 +144,8 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        if self.world_size == 8 and envs.SGLANG_ENABLE_SM90_TP8_GRAPH_MC_128KB.get() and torch.cuda.get_device_capability(device)[0] == 9:  # fmt: skip
+            base_config = base_config._replace(graph=base_config.graph._replace(mc=base_config.graph.mc._replace(min_bytes=128 * 1024)))  # fmt: skip
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -274,7 +276,7 @@ class CustomAllReduceV2:
         push_num_slots = 2 * self.world_size  # 2 phases x world_size peers
         push_bytes = push_num_slots * self.max_push_size
         pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
-        sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
+        sem_bytes = _SEMAPHORE_BYTES * (cfg.num_pull_blocks + 1) if self.pull_enabled else 0  # fmt: skip
         total_bytes = push_bytes + pull_bytes + sem_bytes
         pull_offset = push_bytes
         sem_offset = push_bytes + pull_bytes
@@ -319,8 +321,9 @@ class CustomAllReduceV2:
             counter=self._push_counter.view(-1, 1).view(torch.uint8),
             mc_workspace=mc_at(0),
         )
-        pull_plane = None
+        pull_plane = self._pull_workspace = None
         if self.pull_enabled:
+            self._pull_workspace = slabs[self.rank][pull_offset : pull_offset + pull_bytes]  # fmt: skip
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
@@ -329,7 +332,9 @@ class CustomAllReduceV2:
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
                 mc_workspace=mc_at(pull_offset),
-                mc_semaphore=mc_at(sem_offset),
+                mc_semaphore=mc_at(sem_offset)
+                if envs.SGLANG_ENABLE_SM90_MC_BARRIER.get()
+                else None,
             )
         if not self.has_multicast or not self.pull_enabled:
             self.config = self.config._replace(num_mc_blocks=None)
@@ -452,6 +457,14 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    # fmt: off
+    def multicast_input_buffer(self, shape: Tuple[int, ...], dt: torch.dtype) -> Optional[torch.Tensor]:
+        nb = torch.Size(shape).numel() * dt.itemsize
+        ok = not (self.disabled or self.override_algo is not None or not self.pull_enabled or torch.compiler.is_compiling()) and 0 < nb <= self.max_pull_size and nb % 16 == 0
+        cfg = self._pick_config(nb, self._can_use_graph()) if ok else None
+        return self._pull_workspace[:nb].view(dt).view(shape) if cfg is not None and cfg.algo == AllReduceAlgo.TWO_SHOT_PULL and cfg.use_multicast else None
+    # fmt: on
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

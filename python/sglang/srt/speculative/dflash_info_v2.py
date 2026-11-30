@@ -144,7 +144,9 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        from sglang.srt.speculative import dflash_tree_verify as _tv
+
+        reserve = 2 * max(block_size, _tv.tree_verify_max_nodes(block_size), _tv.ragged_verify_graph_width(block_size))  # fmt: skip
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(

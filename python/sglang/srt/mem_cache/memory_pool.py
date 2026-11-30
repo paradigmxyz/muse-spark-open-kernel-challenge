@@ -2417,15 +2417,10 @@ class MHATokenToKVPool(KVCache):
         }
 
         dummy_loc = torch.zeros(chunk_upper, dtype=torch.int64, device=self.device)
-        copy_all_layer_kv_cache_func(
-            self.data_ptrs,
-            self.data_strides,
-            dummy_loc,
-            dummy_loc,
-            1,
-            chunk_upper,
-            self._kv_copy_config,
-        )
+        u = 1
+        while u <= chunk_upper:
+            copy_all_layer_kv_cache_func(self.data_ptrs, self.data_strides, dummy_loc, dummy_loc, u, u, self._kv_copy_config)  # fmt: skip
+            u *= 2
 
     @property
     def is_quantized_kv_cache(self) -> bool:
@@ -2720,6 +2715,7 @@ class MHATokenToKVPool(KVCache):
         """Token-count primitive shared by composite pools (e.g. SWA sub-pools)."""
         self._post_capture_owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+        self.mem_usage = self.post_capture_backed_bytes / GB
 
     @property
     def post_capture_backed_bytes(self) -> int:
@@ -2926,9 +2922,10 @@ class MHATokenToKVPool(KVCache):
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)
+            cache_k = cache_k.to(self.dtype)
+        if cache_v.dtype != self.dtype:
             if v_scale is not None:
                 cache_v.div_(v_scale)
-            cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
 
         if self.store_dtype != self.dtype:

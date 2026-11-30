@@ -1131,6 +1131,7 @@ class Req(ReqDllmMixin):
         # The index of the extend / decode batch
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self._suffix_synced_len = 0
 
         # For multi-http worker
         self.http_worker_ipc = http_worker_ipc
@@ -1459,6 +1460,8 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        self.queue_entry_forward_ct: int = 0
+        self.queue_entry_new_tokens: int = 0
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
@@ -1547,6 +1550,7 @@ class Req(ReqDllmMixin):
     def detach_kv(self) -> ReqKvInfo:
         # Hand the KV record to a new holder; the req keeps a fresh empty one.
         kv, self.kv = self.kv, ReqKvInfo()
+        self._suffix_synced_len = 0
         return kv
 
     def owned_kv_len(self) -> int:
@@ -2087,6 +2091,7 @@ class Req(ReqDllmMixin):
         self.kv.kv_committed_len = 0
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self._suffix_synced_len = 0
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.
@@ -2525,6 +2530,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
+    mixed_decode_batch: Optional[ScheduleBatch] = None
 
     # Token replacement embeddings and absolute positions (optional).
     replace_embeds: Optional[torch.Tensor] = None

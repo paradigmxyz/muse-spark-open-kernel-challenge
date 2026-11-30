@@ -16,12 +16,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 as sm90
+import sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe as _nv
+import sglang.srt.runtime_context as _rc
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _post_expert_norm_weighted_sum_kernel,
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
@@ -192,6 +197,7 @@ class MuseSpark1xBf16Experts(nn.Module):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
                 self.use_triton = True
+                self._prepare_sm90_prefill_weights(post_expert_norm)
             return
         if getattr(self, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
@@ -208,6 +214,24 @@ class MuseSpark1xBf16Experts(nn.Module):
             bind_megamoe_shared_weights(self, "bf16xbf16")
         self._build_finalize_op(post_expert_norm)
         self.use_trtllm = True
+
+    # fmt: off
+    sm90_prefill_weights = None
+    def runs_sm90_prefill_kernel(self, n): return self.use_triton and self.sm90_prefill_weights is not None and n >= sm90.PREFILL_MIN_TOKENS
+    def _prepare_sm90_prefill_weights(self, post_expert_norm):
+        s = self
+        sup = sm90.nvfp4_moe_sm90_supported(hidden_size=s.expert_hidden_size, intermediate_size=s.intermediate_size,
+            num_local_experts=s.num_local_experts, top_k=s.top_k, group_size=16, params_dtype=torch.bfloat16)
+        if not (_rc.get_platform().is_sm90 and not _rc.get_exec().deterministic.enable_deterministic_inference and post_expert_norm is not None and sup): return
+        if (nw := _nv._sm90_moe_norm_weight(post_expert_norm)) is None: return
+        if envs.SGLANG_ENABLE_MUSE_SPARK_SM90_MOE_FINALIZE_AR.get():
+            sm90._load_finalize_ar(s.intermediate_size)
+            s._sm90_norm_weight = nw
+        if envs.SGLANG_ENABLE_MUSE_SPARK_SM90_BF16_PREFILL_MOE.get():
+            sm90.load_bf16_moe_sm90_prefill_kernels()
+            gu, dn, ones = s.gate_up_proj.data, s.down_proj.data, torch.ones(s.num_local_experts, dtype=torch.float32, device=s.gate_up_proj.device)
+            s.sm90_prefill_weights = sm90.Nvfp4MoeSm90Weights(gu, gu, ones, dn, dn, ones, nw)
+    # fmt: on
 
     def _build_triton_runner_config(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -385,6 +409,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out=None,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -396,9 +421,12 @@ class MuseSpark1xBf16Experts(nn.Module):
                 ar_workspace=ar_workspace,
             )
         if self.use_triton:
-            return self._forward_triton(
-                hidden_states, topk_scores, topk_ids, post_expert_norm
-            )
+            # fmt: off
+            if ar_workspace is None and hidden_states.dtype == torch.bfloat16 and self.runs_sm90_prefill_kernel(hidden_states.shape[0]):
+                return sm90.nvfp4_moe_sm90_prefill_forward(hidden_states, topk_ids=topk_ids, topk_weights=topk_scores, weights=self.sm90_prefill_weights,
+                    local_expert_offset=self.local_expert_offset, num_local_experts=self.num_local_experts)
+            return self._forward_triton(hidden_states, topk_scores, topk_ids, post_expert_norm, ar_workspace, out=out)
+            # fmt: on
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             output = self._forward_capturable(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -509,7 +537,20 @@ class MuseSpark1xBf16Experts(nn.Module):
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
+        ar_workspace=None,
+        *,
+        out=None,
     ) -> torch.Tensor:
+        # fmt: off
+        n = hidden_states.shape[0]
+        if ar_workspace is None and 0 < (st := envs.SGLANG_MUSE_SPARK_BF16_MOE_SLICE_TOKENS.get()) < n:
+            ns, dst = (n + st - 1) // st, torch.empty_like(hidden_states) if out is None else out
+            for s in range(ns):
+                r = slice((n * s) // ns, (n * (s + 1)) // ns)
+                self._forward_triton(hidden_states[r], topk_scores[r], topk_ids[r], post_expert_norm, out=dst[r])
+            return dst
+        # fmt: on
+
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
@@ -533,15 +574,29 @@ class MuseSpark1xBf16Experts(nn.Module):
             moe_runner_config=self._triton_runner_config,
         )
 
+        # fmt: off
+        if ar_workspace is not None:
+            return sm90.nvfp4_moe_sm90_finalize_ar(expert_output, None, topk_ids, topk_scores, self._sm90_norm_weight, offset, self.num_local_experts, ar_workspace, out)
+
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
-        return fused_post_expert_norm_weighted_sum(
+        if out is not None and n >= 32 and out.dtype == expert_output.dtype == hidden_states.dtype:
+            import triton
+            x, bh = expert_output.contiguous(), triton.next_power_of_2(h := expert_output.shape[2])
+            _post_expert_norm_weighted_sum_kernel[(n,)](x, x if weight is None else weight.contiguous(), topk_scores.contiguous(), out, local_topk_ids,
+                TOPK=expert_output.shape[1], H=h, eps=eps, APPLY_NORM=post_expert_norm is not None, HAS_WEIGHT=weight is not None,
+                WEIGHT_FIRST=weight_first, HAS_IDS=True, ROUND_PRODUCT=False, BLOCK_H=bh, num_warps=8 if bh >= 4096 else 4, num_stages=2)
+            return out
+        # fmt: on
+        res = fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
             norm_weight=weight,
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=local_topk_ids,
         ).to(hidden_states.dtype)
+        return res if out is None else out.copy_(res)
 
     @torch.no_grad()
     def _finalize_norm_params(self, post_expert_norm):

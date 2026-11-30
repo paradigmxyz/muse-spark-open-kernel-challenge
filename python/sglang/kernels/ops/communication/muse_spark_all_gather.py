@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+_SKIPPED_TO_GATHERED_BYTES = 8
 _VEC = 8
 
 
@@ -47,28 +48,30 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def gather_max_tokens(in_features: int) -> int:
+    return min(MAX_TOKENS, max(SMALL_PROJECTION_MAX_TOKENS, in_features // _SKIPPED_TO_GATHERED_BYTES))  # fmt: skip
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int = SMALL_PROJECTION_MAX_TOKENS,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
-    if (
-        not isinstance(comm, CustomAllReduceV2)
-        or comm.disabled
-        or not comm.has_multicast
-        or comm.world_size < 2
-    ):
+    if not isinstance(comm, CustomAllReduceV2) or comm.disabled or comm.world_size < 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m <= max(MAX_TOKENS, max_tokens)
         and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
+            m <= max_tokens
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)

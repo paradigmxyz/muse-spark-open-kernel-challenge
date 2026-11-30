@@ -16,8 +16,6 @@
 
 #pragma once
 
-#pragma once
-
 #include <cstdint>
 #include <cstdio>
 
@@ -104,20 +102,29 @@ __global__ void build_tree_efficient(
     retrive_index[bid * draft_token_num] = bid * draft_token_num;
   } else {
     int cur_position = tid - 1;
-    while (true) {
+    for (int step = 0; step < draft_token_num; ++step) {
       position += 1;
       tree_mask[token_tree_idx + cur_position] = true;
       int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + cur_position] / topk;
       if (parent_tb_idx == 0) {
         break;
       }
+      if (parent_tb_idx < 0 || parent_tb_idx > topk * (depth - 1)) {
+        break;
+      }
 
       int token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-      for (cur_position = 0; cur_position < draft_token_num; ++cur_position) {
-        if (selected_index[bid * (draft_token_num - 1) + cur_position] == token_idx) {
+      int next_pos = -1;
+      for (int p = 0; p < draft_token_num - 1; ++p) {
+        if (selected_index[bid * (draft_token_num - 1) + p] == token_idx) {
+          next_pos = p;
           break;
         }
       }
+      if (next_pos < 0 || next_pos == cur_position) {
+        break;
+      }
+      cur_position = next_pos;
     }
     positions[bid * draft_token_num + tid] = position + seq_len;
   }
@@ -191,7 +198,7 @@ __global__ void build_tree_efficient_partial_packed(
     retrive_index[bid * draft_token_num] = bid * draft_token_num;
   } else {
     int cur_position = tid - 1;
-    while (true) {
+    for (int step = 0; step < draft_token_num; ++step) {
       position += 1;
       int byte_idx = (cur_position + 1) / 8;
       int bit_idx = (cur_position + 1) % 8;
@@ -200,13 +207,22 @@ __global__ void build_tree_efficient_partial_packed(
       if (parent_tb_idx == 0) {
         break;
       }
+      if (parent_tb_idx < 0 || parent_tb_idx > topk * (depth - 1)) {
+        break;
+      }
 
       int token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-      for (cur_position = 0; cur_position < draft_token_num; ++cur_position) {
-        if (selected_index[bid * (draft_token_num - 1) + cur_position] == token_idx) {
+      int next_pos = -1;
+      for (int p = 0; p < draft_token_num - 1; ++p) {
+        if (selected_index[bid * (draft_token_num - 1) + p] == token_idx) {
+          next_pos = p;
           break;
         }
       }
+      if (next_pos < 0 || next_pos == cur_position) {
+        break;
+      }
+      cur_position = next_pos;
     }
     positions[bid * draft_token_num + tid] = position + seq_len;
   }

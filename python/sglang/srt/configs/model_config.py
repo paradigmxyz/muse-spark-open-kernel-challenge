@@ -588,6 +588,7 @@ class ModelConfig:
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
+        swa_draft_kv: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -601,6 +602,7 @@ class ModelConfig:
         self.quantize_and_serve = quantize_and_serve
         self.is_multi_layer_eagle = is_multi_layer_eagle
         self.disable_hybrid_swa_memory = disable_hybrid_swa_memory
+        self.swa_draft_kv = swa_draft_kv
         self.model_config_parser = model_config_parser
 
         # Validate quantize_and_serve configuration
@@ -979,6 +981,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            swa_draft_kv=is_draft_model and _dflash_draft_on_swa(cfg, server_args),
             **kwargs,
         )
 
@@ -1220,7 +1223,14 @@ class ModelConfig:
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
 
-        if self.is_hybrid_swa:
+        # fmt: off
+        n = self.num_hidden_layers
+        self.swa_draft_kv &= list(getattr(self.hf_text_config, "layer_types", None) or ()) == ["sliding_attention"] * n
+        if self.swa_draft_kv:
+            self.is_hybrid_swa, self.is_deepseek_v4_arch = True, False
+            self.swa_attention_layer_ids, self.full_attention_layer_ids = list(range(n)), []
+        # fmt: on
+        if self.is_hybrid_swa and self.swa_attention_layer_ids is None:
             logger.debug(f"Hybrid swa model: {self.hf_config.architectures=}")
 
             self.is_deepseek_v4_arch = any(
@@ -2646,6 +2656,15 @@ def compute_mla_mscale_scaling(rope_scaling: dict, base_scaling: float) -> float
     scaling_factor = rope_scaling.get("factor", 1.0)
     mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
     return base_scaling * mscale * mscale
+
+
+# fmt: off
+def _dflash_draft_on_swa(cfg, sa) -> bool:
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as SA
+    t = None if cfg.enable_unified_memory or not (envs.SGLANG_ENABLE_DFLASH_DRAFT_SWA_KV.get() and SA.from_string(cfg.speculative_algorithm).is_dflash_family()) else model_config_of(sa)
+    return bool(t and t.is_hybrid_swa and t.full_attention_layer_ids)
+# fmt: on
 
 
 def is_hybrid_swa_model(

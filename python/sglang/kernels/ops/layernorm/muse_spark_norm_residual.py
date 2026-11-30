@@ -457,6 +457,17 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
         )
 
+    # fmt: off
+    def forward_slots(self, stream, branch_slots, branch_dtype=torch.bfloat16, router_dtype=None):
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            fused_norm_residual,
+        )
+        b = branch_slots[0]
+        if self.jit_selected() and b.numel() > 0 and self._triton_supported(stream, b, branch_dtype, router_dtype, None):
+            return fused_norm_residual(b, stream, **self.jit_kernel_kwargs(branch_dtype), want_router=router_dtype is not None, branch_slots=branch_slots)
+        return self(stream, branch_slots.sum(dim=0), branch_dtype=branch_dtype, router_dtype=router_dtype)
+    # fmt: on
+
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
         """Norm and residual-gate arguments of the JIT kernels for this boundary.
 

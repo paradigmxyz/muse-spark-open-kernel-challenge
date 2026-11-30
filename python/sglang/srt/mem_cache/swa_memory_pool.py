@@ -152,6 +152,7 @@ class SWAKVPool(BaseSWAKVPool):
         self.swa_kv_pool._finalize_backing_tokens(config.swa_max_total_num_tokens)
         self.size = int(config.full_max_total_num_tokens)
         self.size_swa = int(config.swa_max_total_num_tokens)
+        self.mem_usage = self.post_capture_backed_bytes / GB
 
     def register_mapping(self, full_to_swa_index_mapping: torch.Tensor):
         self.full_to_swa_index_mapping = full_to_swa_index_mapping
@@ -287,6 +288,12 @@ class SWAKVPool(BaseSWAKVPool):
                 v_scale,
                 layer_id_override=layer_id_pool,
             )
+
+    # fmt: off
+    def set_kv_buffer_prefix_valid(self, layer, loc_2d, *args, **kwargs):
+        lid, swa = self.layers_mapping[layer.layer_id]
+        (self.swa_kv_pool if swa else self.full_kv_pool).set_kv_buffer_prefix_valid(None, self.translate_loc_from_full_to_swa(loc_2d) if swa else loc_2d, *args, layer_id_override=lid, **kwargs)
+    # fmt: on
 
     def set_mla_kv_buffer(
         self,

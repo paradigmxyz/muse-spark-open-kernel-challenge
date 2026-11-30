@@ -6,11 +6,14 @@ from typing import cast
 
 import torch
 
+import sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90 as sm90
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -81,6 +84,33 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+# fmt: off
+def _sm90_moe_norm_weight(norm):
+    w = norm._get_effective_weight() if type(norm).__name__ == "MuseSpark1xRMSNormWithInputScale" and norm.eps == 1e-8 else None
+    if w is None: return None
+    w = w.detach().to(torch.bfloat16)
+    m1 = (w.float() - 1.0).to(torch.bfloat16)
+    return m1.contiguous() if torch.equal(m1.float() + 1.0, w.float()) else None
+def _use_sm90_moe(l, *, group_size):
+    cfg, sc = get_exec(), sm90.nvfp4_moe_sm90_scales_supported
+    sup = sm90.nvfp4_moe_sm90_supported(
+        hidden_size=l.hidden_size, intermediate_size=l.intermediate_size_per_partition,
+        num_local_experts=l.num_local_experts, top_k=l.top_k, group_size=group_size, params_dtype=l.params_dtype)
+    return (envs.SGLANG_ENABLE_MUSE_SPARK_SM90_NVFP4_MOE.get() and get_platform().is_sm90 and cfg.moe.ep_num_redundant_experts == 0
+            and not (cfg.moe.enable_eplb or cfg.deterministic.enable_deterministic_inference) and sup and _sm90_moe_norm_weight(l.post_expert_norm) is not None
+            and sc(l.gate_up_proj.data, l.gate_up_proj_weight_scale.data) and sc(l.down_proj.data, l.down_proj_weight_scale.data))
+def _process_weights_for_sm90_moe(l):
+    if l.use_muse_sm90_moe: raise RuntimeError("refit")
+    sm90.load_nvfp4_moe_sm90_kernels(intermediate_size=l.intermediate_size_per_partition)
+    sm90.load_nvfp4_moe_sm90_prefill_kernels()
+    ops = dict(gate_up=l.gate_up_proj.data, gate_up_scale=l.gate_up_proj_weight_scale.data, down=l.down_proj.data, down_scale=l.down_proj_weight_scale.data)
+    sm90.repack_nvfp4_moe_sm90_weights(**ops)
+    l.sm90_moe_weights = sm90.Nvfp4MoeSm90Weights(**ops, gate_up_global_scale=(gs := sm90.nvfp4_moe_sm90_global_scale)(l.gate_up_proj_weight_scale_2.data[:, 0]),
+        down_global_scale=gs(l.down_proj_weight_scale_2.data), norm_weight=_sm90_moe_norm_weight(l.post_expert_norm))
+    l.use_muse_sm90_moe, l._derived_weight_cache_error = True, "SM90 MoE layout"
+# fmt: on
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -142,7 +172,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
-            return self._process_weights_for_marlin(layer)
+            # fmt: off
+            use_sm90, tg = _use_sm90_moe(layer, group_size=self.quant_config.group_size), getattr(get_parallel(), "tp_group", None) if torch.distributed.is_initialized() else None
+            if getattr(tg, "world_size", 1) > 1:
+                torch.distributed.all_reduce(f := torch.tensor([int(use_sm90)], dtype=torch.int32), op=torch.distributed.ReduceOp.MIN, group=tg.cpu_group)
+                use_sm90 = bool(f[0])
+            return _process_weights_for_sm90_moe(layer) if use_sm90 else self._process_weights_for_marlin(layer)
+            # fmt: on
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:

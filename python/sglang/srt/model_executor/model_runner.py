@@ -713,6 +713,9 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        from sglang.srt.eplb.online_expert_rebalancer import OnlineExpertRebalancer
+
+        self.online_expert_rebalancer = None if self.is_draft_worker or get_parallel().attn_dp_enabled else OnlineExpertRebalancer.from_model(self.model)  # fmt: skip
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
@@ -966,7 +969,15 @@ class ModelRunner:
         This includes outputs produced inside a graph as well as eager logits
         tails that reuse the runner-owned buffer after graph replay.
         """
-        return self.max_decode_logits_rows()
+        # fmt: off
+        mr = self.max_decode_logits_rows()
+        if not self.is_draft_worker and self.spec_algorithm.is_dflash():
+            from sglang.srt.speculative import dflash_tree_verify as _tv  # isort: skip
+            w = self.decode_num_tokens_per_req()
+            bsl, _ = get_batch_sizes_to_capture(self, w, gathered_buffer_required=any(self.decode_graph_gather_requirements()))
+            mr = max([mr, *(bs * max(_tv.tree_verify_num_nodes(bs, w), _tv.ragged_verify_graph_width(w)) for bs in bsl)])
+        return mr
+        # fmt: on
 
     def alloc_memory_pool(
         self,
@@ -1896,6 +1907,8 @@ class ModelRunner:
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
             self.eplb_manager.on_forward_pass_end()
+        if self.online_expert_rebalancer is not None:
+            self.online_expert_rebalancer.on_forward_pass_end(0 if forward_batch.input_ids is None else forward_batch.input_ids.shape[0])  # fmt: skip
 
         if dumper.may_enable:
             dumper.step()

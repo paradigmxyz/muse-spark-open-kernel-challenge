@@ -63,6 +63,7 @@ def _jit_hicache_staged_module(
         unroll,
         block_quota,
         1024,  # num_threads, kept for template compatibility
+        True,
     )
     return load_jit(
         "hicache_staged",

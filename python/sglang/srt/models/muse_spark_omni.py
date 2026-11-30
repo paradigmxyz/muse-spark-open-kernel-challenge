@@ -143,6 +143,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
     # Features are single tensors, eagerly reconstructed by the scheduler on
     # every consumer rank before entering the encoder (no deferred DP lease).
     supports_cuda_vmm_feature_transport = True
+    supports_mixed_extend_verify = True
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         preprocess_off_event_loop=True, audio_sample_rate=24_000
     )
@@ -262,7 +263,9 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
-        if input_embeds is None:
+        if input_embeds is None and not getattr(
+            self.model.language_model, "_can_sp_embed_rs", lambda *_: False
+        )(input_ids, forward_batch):
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
             # outer tail must therefore materialize text embeddings too; if it
