@@ -1494,6 +1494,8 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # FA3 on SM90: target-verify attention over FP8 KV via paged_verify_attention.
+    SGLANG_ENABLE_FA3_PAGED_VERIFY_ATTENTION = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -2023,12 +2025,20 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Smallest prefill (tokens) that runs LayerNorm SP; unset keeps the default.
+    SGLANG_FORCE_LAYERNORM_SP_MIN_TOKENS = EnvInt(None)
+    # SP prefill off Blackwell: pipeline the attention collectives with their GEMMs.
+    SGLANG_ENABLE_MUSE_SPARK_SP_FUSED_MATMUL = EnvBool(True)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Slice the replicated pooler/unpooler projections across TP4/TP8 at any M.
+    SGLANG_ENABLE_MUSE_SPARK_SLICED_PROJECTIONS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Swap NVFP4 experts between EP ranks to level large batches' load.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_BALANCE = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

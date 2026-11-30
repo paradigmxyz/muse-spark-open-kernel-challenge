@@ -175,7 +175,8 @@ class Schedule(msgspec.Struct):
                 "max_running_requests per attention-DP rank, multiplied by "
                 "num_layers // draft_layers under encoder SWA bounded replay with "
                 "DSpark (only draft layers are paged there); 0 when the radix "
-                "cache is disabled."
+                "cache is disabled. Other hybrid SWA models use the request cap "
+                "only when this and --max-running-requests are set."
             ),
         ),
     ] = None

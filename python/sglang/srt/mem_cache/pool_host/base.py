@@ -28,6 +28,15 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# One staging chunk per relayout launch and D2H copy batch: with small pages a
+# 64-page chunk would split a long prefill's write-back into many launches.
+_WRITE_BACK_STAGING_MIN_TOKENS = 1024
+
+
+def write_back_staging_page_chunk(page_size: int) -> int:
+    """Pages per staged write-back chunk: 64 pages, and at least 1024 tokens."""
+    min_pages = -(-_WRITE_BACK_STAGING_MIN_TOKENS // page_size)
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, min_pages)
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

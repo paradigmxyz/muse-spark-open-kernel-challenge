@@ -31,6 +31,9 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``encode_rendered_prompt`` cuts a prompt rendered as one string at its added
+tokens, so later turns of a conversation only encode the messages they add.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -41,6 +44,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +58,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Ids are 4-byte arrays: a full cache is about 32 MiB of ids plus their texts.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -87,6 +92,8 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+# Concurrent first requests wait for one build and share its cache.
+_build_lock = threading.RLock()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -169,12 +176,15 @@ def _build_plan(tokenizer):
     if not hasattr(backend, "encode_batch") or not hasattr(backend, "to_str"):
         return None
     # Only the stock HF fast path: encode -> _encode_plus -> backend.encode_batch.
-    if type(tokenizer).encode is not PreTrainedTokenizerBase.encode:
+    if getattr(type(tokenizer), "encode", None) is not PreTrainedTokenizerBase.encode:
         return None
     if "encode" in vars(tokenizer) or "_encode_plus" in vars(tokenizer):
         return None
-    enc_plus = type(tokenizer)._encode_plus
-    if enc_plus.__module__ != "transformers.tokenization_utils_tokenizers":
+    enc_plus = getattr(type(tokenizer), "_encode_plus", None)
+    if (
+        getattr(enc_plus, "__module__", None)
+        != "transformers.tokenization_utils_tokenizers"
+    ):
         return None
     if getattr(tokenizer, "split_special_tokens", False):
         return None
@@ -211,8 +221,11 @@ def _plan_for(tokenizer):
         pass
     except TypeError:
         return _build_plan(tokenizer)
-    plan = _build_plan(tokenizer)
-    _plans[tokenizer] = plan
+    with _build_lock:
+        try:
+            return _plans[tokenizer]
+        except KeyError:
+            plan = _plans[tokenizer] = _build_plan(tokenizer)
     return plan
 
 
@@ -396,8 +409,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "I",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -421,9 +435,13 @@ def _segment_encoder_for(tokenizer):
         pass
     except TypeError:
         return None
-    plan = _plan_for(tokenizer)
-    encoder = None if plan is None else _SegmentEncoder(plan)
-    _segment_encoders[tokenizer] = encoder
+    with _build_lock:
+        try:
+            return _segment_encoders[tokenizer]
+        except KeyError:
+            plan = _plan_for(tokenizer)
+            encoder = None if plan is None else _SegmentEncoder(plan)
+            _segment_encoders[tokenizer] = encoder
     return encoder
 
 
@@ -445,3 +463,27 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    through ``encode_prompt_segments``."""
+    encoder = None
+    # No length threshold: a short conversation resends its earlier turns too.
+    if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and isinstance(text, str):
+        encoder = _segment_encoder_for(tokenizer)
+    if encoder is None or encoder.pattern is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    # Each first-pass (leftmost-longest) added-token match and gap is a segment.
+    segments, pos = [], 0
+    for match in encoder.pattern.finditer(text):
+        segments += (text[pos : match.start()], match.group())
+        pos = match.end()
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)
+
+
+def prepare_rendered_prompt_encoder(tokenizer):
+    """Build the segment encoder at startup, not in the first request (~0.5 s)."""
+    if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get():
+        _segment_encoder_for(tokenizer)

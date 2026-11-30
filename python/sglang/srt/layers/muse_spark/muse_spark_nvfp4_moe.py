@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,9 +141,74 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_sm90_w4a16(self, layer) -> bool:
+        """Repack the experts in place for the SM90 NVFP4 W4A16 kernel.
+
+        Keeps the checkpoint's tensors (same storage, shapes and dtypes) and
+        both FP32 W13 global scales. Returns False, with the weights untouched,
+        when they cannot take the layout; the caller then prepares Marlin.
+        """
+        from sglang.kernels.ops.moe.nvfp4_w4a16_moe_sm90 import (
+            check_repackable,
+            repack_nvfp4_moe_weights_sm90_,
+            scales_supported,
+            warmup_nvfp4_w4a16_moe_sm90,
+        )
+
+        reason = check_repackable(
+            layer.gate_up_proj, layer.gate_up_proj_weight_scale
+        ) or check_repackable(layer.down_proj, layer.down_proj_weight_scale)
+        if reason is None and not (
+            scales_supported(layer.gate_up_proj_weight_scale)
+            and scales_supported(layer.down_proj_weight_scale)
+        ):
+            reason = "negative or non-finite block scales"
+        if reason is None and not layer.moe_runner_config.is_gated:
+            reason = "expects gated (SwiGLU) experts"
+        if reason is not None:
+            logger.warning(
+                "nvfp4_w4a16_sm90 MoE cannot serve this layer (%s); using Marlin.",
+                reason,
+            )
+            return False
+        repack_nvfp4_moe_weights_sm90_(
+            layer.gate_up_proj.data, layer.gate_up_proj_weight_scale.data, gated=True
+        )
+        repack_nvfp4_moe_weights_sm90_(
+            layer.down_proj.data, layer.down_proj_weight_scale.data, gated=False
+        )
+        # (Re)loaded weights are in checkpoint order, whatever was swapped before.
+        layer.reset_expert_placement()
+        scale_2 = layer.gate_up_proj_weight_scale_2
+        if scale_2.dim() == 1:  # one scale shared by gate and up
+            copy_or_rebind_param(
+                layer,
+                "gate_up_proj_weight_scale_2",
+                scale_2.float().unsqueeze(1).expand(-1, 2).contiguous(),
+            )
+        # Compile and initialise every kernel variant now (once per process),
+        # not on the first request that needs it while serving.
+        warmup_nvfp4_w4a16_moe_sm90(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            layer.gate_up_proj_weight_scale_2,
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+            layer.down_proj_weight_scale_2,
+            num_global_experts=layer.global_num_experts,
+            local_expert_start=layer.local_expert_offset,
+            top_k=layer.top_k,
+        )
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
+        if backend is not None and backend.is_nvfp4_w4a16_sm90():
+            if getattr(layer, "use_sm90_w4a16", False):
+                if self._process_weights_for_sm90_w4a16(layer):
+                    return None
+                layer.use_sm90_w4a16 = False
         if backend is not None and backend.is_marlin():
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()

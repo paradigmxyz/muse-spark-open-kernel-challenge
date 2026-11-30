@@ -166,7 +166,12 @@ class _MoeRunnerBackendPredicates:
         return self.value in (
             MoeRunnerBackend.MARLIN.value,
             MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN.value,
+            MoeRunnerBackend.NVFP4_W4A16_SM90.value,
         )
+
+    def is_nvfp4_w4a16_sm90(self):
+        # Marlin, except in layers with their own SM90 NVFP4 kernel (Muse Spark's experts).
+        return self.value == MoeRunnerBackend.NVFP4_W4A16_SM90.value
 
     def is_experimental_sgl_marlin(self):
         return self.value == MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN.value
@@ -208,6 +213,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     MARLIN = "marlin"
     HUMMING = "humming"
     EXPERIMENTAL_SGL_MARLIN = "experimental_sgl_marlin"
+    NVFP4_W4A16_SM90 = "nvfp4_w4a16_sm90"
     LORA_CUTEDSL = "lora_cutedsl"
     LORA_TRITON = "lora_triton"
     LORA_MARLIN = "lora_marlin"

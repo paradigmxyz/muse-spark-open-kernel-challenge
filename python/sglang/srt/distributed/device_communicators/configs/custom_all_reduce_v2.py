@@ -262,6 +262,7 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 
 
 # SM90 (Hopper, H100/H200). Tuned on H200.
+# World 4 / 8 enable 2shot_push (5th field) up to what the push slots hold.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
@@ -286,8 +287,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         4: config(
             4,
-            graph=(384.0 * KB, 384.0 * KB, 128.0 * MB),
-            eager=(896.0 * KB, 896.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            graph=(160.0 * KB, 160.0 * KB, 128.0 * MB, Range(0, 0), 1792 * KB),
+            eager=(512.0 * KB, 512.0 * KB, 32.00 * MB, Range(0, 32 * MB), 1792 * KB),
         ),
         5: config(
             5,
@@ -306,8 +307,14 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph=(
+                128.0 * KB,
+                128.0 * KB,
+                32.00 * MB,
+                Range(512 * KB, 128 * MB),
+                512 * KB,
+            ),
+            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB), 512 * KB),
         ),
     }
 

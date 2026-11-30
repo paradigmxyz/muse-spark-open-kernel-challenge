@@ -6,6 +6,9 @@ and Lamport-spins the full rows together. Any TP world size; needs the plane's
 multicast mapping. The column-parallel projection that produces the slices
 lives in ``sglang.srt.layers.communication.muse_spark_gemm_ag``.
 
+One launch gathers at most one phase half of the plane; ``all_gather`` splits
+larger row counts. Large gathers unicast to the peers instead of multicasting.
+
 Unlike ``communication.gemm_ag`` (Kimi-K3), whose producer fuses the GEMV for
 one fixed TP8 shape, this gathers slices an external GEMM already computed.
 """
@@ -83,6 +86,21 @@ def gemm_ag_supported(
     )
 
 
+def gather_supported(comm: CustomAllReduceV2, n: int) -> bool:
+    """Whether ``all_gather`` can assemble ``[M, n]`` bf16 rows of any M on
+    ``comm``, an enabled multicast plane of at least two ranks."""
+    return (
+        n % (comm.world_size * _VEC) == 0
+        and comm.config.num_push_blocks >= 2
+        and max_rows_per_launch(comm, n) >= 1
+    )
+
+
+def max_rows_per_launch(comm: CustomAllReduceV2, n: int) -> int:
+    """Rows of width ``n`` one gather launch can stage (one phase half)."""
+    return comm.max_push_size * comm.world_size // (n * 2)
+
+
 def all_gather(
     comm: CustomAllReduceV2,
     local: torch.Tensor,
@@ -91,7 +109,20 @@ def all_gather(
     c: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
-    _jit_module(out.shape[1], comm.world_size).run(
-        comm.obj, local.contiguous(), b, c, out
-    )
+    module = _jit_module(out.shape[1], comm.world_size)
+    local = local.contiguous()
+    num_rows = out.shape[0]
+    step = max_rows_per_launch(comm, out.shape[1])
+    if num_rows <= step:
+        module.run(comm.obj, local, b, c, out)
+        return out
+    for start in range(0, num_rows, step):
+        end = min(start + step, num_rows)
+        module.run(
+            comm.obj,
+            local[start:end],
+            None if b is None else b[start:end],
+            None if c is None else c[start:end],
+            out[start:end],
+        )
     return out

@@ -449,6 +449,13 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _pinned_bf16_linear is not None
+        and bias is None
+        and addend is None
+        and (output := _pinned_bf16_linear(x, weight)) is not None
+    ):
+        return output
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -500,6 +507,28 @@ def get_bf16_gemm_backend() -> Bf16GemmBackend:
     if _BF16_GEMM_BACKEND is None:
         _BF16_GEMM_BACKEND = Bf16GemmBackend.AUTO
     return _BF16_GEMM_BACKEND
+
+
+_pinned_bf16_linear = None
+
+
+def enable_pinned_bf16_linear() -> None:
+    """Opt-in for a model whose projections the pinned cuBLASLt table was measured
+    for (Muse Spark on SM90); every other model keeps the default GEMM routes."""
+    global _pinned_bf16_linear
+    # Batch-invariant mode overrides aten::mm, which this route bypasses.
+    if (
+        get_bf16_gemm_backend().is_auto()
+        and get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.cublaslt_pinned_gemm import (
+            pinned_linear,
+            pinned_linear_available,
+        )
+
+        if pinned_linear_available():
+            _pinned_bf16_linear = pinned_linear
 
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
@@ -611,6 +640,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if _pinned_bf16_linear is not None and bias is None:
+            output = _pinned_bf16_linear(x, layer.weight)
+            if output is not None:
+                return output
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

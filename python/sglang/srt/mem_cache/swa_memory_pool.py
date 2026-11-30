@@ -43,6 +43,7 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_full_tokens_ratio: Optional[float] = None,
         **kwargs,
     ):
         self.size = size
@@ -129,6 +130,15 @@ class SWAKVPool(BaseSWAKVPool):
 
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
+        # HiCache splits --hicache-size by device bytes: a request-cap SWA pool
+        # keeps the ratio's share so the host pools do not change.
+        ratio_size_swa = int(size * (swa_full_tokens_ratio or 0))
+        if 0 < size_swa <= ratio_size_swa - page_size:
+            swa_size = self.swa_kv_pool.get_kv_size_bytes()
+            swa_bytes = sum(swa_size) if isinstance(swa_size, tuple) else swa_size
+            self.swa_kv_pool.host_capacity_bytes = (
+                swa_bytes * ratio_size_swa // size_swa
+            )
         logger.info(
             f"SWAKVPool {'VA upper bound' if self.post_capture_active else 'mem usage'}: {self.mem_usage:.2f} GB, swa size: {self.size_swa}, full size: {self.size}"
         )
