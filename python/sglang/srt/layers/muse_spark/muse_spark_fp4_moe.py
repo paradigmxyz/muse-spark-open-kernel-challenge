@@ -175,6 +175,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        self.mf_weights = None
+        self.mf_post_w: Optional[torch.Tensor] = None
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -560,6 +562,26 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_muse_fast(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        pre_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        from sglang.srt.layers.muse_fast.ops.moe import moe
+
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return moe(
+            hidden_states.contiguous(),
+            topk_ids.to(torch.int32),
+            topk_scores.float(),
+            self.local_expert_offset,
+            self.mf_weights,
+            self.mf_post_w,
+        )
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +667,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.mf_weights is not None:
+            return self._forward_muse_fast(
+                hidden_states, topk_scores, topk_ids, pre_expert_norm
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
