@@ -1391,8 +1391,12 @@ __global__ void Marlin(
         if constexpr (m_block_size_8) {
           mma_trans<scalar_t>(frag_a[k2][i], frag_b0, frag_b1, frag_c[i][j][0]);
         } else {
-          mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c[i][j][0]);
-          mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c[i][j][1]);
+          // Rows past block_num_valid_tokens are padding and are never written out;
+          // a 16-row sub-block made only of them needs no tensor-core work.
+          if (i == 0 || i * 16 < block_num_valid_tokens) {
+            mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c[i][j][0]);
+            mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c[i][j][1]);
+          }
         }
       }
     }
