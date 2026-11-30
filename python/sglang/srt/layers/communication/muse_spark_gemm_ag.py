@@ -69,3 +69,99 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def prefill_row_projection_supported(group, x, weight) -> bool:
+    """A large replicated projection with equal contiguous token-row shards."""
+    if group is None or group.world_size not in (2, 4, 8):
+        return False
+    if not x.is_cuda or x.ndim != 2 or weight.ndim != 2:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
+        return False
+    if weight.device != x.device or not weight.is_contiguous():
+        return False
+    m, k = x.shape
+    n = weight.shape[0]
+    return (
+        torch.cuda.get_device_capability(x.device) == (9, 0)
+        and m >= 512
+        and m % group.world_size == 0
+        and min(k, n) >= 1024
+        and k == weight.shape[1]
+        and k % 128 == 0
+        and n % 128 == 0
+    )
+
+
+def prefill_row_projection(group, x, weight):
+    """Compute full output rows once, then gather in original token order.
+
+    Input and weights must be replicated on the TP group. The complete K
+    reduction and full output dimension remain local, with FP32 output before
+    the single BF16 rounding. No persistent repacked weight or padding exists.
+    """
+    m_local = x.shape[0] // group.world_size
+    start = group.rank_in_group * m_local
+    local_fp32 = torch.mm(
+        x[start : start + m_local], weight.t(), out_dtype=torch.float32
+    )
+    local = local_fp32.to(x.dtype)
+    del local_fp32
+    return group.all_gather(local, dim=0)
+
+
+def small_projection_supported(group, x, weight) -> bool:
+    """Hopper column shards through an already-reserved multicast workspace."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    if group is None or group.world_size not in (2, 4, 8):
+        return False
+    comm = group.ca_comm
+    if (
+        not isinstance(comm, CustomAllReduceV2)
+        or comm.disabled
+        or not comm.has_multicast
+        or comm.world_size != group.world_size
+    ):
+        return False
+    if not x.is_cuda or x.ndim != 2 or weight.ndim != 2:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
+        return False
+    if weight.device != x.device or not weight.is_contiguous():
+        return False
+    m, k = x.shape
+    n = weight.shape[0]
+    return (
+        torch.cuda.get_device_capability(x.device) == (9, 0)
+        and 1 <= m < 512
+        and min(k, n) >= 1024
+        and k == weight.shape[1]
+        and k % 128 == 0
+        and n % (128 * group.world_size) == 0
+        and m * n * 2 <= comm.max_push_size
+        and comm.config.num_push_blocks >= 2
+    )
+
+
+def small_projection_local(comm, x, weight):
+    """Complete K reductions for this rank's contiguous output columns."""
+    n_local = weight.shape[0] // comm.world_size
+    start = comm.rank * n_local
+    local_fp32 = torch.mm(
+        x, weight[start : start + n_local].t(), out_dtype=torch.float32
+    )
+    return local_fp32.to(x.dtype)
+
+
+def small_projection(group, x, weight):
+    """Gather complete BF16 columns without an intermediate layout copy."""
+    comm = group.ca_comm
+    local = small_projection_local(comm, x, weight)
+    output = torch.empty(
+        x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device
+    )
+    return all_gather(comm, local, output)
