@@ -26,6 +26,7 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import xpu_moe_ld_padding_elems
+from sglang.srt.layers.muse_spark import sm90_kernels
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -418,6 +419,16 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _use_sm90_dense() -> bool:
+    # The sm_90 small-batch kernels pick their K split per batch-size bucket, so they
+    # yield to batch-invariant mode and to an explicitly chosen BF16 GEMM backend.
+    return (
+        sm90_kernels.ready("dense")
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -425,6 +436,11 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    # Small-batch sm_90 kernels for planned per-rank shapes; None keeps the stock dispatch below.
+    if _use_sm90_dense():
+        out = sm90_kernels.try_call("dense", x, weight, bias, addend, m=m)
+        if out is not None:
+            return out
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -611,6 +627,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        # Same sm_90 small-batch hook as _bf16_gemm_dispatch_impl.
+        if x.is_cuda and not torch.compiler.is_compiling() and _use_sm90_dense():
+            out = sm90_kernels.try_call(
+                "dense", x, layer.weight, bias, None, m=x.numel() // x.shape[-1]
+            )
+            if out is not None:
+                return out
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

@@ -1591,6 +1591,9 @@ class Envs:
     # debugging). Correctness is unaffected; this only changes performance.
     SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     SGLANG_NGRAM_FORCE_GREEDY_VERIFY = EnvBool(False)
+    # DFLASH drafter fc as per-rank column slices + all-gather; needs NVLink multicast.
+    # Above 8 tokens it also needs TP 4 or 8 and, on sm_90, AG_WIDE (to 512 tokens) or AG_CHUNK.
+    SGLANG_OPT_DFLASH_SPLIT_FC = EnvBool(True)
 
     # ===================================================================
     # Multimodal processing
@@ -2026,6 +2029,26 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Optional sm_90 (H100/H200) kernels; each falls back to the default path when
+    # unsupported or failing (see layers/muse_spark/sm90_kernels.py).
+    SGLANG_OPT_MUSE_SPARK_SM90_ROUTER = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SM90_DENSE = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SM90_MOE = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SM90_VERIFY_ATTN = EnvBool(True)
+    # Slice + all-gather projections on sm_90: pre-expert (POOLER_AG), up to 512 tokens (AG_WIDE),
+    # above 512 tokens as one slice GEMM plus chunked gathers (AG_CHUNK);
+    # all need NVLink multicast and TP 4 or 8.
+    SGLANG_OPT_MUSE_SPARK_SM90_POOLER_AG = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SM90_AG_WIDE = EnvBool(True)
+    SGLANG_OPT_MUSE_SPARK_SM90_AG_CHUNK = EnvBool(True)
+    # Above the custom all-reduce workspace: pooler, unpooler and drafter fc as row slices
+    # with the full weight plus NCCL reduce-scatter / all-gather; no multicast needed.
+    SGLANG_OPT_MUSE_SPARK_SM90_ROW_PROJ = EnvBool(True)
+    # With ROW_PROJ: keep the residual stream split by rows across layers, so the
+    # attention all-reduce becomes a reduce-scatter and the norms run on M / TP rows.
+    SGLANG_OPT_MUSE_SPARK_SM90_ROW_RESIDUAL = EnvBool(True)
+    # Thread-block-cluster norm + residual kernel on sm_90.
+    SGLANG_OPT_MUSE_SPARK_SM90_NORM_CLUSTER = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

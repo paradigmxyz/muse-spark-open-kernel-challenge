@@ -28,6 +28,12 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# MHA pools with pages under 16 tokens stage up to the 64 * 16 tokens a 16-token
+# page gets per round, within this byte cap (K and V, all layers). Arbitrary sizes.
+# A pool with many layers (46 sliding-window layers at 1 KV head of 128 fp8) fits only
+# ~180 tokens per 2 MiB, so 4 MiB keeps its rounds near 350 tokens for 4 MiB of GPU memory.
+_WRITE_BACK_STAGING_ROUND_TOKENS = _WRITE_BACK_STAGING_PAGE_CHUNK * 16
+_WRITE_BACK_STAGING_ROUND_MAX_BYTES = 4 << 20
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

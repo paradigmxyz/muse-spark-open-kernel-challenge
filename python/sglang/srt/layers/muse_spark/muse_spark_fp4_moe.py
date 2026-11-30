@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import sm90_kernels
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -156,6 +157,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
         self._post_expert_norm: Optional[nn.Module] = None
+        # True once the sm90 MoE kernel repacked Marlin's weight storage in place;
+        # the Marlin GEMMs must not read these parameters afterwards.
+        self.sm90_owns_storage = False
+        # Per-layer state of the sm90 MoE kernel, and its cached pre-expert-norm variant.
+        self.sm90_moe_state = None
+        self.sm90_moe_normed = None
         self._post_expert_norm_eps = 1e-8
         self._post_expert_norm_weight_first = True
         self._fused_finalize_op = (
@@ -384,6 +391,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if self.sm90_owns_storage:
+            raise RuntimeError(
+                "the sm90 MoE kernel owns this layer's weight storage; no Marlin path"
+            )
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -536,6 +547,20 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        # Fused sm90 NVFP4 MoE kernel; a layer it repacked has no Marlin fallback.
+        if sm90_kernels.ANY:
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            out = sm90_kernels.try_call(
+                "moe",
+                self,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                pre_norm=pre_expert_norm,
+            )
+            if out is not None:
+                return out
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(

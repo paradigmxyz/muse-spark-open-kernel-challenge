@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -36,6 +37,7 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+_SM90_NORM_CLUSTER = envs.SGLANG_OPT_MUSE_SPARK_SM90_NORM_CLUSTER.get()
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -76,8 +78,36 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+# sm_90 cluster policy by SM count: (max rows, cluster size) steps, measured on H200 at
+# hidden_size 8192 (clusters win up to 32 rows, lose from 64; 33-63 not measured).
+# Other SM counts are unmeasured and keep the single-CTA kernel, as on stock sm_90; a
+# 16-CTA cluster may not even fit the GPCs of a cut-down part or a MIG slice.
+_SM90_CLUSTER_STEPS = {132: ((8, 16), (32, 8))}
+
+
+@cache_once
+def _sm90_cluster_steps(device_index: int) -> tuple[tuple[int, int], ...]:
+    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    return _SM90_CLUSTER_STEPS.get(sms, ())
+
+
+def _cluster_size_sm90(num_tokens: int, steps: tuple[tuple[int, int], ...]) -> int:
+    if num_tokens > 0:
+        for max_rows, cluster_size in steps:
+            if num_tokens <= max_rows:
+                return cluster_size
+    return 1
+
+
+def _cluster_size_for_shape(
+    hidden_size: int,
+    num_tokens: int,
+    sm90_steps: Optional[tuple[tuple[int, int], ...]] = None,
+) -> int:
+    if sm90_steps is None:
+        cluster_size = cluster_size_for_num_tokens(num_tokens)
+    else:
+        cluster_size = _cluster_size_sm90(num_tokens, sm90_steps)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,9 +214,13 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        # Hopper has thread-block clusters too, with its own policy.
+        sm90 = major == 9 and _SM90_NORM_CLUSTER
+        supports_clusters = major >= 10 or sm90
+        sm90_steps = _sm90_cluster_steps(branch.device.index) if sm90 else None
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
+            _cluster_size_for_shape(hidden_size, m, sm90_steps=sm90_steps)
             if supports_clusters and not pre_norm_bf16
             else 1
         )

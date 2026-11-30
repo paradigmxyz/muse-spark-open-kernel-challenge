@@ -17,7 +17,16 @@ from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+    gemm_ag,
+    gemm_ag_chunked,
+    gemm_ag_chunked_supported,
+    gemm_ag_supported,
+    gemm_rows_ag,
+    row_proj_supported,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -705,6 +714,14 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        # gemm_ag needs the same fc input on every rank of the TP group;
+        # attention DP and prefill CP give ranks different tokens.
+        self.split_fc = (
+            not self.quantizable
+            and envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            and get_parallel().attn_dp_size == 1
+            and get_parallel().attn_cp_size == 1
+        )
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -772,6 +789,9 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            # Inference-only weight; the split path's GEMM exports it through DLPack,
+            # which rejects requires_grad.
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +859,25 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self.split_fc:
+            projected = self._fc_split_gather(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _fc_split_gather(self, x: torch.Tensor) -> torch.Tensor:
+        tp_group = get_parallel().tp_group
+        comm = tp_group.ca_comm
+        if gemm_ag_supported(comm, x, self.fc.weight):
+            return gemm_ag(comm, x, self.fc.weight)
+        out_bytes = x.shape[0] * self.fc.weight.shape[0] * x.element_size()
+        if row_proj_supported(tp_group, x, self.fc.weight, comm_bytes=out_bytes):
+            return gemm_rows_ag(tp_group, x, self.fc.weight)
+        if gemm_ag_chunked_supported(comm, x, self.fc.weight):
+            return gemm_ag_chunked(comm, x, self.fc.weight)
+        return self.fc(x)
 
     @torch.no_grad()
     def forward(
