@@ -827,8 +827,57 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project concatenated target-layer hidden states into draft hidden_size."""
+    def fc_row_split_supported(self) -> bool:
+        """Whether ``fc`` can run as ``gemm_rows_ag`` across the TP group: an
+        unquantized BF16 weight without bias, on Hopper behind a fabric that
+        suits the gather, and the same tokens on every TP rank."""
+        from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+            is_hopper,
+            row_split_fabric_ok,
+        )
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        fc = self.fc
+        quant_method = getattr(fc, "quant_method", None)
+        unquantized = quant_method is None or isinstance(
+            quant_method, UnquantizedLinearMethod
+        )
+        parallel = get_parallel()
+        return (
+            unquantized
+            and getattr(fc, "bias", None) is None
+            and fc.weight.dtype == torch.bfloat16
+            and fc.weight.is_cuda
+            and parallel.tp_size > 1
+            and parallel.attn_tp_size == parallel.tp_size
+            and is_hopper(fc.weight.device)
+            and row_split_fabric_ok(parallel.tp_group)
+        )
+
+    def _apply_fc(self, x: torch.Tensor, split_rows: bool) -> torch.Tensor:
+        """``fc(x)``; with ``split_rows`` (prefill), each TP rank computes its
+        block of rows and the group gathers them (see ``gemm_rows_ag``). Each
+        row keeps its own full-K dot products, so values match the replicated
+        GEMM up to its accumulation order."""
+        if split_rows:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                gemm_rows_ag,
+                row_split_supported,
+            )
+
+            tp_group = get_parallel().tp_group
+            if row_split_supported(tp_group, x, self.fc.weight):
+                return gemm_rows_ag(tp_group, x, self.fc.weight)
+        projected = self.fc(x)
+        return projected[0] if self.quantizable else projected
+
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, split_rows: bool = False
+    ) -> torch.Tensor:
+        """Project concatenated target-layer hidden states into draft hidden_size.
+
+        ``split_rows`` is for prefill batches on a draft whose
+        ``fc_row_split_supported()`` holds on every TP rank."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +888,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._apply_fc(target_hidden, split_rows))
 
     @torch.no_grad()
     def forward(
@@ -1076,7 +1122,9 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, split_rows: bool = False
+    ) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
@@ -1098,10 +1146,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._apply_fc(fused, split_rows))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

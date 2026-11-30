@@ -344,6 +344,38 @@ for _bk in ("torch", "jit", "triton"):
 del _bk
 register_kernel(
     KernelSpec(
+        op="moe.nvfp4_marlin_dequant_moe",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.moe.nvfp4_marlin_dequant_moe:nvfp4_marlin_dequant_moe"
+        ),
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_grouped_moe",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.nvfp4_grouped_moe:nvfp4_grouped_moe",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_grouped_moe_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.nvfp4_grouped_moe:nvfp4_grouped_moe_routed",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.muse_spark_post_expert_finalize",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum",

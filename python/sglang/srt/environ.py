@@ -1567,6 +1567,22 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH prompt lookup: when a request's latest tokens repeat an earlier
+    # span of the same request, verify the tokens that followed that span
+    # instead of the draft model's chain (the draft model still runs). Output
+    # is unchanged; only how many tokens a verify step commits changes.
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    # Skip prompt lookup when its per-request token table would exceed this.
+    SGLANG_DFLASH_PROMPT_LOOKUP_MAX_MB = EnvInt(512)
+    # On Hopper, split the draft's context projection (fc) of prefill batches
+    # by rows across TP ranks (row blocks + all-gather) instead of computing
+    # it in full on every rank. Decode is unchanged.
+    SGLANG_ENABLE_DFLASH_PREFILL_FC_ROW_SPLIT = EnvBool(True)
+    # FA3 target verify: build FA3's scheduler metadata once per step for each
+    # attention kind (full, sliding window) and hand it to every layer of that
+    # kind, instead of each call preparing it again. It is the metadata FA3
+    # would build itself, so outputs are unchanged.
+    SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,9 +2042,39 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On Hopper, run large prefill batches of the Marlin NVFP4 experts as BF16
+    # grouped GEMMs on dequantized weights.
+    SGLANG_ENABLE_MUSE_SPARK_DEQUANT_PREFILL_MOE = EnvBool(True)
+    # On Hopper, repack the Marlin NVFP4 experts for the grouped W4A16 MoE
+    # kernel (nvfp4_grouped_moe.py), checked against Marlin at load.
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_NVFP4_MOE = EnvBool(True)
+    # Let the grouped kernel's routing kernel also map the expert ids to local
+    # ids and apply the pre-expert RMSNorm (two fewer steps per MoE layer).
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_MOE_FUSED_INPUT = EnvBool(True)
+    # Let the grouped kernel's second GEMM write each route's output row in
+    # place instead of a separate gather kernel copying it there.
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_MOE_SCATTER_OUTPUT = EnvBool(True)
+    # Launch the grouped kernel's GEMMs as programmatic dependent launches
+    # (each starts while the kernel before it finishes, then waits for it).
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_MOE_PDL = EnvBool(True)
+    # With those PDL launches on, launch the fused finalize after GEMM2 as a
+    # programmatic dependent launch too.
+    SGLANG_ENABLE_MUSE_SPARK_GROUPED_MOE_FINALIZE_PDL = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # On Hopper, split large batches of the replicated pooler / unpooler GEMMs
+    # by rows across TP ranks (row blocks + all-gather) instead of computing
+    # them in full on every rank. Small batches are unchanged.
+    SGLANG_ENABLE_MUSE_SPARK_SLICED_PROJECTIONS = EnvBool(True)
+    # With the row split on, reduce-scatter the expert sum of large prefill
+    # batches into the unpooler's row blocks instead of all-reducing it, and
+    # apply the pre-expert norm to the pooler's row blocks before their gather.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_REDUCE_SCATTER = EnvBool(True)
+    # On FA3 decode and target verify, let the QK-norm kernel also write K and
+    # V into the KV cache and emit the FP8 query (as on TRT-LLM), instead of
+    # three casts and a separate cache store.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

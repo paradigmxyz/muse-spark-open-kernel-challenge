@@ -1274,6 +1274,12 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+        # Models with optional fast paths report the ones this rank ended up on.
+        log_fast_paths = getattr(model_runner.model, "log_fast_paths", None)
+        if log_fast_paths is not None:
+            log_fast_paths(
+                prompt_lookup=getattr(self.draft_worker, "prompt_lookup_enabled", False)
+            )
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:

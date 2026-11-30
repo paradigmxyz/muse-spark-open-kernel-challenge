@@ -20,7 +20,10 @@ from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import 
     FusedPostExpertNormWeightedSumTRTLLM,
 )
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+    _MIN_TOKENS_FOR_FUSED,
     fused_post_expert_norm_weighted_sum,
+    local_expert_ids,
+    small_post_expert_norm_weighted_sum,
 )
 from sglang.srt.layers.moe import MoeRunnerBackend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -52,6 +55,34 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+
+
+_EXACT_SMALL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# Smallest normal FP32 value. The finalize kernel's rsqrt flushes subnormal
+# inputs to zero, so only an eps at least this large keeps rsqrt(0 + eps) finite.
+_FP32_MIN_NORMAL = 2.0**-126
+
+
+def _small_finalize_exact(
+    expert_output: torch.Tensor,
+    topk_scores: torch.Tensor,
+    norm_weight: Optional[torch.Tensor],
+) -> bool:
+    """Whether ``small_post_expert_norm_weighted_sum`` reproduces the torch
+    branch exactly: every input widens to FP32 without rounding."""
+    return (
+        expert_output.dim() == 3
+        and expert_output.dtype in _EXACT_SMALL_DTYPES
+        and topk_scores.dtype in _EXACT_SMALL_DTYPES
+        and topk_scores.shape == expert_output.shape[:2]
+        and (
+            norm_weight is None
+            or (
+                norm_weight.dtype in _EXACT_SMALL_DTYPES
+                and norm_weight.shape == expert_output.shape[2:]
+            )
+        )
+    )
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -513,13 +544,9 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_experts
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-        offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
+        local_topk_ids = local_expert_ids(
+            topk_ids, self.local_expert_offset, self.num_local_experts
         )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -534,13 +561,34 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        apply_norm = post_expert_norm is not None
+        if hidden_states.shape[0] < _MIN_TOKENS_FOR_FUSED:
+            if _small_finalize_exact(expert_output, topk_scores, weight):
+                return small_post_expert_norm_weighted_sum(
+                    expert_output,
+                    topk_scores,
+                    norm_weight=weight,
+                    eps=eps,
+                    weight_first=weight_first,
+                    apply_norm=apply_norm,
+                ).to(hidden_states.dtype)
+            slot_ids = None
+        elif not apply_norm or eps >= _FP32_MIN_NORMAL:
+            # GEMM2 writes +0 rows for remote slots, so with a normal eps each
+            # one contributes a signed zero. The kernel's FP32 sum starts at +0 and
+            # round-to-nearest never makes it -0, so adding a zero is a no-op
+            # and skipping those slots keeps the output bit for bit.
+            slot_ids = local_topk_ids
+        else:
+            slot_ids = None
         return fused_post_expert_norm_weighted_sum(
             expert_output,
             topk_scores,
             norm_weight=weight,
             eps=eps,
             weight_first=weight_first,
-            apply_norm=post_expert_norm is not None,
+            apply_norm=apply_norm,
+            slot_expert_ids=slot_ids,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()

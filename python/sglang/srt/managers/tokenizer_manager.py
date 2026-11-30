@@ -243,6 +243,12 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
         )
 
 
+def _tokenizers_serial_in_child():
+    # A forked child has none of the parent's tokenizers (rayon) pool threads,
+    # so it must encode serially, whatever the parent's setting.
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
 @lru_cache(maxsize=1)
 def _ragged_verify_cap_accept() -> bool:
     # The mode env is fixed at server launch; cache to keep it off the
@@ -632,7 +638,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 self.processor = _processor
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
-                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                # Tokenizers parallelism stays on in this process; only its
+                # forked children (and the preprocessing workers, see
+                # _init_cpu_worker) turn it off for themselves.
+                os.register_at_fork(after_in_child=_tokenizers_serial_in_child)
         else:
             self.mm_processor = self.processor = None
 

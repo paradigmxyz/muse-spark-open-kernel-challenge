@@ -29,10 +29,12 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
+    grouped_moe_fused_input_enabled,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -51,6 +53,42 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# Mean routed tokens per expert (num_tokens * top_k / num_experts) from which
+# large batches dequantize the experts to BF16 and run grouped BF16 GEMMs
+# instead of Marlin. The dequant is a fixed pass over each local expert's
+# weights while Marlin's extra cost grows with the tokens routed to it, so the
+# crossover is a per-expert route count. Measured only on H200, one MoE layer
+# with N = K = 4096, 32 of 256 experts per rank, top-8, uniform routing, on an
+# earlier SGLang revision: at 256 routes per expert the two paths were even;
+# at 320 this path took 3.6-3.7 ms against 4.4 ms for Marlin.
+_DEQUANT_MOE_MIN_ROUTES_PER_EXPERT = 320
+
+
+def _marlin_block_size_m(
+    num_tokens: int, topk: int, global_num_experts: int, expert_parallel: bool
+) -> int:
+    """Pick Marlin's ``moe_block_size`` from the mean routes per expert.
+
+    A rank that holds 1/ep of the experts also receives about 1/ep of the
+    routes, so the mean load of a local expert is
+    ``num_tokens * topk / global_num_experts`` with or without expert
+    parallelism. Dividing by the local expert count instead overestimates it
+    by the EP size and picks tiles that are mostly padding.
+
+    Under expert parallelism the 8-row tile is kept only while no expert can
+    receive more than 8 routes (an expert gets at most one route per token).
+    Beyond that, a popular expert spills into a second tile, which costs
+    nearly a full tile of work, while a 16-row tile costs about the same as
+    an 8-row one.
+    """
+    candidates = _MARLIN_BLOCK_SIZE_M_CANDIDATES
+    if expert_parallel and num_tokens > candidates[0]:
+        candidates = candidates[1:]
+    for block_size_m in candidates:
+        if num_tokens * topk / global_num_experts / block_size_m < 0.9:
+            break
+    return block_size_m
 
 
 def _resolve_moe_runner_backend():
@@ -152,6 +190,26 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        # Large prefill batches dequantize the experts and use grouped BF16
+        # GEMMs instead of Marlin. Hopper only: there grouped_mm is a CUTLASS
+        # kernel with FP32 accumulation, which is where it was validated.
+        self._dequant_moe_min_tokens = None
+        if (
+            self.use_marlin
+            and capability is not None
+            and capability[0] == 9
+            and envs.SGLANG_ENABLE_MUSE_SPARK_DEQUANT_PREFILL_MOE.get()
+            and self.params_dtype == torch.bfloat16
+            and num_local_experts & (num_local_experts - 1) == 0
+            and intermediate_size % 256 == 0
+            and hidden_size % 512 == 0
+        ):
+            self._dequant_moe_min_tokens = -(
+                -_DEQUANT_MOE_MIN_ROUTES_PER_EXPERT * num_experts // top_k
+            )
+        # Set at load when the experts are repacked for the grouped NVFP4 MoE
+        # kernel (see MuseSparkNvFp4FusedMoEMethod); then no Marlin copy exists.
+        self._grouped_experts = None
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -405,11 +463,28 @@ class MuseSpark1xFp4Experts(nn.Module):
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+
+        if (
+            self._dequant_moe_min_tokens is not None
+            and num_tokens >= self._dequant_moe_min_tokens
+        ):
+            expert_outputs = self._dequant_expert_outputs(
+                hidden_states, local_topk_ids
+            )
+            if expert_outputs is not None:
+                return expert_outputs.view(num_tokens, topk, size_k), local_topk_ids
+
+        if self._grouped_experts is not None:
+            return (
+                self._grouped_expert_outputs(hidden_states, local_topk_ids),
+                local_topk_ids,
+            )
+
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(
+            num_tokens, topk, self.global_num_experts, expert_map is not None
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -517,6 +592,153 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _dequant_expert_outputs(
+        self, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Marlin-equivalent expert outputs from dequantized BF16 experts.
+
+        Returns None, and the caller runs Marlin, when the global scales are
+        not one per expert or no chunk plan fits; both are decided from shapes
+        alone. Errors from the op propagate.
+
+        The per-call scratch is capped at what the Marlin path allocates for
+        the same batch. The allocation pattern differs, so a CUDA graph memory
+        pool can still grow slightly (about 230 MiB per rank in one H200 probe).
+        """
+        from sglang.kernels.ops.moe.nvfp4_marlin_dequant_moe import (
+            nvfp4_marlin_dequant_moe,
+            plan_experts_per_chunk,
+        )
+
+        per_expert = (self.num_local_experts,)
+        if (
+            tuple(self.w13_weight_scale_2.shape) != per_expert
+            or tuple(self.w2_weight_scale_2.shape) != per_expert
+        ):
+            return None
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        marlin_scratch_bytes = (
+            hidden_states.element_size()
+            * num_tokens
+            * topk
+            * (max(2 * size_n, size_k) + size_n)
+        )
+        experts_per_chunk = plan_experts_per_chunk(
+            num_tokens,
+            topk,
+            self.num_local_experts,
+            size_n,
+            size_k,
+            marlin_scratch_bytes,
+        )
+        if experts_per_chunk is None:
+            return None
+        grouped = self._grouped_experts
+        if grouped is not None:
+            weights = (grouped.w13, grouped.w13_scale, grouped.w2, grouped.w2_scale)
+            layout = "grouped"
+        else:
+            weights = (
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w2_weight,
+                self.w2_weight_scale,
+            )
+            layout = "marlin"
+        return nvfp4_marlin_dequant_moe(
+            hidden_states,
+            local_topk_ids,
+            weights[0],
+            weights[1],
+            self.w13_weight_scale_2,
+            weights[2],
+            weights[3],
+            self.w2_weight_scale_2,
+            experts_per_chunk,
+            weight_layout=layout,
+        )
+
+    def _grouped_expert_outputs(
+        self, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Marlin-equivalent ``[T, topk, K]`` expert outputs from the grouped
+        NVFP4 MoE kernel; rows of routes to other ranks are left undefined."""
+        from sglang.kernels.ops.moe.nvfp4_grouped_moe import nvfp4_grouped_moe
+
+        num_tokens, size_k = hidden_states.shape
+        return nvfp4_grouped_moe(
+            hidden_states,
+            local_topk_ids,
+            self._grouped_experts,
+            self.global_num_experts,
+        ).view(num_tokens, local_topk_ids.shape[1], size_k)
+
+    def fused_input_handles(self, num_tokens: int) -> bool:
+        """Batches the grouped kernel serves (the dequant path takes the rest)."""
+        return (
+            self._dequant_moe_min_tokens is None
+            or num_tokens < self._dequant_moe_min_tokens
+        )
+
+    def _grouped_fused_input_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        pre_expert_norm: Optional[nn.Module],
+        pdl_finalize: bool = False,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, bool]]:
+        """``_marlin_expert_outputs`` of the normed input in one grouped call
+        that also remaps the ids and applies the norm, or None (separate
+        steps). Decided from the layer and shapes only, the same on every rank.
+        The flag says whether the caller's finalize, launched next, must be a
+        programmatic dependent launch (only if ``pdl_finalize`` asked for it)."""
+        from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
+
+        if (
+            self._grouped_experts is None
+            or not grouped_moe_fused_input_enabled()
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.dim() != 2
+            or not self.fused_input_handles(hidden_states.shape[0])
+        ):
+            return None
+        norm_weight, eps = None, 0.0
+        if pre_expert_norm is not None:
+            # Only the plain RMSNorm, whose CUDA forward is F.rms_norm.
+            if type(pre_expert_norm) is not MuseSpark1xRMSNorm:
+                return None
+            norm_weight = pre_expert_norm._get_effective_weight()
+            eps = pre_expert_norm.eps
+            if norm_weight is None or norm_weight.dtype != hidden_states.dtype:
+                return None
+        from sglang.kernels.ops.moe.nvfp4_grouped_moe import (
+            nvfp4_grouped_moe_routed,
+            nvfp4_grouped_moe_routed_pdl,
+        )
+
+        num_tokens, size_k = hidden_states.shape
+        args = (hidden_states, topk_ids, self._grouped_experts, self.global_num_experts)
+        kwargs = dict(expert_map=self._expert_map, norm_weight=norm_weight, norm_eps=eps)
+        if pdl_finalize:
+            outputs, local_ids, pdl = nvfp4_grouped_moe_routed_pdl(*args, **kwargs)
+        else:
+            outputs, local_ids = nvfp4_grouped_moe_routed(*args, **kwargs)
+            pdl = False
+        return outputs.view(num_tokens, topk_ids.shape[1], size_k), local_ids, pdl
+
+    def use_grouped_experts(self, experts) -> None:
+        """Serve this layer from ``experts`` (an ``NvFp4GroupedExperts``) and
+        drop the Marlin copy of the weights; the global scales stay."""
+        self._grouped_experts = experts
+        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+            if name in self._parameters:
+                del self._parameters[name]
+            elif hasattr(self, name):
+                delattr(self, name)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -536,13 +758,35 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+        # The grouped kernel's last GEMM can let the fused finalize launch as
+        # its programmatic dependent. Asked for only when nothing has to run
+        # between the two: the post-expert norm is already cached (no rebuild
+        # below) and the finalize's inputs need no contiguous() copy.
+        norm_weight = self._post_expert_norm_weight
+        pdl_finalize = (
+            self._post_expert_norm is post_expert_norm
+            and norm_weight is not None
+            and norm_weight.is_contiguous()
+            and topk_scores.is_contiguous()
+            and envs.SGLANG_ENABLE_MUSE_SPARK_GROUPED_MOE_FINALIZE_PDL.get()
         )
+        fused = self._grouped_fused_input_outputs(
+            hidden_states, topk_ids, pre_expert_norm, pdl_finalize=pdl_finalize
+        )
+        finalize_pdl = False
+        if fused is not None:
+            expert_outputs, local_topk_ids, finalize_pdl = fused
+        else:
+            if pre_expert_norm is not None:
+                hidden_states = pre_expert_norm(hidden_states)
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
+            assert not finalize_pdl
             self.set_post_expert_norm(post_expert_norm)
+        # With finalize_pdl no kernel may launch between the grouped call and
+        # the finalize: the finalize would depend on that kernel instead.
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -551,7 +795,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                pdl=finalize_pdl,
             )
+        assert not finalize_pdl
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
