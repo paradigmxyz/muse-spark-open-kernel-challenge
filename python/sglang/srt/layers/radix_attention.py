@@ -33,6 +33,7 @@ from sglang.srt.layers.attention.graph_utils import (
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
 )
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -121,6 +122,16 @@ class RadixAttention(nn.Module):
         key_value_num_tokens: Optional[int] = None,
         **kwargs,
     ):
+        if (
+            layernorm_sp._wmov is not None
+            and forward_batch is not None
+            and not layernorm_sp.wmov_stream_capturing()
+        ):
+            # Plain-eager hook only: under a capture this top-of-forward
+            # runs INSIDE the segment, so the fork defers to the break.
+            layernorm_sp.wmov_attention_break(
+                self.layer_id, q.shape[0], forward_batch.forward_mode
+            )
         if k is not None:
             assert v is not None
             k = k.view(
@@ -198,6 +209,12 @@ class RadixAttention(nn.Module):
         **kwargs,
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
+        if layernorm_sp._wmov is not None:
+            # True eager region: the segment ends before this body runs
+            # (capture) and the break fn re-executes at every replay.
+            layernorm_sp.wmov_attention_break(
+                self.layer_id, q.shape[0], get_forward_batch().forward_mode
+            )
         forward_batch = get_forward_batch()
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
@@ -242,3 +259,10 @@ class RadixAttention(nn.Module):
             if lse_output is not None:
                 lse_output[: lse.shape[0]].copy_(lse)
                 lse_output[lse.shape[0] :].zero_()
+        if getattr(self, "_wmov_hook", False):
+            # wmov6: this rank's attention output is final; publish the flag
+            # the peers' captured consumers wait on (and learn their output
+            # pointers at capture time). Tagged target layers only.
+            layernorm_sp.wmov_attention_publish(
+                self.layer_id, output, forward_batch.forward_mode
+            )

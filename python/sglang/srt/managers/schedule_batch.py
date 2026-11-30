@@ -263,6 +263,10 @@ def split_cached_prefix_by_tier(
         host = 0 if host_hit_is_storage else host_hit_len - storage_in_host
     device = prefix_len - host - storage
     return device, host, storage
+def _spec_tail_ids(seqlens_m1: List[int], device: torch.device) -> torch.Tensor:
+    return torch.tensor(
+        seqlens_m1, dtype=torch.int64, pin_memory=True
+    ).to(device, non_blocking=True)
 
 
 def _compute_pad_values(identity: bytes) -> Tuple[int, ...]:
@@ -3290,10 +3294,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            tail_base = _spec_tail_ids(
                 [r.seqlen - 1 for r in running_batch.reqs],
-                dtype=torch.int64,
-                device=self.seq_lens.device,
+                self.seq_lens.device,
             )
             running_out_cache_loc = self.req_to_token_pool.req_to_token[
                 running_batch.req_pool_indices.long(),
