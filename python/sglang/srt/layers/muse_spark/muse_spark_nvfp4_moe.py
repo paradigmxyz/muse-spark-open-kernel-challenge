@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Callable, Optional, cast
 
 import torch
 
@@ -84,6 +84,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    before_marlin_prepare: Optional[Callable[[], None]] = None
+    after_marlin_prepare: Optional[Callable[[], None]] = None
+
     def create_weights(
         self,
         layer,
@@ -125,6 +128,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if self.before_marlin_prepare is not None:
+            self.before_marlin_prepare()
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +141,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if self.after_marlin_prepare is not None:
+            self.after_marlin_prepare()
         return result
 
     def process_weights_after_loading(self, layer):
