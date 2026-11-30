@@ -138,10 +138,35 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _repack_for_nvfp4_sm90(self, layer) -> None:
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            repack_modelopt_nvfp4_moe_for_sm90,
+        )
+
+        # Gate column only, as Marlin collapses it: both kernels then hand the
+        # post-expert RMSNorm the same per-expert gain to cancel.
+        gate_scale = layer.gate_up_proj_weight_scale_2.data[:, 0].contiguous()
+        # The loader keeps a layer's native tensors alive until its hook returns, so
+        # the previous layer's are only cached by now. The repacked tensors have other
+        # sizes; carved from those blocks they would pin the unused part of each.
+        torch.cuda.empty_cache()
+        layer.nvfp4_sm90_experts = repack_modelopt_nvfp4_moe_for_sm90(
+            w13_weight=layer.gate_up_proj.data,
+            w13_weight_scale=layer.gate_up_proj_weight_scale.data,
+            w13_weight_scale_2=gate_scale,
+            w2_weight=layer.down_proj.data,
+            w2_weight_scale=layer.down_proj_weight_scale.data,
+            w2_weight_scale_2=layer.down_proj_weight_scale_2.data,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_nvfp4_sm90:
+                return self._repack_for_nvfp4_sm90(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
