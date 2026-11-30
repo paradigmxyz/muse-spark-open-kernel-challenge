@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -28,7 +29,22 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    from sglang.kernels.ops.communication.muse_spark_all_gather import (
+        wide_projection_arch,
+    )
+
+    return torch.cuda.get_device_capability()[0] >= 10 or wide_projection_arch()
+
+
+def _config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    """(cluster size, threads, prefetch). On SM90 only the row variant (cluster size 1): it sums the squares of the
+    stream values it stores, as the norm_residual row kernel does on SM90; the cluster variants form
+    that sum from the unrounded branch."""
+    if torch.cuda.get_device_capability()[0] >= 10:
+        return norm_residual_launch_config(
+            hidden_size=hidden_size, num_tokens=num_tokens
+        )
+    return (1, *_launch_config(hidden_size, num_tokens))
 
 
 @cache_once
@@ -81,9 +97,7 @@ def all_gather_norm_residual_supported(
     if not _supports_clusters():
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _config(hidden_size, num_tokens)
     except RuntimeError:
         return False
     return comm.config.num_push_blocks >= 2 and (
@@ -106,7 +120,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

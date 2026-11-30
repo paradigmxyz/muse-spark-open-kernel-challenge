@@ -549,3 +549,18 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+# Muse Spark SM90 kernels (Hopper only); their runtime integration is in srt/layers/muse_spark.
+for _op, _target in (
+    ("muse_spark_sm90_router_small", "muse_spark_sm90_router:rr_small"),
+    ("muse_spark_sm90_router", "muse_spark_sm90_router:rk"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.gemm.{_target}",
+            capabilities=_SM90,
+        )
+    )
+del _op, _target

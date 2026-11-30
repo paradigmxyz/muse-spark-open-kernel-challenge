@@ -320,11 +320,14 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_local = None
         if self.pull_enabled:
+            pull_workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_local = pull_workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +455,25 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def pull_input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """This rank's pull workspace as a ``shape`` tensor when an all-reduce of that size would take the multicast
+        2shot path, else None. A producer that writes its output here and all-reduces it next skips both staging
+        copies; the result comes back in the same buffer. It holds only until the next all-reduce."""
+        if self.disabled or self._pull_local is None or self.override_algo is not None:
+            return None
+        n = 1
+        for d in shape:
+            n *= d
+        nbytes = n * torch.empty((), dtype=dtype).element_size()
+        if nbytes > self._pull_local.numel() or nbytes % 16:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -33,6 +34,19 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+
+
+def wide_projection_arch(device=None) -> bool:
+    """Arches where replicated projections split across TP above SMALL_PROJECTION_MAX_TOKENS: B300 and (opt-out
+    with SGLANG_ENABLE_MUSE_SPARK_SM90_SPLIT_PROJ=0) SM90, whose kernels use only sm_90 features (multimem, clusters)."""
+    if (
+        torch.version.cuda is None
+    ):  # NVIDIA only: a ROCm device can report capability (9, 0)
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap == (10, 3) or (
+        cap == (9, 0) and envs.SGLANG_ENABLE_MUSE_SPARK_SM90_SPLIT_PROJ.get()
+    )
 
 
 @cache_once
@@ -72,7 +86,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and wide_projection_arch(x.device)
             )
         )
         and weight.shape[1] == k

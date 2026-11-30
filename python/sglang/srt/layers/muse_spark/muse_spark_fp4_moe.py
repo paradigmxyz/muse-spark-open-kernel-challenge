@@ -104,6 +104,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self.global_num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.local_expert_offset = local_expert_offset
+        self._sm90_experts = None  # set by muse_spark_sm90_moe.try_prepare
         self.hidden_size = hidden_size
         self.intermediate_size_per_partition = intermediate_size
         self.top_k = top_k
@@ -644,8 +645,21 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        stage_ar: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if self._sm90_experts is not None:
+                from sglang.srt.layers.muse_spark import muse_spark_sm90_moe
+
+                return muse_spark_sm90_moe.forward(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm,
+                    stage_ar,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

@@ -81,12 +81,23 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging pages are contiguous, so a run of consecutive destination pages is one contiguous copy
+    // (small pages, e.g. page_size 1, would otherwise cost one copy per token); the bytes copied are the same.
+    int64_t page_offset = 0;
+    while (page_offset < num_pages) {
+      int64_t run = 1;
+      const int64_t first = dst_indices_ptr[page_offset * page_size];
+      while (page_offset + run < num_pages &&
+             dst_indices_ptr[(page_offset + run) * page_size] == first + run * page_size) {
+        ++run;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(first * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(
+          cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run), cudaMemcpyDeviceToHost, stream));
+      page_offset += run;
     }
   }
 }

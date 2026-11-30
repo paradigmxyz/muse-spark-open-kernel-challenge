@@ -241,6 +241,10 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         self.draft_swa_window = params.draft_swa_window
+        # Set by a DFLASH drafter that skips prefill K/V rows (Muse Spark):
+        # fn(req, own, tree, start, end) after an insert re-points the request's
+        # [start, end) from its own slots `own` onto the tree's slots `tree`.
+        self.draft_kv_repoint = None
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
@@ -1208,10 +1212,11 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=req.cache_salt,
         )
 
+        # A request whose prefill skipped draft K/V rows (DFLASH on Muse Spark)
+        # frees them before a finished insert too, so they never enter the tree live.
         if (
-            not is_finished
-            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
-        ):
+            not is_finished or getattr(req, "draft_kv_skipped", False)
+        ) and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
             # be where the insert stops, or the leaf it creates keeps less than a
             # sliding window of live SWA and the match after the insert rejects it.
@@ -1292,6 +1297,13 @@ class UnifiedRadixCache(BasePrefixCache):
         assert (
             new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
         ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        if (
+            self.draft_kv_repoint is not None
+            and new_prefix_len > req.kv.cache_protected_len
+        ):
+            self.draft_kv_repoint(
+                req, values, new_indices, req.kv.cache_protected_len, new_prefix_len
+            )
         self.req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
             new_indices[req.kv.cache_protected_len :],

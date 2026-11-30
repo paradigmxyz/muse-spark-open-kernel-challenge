@@ -73,7 +73,18 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+# Smallest forward that runs SP; 0 = every prefill. Muse Spark's
+# SGLANG_OPT_MUSE_SPARK_FFN_SP sets 513 (chunks of <= 512 tokens keep the split
+# projections), and only when the prefill graph buckets keep that cutoff.
+_sp_min_tokens = 0
+
+
+def set_sp_min_tokens(num_tokens: int) -> None:
+    global _sp_min_tokens
+    _sp_min_tokens = num_tokens
+
+
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
@@ -82,6 +93,8 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
+    if _sp_min_tokens and (num_tokens is None or num_tokens < _sp_min_tokens):
+        return False
     return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
 
 
@@ -128,14 +141,39 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+def sp_exit_gather(
+    hidden_states: torch.Tensor, num_tokens: int, spans=None
+) -> torch.Tensor:
     """g: all-gather the per-rank shards back to the full sequence along dim 0,
-    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+    then narrow to ``num_tokens`` (dropping the entry-scatter padding).
+
+    ``spans``: [lo, hi) rows, from host metadata every rank holds, that are the
+    only rows anything reads. Only those are filled, by one broadcast from each
+    rank that holds some of them, in rank order on every rank; the other rows
+    are left unwritten. Each filled row is a byte copy, as in the all-gather."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
         return hidden_states[:num_tokens]
     hidden_states = hidden_states.contiguous()
+    if spans is not None:
+        n, rest = hidden_states.shape[0], hidden_states.shape[1:]
+        output = hidden_states.new_empty((num_tokens, *rest))
+        for r in range(tp_size):
+            own = [(max(a, r * n), min(b, r * n + n)) for a, b in spans]
+            own = [(a, b) for a, b in own if a < b]
+            if not own:
+                continue
+            if r == tp_group.rank_in_group:
+                buf = torch.cat([hidden_states[a - r * n : b - r * n] for a, b in own])
+            else:
+                buf = hidden_states.new_empty((sum(b - a for a, b in own), *rest))
+            tp_group.broadcast(buf, src=r)
+            i = 0
+            for a, b in own:
+                output[a:b] = buf[i : i + b - a]
+                i += b - a
+        return output
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
@@ -156,7 +194,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,13 +222,23 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, rows: Optional[int] = None) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    depends only on layer properties and rows and is identical across TP ranks.
+    A linear marked ``_sp_nccl_only`` always takes the NCCL all-gather /
+    reduce-scatter fallback.
     """
+    if getattr(linear, "_sp_nccl_only", False):
+        return False
+    if rows is not None and not (
+        getattr(linear, "_sp_fused_min", 0)
+        <= rows
+        <= getattr(linear, "_sp_fused_rows", rows)
+    ):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
@@ -214,7 +262,8 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    rows = input_parallel.shape[0] * get_parallel().tp_group.world_size
+    if sp_fused_matmul_eligible(linear, rows):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +305,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, padded):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,
@@ -280,6 +329,28 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             group_name=group_name,
         )
     full = linear.quant_method.apply(linear, x, bias)
+    if getattr(linear, "_sp_nccl_only", False) or hasattr(linear, "_sp_fused_rows"):
+        return sp_reduce_scatter(get_parallel().tp_group, full)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
+def sp_reduce_scatter(group, full: torch.Tensor) -> torch.Tensor:
+    """This rank's rows of the sum of ``full`` over ``group``.
+
+    Where ``group.all_reduce`` of ``full`` would not take NCCL (e.g. the custom
+    all-reduce: FP32 accumulation, one rounding), that all-reduce runs and this
+    rank's rows are kept, using the coordinator's own selection, so the two agree
+    at every size. Elsewhere it is an NCCL reduce-scatter: the same summation in
+    BF16, whose order NCCL chooses as it does for the all-reduce.
+    """
+    n = full.shape[0] // group.world_size
+    if group._can_use_flashinfer_allreduce(full) or (
+        group._resolve_outplace_all_reduce_method(full) not in (None, "pynccl")
+    ):
+        r = group.rank_in_group
+        return group.all_reduce(full)[r * n : (r + 1) * n]
+    output = full.new_empty((n, *full.shape[1:]))
+    group.reduce_scatter_tensor(output, full)
     return output
