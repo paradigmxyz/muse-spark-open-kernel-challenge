@@ -313,6 +313,14 @@ def initialize_bf16_gemm_config() -> None:
             if get_exec().deterministic.enable_deterministic_inference
             else "cutedsl"
         )
+    elif backend_str == "auto" and torch.cuda.is_available() and (
+        torch.cuda.get_device_capability()[0] in (9, 12)
+    ):
+        # Hopper decode is a pure weight-streaming workload and cuBLAS leaves bandwidth on the
+        # table for the mid-sized per-layer weights. SGLang ships an exact bf16 GEMV with fp32
+        # accumulation for exactly this case; use_hopper_bf16_gemv still gates every call by
+        # shape and falls back to cuBLAS for anything it does not cover.
+        backend_str = "gemv"
 
     backend = Bf16GemmBackend(backend_str)
 

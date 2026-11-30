@@ -410,6 +410,27 @@ class MuseSpark1xFp4Experts(nn.Module):
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        # With EP, each rank owns only global_num_experts / num_local_experts of the
+        # checkpoint experts.  The generic loop above divides by the local count and
+        # therefore overestimates the routes per local expert by the EP factor.  The
+        # serving launch is EP8 with 256 global and 32 local experts, so the stock
+        # choice is 8x too large.  These H200 CUDA-graph tables cover every DFlash
+        # token count 8..256 and prefill 257..1408; every listed choice produced
+        # bit-identical per-route outputs to stock.  Above 1408 the stock 64-row
+        # choice is already optimal.
+        if self.global_num_experts > self.num_local_experts:
+            if num_tokens <= 96:
+                block_size_m = 8
+            elif num_tokens <= 112:
+                block_size_m = 16
+            elif num_tokens <= 144:
+                block_size_m = 8
+            elif num_tokens <= 512:
+                block_size_m = 16
+            elif num_tokens <= 896:
+                block_size_m = 32
+            elif num_tokens <= 1408:
+                block_size_m = 48
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -645,6 +666,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if getattr(self, "_gluon_state", None) is not None:
+            from sglang.srt.layers.muse_spark import muse_spark_gluon_moe as _gluon
+
+            return _gluon.gluon_forward(
+                self,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

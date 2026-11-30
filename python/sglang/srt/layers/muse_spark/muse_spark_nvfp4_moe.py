@@ -125,6 +125,21 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        # Preferred path: build the grouped Gluon state from the native NVFP4
+        # tensors before Marlin repacks and deletes them. The Gluon kernel is
+        # faster at decode and prefill and its layout is about the same size.
+        try:
+            from sglang.srt.layers.muse_spark import muse_spark_gluon_moe as _gluon
+
+            layer._gluon_state = _gluon.prepare_from_layer(layer)
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            return None
+        except Exception:
+            layer._gluon_state = None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
