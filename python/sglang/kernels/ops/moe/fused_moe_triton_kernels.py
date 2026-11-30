@@ -385,6 +385,7 @@ def fused_moe_kernel(
     A_OUTPUT_SLICES: tl.constexpr = 1,
     A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
     A_OUTPUT_SLICE_K: tl.constexpr = 0,
+    PER_EXPERT_OUT_SCALE: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -632,6 +633,11 @@ def fused_moe_kernel(
         accumulator *= moe_weight[:, None]
 
     accumulator = accumulator.to(compute_type)
+    if PER_EXPERT_OUT_SCALE:
+        # Round, then scale by the expert's output scale and round again: the
+        # epilogue of the NVFP4 Marlin MoE kernel with a per-expert global scale.
+        out_scale = tl.load(b_scale_ptr + off_experts).to(tl.float32)
+        accumulator = (accumulator.to(tl.float32) * out_scale).to(compute_type)
     # -----------------------------------------------------------
     # Write back the block of the output
     if A_OUTPUT_SLICES == 2:
@@ -840,11 +846,15 @@ def invoke_fused_moe_kernel(
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
+    per_expert_out_scale: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
     a_output_slices=2 pairs consecutive A rank halves with B/C output halves
     on the unquantized add path, without splitting the shrink/expand launches.
+
+    per_expert_out_scale multiplies the unquantized output of expert e by
+    B_scale[e] after rounding it to the output dtype.
     """
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
@@ -938,6 +948,11 @@ def invoke_fused_moe_kernel(
     elif use_int8_w8a16 or use_int4_w4a16:
         assert B_scale is not None
         assert block_shape is None or block_shape[0] == 0
+    elif per_expert_out_scale:
+        assert A_scale is None and bias is None
+        assert B_scale is not None and B_scale.shape == (B.shape[0],)
+        assert not (c_sorted or fuse_swiglu or fuse_add_to_output or mask_output)
+        assert not fuse_sum_all_reduce and a_output_slices == 1
     else:
         assert A_scale is None
         assert B_scale is None
@@ -1105,6 +1120,7 @@ def invoke_fused_moe_kernel(
             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
             ROUTER_TOPK=router_topk,
             FUSE_SWIGLU=fuse_swiglu,
+            PER_EXPERT_OUT_SCALE=per_expert_out_scale,
             **pdl_kwargs,
             **config,
         )

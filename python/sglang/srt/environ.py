@@ -1182,6 +1182,13 @@ class Envs:
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
+    # Run NVFP4 Marlin MoE layers as BF16 GEMMs on weights expanded per call once
+    # an extend has at least this many routes per (global) expert. The expansion
+    # is checked against Marlin at load and kept only if faster. 0 disables.
+    SGLANG_NVFP4_MARLIN_DENSE_MIN_ROUTES = EnvInt(256)
+    # On Hopper, run Muse Spark NVFP4 experts with the wgmma engine (weights
+    # dequantized in registers) instead of Marlin; checked per layer at load.
+    SGLANG_MUSE_NVFP4_WGMMA_MOE = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
@@ -2026,6 +2033,11 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Decode and verify fusions, each enabled at load only where it matches the
+    # operations it replaces bit for bit and is faster on the device.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_KV_STORE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_EXPERT_IDS = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_PERSISTENT_MARLIN_LOCKS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

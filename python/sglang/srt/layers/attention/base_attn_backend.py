@@ -91,9 +91,18 @@ class AttentionBackend(ABC):
     kv_index_translator = None
 
     def get_fused_kv_write_buffers(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        allow_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return token-major K/V buffers and physical slots for a fused writer."""
+        """Return token-major K/V buffers and physical slots for a fused writer.
+
+        Buffers are BF16 unless ``allow_fp8``: a writer that passes it also
+        stores unscaled FP8 K/V cast as torch casts, and hands the backend an
+        FP8 query whenever the cache is FP8.
+        """
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

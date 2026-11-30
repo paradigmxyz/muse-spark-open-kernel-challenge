@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_request_lookup import DFlashRequestLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +615,32 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Request-local suffix chains offered beside the drafter's
+        # (dflash_request_lookup.py); built once the target pools exist.
+        self._request_lookup: Optional[DFlashRequestLookup] = None
+        self.request_lookup_status: Optional[str] = None
+
+    def _maybe_init_request_lookup(self) -> None:
+        if self.request_lookup_status is not None:
+            return
+        if get_parallel().attn_dp_enabled:
+            self.request_lookup_status = "off (dp attention)"
+        else:
+            self._request_lookup, self.request_lookup_status = (
+                DFlashRequestLookup.maybe_create(self)
+            )
+            # Every TP rank must verify the same chains: on only if on everywhere.
+            group = get_parallel().tp_group
+            if group.world_size > 1:
+                on = torch.tensor([int(self._request_lookup is not None)])
+                torch.distributed.all_reduce(
+                    on, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+                )
+                if not int(on.item()) and self._request_lookup is not None:
+                    self._request_lookup = None
+                    self.request_lookup_status = "off (off on another TP rank)"
+        if self._target_tp_rank == 0:
+            logger.info("DFLASH request lookup: %s", self.request_lookup_status)
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -750,6 +777,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        self._maybe_init_request_lookup()
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1134,7 +1162,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         # sliding-window path, the draft req->token view is rebuilt from committed
         # target state before each draft forward, so there is nothing persistent
         # to flush here.
-        pass
+        if self._request_lookup is not None:
+            self._request_lookup.reset()
 
     def _gather_req_to_token_masked(
         self,
@@ -2415,6 +2444,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._request_lookup is not None:
+                self._request_lookup.on_prefill(batch, next_token_ids)
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2681,6 +2713,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     bs=bs, sampling_info=batch.sampling_info
                 )
 
+        lookup = self._request_lookup
+        if lookup is not None:
+            # Independent of the draft; queued ahead of it.
+            lookup.scan(batch.req_pool_indices, prefix_lens, bs)
+
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
@@ -2810,6 +2847,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if lookup is not None:
+            # A lookup chain is a point mass, which the sampled DFlash2 accept
+            # (rejection sampling against the drafter's q) does not expect;
+            # such batches only score the chains.
+            lookup.select(
+                batch.req_pool_indices,
+                prefix_lens,
+                draft_tokens,
+                bs,
+                enable=self._selector_sample is None
+                and _is_all_greedy(batch.sampling_info),
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2983,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if lookup is not None:
+            lookup.commit(
+                batch.req_pool_indices, prefix_lens, out_tokens, commit_lens, bs
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
