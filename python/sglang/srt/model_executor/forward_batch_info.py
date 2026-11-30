@@ -730,6 +730,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
+    # DFLASH mixed verify: the last this-many requests of an EXTEND batch are
+    # verify blocks, which need logits on every row (see LogitsProcessor).
+    mixed_verify_num_reqs: int = 0
     temperature: torch.Tensor = None
     top_p: torch.Tensor = None
 

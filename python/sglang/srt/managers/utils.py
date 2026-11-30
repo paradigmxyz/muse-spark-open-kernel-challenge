@@ -256,6 +256,20 @@ class GenerationBatchResult:
         )
 
 
+@dataclasses.dataclass
+class MixedVerifyBatchResult:
+    """A prefill batch and the running batch's verify step that shared one
+    target forward (DFLASH mixed verify). Each half is processed as its own
+    batch result, the running batch's first."""
+
+    prefill: GenerationBatchResult
+    decode: GenerationBatchResult
+    # The running batch as `ScheduleBatch.copy` captured it after the step.
+    decode_batch: Any
+    # Delayed sampling (non-spec only) never applies to a mixed step.
+    delay_sample_func: None = None
+
+
 def validate_input_length(
     req: Req, max_req_input_len: int, allow_auto_truncate: bool
 ) -> Optional[str]:

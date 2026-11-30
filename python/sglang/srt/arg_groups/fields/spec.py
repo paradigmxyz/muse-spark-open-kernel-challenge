@@ -71,6 +71,23 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup_min_match: A[
+        int,
+        "DFLASH only. Prompt-lookup drafting from each request's own tokens: when "
+        "the latest tokens repeat an earlier span of at least this many tokens, "
+        "the span's continuation may replace the DFLASH proposal for that "
+        "request, chosen per request by which proposal has been accepted more. "
+        "Greedy batches only; the DFLASH drafter still runs. 0 disables (max 31).",
+    ] = 0
+    speculative_dflash_mixed_verify_max_tokens: A[
+        int,
+        "DFLASH only (overlap scheduler). When a prefill batch of at most this "
+        "many new tokens is scheduled while requests are decoding, run the "
+        "decoding requests' verify block inside the same target forward as extra "
+        "extend rows, so decoders keep progressing and the weights are read once. "
+        "Prefill batches that continue or start a chunked request are never "
+        "mixed. 0 disables.",
+    ] = 0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

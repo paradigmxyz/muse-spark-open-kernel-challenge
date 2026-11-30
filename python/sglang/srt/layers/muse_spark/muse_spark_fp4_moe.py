@@ -32,6 +32,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    HUMMING_GROUPED_MIN_ROUTES,
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -131,14 +132,17 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_humming = self.moe_runner_backend.is_humming()
+        # Both dequantize NVFP4 weights inside the GEMM and keep BF16 activations.
+        self.use_w4a16 = self.use_marlin or self.use_humming
         self._sm_major = capability[0] if capability is not None else 0
-        if not self.use_marlin and capability is not None and capability < (10, 0):
+        if not self.use_w4a16 and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
                 f"Blackwell (SM100+) device for packed NVFP4 experts, but this "
                 f"device reports SM{capability[0]}{capability[1]}. Launch with "
-                "--moe-runner-backend marlin, or with auto, which selects marlin "
-                "on SM80-SM90."
+                "--moe-runner-backend marlin or humming, or with auto, which "
+                "selects marlin on SM80-SM90."
             )
         if self.use_marlin:
             assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
@@ -160,7 +164,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm_weight_first = True
         self._fused_finalize_op = (
             None
-            if self.use_marlin
+            if self.use_w4a16
             else FusedPostExpertNormWeightedSumTRTLLM(
                 topk=top_k, hidden_dim=hidden_size, eps=1e-8, weight_first=False
             )
@@ -170,14 +174,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = None
         if num_local_experts != num_experts:
             start = local_expert_offset
-            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+            # One extra trailing -1: a dropped route (-1) indexes it, so a single
+            # gather maps global ids to local ids and keeps the drop sentinel.
+            expert_map = torch.full((num_experts + 1,), -1, dtype=torch.int32)
             expert_map[start : start + num_local_experts] = torch.arange(
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
-        if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
+        if not self.use_w4a16 and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
                 "which prepares the shuffled FP4 weights this forward reads. "
@@ -267,13 +273,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         post_expert_norm: Optional[nn.Module],
     ) -> FlashinferCombineInput:
         """Run expert-owned SP rows and build the BF16 A2A combine payload."""
-        if self.use_marlin:
+        if self.use_w4a16:
             raise ValueError(
                 "Muse Spark sequence-parallel prefill dispatches the routed "
                 "experts through the TRT-LLM FP4 MoE runner, which needs a "
                 f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
-                "sequence-parallel prefill on SM80-SM90."
+                f"and resolved the {self.moe_runner_backend.value} W4A16 backend. "
+                "Launch with --moe-a2a-backend none on SM80-SM90."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
@@ -389,9 +395,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -403,12 +406,15 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = expert_map[local_topk_ids]
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes spread over all experts, so a local expert expects
+        # num_tokens * topk / global_num_experts of them, not / num_local_experts.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -422,15 +428,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # Ids are already local (or -1), so only the local buckets are needed.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
@@ -517,7 +519,188 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
-    def _forward_marlin(
+    def _humming_block_size_m(self, num_routes: int) -> int:
+        for min_m, max_m, block_size_m in self.humming_block_sizes_m:
+            if min_m < num_routes <= max_m:
+                return block_size_m
+        raise ValueError(f"no humming M tile covers {num_routes} routes")
+
+    def _humming_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Project local routes; rows of routes to other ranks stay unwritten."""
+        hidden_states = hidden_states.contiguous()
+        # humming picks its kernel by M; key it on the routes this rank expects.
+        num_local_routes = max(
+            1,
+            topk_ids.numel() * self.num_local_experts // self.global_num_experts,
+        )
+        if num_local_routes >= HUMMING_GROUPED_MIN_ROUTES:
+            expert_rows, slot_rows = self._humming_grouped_expert_rows(
+                hidden_states, topk_ids, num_local_routes, self._expert_map
+            )
+            # slot_rows is -1 exactly on the routes to other ranks, so it doubles as the live-slot mask.
+            return expert_rows, slot_rows, slot_rows
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            # index_select takes int32 ids as they are; tensor indexing would
+            # first copy them to int64 (one more kernel per layer).
+            local_topk_ids = torch.index_select(
+                self._expert_map, 0, local_topk_ids.reshape(-1)
+            ).view(local_topk_ids.shape)
+        local_topk_ids = local_topk_ids.contiguous()
+        expert_outputs = self._humming_indexed_expert_outputs(
+            hidden_states, local_topk_ids, num_local_routes
+        )
+        return expert_outputs, local_topk_ids, None
+
+    def _humming_indexed_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        num_local_routes: int,
+    ) -> torch.Tensor:
+        from humming.config import GemmType
+        from humming.layer import HummingMethod
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        sorted_ids, expert_ids, num_tokens_padded = moe_align_block_size(
+            local_topk_ids,
+            self._humming_block_size_m(num_local_routes),
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+        gemm_kwargs = dict(
+            layer=self,
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            valid_shape_m=num_local_routes,
+            compute_config=self.humming_compute_configs[GemmType.INDEXED],
+        )
+        num_routes = num_tokens * topk
+        # The GEMM2 output reuses the GEMM1 buffer, dead after the activation.
+        cache13 = hidden_states.new_empty((num_routes * max(2 * size_n, size_k),))
+        gate_up = cache13[: num_routes * 2 * size_n].view(num_routes, 2 * size_n)
+        HummingMethod.forward_layer(
+            inputs=hidden_states,
+            outputs=gate_up,
+            top_k=topk,
+            tuning_config=self.humming_tuning_configs["w13"],
+            sublayer_name="w13",
+            **gemm_kwargs,
+        )
+        intermediate = hidden_states.new_empty((num_routes, size_n))
+        silu_and_mul(
+            gate_up, intermediate, expert_ids=local_topk_ids.view(-1), expert_step=1
+        )
+        expert_outputs = cache13[: num_routes * size_k].view(num_routes, size_k)
+        HummingMethod.forward_layer(
+            inputs=intermediate,
+            outputs=expert_outputs,
+            top_k=1,
+            tuning_config=self.humming_tuning_configs["w2"],
+            sublayer_name="w2",
+            **gemm_kwargs,
+        )
+        return expert_outputs.view(num_tokens, topk, size_k)
+
+    def _humming_grouped_expert_rows(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_local_routes: int,
+        expert_map: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run expert-contiguous rows; slot (t, k) of a local route reads row slot_rows[t, k]."""
+        from humming.config import GemmType
+        from humming.layer import HummingMethod
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul_tail
+        from sglang.kernels.ops.moe.muse_spark_grouped_route_plan_triton import (
+            grouped_route_plan,
+            permute_rows,
+        )
+
+        size_k = hidden_states.shape[1]
+        num_routes = topk_ids.numel()
+        size_n = self.intermediate_size_per_partition
+        # Buffers fit every route being local. humming runs the last expert up to
+        # the end of its input, so the local rows go last, after the unused rows.
+        expert_offsets, src2dst = grouped_route_plan(
+            topk_ids, num_local_experts=self.num_local_experts, expert_map=expert_map
+        )
+        # The activation output reuses the permuted input, and GEMM2 the GEMM1 buffer.
+        cache_a = hidden_states.new_empty((num_routes * max(size_k, size_n),))
+        permuted = cache_a[: num_routes * size_k].view(num_routes, size_k)
+        permute_rows(hidden_states, permuted, src2dst)
+        gemm_kwargs = dict(
+            layer=self,
+            expert_layout=expert_offsets,
+            valid_shape_m=num_local_routes,
+            compute_config=self.humming_compute_configs[GemmType.GROUPED_CONTIGUOUS],
+        )
+        cache13 = hidden_states.new_empty((num_routes * max(2 * size_n, size_k),))
+        gate_up = cache13[: num_routes * 2 * size_n].view(num_routes, 2 * size_n)
+        HummingMethod.forward_layer(
+            inputs=permuted,
+            outputs=gate_up,
+            tuning_config=self.humming_grouped_tuning_configs["w13"],
+            sublayer_name="w13",
+            **gemm_kwargs,
+        )
+        intermediate = cache_a[: num_routes * size_n].view(num_routes, size_n)
+        # The first local row is expert_offsets[0]; the unused rows before it are skipped.
+        silu_and_mul_tail(gate_up, intermediate, expert_offsets[:1])
+        expert_rows = cache13[: num_routes * size_k].view(num_routes, size_k)
+        HummingMethod.forward_layer(
+            inputs=intermediate,
+            outputs=expert_rows,
+            tuning_config=self.humming_grouped_tuning_configs["w2"],
+            sublayer_name="w2",
+            **gemm_kwargs,
+        )
+        return expert_rows, src2dst
+
+    @torch.no_grad()
+    def warm_up_humming_grouped_path(self) -> None:
+        """JIT-compile the grouped path now; its first use is a long prefill,
+        where a compile stall would show up as time to first token."""
+        num_tokens = 8
+        device = self.w13_weight.device
+        token_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        slot_ids = torch.arange(self.top_k, dtype=torch.int32, device=device)
+        local_topk_ids = (token_ids[:, None] + slot_ids) % self.num_local_experts
+        hidden_states = torch.zeros(
+            (num_tokens, self.hidden_size), dtype=self.params_dtype, device=device
+        )
+        # Route through the expert map as serving does, so the same kernels get compiled.
+        expert_rows, slot_rows = self._humming_grouped_expert_rows(
+            hidden_states,
+            local_topk_ids + self.local_expert_offset,
+            HUMMING_GROUPED_MIN_ROUTES,
+            self._expert_map,
+        )
+        fused_post_expert_norm_weighted_sum(
+            expert_rows,
+            torch.ones((num_tokens, self.top_k), dtype=torch.float32, device=device),
+            norm_weight=torch.ones(
+                self.hidden_size, dtype=torch.bfloat16, device=device
+            ),
+            weight_first=True,
+            slot_expert_ids=local_topk_ids,
+            slot_rows=slot_rows,
+        )
+
+    def _forward_w4a16(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
@@ -527,8 +710,9 @@ class MuseSpark1xFp4Experts(nn.Module):
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
-                "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
-                "Marlin carries one NVFP4 global scale per expert, so "
+                "The NVFP4 W4A16 fallback (Marlin or humming) requires "
+                "moe_use_post_expert_norm=True. It carries one NVFP4 global "
+                "scale per expert, so "
                 "w13_weight_scale_2 is collapsed to its gate column and every "
                 "expert output picks up a constant gain 1/r with "
                 "r = w3_weight_scale_2 / w1_weight_scale_2. The post-expert "
@@ -538,9 +722,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.use_humming:
+            expert_outputs, local_topk_ids, slot_rows = self._humming_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+            slot_rows = None
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -551,7 +741,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                slot_rows=slot_rows,
             )
+        if slot_rows is not None:
+            expert_outputs = expert_outputs[slot_rows.clamp(min=0).long()]
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
             topk_scores=topk_scores,
@@ -645,8 +838,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
-        if self.use_marlin:
-            return self._forward_marlin(
+        if self.use_w4a16:
+            return self._forward_w4a16(
                 hidden_states,
                 topk_scores,
                 topk_ids,

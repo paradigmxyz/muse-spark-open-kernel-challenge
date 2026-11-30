@@ -2493,6 +2493,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
+    # DFLASH mixed verify: the running batch whose verify step runs inside this
+    # prefill batch's target forward (prepared for decode; results separate).
+    fused_decode_batch: Optional[ScheduleBatch] = None
 
     # For split prefill
     split_index: int = 0

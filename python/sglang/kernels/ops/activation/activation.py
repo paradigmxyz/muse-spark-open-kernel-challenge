@@ -47,6 +47,10 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool = True) -> Module:
                 f"ActivationKernel<{args}>::run_activation_sorted_filtered",
             ),
             (
+                "run_activation_tail",
+                f"ActivationKernel<{args}>::run_activation_tail",
+            ),
+            (
                 "run_unary_activation",
                 f"ActivationKernel<{args}>::run_unary_activation",
             ),
@@ -129,6 +133,30 @@ def _run_activation_sorted_filtered_inplace(
         num_valid_tokens,
         op_name,
     )
+
+
+@register_custom_op(mutates_args=["out"])
+def _run_activation_tail_inplace(
+    op_name: str, input: torch.Tensor, out: torch.Tensor, row_begin: torch.Tensor
+) -> None:
+    hidden_size = input.shape[-1] // 2
+    module = activation_module(input.dtype)
+    module.run_activation_tail(
+        input.view(-1, hidden_size * 2), out.view(-1, hidden_size), row_begin, op_name
+    )
+
+
+def silu_and_mul_tail(
+    input: torch.Tensor, out: torch.Tensor, row_begin: torch.Tensor
+) -> torch.Tensor:
+    """SiLU-and-mul over rows ``[row_begin[0], rows)`` only; earlier rows of ``out`` stay unwritten.
+
+    ``row_begin`` is a device int32 tensor, so the call needs no host sync and can be graph-captured.
+    """
+    if row_begin.dtype != torch.int32:
+        raise TypeError(f"row_begin must be int32, got {row_begin.dtype}")
+    _run_activation_tail_inplace("silu", input, out, row_begin)
+    return out
 
 
 def run_activation(

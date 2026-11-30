@@ -19,6 +19,8 @@ import torch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
+    is_hip_runtime,
+    is_musa_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -49,12 +51,18 @@ def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
     )
 
 
-def cluster_size_for_num_tokens(num_tokens: int) -> int:
-    """Return the measured GB300 decode dispatch policy."""
+def cluster_size_for_num_tokens(num_tokens: int, sm_major: int) -> int:
+    """Return the measured decode dispatch policy for this SM major version."""
     if num_tokens < 0:
         raise ValueError("num_tokens must be non-negative")
-    if num_tokens == 0:
+    # Thread-block clusters and DSM need SM90.
+    if num_tokens == 0 or sm_major < 9:
         return 1
+    if sm_major == 9:
+        # Measured on H200 / hidden_size 8192: 8 CTAs, the portable cluster limit,
+        # win clearly up to 32 rows; past that the gain is mixed and gone by 64.
+        return 8 if num_tokens <= 32 else 1
+    # Measured on GB300.
     if num_tokens <= 8:
         return 16
     if num_tokens <= 16:
@@ -76,8 +84,20 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+@cache_once
+def _cluster_sm_major(device_index: int) -> int:
+    # HIP and MUSA capability numbers are not SM versions; they get no clusters.
+    if is_hip_runtime() or is_musa_runtime():
+        return 0
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, device_index: int
+) -> int:
+    cluster_size = cluster_size_for_num_tokens(
+        num_tokens, sm_major=_cluster_sm_major(device_index)
+    )
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -87,7 +107,9 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = _cluster_size_for_shape(
+        hidden_size, num_tokens, device_index=torch.cuda.current_device()
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -184,11 +206,12 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
+            1
+            if pre_norm_bf16
+            else _cluster_size_for_shape(
+                hidden_size, m, device_index=branch.device.index
+            )
         )
 
     assert cluster_size is not None

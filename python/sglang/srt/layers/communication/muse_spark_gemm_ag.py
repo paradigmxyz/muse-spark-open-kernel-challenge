@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +42,9 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(
+            projection_max_tokens(comm.world_size, n, comm.device) * n * 2
+        )
 
 
 def gemm_local(
@@ -54,6 +56,47 @@ def gemm_local(
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+
+
+# Prefill-sized M from which a replicated projection is row-split across TP
+# ranks; above any decode or verify batch. Picked without a sweep.
+ROW_SPLIT_MIN_TOKENS = 512
+
+
+def row_split_supported(world_size: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        world_size > 1
+        and x.dim() == 2
+        and x.shape[0] >= ROW_SPLIT_MIN_TOKENS
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[1] == x.shape[1]
+    )
+
+
+def gemm_row_split(group, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T`` for an ``x`` held by every TP rank in ``group``.
+
+    Each rank multiplies its block of ``ceil(M / world)`` rows by the full
+    weight, then one all-gather along M rebuilds the result on every rank:
+    1 / world of the FLOPs of the replicated GEMM, for a gather of the output.
+    """
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    world_size = group.world_size
+    m, n = x.shape[0], weight.shape[0]
+    rows = -(-m // world_size)
+    start = min(group.rank_in_group * rows, m)
+    end = min(start + rows, m)
+    local = bf16_gemm_dispatch(x[start:end], weight, None)
+    if end - start < rows:
+        # Only the last ranks run short; the gather needs equal blocks.
+        padded = local.new_empty(rows, n)
+        padded[: end - start].copy_(local)
+        local = padded
+    out = torch.empty(rows * world_size, n, dtype=x.dtype, device=x.device)
+    group.all_gather_into_tensor(out, local.contiguous())
+    return out[:m]
 
 
 def gemm_ag(

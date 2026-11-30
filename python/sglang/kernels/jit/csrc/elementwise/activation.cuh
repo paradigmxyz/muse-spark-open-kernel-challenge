@@ -8,6 +8,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -120,6 +121,38 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
     device::store_as<vec_t>(const_cast<void*>(params.input), out, output_offset);
   } else {
     device::store_as<vec_t>(params.out, out, output_offset);
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+// Gated activation over rows [*row_begin, num_tokens) only, for MoE layouts whose live rows form a
+// tail whose start is known only on the device (e.g. expert-contiguous rows after the inactive
+// routes). Grid-stride, so the launch is sized without the count; the maths matches act_and_mul_kernel.
+template <typename T, ActivationKind kAct, bool kUsePDL>
+__global__ void act_and_mul_tail_kernel(
+    const __grid_constant__ ActivationParams params, const int32_t* __restrict__ row_begin) {
+  using namespace device;
+  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
+  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;
+  const auto num_vecs = static_cast<uint64_t>(params.hidden_dim / kVecSize);  // per token
+  PDLWaitPrimary<kUsePDL>();
+  const auto first = static_cast<uint32_t>(max(*row_begin, 0));
+  const auto end = static_cast<uint64_t>(params.num_tokens) * num_vecs;
+  const auto stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  for (auto item = first * num_vecs + blockIdx.x * blockDim.x + threadIdx.x; item < end; item += stride) {
+    const auto token_id = item / num_vecs;
+    const auto offset = item % num_vecs;
+    const auto input_offset = token_id * (num_vecs * 2) + offset;
+    const auto gate = device::load_as<vec_t>(params.input, input_offset);
+    const auto up = device::load_as<vec_t>(params.input, input_offset + num_vecs);
+    vec_t out;
+#pragma unroll
+    for (int i = 0; i < kVecSize; ++i) {
+      const float gate_f32 = device::cast<fp32_t>(gate[i]);
+      const float up_f32 = device::cast<fp32_t>(up[i]);
+      out[i] = device::cast<T>(apply_activation_f32<kAct>(gate_f32) * up_f32);
+    }
+    device::store_as<vec_t>(params.out, out, item);
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -323,6 +356,62 @@ struct ActivationKernel {
         static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
         static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
         static_cast<uint32_t>(num_valid_tokens));
+  }
+
+  /// \brief Gated activation over rows [row_begin[0], num_tokens); rows before it are left unwritten.
+  /// \param row_begin Device int32 scalar, so the call needs no host sync and is graph safe.
+  static void run_activation_tail(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView row_begin,
+      std::string type) {
+    using namespace host;
+
+    auto N = SymbolicSize{"num_tokens"};
+    auto D_in = SymbolicSize{"input_width"};
+    auto D_out = SymbolicSize{"output_width"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLCUDA>();
+    TensorMatcher({N, D_out}).with_dtype<T>().with_device(device_).verify(out);
+    TensorMatcher({N, D_in}).with_dtype<T>().with_device(device_).verify(input);
+    RuntimeCheck(is_type<int32_t>(row_begin.dtype()), "row_begin must have dtype int32");
+    RuntimeCheck(row_begin.numel() >= 1, "row_begin must hold one element");
+
+    const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto device = device_.unwrap();
+    if (num_tokens == 0) return;
+    RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension");
+    RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
+    const auto num_total_items = static_cast<uint64_t>(num_tokens) * (hidden_size / kVecSize);
+    const auto params = ActivationParams{
+        .input = input.data_ptr(),
+        .out = out.data_ptr(),
+        .hidden_dim = hidden_size,
+        .num_tokens = num_tokens,
+        .expert_ids = nullptr,
+        .expert_step = 1,
+        .clamp_limit = 0.0f,
+        .sorted_token_ids = nullptr,
+        .num_tokens_post_padded = nullptr,
+        .num_valid_tokens = 0,
+    };
+    // Enough resident blocks to stream at full bandwidth; the grid-stride loop covers the rest.
+    static const auto kMaxBlocks = runtime::get_sm_count(device.device_id) * 8u;
+    const auto num_blocks = static_cast<uint32_t>(std::min<uint64_t>(div_ceil(num_total_items, uint64_t{kBlockSize}), kMaxBlocks));
+    const auto* row_begin_ptr = static_cast<const int32_t*>(row_begin.data_ptr());
+    if (type == "silu") {
+      LaunchKernel(num_blocks, kBlockSize, device)
+          .enable_pdl(kUsePDL)(act_and_mul_tail_kernel<T, ActivationKind::kSiLU, kUsePDL>, params, row_begin_ptr);
+    } else if (type == "gelu") {
+      LaunchKernel(num_blocks, kBlockSize, device)
+          .enable_pdl(kUsePDL)(act_and_mul_tail_kernel<T, ActivationKind::kGELU, kUsePDL>, params, row_begin_ptr);
+    } else if (type == "gelu_tanh") {
+      LaunchKernel(num_blocks, kBlockSize, device)
+          .enable_pdl(kUsePDL)(act_and_mul_tail_kernel<T, ActivationKind::kGELUTanh, kUsePDL>, params, row_begin_ptr);
+    } else {
+      Panic("unsupported activation type: ", type);
+    }
   }
 
   template <ActivationKind kAct>
