@@ -53,6 +53,50 @@ _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
+# TRT-LLM runs W4A4, Marlin W4A16. Eligible Hopper layers use the split weight layout and the
+# stream, one-pass or grouped prefill kernels; others keep Marlin's layout.
+import functools
+
+from sglang.srt.runtime_context import get_forward, get_parallel
+
+
+def all_reduce_operand(rows, cols, like):
+    """A ``[rows, cols]`` view of this rank's buffer of the multicast all-reduce,
+    to build that all-reduce's operand where its kernel reads it, or None. One
+    operand is there at a time: ``rows`` of the pair boundary, which reads the
+    attention sum after the experts' all-reduce, get None."""
+    comm = get_parallel().tp_group.ca_comm
+    n = rows * cols * like.element_size()
+    if (
+        not 32 < rows < 1024
+        or comm is None
+        or comm.disabled
+        or not hasattr(comm, "_pick_config")
+        or comm.config.num_mc_blocks is None
+        or comm.override_algo
+        or get_forward().sp_active
+    ):
+        return None
+    plan = comm._pick_config(n, comm._can_use_graph())
+    if not (plan and plan.use_multicast):
+        return None
+    ws = comm._push_workspaces[comm.rank]  # the pull buffer follows it
+    start = ws.storage_offset() + ws.numel()
+    buf = ws.new_empty(0).set_(ws.untyped_storage(), start, (n,))
+    return buf.view(like.dtype).view(rows, cols)
+
+
+# A forward's scratch, kept: captured graphs hold its address.
+@functools.lru_cache(maxsize=None)
+def _steal_buf(shape, dtype, device, i):
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
+# The own-share multiplies' stream and CTAs.
+_EARLY_CTAS = 64
+_early_stream = functools.lru_cache(1)(torch.cuda.Stream)
+
+
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -377,11 +421,195 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    steal_sel = sum_dst = None  # per forward: the model's steal plan, where finalize sends
+    route_plan = prepared = None  # per forward: the model's route plan and prepared input
+
+    def plan_routes(self, topk_ids):
+        """Plan routing alone on the router's stream; None defers planning.
+
+        In the split layout the header names the kernel: the stream kernel's plan for few
+        tokens, else the one-pass kernel's; None past their range (the prefill-sized kernel
+        groups the routes itself) and for Marlin layouts. Local ids are -1 for other ranks.
+        """
+        if (
+            not getattr(self, "use_marlin", False)
+            or self._expert_map is None
+            or topk_ids.dtype != torch.int32
+            or not topk_ids.is_cuda
+            or not getattr(self, "fp4_split_layout", False)
+        ):
+            return None
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_onepass_moe import (
+            onepass_route,
+            onepass_supported,
+        )
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_stream_moe import (
+            stream_route,
+            stream_supported,
+        )
+
+        routing = (
+            topk_ids.contiguous(),
+            self.local_expert_offset,
+            self.num_local_experts,
+        )
+        if stream_supported(topk_ids):
+            return stream_route(*routing)
+        if onepass_supported(topk_ids):
+            return onepass_route(*routing)
+        return None
+
+    @staticmethod
+    def placement_norm(route_plan):
+        """The pre-expert norm that a local route plan (``plan_local_routes``)
+        leaves to the prefill-sized kernel's placement pass, or None."""
+        if route_plan is None or route_plan[0][0] != "local":
+            return None
+        return route_plan[0][1]
+
+    def plan_local_routes(
+        self,
+        expert_input,
+        local_topk_ids,
+        norm=None,
+    ):
+        """Plan local ids (-1 for other ranks), optionally with grouped routes.
+
+        Only routing is read, so this can run on the router's stream. The
+        header's norm names normalization deferred to placement; the caller
+        must skip it when placement takes it.
+        """
+        plan = (("local", None), local_topk_ids)
+        # The prefill-sized kernel reads the split layout only.
+        if not getattr(self, "fp4_split_layout", False):
+            return plan
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_prefill_gemm import (
+            nvfp4_prefill_route_group,
+        )
+
+        e = self.num_local_experts
+        share = (0, 0, 0)
+        if n := len((self.steal_sel or [()])[0]):
+            # This rank's row share is here before the peers' rows: groups of its own.
+            tp = get_parallel().tp_group
+            k = local_topk_ids.numel() // tp.world_size
+            share = (tp.rank_in_group * k, (tp.rank_in_group + 1) * k, e)
+        grouped = nvfp4_prefill_route_group(local_topk_ids, e + n, share)
+        weight = None if norm is None else norm._get_effective_weight()
+        if (
+            weight is None
+            or weight.dtype != torch.bfloat16
+            or tuple(weight.shape) != (4096,)
+            or expert_input.shape[1] != 4096
+            or not weight.is_contiguous()
+            or weight.data_ptr() % 16 != 0
+        ):
+            norm = None
+        return (("local", norm), local_topk_ids, *grouped)
+
+    def _prefill_expert_outputs(
+        self,
+        hidden_states,
+        local_topk_ids,
+        grouped=None,
+        norm=None,
+    ):
+        """Project expert-grouped routes using split weights and FP32 accumulation.
+
+        Placement optionally applies ``norm``. W13 keeps the grouped order,
+        with Marlin's BF16 global scale and the stock SwiGLU math; W2 writes
+        back at route indices. Non-local slots stay undefined and finalization
+        skips them. No Marlin-layout fallback can read these weights.
+        """
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_prefill_gemm import (
+            nvfp4_prefill_gemm,
+            nvfp4_prefill_place,
+            nvfp4_prefill_route_group,
+            nvfp4_prefill_steal,
+        )
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        num_routes = num_tokens * topk
+        # Grouped on the router's stream (plan_local_routes), or here.
+        # steal_sel: slots past this rank's experts hold peers' experts, copied beside its launches.
+        steal, self.steal_sel = self.steal_sel, None
+        e = self.num_local_experts
+        n = len((steal or [()])[0])
+        sorted_routes, offsets, pos = grouped or nvfp4_prefill_route_group(
+            local_topk_ids, e + n
+        )
+        norm_args = ()
+        if norm is not None:
+            norm_args = (norm._get_effective_weight().detach(), norm.eps)
+        # peer_rows: the ranks' row shares of the input (read where they are)
+        peers = getattr(self, "peer_rows", None) or (hidden_states, None)
+        cache0 = hidden_states.new_empty((num_routes, size_k))
+        cache2 = hidden_states.new_empty((num_routes, size_n))
+        cache3 = hidden_states.new_empty((num_routes, size_k))
+        own = [getattr(self, w + s) for w in ("w13_weight", "w2_weight") for s in ("", "_scale", "_scale_2")]
+
+        def run(w, offs, ctas=0):
+            nvfp4_prefill_gemm(cache0, cache2, *w[:3], sorted_routes, offs, True, 0, ctas)
+            nvfp4_prefill_gemm(cache2, cache3, *w[3:6], sorted_routes, offs, False, 1, ctas)
+
+        main = torch.cuda.current_stream()
+        early, skip = None, -1
+        if len(offsets) > e + n + 5:
+            # The own-share groups (plan_local_routes), kept until the streams are joined.
+            early = torch.cat((offsets[e + n : -4], offsets[-4:]))
+            if isinstance(peers[0], list):
+                # This rank's rows first: their multiplies run on another stream beside the peers'
+                # placement. They read `early`, the grouping and the rows placed above, all complete
+                # on `main` at that stream's wait, and write rows no other launch reads or writes.
+                skip = get_parallel().tp_group.rank_in_group
+                rows = num_tokens // 8
+                k = len(peers[0]) // 8  # a rank's rows: one run, or two parts
+                nvfp4_prefill_place(peers[0][skip * k :][:k], pos[skip * rows :][:rows], cache0, -1, *norm_args)
+                side = _early_stream()
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    run(own, early, _EARLY_CTAS)
+        if peers[2:] and peers[2]:
+            peers[2]()  # the rows' last barrier and the copies of the peers' first parts
+        nvfp4_prefill_place(peers[0], pos, cache0, skip, *norm_args)
+        if peers[1]:
+            peers[1]()
+        if steal:
+            slots = torch.cat((offsets[e : e + n + 1], offsets[-4:]))
+            steal[1].wait_stream(main)
+            with torch.cuda.stream(steal[1]):
+                # One launch, a buffer per tensor (``i`` tells the same-shaped global scales apart).
+                bufs = [
+                    _steal_buf((n, *(w.shape[1:] or (8,))), w.dtype, w.device, i)
+                    for i, (_, w) in enumerate(self.steal_peers)
+                ]
+                # CTAs per slot: each keeps an SM from the multiplies; under 12,288 rows the weights
+                # are needed sooner.
+                ctas = 2 if num_tokens >= 12288 else 4
+                nvfp4_prefill_steal([(p[0], d) for p, d in zip(self.steal_peers, bufs)], steal[0], ctas)
+                taken = [d if d.dim() > 2 else d[:, 0].contiguous() for d in bufs]
+                # The taken slots' multiplies follow their weights on that stream, beside this
+                # rank's own: they read the rows placed and `slots` (complete on `main` at its
+                # wait) and the weights copied ahead of them there, and write rows of their own.
+                run(taken, slots)
+        run(own, torch.cat((offsets[: e + 1], offsets[-4:])) if len(offsets) > e + 5 else offsets)
+        if skip >= 0:
+            main.wait_stream(side)  # joined before anything reads the early rows
+        elif early is not None:
+            run(own, early)
+        if steal:
+            main.wait_stream(steal[1])
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        route_plan: Optional[tuple] = None,
+        place_norm: Optional[nn.Module] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -401,10 +629,67 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+        if route_plan is None:
+            route_plan = self.plan_routes(topk_ids)
+        if route_plan is not None and route_plan[0][0] == "stream":
+            from sglang.kernels.ops.moe.muse_spark_nvfp4_stream_moe import (
+                stream_gemm,
+            )
+
+            _, meta, local_topk_ids = route_plan
+            expert_outputs = stream_gemm(
+                hidden_states,
+                meta,
+                topk,
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                self.w2_weight,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+            )
+            return expert_outputs, local_topk_ids
+        if route_plan is not None and route_plan[0][0] == "onepass":
+            from sglang.kernels.ops.moe.muse_spark_nvfp4_onepass_moe import (
+                onepass_gemm,
+            )
+
+            config, meta, local_topk_ids = route_plan
+            expert_outputs = onepass_gemm(
+                hidden_states,
+                config,
+                meta,
+                topk,
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                self.w2_weight,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+            )
+            return expert_outputs, local_topk_ids
+        if getattr(self, "fp4_split_layout", False):
+            if route_plan is not None:
+                local_topk_ids = route_plan[1]
+            else:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    topk_ids, expert_map
+                ).contiguous()
+            return self._prefill_expert_outputs(
+                hidden_states,
+                local_topk_ids,
+                route_plan[2:] if route_plan is not None else None,
+                place_norm,
+            )
+        if place_norm is not None:
+            hidden_states = place_norm(hidden_states)
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        if route_plan is not None:
+            local_topk_ids = route_plan[1]
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -536,10 +821,15 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        route_plan, place_norm = self.route_plan, None
+        if self.prepared is not None:
+            hidden_states, pre_expert_norm = self.prepared[0], None
+        elif self.placement_norm(route_plan) is pre_expert_norm:
+            place_norm, pre_expert_norm = pre_expert_norm, None
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, route_plan, place_norm
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -551,6 +841,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=all_reduce_operand(*expert_outputs.shape[::2], expert_outputs),
+                dst=self.sum_dst,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,

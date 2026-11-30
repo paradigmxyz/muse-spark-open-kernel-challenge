@@ -126,6 +126,26 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+# Prefill forwards of at least this many tokens (past the fused pooler + router
+# range of models/muse_spark.py) with an FP8 cache take the one-launch CUDA
+# kernel below; everything smaller keeps the Triton kernel above.
+FP8_STORE_MIN_TOKENS = 513
+
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+
+
+@cache_once
+def _fp8_store_module(q_heads: int, kv_heads: int, rope: bool):
+    # 4 threads to a head row, 128 to a block, whatever the head count.
+    args = make_cpp_args(q_heads, kv_heads, 4, 128, rope, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_qk_norm_fp8_store",
+        *args,
+        cuda_files=["muse_spark/qk_norm_fp8_store.cuh"],
+        cuda_wrappers=[("run", f"QkNormFp8Store<{args}>::run")],
+    )
+
+
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
@@ -367,6 +387,76 @@ class FusedQKNorm(BaseFusedOp):
             **pdl,
         )
         return q_out, k_out
+
+    # Set for the process when the FP8 store kernel fails to build or launch.
+    fp8_store_unavailable = False
+
+    def fp8_store_eligible(self, qkv, positions, cos_sin_cache, kv_store) -> bool:
+        """Whether ``forward_fp8_store`` takes this call: a prefill-sized BF16
+        projection on CUDA whose K and V go to slot-major FP8 pool rows."""
+        if self.fp8_store_unavailable or kv_store is None:
+            return False
+        if not qkv.is_cuda or qkv.dim() != 2:
+            return False
+        k_cache, v_cache, cache_loc = kv_store
+        d = self._head_dim
+        kv_width = self._num_kv_heads * d
+        return (
+            qkv.shape[0] >= FP8_STORE_MIN_TOKENS
+            and qkv.dtype == torch.bfloat16
+            and d == 64
+            and qkv.stride(1) == 1
+            and qkv.shape[1] >= self._num_q_heads * d + 2 * kv_width
+            and qkv.data_ptr() % 16 == 0
+            and qkv.stride(0) % 8 == 0
+            and all(
+                c.dtype == torch.float8_e4m3fn
+                and c.shape == (k_cache.shape[0], kv_width)
+                and c.is_contiguous()
+                and c.data_ptr() % 8 == 0
+                for c in (k_cache, v_cache)
+            )
+            and cache_loc.dim() == 1
+            and cache_loc.shape[0] == qkv.shape[0]
+            and cache_loc.dtype in (torch.int32, torch.int64)
+            and cache_loc.is_contiguous()
+            and (
+                positions is None
+                or (
+                    positions.dtype == torch.int64
+                    and positions.shape == cache_loc.shape
+                    and positions.is_contiguous()
+                    and cos_sin_cache.dtype == torch.float32
+                    and cos_sin_cache.dim() == 2
+                    and cos_sin_cache.shape[1] == d
+                    and cos_sin_cache.is_contiguous()
+                    and cos_sin_cache.data_ptr() % 16 == 0
+                )
+            )
+        )
+
+    def forward_fp8_store(self, qkv, positions, cos_sin_cache, kv_store):
+        """Norm (and rope) the Q and K slices of ``qkv``, store FP8 K and V at
+        ``cache_loc`` and return FP8 Q, in one launch: the values of the BF16
+        kernel, the FP8 casts and the cache store. Needs ``fp8_store_eligible``."""
+        k_cache, v_cache, cache_loc = kv_store
+        rope = positions is not None
+        q_out = torch.empty(
+            (qkv.shape[0], self._num_q_heads * self._head_dim),
+            dtype=torch.uint8,
+            device=qkv.device,
+        )
+        _fp8_store_module(self._num_q_heads, self._num_kv_heads, rope).run(
+            qkv,
+            positions if rope else cache_loc,
+            cos_sin_cache if rope else qkv,
+            cache_loc,
+            q_out,
+            k_cache.view(torch.uint8),
+            v_cache.view(torch.uint8),
+            self._eps,
+        )
+        return q_out.view(torch.float8_e4m3fn)
 
     def _helion_eligible(
         self,
