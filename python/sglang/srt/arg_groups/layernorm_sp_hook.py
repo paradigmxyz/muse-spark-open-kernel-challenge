@@ -153,21 +153,38 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
+        # Marlin has no dispatcher: its SP path gathers the token shards for
+        # the local experts and reduce-scatters their partial sums.
+        marlin_experts = (
+            moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        )
         if enable_megamoe_for_layernorm_sp:
             if moe_a2a_backend not in ("none", "flashinfer"):
                 raise ValueError(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif marlin_experts:
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not marlin_experts and moe_runner_backend != "flashinfer_trtllm":
+            # MegaMoE shares the TRT-LLM expert weights with decode.
+            runners = (
+                "flashinfer_trtllm"
+                if enable_megamoe_for_layernorm_sp
+                else "flashinfer_trtllm or marlin"
+            )
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                f"--moe-runner-backend {runners}."
             )
     if attn_dp_enabled:
         raise ValueError(

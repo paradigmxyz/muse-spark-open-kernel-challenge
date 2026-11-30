@@ -25,6 +25,8 @@ limitations under the License.
 #include <algorithm>
 #include <type_traits>
 
+#include "local_expert_ids.cuh"
+
 #ifndef WARP_SIZE
 #define WARP_SIZE 32
 #endif
@@ -287,9 +289,10 @@ template <
     int32_t fill_threads,
     bool kWriteInactivePrefixCount,
     bool kMapInvalidExpertsToSentinel,
-    bool kPadExpertIds>
+    bool kPadExpertIds,
+    typename ExpertIds = const scalar_t*>
 __global__ void moe_align_block_size_small_batch_expert_kernel(
-    const scalar_t* __restrict__ topk_ids,
+    ExpertIds topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad,
@@ -332,10 +335,15 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id;
-    if constexpr (kMapInvalidExpertsToSentinel) {
-      expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
+    if constexpr (!std::is_pointer_v<ExpertIds>) {
+      expert_id = topk_ids.load_and_store(i) + 1;
     } else {
-      expert_id = topk_ids[i] + 1;
+      const scalar_t* __restrict__ ids = topk_ids;
+      if constexpr (kMapInvalidExpertsToSentinel) {
+        expert_id = sentinel_expert_bucket(ids[i], num_experts);
+      } else {
+        expert_id = ids[i] + 1;
+      }
     }
     ++tokens_cnts[(tid + 1) * num_experts + expert_id];
   }
@@ -378,14 +386,132 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id;
-    if constexpr (kMapInvalidExpertsToSentinel) {
-      expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
+    if constexpr (!std::is_pointer_v<ExpertIds>) {
+      // The same thread localized this slot in the histogram loop.
+      expert_id = topk_ids.local_ids[i] + 1;
     } else {
-      expert_id = topk_ids[i] + 1;
+      const scalar_t* __restrict__ ids = topk_ids;
+      if constexpr (kMapInvalidExpertsToSentinel) {
+        expert_id = sentinel_expert_bucket(ids[i], num_experts);
+      } else {
+        expert_id = ids[i] + 1;
+      }
     }
     int32_t rank_post_pad = tokens_cnts[tid * num_experts + expert_id] + cumsum[expert_id];
     sorted_token_ids[rank_post_pad] = i;
     ++tokens_cnts[tid * num_experts + expert_id];
+  }
+}
+
+constexpr int32_t kAdaptiveThreads = 256;
+constexpr int32_t kAdaptiveMinRoutes = 1024;
+constexpr int32_t kAdaptiveMaxRoutes = 16 * kAdaptiveThreads;
+
+template <typename T, bool kHasPartialRound>
+__global__ void moe_align_local_experts_adaptive_kernel(
+    AdaptiveLocalExpertIds<T> ids,
+    int32_t* __restrict__ sorted_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_post,
+    int32_t fallback_block_size,
+    int32_t numel,
+    int32_t max_padded) {
+  constexpr int32_t kThreads = kAdaptiveThreads;
+  constexpr int32_t kWarps = kThreads / WARP_SIZE;
+  constexpr int32_t kBuckets = 33;
+  constexpr uint32_t kWarpMask = 0xffffffffu;
+  __shared__ int32_t warp_offsets[kWarps][kBuckets];
+  __shared__ int32_t counts[kBuckets];
+  __shared__ int32_t prefix[kBuckets + 1];
+  __shared__ int32_t block_size;
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid / WARP_SIZE;
+  const int32_t lane = tid % WARP_SIZE;
+  const uint32_t earlier_lanes = (uint32_t{1} << lane) - 1;
+  const int32_t last_round_start = numel / kThreads * kThreads;
+  uint32_t last_round_mask = kWarpMask;
+  if constexpr (kHasPartialRound) {
+    // All lanes vote before the loop can exclude lanes from the final round.
+    last_round_mask = __ballot_sync(kWarpMask, last_round_start + tid < numel);
+  }
+  const auto route_mask = [=](int32_t route) {
+    if constexpr (kHasPartialRound) {
+      return route - tid == last_round_start ? last_round_mask : kWarpMask;
+    } else {
+      return kWarpMask;
+    }
+  };
+
+  for (int32_t offset = tid; offset < max_padded; offset += kThreads) sorted_ids[offset] = numel;
+  for (int32_t offset = tid; offset < kWarps * kBuckets; offset += kThreads) {
+    warp_offsets[offset / kBuckets][offset % kBuckets] = 0;
+  }
+  __syncthreads();
+
+  // Grouping repeated inactive IDs avoids a per-route atomic on the sentinel bucket.
+  for (int32_t route = tid; route < numel; route += kThreads) {
+    const int32_t bucket = ids.load_and_store(route) + 1;
+    const uint32_t peers = __match_any_sync(route_mask(route), bucket);
+    const int32_t leader = __ffs(peers) - 1;
+    if (lane == leader) atomicAdd(&warp_offsets[warp][bucket], __popc(peers));
+  }
+  __syncthreads();
+
+  // Assign each warp a disjoint range for each expert before any scatter.
+  if (tid < kBuckets) {
+    int32_t total = 0;
+    for (int32_t source_warp = 0; source_warp < kWarps; ++source_warp) {
+      const int32_t count = warp_offsets[source_warp][tid];
+      warp_offsets[source_warp][tid] = total;
+      total += count;
+    }
+    counts[tid] = total;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    block_size = ids.select_block_size(counts, kBuckets, numel / 8, fallback_block_size);
+    prefix[0] = 0;
+    for (int32_t bucket = 0; bucket < kBuckets; ++bucket) {
+      prefix[bucket + 1] = prefix[bucket] + CEILDIV(counts[bucket], block_size) * block_size;
+    }
+    *reinterpret_cast<int2*>(num_post) = make_int2(prefix[kBuckets], prefix[1] / block_size);
+  }
+  __syncthreads();
+
+  const int32_t num_blocks = prefix[kBuckets] / block_size;
+  if (counts[0] == numel) {
+    for (int32_t route = tid; route < numel; route += kThreads) sorted_ids[route] = route;
+    for (int32_t block = tid; block < num_blocks; block += kThreads) expert_ids[block] = -1;
+    return;
+  }
+
+  for (int32_t block = tid; block < num_blocks; block += kThreads) {
+    const int32_t block_start = block * block_size;
+    int32_t first = 0;
+    int32_t last = kBuckets;
+    while (first < last) {
+      const int32_t middle = (first + last) / 2;
+      if (prefix[middle] <= block_start)
+        first = middle + 1;
+      else
+        last = middle;
+    }
+    expert_ids[block] = first - 2;
+  }
+
+  for (int32_t route = tid; route < numel; route += kThreads) {
+    const int32_t bucket = ids.local_ids[route] + 1;
+    const uint32_t mask = route_mask(route);
+    const uint32_t peers = __match_any_sync(mask, bucket);
+    const int32_t leader = __ffs(peers) - 1;
+    int32_t group_offset = 0;
+    // Only the group's leader advances its warp-local cursor. The atomic and
+    // synchronized broadcast also order updates when the next round's leader changes.
+    if (lane == leader) group_offset = atomicAdd(&warp_offsets[warp][bucket], __popc(peers));
+    group_offset = __shfl_sync(mask, group_offset, leader);
+    const int32_t rank = __popc(peers & earlier_lanes);
+    sorted_ids[prefix[bucket] + group_offset + rank] = route;
   }
 }
 
@@ -708,6 +834,101 @@ struct MoeAlignBlockSizeKernel {
         }
       }
     }
+  }
+};
+
+template <typename T>
+struct MoeAlignLocalExpertsKernel {
+  static void run(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView local_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_post,
+      int32_t block_size,
+      int32_t local_start,
+      int32_t local_count) {
+    using namespace host;
+    using ExpertIds = moe::LocalExpertIds<T>;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    const auto ids = ExpertIds::make(topk_ids, local_ids, local_start, local_count, device);
+    const auto numel = topk_ids.numel();
+    RuntimeCheck(
+        numel > 0 && numel < 1024 && local_count < 64 && block_size > 0,
+        "Expected a small MoE batch with a positive block size");
+    const int32_t num_buckets = local_count + 1;
+    const int64_t max_padded = numel < num_buckets
+        ? numel * block_size
+        : numel + static_cast<int64_t>(num_buckets) * (block_size - 1);
+    moe::check_local_align_outputs(sorted_ids, expert_ids, num_post, (max_padded + 3) / 4 * 4, block_size, device);
+
+    const auto count_threads = std::max(num_buckets, int32_t{WARP_SIZE});
+    constexpr int32_t fill_threads = 256;
+    const auto shared_mem_size = ((count_threads + 1) * num_buckets + num_buckets + 1) * sizeof(int32_t);
+    constexpr auto kernel =
+        moe::moe_align_block_size_small_batch_expert_kernel<T, fill_threads, true, false, false, ExpertIds>;
+    const auto stream = LaunchKernel::resolve_device(device.unwrap());
+    LaunchKernel(dim3(1), dim3(fill_threads + count_threads), stream, shared_mem_size)(
+        kernel,
+        ids,
+        static_cast<int32_t*>(sorted_ids.data_ptr()),
+        static_cast<int32_t*>(expert_ids.data_ptr()),
+        static_cast<int32_t*>(num_post.data_ptr()),
+        num_buckets,
+        block_size,
+        numel,
+        true,
+        static_cast<int32_t>(sorted_ids.numel()),
+        static_cast<int32_t>(expert_ids.numel()));
+  }
+};
+
+template <typename T>
+struct MoeAlignLocalExpertsAdaptiveKernel {
+  static void run(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView local_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_post,
+      const tvm::ffi::TensorView selected_block_size,
+      int32_t fallback_block_size,
+      int32_t local_start,
+      int32_t local_count) {
+    using namespace host;
+    using ExpertIds = moe::AdaptiveLocalExpertIds<T>;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    const auto local = moe::LocalExpertIds<T>::make(topk_ids, local_ids, local_start, local_count, device);
+    const auto numel = topk_ids.numel();
+    RuntimeCheck(
+        moe::kAdaptiveMinRoutes <= numel && numel <= moe::kAdaptiveMaxRoutes && topk_ids.size(1) == 8 &&
+            local_count == 32 && (fallback_block_size == 48 || fallback_block_size == 64),
+        "Unsupported adaptive local Marlin alignment shape");
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(selected_block_size);
+    const auto ids = ExpertIds{local, static_cast<int32_t*>(selected_block_size.data_ptr())};
+    const int32_t num_buckets = local_count + 1;
+    const int64_t max_padded = (numel + num_buckets * (fallback_block_size - 1) + 3) / 4 * 4;
+    const int64_t alternate_padded = (numel + num_buckets * (32 - 1) + 3) / 4 * 4;
+    const int64_t max_blocks = std::max((max_padded + fallback_block_size - 1) / fallback_block_size,
+                                       (alternate_padded + 31) / 32);
+    moe::check_local_align_outputs(
+        sorted_ids, expert_ids, num_post, max_padded, fallback_block_size, device, max_blocks);
+
+    const auto stream = LaunchKernel::resolve_device(device.unwrap());
+    const auto kernel = (numel % moe::kAdaptiveThreads == 0)
+                            ? moe::moe_align_local_experts_adaptive_kernel<T, false>
+                            : moe::moe_align_local_experts_adaptive_kernel<T, true>;
+    LaunchKernel(dim3(1), dim3(moe::kAdaptiveThreads), stream)(
+        kernel,
+        ids,
+        static_cast<int32_t*>(sorted_ids.data_ptr()),
+        static_cast<int32_t*>(expert_ids.data_ptr()),
+        static_cast<int32_t*>(num_post.data_ptr()),
+        fallback_block_size,
+        static_cast<int32_t>(numel),
+        static_cast<int32_t>(sorted_ids.numel()));
   }
 };
 

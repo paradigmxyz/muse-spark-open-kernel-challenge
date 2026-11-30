@@ -47,6 +47,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "disable_current_segment_exec_reuse",
 ]
 
 
@@ -72,6 +73,13 @@ _current_stream_var: ContextVar[torch.Stream | None] = ContextVar(
 _forked_streams_var: ContextVar[set[torch.Stream] | None] = ContextVar(
     "forked_streams", default=None
 )
+
+
+def disable_current_segment_exec_reuse() -> None:
+    """Give the active Breakable capture segment its own CUDA executable."""
+    capture = _current_capture_var.get()
+    if capture is not None and capture._current_graph is not None:
+        capture._allow_exec_reuse = False
 
 
 def get_current_stream(device: torch.device | None = None) -> torch.Stream:
@@ -340,9 +348,13 @@ class BreakableCUDAGraph:
         finally:
             _current_stream_var.reset(token)
 
-    def _append_segment(self, graph, needs_instantiate: bool) -> None:
+    def _append_segment(
+        self, graph, needs_instantiate: bool, *, allow_exec_reuse: bool
+    ) -> None:
         if self._deduped_cuda_graph is not None:
-            self._segments.append(self._deduped_cuda_graph.register(graph))
+            self._segments.append(
+                self._deduped_cuda_graph.register(graph, allow_exec_reuse=allow_exec_reuse)
+            )
             return
         if needs_instantiate:
             graph.instantiate()
@@ -410,6 +422,7 @@ class BreakableCUDAGraphCapture:
         return False
 
     def _begin_new_segment(self) -> None:
+        self._allow_exec_reuse = True
         graph_cls = torch.xpu.XPUGraph if _is_xpu else torch.cuda.CUDAGraph
         # keep_graph retains the raw graph for dedup; skip it on the plain path.
         # Dedup is CUDA-only (it introspects the raw graph via cuda-python), so
@@ -451,7 +464,11 @@ class BreakableCUDAGraphCapture:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
             graph.capture_end()
-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
+        self.cuda_graph._append_segment(
+            graph,
+            self._current_graph_needs_instantiate,
+            allow_exec_reuse=self._allow_exec_reuse,
+        )
         self._current_graph = None
         self._current_graph_needs_instantiate = False
 

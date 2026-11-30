@@ -18,7 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
@@ -78,6 +78,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._device_module = cuda_graph_runner.device_module
         self._tp_group = get_parallel().tp_group
         self._capture_stream: Optional[torch.cuda.Stream] = None
+        self._native_prefill_scope_enabled = False
         self._debug_eager = debug_eager
         self._shared_output_buffer: Optional[Any] = None
         self._precarve = GraphPoolPrecarve()
@@ -93,6 +94,24 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 "Breakable CUDA graph is not compatible with memory saver mode"
             )
 
+    def _native_prefill_scope(self, stream=None, *, prepare=False):
+        # Once graphs capture the shared native bank, retain the replay lease
+        # even if an environment flag is subsequently disabled.
+        from sglang.srt.environ import envs
+
+        resident = getattr(self._model_runner.model,"_native_weight_storage_active",False)
+        if resident or (prepare and envs.SGLANG_MUSE_SPARK_NATIVE_PREFILL.get()):
+            self._native_prefill_scope_enabled = True
+        if not self._native_prefill_scope_enabled:
+            return nullcontext()
+        from sglang.kernels.ops.moe.muse_spark_native_prefill import graph_lease
+
+        if stream is None:
+            stream = self._device_module.current_stream()
+        return graph_lease(
+            self._model_runner.model, stream, prepare=prepare, enabled=True
+        )
+
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
@@ -102,7 +121,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._shared_output_buffer = None
         self.begin_cuda_graph_capture()
         try:
-            with self.replay_session():
+            # Prepare/compile before capture_one's two warmups and capture_begin.
+            # The same logical lane is leased for the actual replay stream.
+            with self.replay_session(), self._native_prefill_scope(
+                stream, prepare=True
+            ):
                 yield
         finally:
             try:
@@ -277,7 +300,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
-        with graph_pool_replay_scope():
+        with graph_pool_replay_scope(), self._native_prefill_scope():
             self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 

@@ -2888,6 +2888,101 @@ class MHATokenToKVPool(KVCache):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def _fp8_kv_write_args(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ) -> Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]
+    ]:
+        """Resolve raw destinations for the unscaled BF16 -> FP8 writer."""
+        if (
+            type(self) is not MHATokenToKVPool
+            or self.kv_cache_layout != "nhd"
+            or self.is_quantized_kv_cache
+            or self.dtype != torch.float8_e4m3fn
+            or self.store_dtype != torch.uint8
+            or cache_k.dtype != torch.bfloat16
+            or cache_v.dtype != torch.bfloat16
+            or loc.ndim != 1
+            or loc.dtype not in (torch.int32, torch.int64)
+            or loc.shape[0] == 0
+            or cache_k.shape != (loc.shape[0], self.head_num, self.head_dim)
+            or cache_v.shape != (loc.shape[0], self.head_num, self.v_head_dim)
+            or cache_k.stride()[1:] != (self.head_dim, 1)
+            or cache_v.stride()[1:] != (self.v_head_dim, 1)
+            # The native fallback writes slot zero, unlike the JIT writer.
+            or not can_use_store_cache(self.row_dim, self.v_row_dim)
+        ):
+            return None
+
+        layer_idx = layer_id - self.start_layer
+        k_buffer = self.k_buffer[layer_idx]
+        v_buffer = self.v_buffer[layer_idx]
+        if not k_buffer.is_contiguous() or not v_buffer.is_contiguous():
+            return None
+
+        # Use the destination directly as set_kv_buffer does. The attention
+        # read path still owns the layer-transfer wait for HiCache.
+        slot_count = self.size + self.page_size
+        maybe_detect_oob(loc, 0, slot_count, "set_kv_buffer (MHA)")
+        return (
+            cache_k.flatten(1),
+            cache_v.flatten(1),
+            k_buffer.flatten(1),
+            v_buffer.flatten(1),
+            loc,
+            slot_count,
+        )
+
+    def try_encode_fp8_kv_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ) -> bool:
+        """Try a direct write for plain unscaled BF16 -> FP8 token rows."""
+        args = self._fp8_kv_write_args(layer_id, loc, cache_k, cache_v)
+        if args is None:
+            return False
+        from sglang.kernels.ops.kvcache.encode_fp8_kv_cache import encode_fp8_kv_cache
+
+        encode_fp8_kv_cache(*args)
+        return True
+
+    def try_encode_fp8_qkv_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        query: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Try the same KV write and return the FP8 query on success."""
+        if (
+            query.dtype != torch.bfloat16
+            or query.device != cache_k.device
+            or query.ndim not in (2, 3)
+            or query.shape[0] != cache_k.shape[0]
+            or query.numel() == 0
+            or query.stride(-1) != 1
+            or (query.ndim == 3 and query.stride(1) != query.shape[-1])
+        ):
+            return None
+        args = self._fp8_kv_write_args(layer_id, loc, cache_k, cache_v)
+        if args is None:
+            return None
+        from sglang.kernels.ops.kvcache.encode_fp8_kv_cache import encode_fp8_qkv_cache
+
+        query_out = torch.empty(query.shape, device=query.device, dtype=self.dtype)
+        encode_fp8_qkv_cache(
+            *args, query.flatten(1), query_out.view(torch.uint8).flatten(1)
+        )
+        return query_out
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,

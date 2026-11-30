@@ -234,12 +234,16 @@ def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
 
 
-def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
+def _selector_lattice(draft_model, pred_hidden, anchor_token_ids, *, packed_tp=False):
     # Flattened to [N, H] and viewed back because the radix top-k kernel is 2D.
     bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
-    candidate_ids, unary_logits = draft_model.compute_candidates(
-        pred_hidden.reshape(-1, pred_hidden.shape[-1])
-    )
+    hidden = pred_hidden.reshape(-1, pred_hidden.shape[-1])
+    if packed_tp:
+        candidate_ids, unary_logits = draft_model.compute_candidates(
+            hidden, packed_tp=True
+        )
+    else:
+        candidate_ids, unary_logits = draft_model.compute_candidates(hidden)
     candidate_ids = candidate_ids.view(bs, num_pred, -1)
     return candidate_ids, draft_model.candidate_selector.build_lattice(
         candidate_ids=candidate_ids,
@@ -257,14 +261,38 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self,
+        *,
+        draft_model,
+        block_size,
+        max_bs,
+        device,
+        sampling_enabled: bool,
+        packed_tp: bool = True,
+        write_verify_block: bool = False,
     ):
+        from sglang.srt.models.dflash import CandidateSelector, DFlash2DraftModel
+
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
         self.block_size = int(block_size)
         self.sampling_enabled = sampling_enabled
+        self.packed_tp = packed_tp and (
+            getattr(draft_model.compute_candidates, "__func__", None)
+            is DFlash2DraftModel.compute_candidates
+        )
+        self.writes_outputs = type(self.selector) is CandidateSelector
+        self.writes_verify_block = (
+            write_verify_block
+            and self.writes_outputs
+            and getattr(self.selector.sample_path, "__func__", None)
+            is CandidateSelector.sample_path
+        )
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
-        self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
+        self.token_width = self.block_size if self.writes_verify_block else gamma
+        self.out = torch.empty(
+            (max_bs * self.token_width,), dtype=torch.int64, device=device
+        )
         # Written by the host before replay, or read after it; the addresses are
         # baked into the captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
@@ -299,18 +327,40 @@ class _SelectorDraftSampler:
         bs = hidden_states.shape[0] // self.block_size
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
-        candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
-        # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
-            candidate_ids=candidate_ids,
-            scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
-            temperatures=self.temperatures[:bs],
-            greedy_mask=self.greedy_mask[:bs],
+        candidate_ids, scores = _selector_lattice(
+            self.draft_model, hs, block_ids[:, 0], packed_tp=self.packed_tp
         )
-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
-        self.candidate_out[:bs].copy_(candidate_ids)
-        self.q_out[:bs].copy_(q_rows)
+        # In-graph philox draw: each replay advances the generator and redraws.
+        outputs = (
+            self.out[: bs * self.token_width].view(bs, self.token_width),
+            self.q_out[:bs],
+            self.candidate_out[:bs],
+        )
+        uniforms = self.uniforms[:bs].uniform_()
+        if self.writes_outputs:
+            anchor = (
+                {"anchor_token_ids": block_ids[:, 0]} if self.writes_verify_block else {}
+            )
+            self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=uniforms,
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                out=outputs,
+                **anchor,
+            )
+        else:
+            tokens, q = self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=uniforms,
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+            )
+            outputs[0].copy_(tokens)
+            outputs[1].copy_(q)
+            outputs[2].copy_(candidate_ids)
 
 
 class _DominoDraftSampler:
@@ -646,6 +696,29 @@ class DFlashWorkerV2(BaseSpecWorker):
             and sampling_info.sampling_mask_batch_indices is None
         )
 
+    def _resolve_deferred_verify_logits(self, logits_output, batch, sampling_info):
+        """Return greedy predictions and the TP group that produced them."""
+        target_lp = self._target_logits_processor
+        logits = logits_output.next_token_logits
+        if target_lp is None or not target_lp.is_deferred_shard(logits):
+            return None, None
+        if not self._can_skip_verify_logits(batch, sampling_info):
+            logits_output.next_token_logits = target_lp.finish_deferred_gather(logits)
+            return None, None
+
+        deferred_argmax = target_lp.deferred_argmax
+        group = None
+        if (
+            getattr(deferred_argmax, "__func__", None)
+            is LogitsProcessor.deferred_argmax
+        ):
+            # The native implementation gives every peer the same rank-ordered
+            # score/ID pairs. An override may use a different collective.
+            group = get_parallel().tp_group
+        prediction = deferred_argmax(logits)
+        logits_output.next_token_logits = None
+        return prediction, group
+
     @property
     def draft_worker(self):
         # DFLASH drives the draft model through a plain TpModelWorker: the
@@ -921,6 +994,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                write_verify_block=is_cuda() and not current_platform.is_out_of_tree(),
             )
         if self.lilicorr is not None:
             if not head_supported:
@@ -2194,6 +2268,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        target_predict_group=None,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
@@ -2225,8 +2300,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         else:
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
+                target_predict_group = None
             target_predict = target_predict.view(bs, int(self.block_size))
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
+            if not self._tp_sync.already_synchronized_by(target_predict_group):
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -2688,6 +2765,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
+        draft_tokens = None
         if (
             self._is_domino
             and self._draft_sampler is not None
@@ -2730,9 +2808,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                 in_cuda_graph=False,
             )
         elif self._draft_sampler is not None and draft_out.can_run_graph:
-            draft_next = self._draft_sampler.out[
-                : bs * (int(self.block_size) - 1)
-            ].view(bs, int(self.block_size) - 1)
+            if (
+                type(self._draft_sampler) is _SelectorDraftSampler
+                and self._draft_sampler.writes_verify_block
+            ):
+                # Consume the live rows before the next draft replay can write
+                # this graph-owned buffer. The bucket may include padded rows.
+                draft_tokens = self._draft_sampler.out[: bs * block_size].view(
+                    bs, block_size
+                )
+            else:
+                draft_next = self._draft_sampler.out[
+                    : bs * (int(self.block_size) - 1)
+                ].view(bs, int(self.block_size) - 1)
             if (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
@@ -2807,9 +2895,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        if draft_tokens is None:
+            draft_tokens = self._draft_block_tokens_buf[:bs]
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
+            draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2882,20 +2971,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
-        target_predict = None
-        target_lp = self._target_logits_processor
-        if target_lp is not None and target_lp.is_deferred_shard(
-            logits_output.next_token_logits
-        ):
-            if self._can_skip_verify_logits(batch, sampling_info):
-                target_predict = target_lp.deferred_argmax(
-                    logits_output.next_token_logits
-                )
-                logits_output.next_token_logits = None
-            else:
-                logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                    logits_output.next_token_logits
-                )
+        target_predict, target_predict_group = self._resolve_deferred_verify_logits(
+            logits_output, batch, sampling_info
+        )
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2933,6 +3011,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            target_predict_group=target_predict_group,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(

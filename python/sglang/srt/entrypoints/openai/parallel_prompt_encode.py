@@ -1,3 +1,6 @@
+# Copyright 2026 yue shui for modifications in this file.
+# SPDX-License-Identifier: Apache-2.0
+
 r"""Encode a long rendered chat prompt in parallel with ids identical to
 ``tokenizer.encode(text, **encode_kwargs)``.
 
@@ -42,7 +45,9 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from itertools import chain
+from itertools import chain, islice
+
+from tokenizers.models import BPE
 
 from sglang.srt.environ import envs
 
@@ -55,6 +60,8 @@ _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+_SEGMENT_CACHE_MAX_CHARS = 4 << 20
+_SEGMENT_CACHE_MAX_ENTRIES = 4096
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -87,6 +94,8 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_rendered_encoders = weakref.WeakKeyDictionary()
+_segment_pid = os.getpid()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -317,8 +326,12 @@ def _cuts_at(token, added_tokens):
     )
 
 
+def _processor_state(processor):
+    return processor.__getstate__() if processor is not None else None
+
+
 class _SegmentEncoder:
-    def __init__(self, plan):
+    def __init__(self, plan, *, rendered=False):
         (
             self.backend,
             self.specials_added,
@@ -327,6 +340,8 @@ class _SegmentEncoder:
             self.intra,
         ) = plan
         added = self.backend.get_added_tokens_decoder()
+        if rendered:
+            self.rendered_state = self._rendered_state(added)
         self.added_tokens = [t.content for t in added.values() if t.content]
         self.raw_ids = {
             t.content: i for i, t in added.items() if t.content and not t.normalized
@@ -336,6 +351,7 @@ class _SegmentEncoder:
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.cached_tokens = 0
+        self.cached_chars = 0
 
     def cut_id(self, segment):
         token_id = self.raw_ids.get(segment)
@@ -345,6 +361,37 @@ class _SegmentEncoder:
         if cuts is None:
             cuts = self.cuts[segment] = _cuts_at(segment, self.added_tokens)
         return token_id if cuts else None
+
+    def _rendered_state(self, added):
+        return (
+            added,
+            _processor_state(self.backend.pre_tokenizer),
+            _processor_state(self.backend.post_processor),
+        )
+
+    def can_reuse_rendered(self, tokenizer):
+        model = self.backend.model
+        return (
+            tokenizer._tokenizer is self.backend
+            and not tokenizer.split_special_tokens
+            and "encode" not in vars(tokenizer)
+            and "_encode_plus" not in vars(tokenizer)
+            and self.backend.normalizer is None
+            and isinstance(model, BPE)
+            and model.dropout is None
+            and self.rendered_state
+            == self._rendered_state(self.backend.get_added_tokens_decoder())
+        )
+
+    def encode_rendered(self, text):
+        # Unlike threshold-based chunks, added-token ends stay at the same
+        # boundaries as a conversation grows.
+        matches = islice(self.pattern.finditer(text), _SEGMENT_CACHE_MAX_ENTRIES + 1)
+        cuts = [match.end() for match in matches]
+        if len(cuts) < 2 or len(cuts) > _SEGMENT_CACHE_MAX_ENTRIES:
+            return None
+        ends = [0, *cuts, len(text)]
+        return self._encode_layout([text[a:b] for a, b in zip(ends, ends[1:]) if a < b])
 
     def encode(self, segments):
         layout, run = [], []
@@ -361,7 +408,9 @@ class _SegmentEncoder:
                 run.append(segment)
         if run:
             layout.append("".join(run))
+        return self._encode_layout(layout)
 
+    def _encode_layout(self, layout):
         texts = [item for item in layout if isinstance(item, str)]
         known = {}
         with self.lock:
@@ -405,26 +454,78 @@ class _SegmentEncoder:
             for text, ids in encoded.items():
                 if (
                     text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and 0 < len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and len(text) <= _SEGMENT_CACHE_MAX_CHARS
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+                    self.cached_chars += len(text)
+            while (
+                self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS
+                or self.cached_chars > _SEGMENT_CACHE_MAX_CHARS
+                or len(self.cache) > _SEGMENT_CACHE_MAX_ENTRIES
+            ):
+                old_text, old_ids = self.cache.popitem(last=False)
+                self.cached_tokens -= len(old_ids)
+                self.cached_chars -= len(old_text)
         return encoded
 
 
-def _segment_encoder_for(tokenizer):
+def _segment_encoder_for(tokenizer, *, rendered=False):
+    global _segment_encoders, _rendered_encoders, _segment_pid
+    pid = os.getpid()
+    if pid != _segment_pid:
+        # A fork can inherit a locked cache and entries from the parent.
+        _segment_encoders = weakref.WeakKeyDictionary()
+        _rendered_encoders = weakref.WeakKeyDictionary()
+        _segment_pid = pid
+    encoders = _rendered_encoders if rendered else _segment_encoders
     try:
-        return _segment_encoders[tokenizer]
+        return encoders[tokenizer]
     except KeyError:
         pass
     except TypeError:
         return None
-    plan = _plan_for(tokenizer)
-    encoder = None if plan is None else _SegmentEncoder(plan)
-    _segment_encoders[tokenizer] = encoder
+    plan = _build_plan(tokenizer) if rendered else _plan_for(tokenizer)
+    if rendered and plan is not None:
+        backend, _, raw, normalized, _ = plan
+        model = backend.model
+        if (
+            raw is None
+            or normalized is not None
+            or backend.normalizer is not None
+            or not isinstance(model, BPE)
+            or model.dropout is not None
+        ):
+            plan = None
+    encoder = None if plan is None else _SegmentEncoder(plan, rendered=rendered)
+    encoders[tokenizer] = encoder
     return encoder
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Cache deterministic BPE spans for a serving worker's loaded tokenizer."""
+    encode_kwargs = encode_kwargs or {}
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        and not (set(encode_kwargs) - {"add_special_tokens"})
+    ):
+        encoder = _segment_encoder_for(tokenizer, rendered=True)
+        if encoder is not None:
+            if (
+                not encoder.can_reuse_rendered(tokenizer)
+                or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
+                or encoder.backend.truncation is not None
+                or encoder.backend.padding is not None
+                or encoder.backend.encode_special_tokens
+            ):
+                return tokenizer.encode(text, **encode_kwargs)
+            cached = encoder.encode_rendered(text)
+            if cached is not None:
+                return cached
+    return parallel_prompt_encode(tokenizer, text, encode_kwargs)
 
 
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):

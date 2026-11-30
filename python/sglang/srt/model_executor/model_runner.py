@@ -211,6 +211,7 @@ from sglang.srt.runtime_context import (
     remote_instance_transfer_engine_enabled,
     set_global_dwdp_manager,
 )
+from sglang.kernels.ops.moe.muse_spark_native_prefill._storage import storage_forward
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_observer import SamplingObserver
 from sglang.srt.sampling.watermarking.core import WatermarkState
@@ -713,6 +714,10 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        if envs.SGLANG_MUSE_SPARK_NATIVE_WEIGHT_STORAGE.get():
+            from sglang.kernels.ops.moe.muse_spark_native_prefill._storage import prepare_model
+
+            prepare_model(self)
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
@@ -740,6 +745,12 @@ class ModelRunner:
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
         )
+
+        from sglang.srt.layers.layernorm_sp import prepare_muse_hopper_sp_qkv
+
+        prepared = prepare_muse_hopper_sp_qkv(self)
+        if prepared:
+            logger.info("Muse Hopper SP QKV workspace prepared for %d layers", prepared)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1810,6 +1821,7 @@ class ModelRunner:
         forward_batch.split_index = next_split_index
         return ret
 
+    @storage_forward
     def forward(
         self,
         forward_batch: ForwardBatch,

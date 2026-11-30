@@ -2023,6 +2023,13 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    SGLANG_MUSE_SPARK_MARLIN_ADAPTIVE_BLOCK_SIZE = EnvBool(True)
+    SGLANG_MUSE_SPARK_MARLIN_FILTERED_SWIGLU = EnvBool(False)
+    SGLANG_MUSE_SPARK_HOPPER_HYBRID_PREFILL = EnvBool(True)
+    # Experimental native WGMMA integration draft; GPU/graph unverified.
+    SGLANG_MUSE_SPARK_NATIVE_PREFILL = EnvBool(True)
+    SGLANG_MUSE_SPARK_HOPPER_SP_QKV = EnvBool(True)
+    SGLANG_MUSE_SPARK_NATIVE_WEIGHT_STORAGE = EnvBool(True)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)

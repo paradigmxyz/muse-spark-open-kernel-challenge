@@ -19,6 +19,7 @@ from torch import nn
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
+from sglang.kernels.ops.moe.muse_spark_marlin import localize_expert_ids
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -514,12 +515,22 @@ class MuseSpark1xBf16Experts(nn.Module):
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         offset = self.local_expert_offset
-        local_topk_ids = torch.where(
-            (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
-            topk_ids - offset,
-            -1,
+        fuse_local_routes = (
+            topk_ids.is_cuda
+            and torch.version.cuda is not None
+            and hidden_states.dtype == torch.bfloat16
+            and topk_ids.dtype in (torch.int32, torch.int64)
         )
-        local_topk_ids = local_topk_ids.to(torch.int32).contiguous()
+        if fuse_local_routes:
+            local_topk_ids = localize_expert_ids(
+                topk_ids, offset, self.num_local_experts
+            )
+        else:
+            local_topk_ids = torch.where(
+                (topk_ids >= offset) & (topk_ids < offset + self.num_local_experts),
+                topk_ids - offset,
+                -1,
+            ).to(torch.int32).contiguous()
 
         expert_output = fused_experts(
             hidden_states=hidden_states.contiguous(),
@@ -541,6 +552,9 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            # The same slot IDs allow the fused finalize to skip inactive
+            # rows and avoid a torch operator chain for small batches.
+            slot_expert_ids=local_topk_ids if fuse_local_routes else None,
         ).to(hidden_states.dtype)
 
     @torch.no_grad()
