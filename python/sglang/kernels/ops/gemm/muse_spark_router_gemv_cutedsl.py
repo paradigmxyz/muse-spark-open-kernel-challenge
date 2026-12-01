@@ -10,6 +10,11 @@ workspace or second launch, and the summation order is fixed, so results are
 deterministic (they differ from cuBLAS only by FP32 summation order).
 """
 
+# Precision: against cuBLAS's FP32 path (one row, or float32 matmul precision "highest") only the FP32 summation
+# order differs. On SM90, router_gemv_cute_eligible also takes the multi-row calls that cuBLAS would run as a TF32
+# GEMM under the server's "high" precision; there this kernel's FP32 FMA is more precise, so it is not bitwise
+# equal to that path.
+
 from functools import cache
 from typing import Optional
 
@@ -33,12 +38,20 @@ def _is_sm100_family(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
+@cache
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
+
+
 def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """FP32 decode-sized inputs with 16-byte aligned rows on SM100-family GPUs.
+    """FP32 decode-sized inputs with 16-byte aligned rows on SM90 and SM100-family GPUs.
 
     With TF32 matmuls allowed (``float32_matmul_precision != "highest"``, as the
-    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so
-    only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves here.
+    server sets for MuseSpark) cuBLAS runs multi-row logits as a TF32 GEMM, so on
+    SM100 only the single-row call, which cuBLAS still runs as an FP32 GEMV, moves
+    here. On SM90 that TF32 GEMM is an SM80 kernel plus a split-K reduce, slower than
+    this GEMV at up to ``MAX_TOKENS`` rows, so every such call moves here; FP32 FMA is
+    at least as precise as TF32.
     """
     return (
         x.is_cuda
@@ -47,7 +60,11 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and x.dim() == 2
         and w.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and (x.shape[0] == 1 or torch.get_float32_matmul_precision() == "highest")
+        and (
+            x.shape[0] == 1
+            or torch.get_float32_matmul_precision() == "highest"
+            or _is_sm90(x.device.index)
+        )
         and x.shape[1] == w.shape[1]
         and x.device == w.device
         and x.stride(1) == 1
@@ -57,7 +74,7 @@ def router_gemv_cute_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and w.data_ptr() % 16 == 0
         and w.shape[1] % (_THREADS * _VEC) == 0
         and w.shape[0] % 2 == 0
-        and _is_sm100_family(x.device.index)
+        and (_is_sm100_family(x.device.index) or _is_sm90(x.device.index))
     )
 
 

@@ -107,7 +107,8 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            # Saturate as torch's E4M3 cast does (finite and inf to +-448) and keep NaN.
+            x = tl.where(x != x, x, tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX))
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
@@ -181,9 +182,8 @@ class FusedQKNorm(BaseFusedOp):
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
 
-        An FP8 cache also returns FP8 q, matching the TRT-LLM quantization the
-        attention backend would otherwise do in its own kernel. Cache scales
-        must be unity.
+        An FP8 cache also returns FP8 q, matching the backend's own
+        ``.to(torch.float8_e4m3fn)`` cast of q. Cache scales must be unity.
         """
         q, k = self._slices(qkv)
         d = self._head_dim

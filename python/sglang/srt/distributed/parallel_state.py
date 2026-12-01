@@ -779,6 +779,87 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def staged_all_reduce_input(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Storage for an all-reduce input that ``all_reduce`` would send to the
+        custom all-reduce's multicast path, which can then reduce it in place
+        without staging copies; None otherwise. Fill it, then call
+        ``all_reduce_staged``. Mirrors ``all_reduce``'s selection; keep in sync."""
+        if (
+            self.world_size == 1
+            or torch.compiler.is_compiling()
+            or (
+                self.hpu_communicator is not None and not self.hpu_communicator.disabled
+            )
+            or (
+                self.xpu_communicator is not None and not self.xpu_communicator.disabled
+            )
+        ):
+            return None
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        if not isinstance(self.ca_comm, CustomAllReduceV2):
+            return None
+        staged = self.ca_comm.staged_input(shape, dtype)
+        if (
+            staged is None
+            or self._can_use_flashinfer_allreduce(staged)
+            or self._resolve_outplace_all_reduce_method(staged) != "ca"
+        ):
+            return None
+        return staged
+
+    def all_reduce_staged(self, staged: torch.Tensor) -> torch.Tensor:
+        """All-reduce a tensor from ``staged_all_reduce_input``. The sum comes back in
+        the same storage, valid until the next all-reduce on this group."""
+        return self.ca_comm.custom_all_reduce(staged)
+
+    def all_reduce_uses_nccl(self, input_: torch.Tensor) -> bool:
+        """Whether ``all_reduce(input_)`` would run on NCCL (pynccl or
+        torch.distributed) rather than another backend. Mirrors the selection in
+        ``all_reduce`` and ``_all_reduce_in_place``, as ``staged_all_reduce_input``
+        does; keep the four in sync."""
+        if self.world_size == 1 or input_.is_cpu or torch.compiler.is_compiling():
+            return False
+        for communicator in (self.hpu_communicator, self.xpu_communicator):
+            if communicator is not None and not communicator.disabled:
+                return False
+        should_use_pymscclpp_allreduce = (
+            self.pymscclpp_comm is not None
+            and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
+        )
+        should_use_custom_allreduce = (
+            self.ca_comm is not None
+            and not self.ca_comm.disabled
+            and self.ca_comm.should_custom_ar(input_)
+        )
+        if (
+            self.pynccl_comm is not None
+            and self.is_symmetric_memory_enabled()
+            and not should_use_pymscclpp_allreduce
+            and not should_use_custom_allreduce
+        ):
+            return True
+        if self._can_use_flashinfer_allreduce(input_):
+            return False
+        method = self._resolve_outplace_all_reduce_method(
+            input_=input_,
+            should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
+        )
+        if method is not None:
+            return method == "pynccl"
+        if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
+            return True
+        torch_symm_mem_comm = self.torch_symm_mem_comm
+        return not (
+            torch_symm_mem_comm is not None
+            and not torch_symm_mem_comm.disabled
+            and torch_symm_mem_comm.should_torch_symm_mem_allreduce(input_)
+        )
+
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)

@@ -12,12 +12,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    gemm_ag_supported,
+    large_projection_arch,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -30,6 +35,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.muse_spark.row_sharding import row_shard_bounds
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -39,7 +45,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -55,6 +61,12 @@ from sglang.srt.utils.hf_transformers_utils import get_rope_config
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+
+# Below this many rows per rank cuBLAS picks a different kernel for the row-sharded fc
+# than for the full GEMM (H100), so the shards would no longer be bit-identical.
+# shards_target_hidden_rows also relies on it exceeding gemm_ag's MAX_TOKENS / tp.
+FC_MIN_ROWS_PER_RANK = 1024
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -683,6 +695,9 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # project_target_hidden is hidden_norm(fc(x)): fc is row-wise, so a sequence-parallel
+    # target may apply it to each rank's rows before its gather (project_target_hidden_rows).
+    supports_target_hidden_rows = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -772,7 +787,11 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            # The CuTe-DSL GEMM exports weights via DLPack, which rejects requires_grad.
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # Set by the worker when the target runs project_target_hidden_rows before its gather.
+        self.target_projects_hidden_rows = False
 
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
@@ -827,8 +846,84 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _project_fc(self, x: torch.Tensor) -> torch.Tensor:
+        # The fc weight is replicated; up to gemm_ag's row limit each rank computes
+        # its column slice, so it reads 1 / tp of the weight. gemm_ag_supported skips
+        # the arch test at <= 8 rows, so the explicit check keeps other archs off this
+        # path at every m.
+        if not self.quantizable and x.is_cuda and get_parallel().tp_size > 1:
+            comm = get_parallel().tp_group.ca_comm
+            if gemm_ag_supported(comm, x, self.fc.weight) and large_projection_arch(
+                x.device
+            ):
+                return gemm_ag(comm, x, self.fc.weight)
+            if self._shards_fc_rows(x.shape[0]):
+                return self._project_fc_rows(x)
+        projected = self.fc(x)
+        return projected[0] if self.quantizable else projected
+
+    @staticmethod
+    def _shards_fc_rows(num_rows: int) -> bool:
+        """Whether this eager forward (a prefill chunk past gemm_ag's limit) computes fc on
+        1/tp of the rows per rank. Every rank holds the same rows, so all take the same branch."""
+        tp_size = get_parallel().tp_size
+        return (
+            num_rows >= FC_MIN_ROWS_PER_RANK * tp_size
+            and not torch.cuda.is_current_stream_capturing()
+            # Deterministic inference keeps the one fc over all rows.
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+
+    def can_project_target_hidden_rows(self) -> bool:
+        """Whether a target may run project_target_hidden_rows; fc must change the width,
+        which is how project_target_hidden tells projected rows from taps."""
+        return (
+            self.supports_target_hidden_rows
+            and not self.quantizable
+            and self.fc.in_features != self.fc.out_features
+        )
+
+    def shards_target_hidden_rows(self, num_rows: int) -> bool:
+        """Whether project_target_hidden on [num_rows, in] taps runs _project_fc_rows (gemm_ag
+        takes at most its MAX_TOKENS rows, below this threshold): then each rank's
+        project_target_hidden_rows on its row shard gives the same rows."""
+        return get_parallel().tp_size > 1 and self._shards_fc_rows(num_rows)
+
+    def project_target_hidden_rows(self, local_rows: torch.Tensor) -> torch.Tensor:
+        """fc of this rank's [ceil(num_rows / tp), in] row shard, the GEMM _project_fc_rows runs."""
+        return F.linear(local_rows, self.fc.weight)
+
+    def _project_fc_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """``fc(x)`` with each rank multiplying its own rows by the replicated weight, then
+        gathering every rank's rows: the same GEMM per row at 1/tp of the FLOPs per rank."""
+        tp_group = get_parallel().tp_group
+        num_rows = x.shape[0]
+        start, stop, rows_per_rank = row_shard_bounds(
+            num_rows, tp_group.world_size, tp_group.rank_in_group
+        )
+        local_rows = x[start:stop]
+        if stop - start != rows_per_rank:
+            local_rows = F.pad(local_rows, (0, 0, 0, rows_per_rank - (stop - start)))
+        local_output = self.project_target_hidden_rows(local_rows)
+        gathered = local_output.new_empty(
+            (rows_per_rank * tp_group.world_size, local_output.shape[1])
+        )
+        tp_group.all_gather_into_tensor(gathered, local_output)
+        return gathered[:num_rows]
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        # Protocol: a target that projects its own tap rows (target_projects_hidden_rows, set only when
+        # can_project_target_hidden_rows holds) hands over [N, fc.out_features] rows already through fc; any other
+        # target hands over the raw [N, fc.in_features] taps. can_project_target_hidden_rows requires the two widths
+        # to differ, so the width alone tells the cases apart, and a mismatched draft class fails the check below.
+        if (
+            self.target_projects_hidden_rows
+            and target_hidden.ndim == 2
+            and int(target_hidden.shape[-1]) == self.fc.out_features
+        ):
+            # The target ran project_target_hidden_rows on its rows before gathering them.
+            return self.hidden_norm(target_hidden)
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -839,10 +934,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._project_fc(target_hidden))
 
     @torch.no_grad()
     def forward(
@@ -1059,6 +1151,8 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     decoder_layer_cls = DFlashLagunaDecoderLayer
     supports_fused_context_kv = False
+    # Each tap is normalized before fc, so fc alone is not the row projection.
+    supports_target_hidden_rows = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

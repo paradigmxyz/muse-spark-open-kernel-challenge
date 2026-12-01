@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe import muse_spark_fp4_moe_sm90 as fused_sm90
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -138,10 +139,57 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_fused_sm90(self, layer) -> bool:
+        """Repack the experts for the fused SM90 kernel; False keeps Marlin for this layer."""
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        # The kernel applies the post-expert norm weight first, rms_norm(w * y).
+        if not isinstance(layer.post_expert_norm, MuseSpark1xRMSNormWithInputScale):
+            return False
+        w13, w2 = layer.gate_up_proj.data, layer.down_proj.data
+        w13_scale = layer.gate_up_proj_weight_scale.data
+        w2_scale = layer.down_proj_weight_scale.data
+        # Release the blocks the previous layer's checkpoint tensors freed: the packed
+        # tensors do not fit them, and partial reuse fragments the cache (a smaller KV cache).
+        torch.cuda.empty_cache()
+        fast_scales = fused_sm90.scale_decode((w13, w2), (w13_scale, w2_scale))
+        if fast_scales is None or not fused_sm90.prepare_device(
+            w13.device, fast_scales
+        ):
+            return False
+        w13_packed, w2_packed = fused_sm90.pack_weights(w13, w13_scale, w2, w2_scale)
+        # Global scales as the Marlin path holds them: BF16, and for GEMM1 the gate
+        # column for both halves (the post-expert norm cancels the up/gate ratio).
+        w13_global = layer.gate_up_proj_weight_scale_2.data
+        if w13_global.dim() == 2:
+            w13_global = w13_global[:, 0]
+        w2_global = layer.down_proj_weight_scale_2.data
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+        for name, tensor in (
+            ("w13_weight", w13_packed),
+            ("w2_weight", w2_packed),
+            ("w13_weight_scale_2", w13_global.to(torch.bfloat16).float()),
+            ("w2_weight_scale_2", w2_global.to(torch.bfloat16).float()),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(tensor.contiguous(), requires_grad=False)
+            )
+        layer.fused_sm90_fast_scales = fast_scales
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_fused_sm90 and self._process_weights_for_fused_sm90(layer):
+                fused_sm90.count_layer(fused=True)
+                return
+            layer.use_fused_sm90 = False
+            fused_sm90.count_layer(fused=False)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

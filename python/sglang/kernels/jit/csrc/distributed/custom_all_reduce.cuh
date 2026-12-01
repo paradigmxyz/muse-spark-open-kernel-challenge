@@ -466,17 +466,21 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    // Graph mode reduces over the caller's own registered buffers and only
+    // barriers on this plane; the eager modes stage the input through it.
+    const auto workspace = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes);
+    // An input the caller already wrote into this rank's workspace (CustomAllReduceV2.staged_input)
+    // needs neither copy: the multicast 2-shot pull leaves the sum in every rank's workspace.
+    const auto is_staged = use_multicast && algo == "2shot_pull" && in.data_ptr() == workspace.workspaces[pull.rank];
+    // only 2shot pull + graph mode, or a staged input, forces inplace implementation
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || is_staged;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
         .rank = pull.rank,
         .graph_params = static_cast<void* const*>(graph_params),
-        // Graph mode reduces over the caller's own registered buffers and only
-        // barriers on this plane; the eager modes stage the input through it.
-        .ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes),
+        .ws = workspace,
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
@@ -516,7 +520,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && !is_staged) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +539,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !is_staged) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

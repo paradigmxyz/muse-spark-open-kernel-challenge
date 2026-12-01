@@ -63,6 +63,9 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # forward_extend takes output_norm_gate=(op, gate) and returns op(output, gate),
+    # possibly fused into its own epilogue; other backends never receive it.
+    accepts_output_norm_gate: bool = False
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False
@@ -91,9 +94,18 @@ class AttentionBackend(ABC):
     kv_index_translator = None
 
     def get_fused_kv_write_buffers(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        allow_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return token-major K/V buffers and physical slots for a fused writer."""
+        """Return token-major K/V buffers and physical slots for a fused writer.
+
+        BF16 caches only, unless ``allow_fp8``: then also an unscaled FP8 E4M3
+        cache, which the writer fills with the round-to-nearest E4M3 cast of K
+        and V, as the backend's own store does.
+        """
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

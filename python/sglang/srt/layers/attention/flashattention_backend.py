@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention import paged_fp8_verify_attention as fp8_verify
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -47,13 +48,17 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+    resolve_ragged_verify_layout,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.common import get_device_capability
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.layernorm.muse_spark_norm_gate import FusedRMSNormGate
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
@@ -149,10 +154,14 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    accepts_output_norm_gate: bool = True
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    # None unless the split-KV FP8 verify kernel applies (set in __init__).
+    _verify_attn_workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    _verify_attn_max_batch: int = 0
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -334,6 +343,14 @@ class FlashAttentionBackend(AttentionBackend):
             model_runner.model_config.hf_text_config, "attn_logit_softcapping", None
         )
         self.has_softcap = _softcapping is not None and _softcapping > 0.0
+        self._verify_attn_workspace = self._make_verify_attn_workspace(
+            device=torch.device(model_runner.device),
+            max_requests=model_runner.req_to_token_pool.size,
+        )
+        if self._verify_attn_workspace is not None:
+            self._verify_attn_max_batch = fp8_verify.max_batch_of(
+                workspace=self._verify_attn_workspace, num_kv_heads=self.num_kv_heads
+            )
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -1438,9 +1455,87 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _make_verify_attn_workspace(
+        self, *, device: torch.device, max_requests: int
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Workspace of the split-KV FP8 verify kernel, or None where it does not apply."""
+        if not (
+            self.fa_impl_ver == 3
+            # Its splits depend on the batch; deterministic inference keeps FA3 at one split.
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not self.use_mla
+            and not self.is_draft_runner
+            and not self.kv_cache_is_mxfp8
+            and self.topk <= 1
+            and self.attn_cp_size == 1
+            and fp8_verify.is_supported(
+                num_q_heads=self.num_attention_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                kv_dtype=self.kv_cache_dtype,
+                page_size=self.page_size,
+                device=device,
+            )
+            and fp8_verify.try_build()
+        ):
+            return None
+        return fp8_verify.make_workspace(
+            # Arbitrary bound on the workspace; larger verify batches fall back to FA3.
+            max_batch=min(max_requests, 256),
+            num_kv_heads=self.num_kv_heads,
+            device=device,
+        )
+
+    def _use_verify_attn(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        max_seqlen_q: int,
+        window_size: Tuple[int, int],
+        fa_kwargs: dict,
+        out: Optional[torch.Tensor],
+    ) -> bool:
+        return (
+            self._verify_attn_workspace is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and resolve_ragged_verify_layout(forward_batch) is None
+            and layer.tp_q_head_num == self.num_attention_heads
+            and layer.tp_k_head_num == self.num_kv_heads
+            and layer.head_dim == layer.v_head_dim == fp8_verify.HEAD_DIM
+            and window_size[1] in (0, -1)
+            and layer.logit_cap == 0
+            and q.dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and not any(v is not None for v in fa_kwargs.values())
+            and max_seqlen_q <= fp8_verify.MAX_Q_LEN
+            and q.shape[0] == page_table.shape[0] * max_seqlen_q
+            and 1 <= page_table.shape[0] <= self._verify_attn_max_batch
+            and (out is None or out.dtype == torch.bfloat16)
+            and fp8_verify.layout_supported(
+                k_cache=key_cache, v_cache=value_cache, page_table=page_table
+            )
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8=False):
+        # q must reach the kernel as E4M3 here too: keep in sync with
+        # prepare_paged_mha_query.
+        fp8_ok = (
+            allow_fp8
+            and self.fa_impl_ver == 3
+            and layer.head_dim <= 256
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1493,12 +1588,14 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        output_norm_gate: Optional[Tuple[FusedRMSNormGate, torch.Tensor]] = None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
             raise NotImplementedError("MLA extend does not return an LSE.")
         extend_lse = None
+        norm_gate_fused = False
         cp_active = is_cp_active(forward_batch)
 
         if k is not None:
@@ -1785,6 +1882,44 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                causal
+                and not use_cascade_attn
+                and not use_local_attn
+                and not return_lse
+                and self._use_verify_attn(
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q=q,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    page_table=page_table,
+                    max_seqlen_q=max_seqlen_q,
+                    window_size=window_size,
+                    fa_kwargs=kwargs,
+                    out=_fa_out,
+                )
+            ):
+                epilogue = (
+                    output_norm_gate[0].fused_epilogue(
+                        num_tokens=q.shape[0], g=output_norm_gate[1]
+                    )
+                    if output_norm_gate is not None
+                    else None
+                )
+                result = fp8_verify.paged_fp8_verify_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache,
+                    value_cache,
+                    page_table,
+                    cache_seqlens,
+                    softmax_scale=layer.scaling,
+                    window_left=window_size[0],
+                    workspace=self._verify_attn_workspace,
+                    out=_fa_out,
+                    norm_gate=epilogue,
+                )
+                norm_gate_fused = epilogue is not None
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -1933,7 +2068,11 @@ class FlashAttentionBackend(AttentionBackend):
                 if forward_batch.mha_return_lse:
                     output, lse, *rest = output
                     lse = torch.transpose(lse, 0, 1).contiguous()
+                    if output_norm_gate is not None:
+                        output = output_norm_gate[0](output, output_norm_gate[1])
                     return output, lse
+                if output_norm_gate is not None:
+                    output = output_norm_gate[0](output, output_norm_gate[1])
                 return output
             else:
                 # FA4 absorbed MLA is shared by extend and decode: once qv is
@@ -2062,6 +2201,8 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if output_norm_gate is not None and not norm_gate_fused:
+            o = output_norm_gate[0](o, output_norm_gate[1])
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")

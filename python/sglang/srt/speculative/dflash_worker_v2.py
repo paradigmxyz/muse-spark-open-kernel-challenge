@@ -1,7 +1,15 @@
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    runtime_checkable,
+)
 
 import torch
 
@@ -45,6 +53,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
 )
+from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -117,6 +126,17 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _SupportsTargetHiddenRows(Protocol):
+    def set_dflash_target_hidden_rows(
+        self,
+        *,
+        shards_rows: Callable[[int], bool],
+        project_rows: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None: ...
+
 
 _FusedKVMaterializeHelper = None
 
@@ -439,6 +459,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self._install_target_hidden_rows(target_worker.model_runner.model)
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -2332,6 +2353,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         new_seq_lens: torch.Tensor,
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+
+    def _install_target_hidden_rows(self, target_model) -> None:
+        """Let a sequence-parallel target run the draft's fc on its tap rows before its
+        gather. Only on the target's TP group: the draft's row-sharded fc then takes each
+        rank's SP shard, so the target computes the same rows. With no draft TP group,
+        draft_tp_context is a no-op, so the draft's predicates read the same TP size in
+        the target's forward as in project_target_hidden."""
+        draft_model = self.draft_model
+        if (
+            self.draft_parallel_layout.tp_group is None
+            and isinstance(target_model, _SupportsTargetHiddenRows)
+            and isinstance(draft_model, DFlashDraftModel)
+            and draft_model.can_project_target_hidden_rows()
+        ):
+            target_model.set_dflash_target_hidden_rows(
+                shards_rows=draft_model.shards_target_hidden_rows,
+                project_rows=draft_model.project_target_hidden_rows,
+            )
+            draft_model.target_projects_hidden_rows = True
 
     def forward_batch_generation(
         self,

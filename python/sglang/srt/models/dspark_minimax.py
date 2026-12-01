@@ -100,6 +100,8 @@ class DSparkMiniMaxLayer(nn.Module):
 
 class MiniMaxDraftBackbone(DFlashDraftModel):
     supports_fused_context_kv = False
+    # Built without DFlashDraftModel's fc fields.
+    supports_target_hidden_rows = False
 
     def __init__(self, config, quant_config=None, prefix=""):
         nn.Module.__init__(self)

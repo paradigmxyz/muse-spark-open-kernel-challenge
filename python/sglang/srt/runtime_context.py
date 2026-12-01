@@ -616,6 +616,13 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Set by a model whose SP experts run on all-gathered rows instead of an
+    # all-to-all dispatch; widens and narrows when SP runs (see ``runs_sp``).
+    gathered_experts: bool = False
+    # With gathered experts: the [tokens, width] all-reduces SP replaces with
+    # reduce-scatters, and their dtype.
+    reduce_scatter_widths: tuple[int, ...] = ()
+    reduce_scatter_dtype: Any = None
 
 
 class Flags(_FlagGroupBase):
